@@ -19,6 +19,8 @@ Call a takeover only when a human is the only way forward:
 
 Don't call it for things you can do yourself (scrolling, closing a normal pop-up, retrying a slow page), and never to get past a site's rules: the human is asked to do the step, not to help you abuse the site.
 
+Judge the page, not words on it. A page *about* CAPTCHAs (a GitHub repo, an article titled "Are you a robot?", a docs page on reCAPTCHA) is a normal page: read it. When you're not sure whether a page is a check, let Unstuck decide with the rules it maintains: `page.unstuck.detect()` in code, `unstuck check` in a shell, or the Unstuck Browser tools over MCP (they bring a person in only for a real check).
+
 When you need a **decision** rather than a page (which of two flights, whether to send a message, a detail only the user knows), don't take over a page: ask a question (`ask_question` over MCP, `ask()` in code). See *Ask the person a question*.
 
 ## Choose the integration
@@ -134,6 +136,13 @@ Options (TypeScript name / Python name):
 
 `wrap(page)` rescues CAPTCHAs and sign-in approvals by default (`rescue: ['challenge', 'approval']`; add `'login'`, `'2fa'`).
 
+`page.unstuck.detect()` (Python `await page.unstuck.detect()`) says what check the wrapped page shows now, or `null`/`None`, without bringing anyone in: use it when your code decides first (for example, to ask the user before alerting their phone), then call `page.unstuck.check()` or `takeover()` to bring the person in.
+
+```ts
+const found = await page.unstuck.detect(); // { kind: 'challenge', vendor: 'cloudflare', site: 'shop.example', … } or null
+if (found?.kind === 'challenge') await page.unstuck.check();
+```
+
 Ask a question without a page:
 
 ```ts
@@ -224,6 +233,7 @@ Always re-check the page after `resolved`: the person may have landed somewhere 
 ## Rules
 
 - **One takeover at a time**, and never more than one for the same blocker unless the user asks.
+- **Don't write your own CAPTCHA detector from keywords.** Matching "captcha" or "verify you are human" in a page's text or title flags pages that only talk about them, and misses real checks. Use `detect()`, `wrap()` or `unstuck check`.
 - **Keep `reason` short and free of secrets.** It's shown on the person's phone; don't put passwords, codes or personal data in it.
 - **Share the link only with the person who'll solve it, never anywhere public.** It gives control of the browser tab to whoever opens it first, until the takeover ends. Chat-app link previews and email scanners are safe: the page connects only when a person taps Start.
 - **Limit the sites.** Only add `allowed_sites` the step really needs; the person can't leave those sites.

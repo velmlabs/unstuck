@@ -23,6 +23,14 @@ describe('unstuck plugin', () => {
     expect(read('README.md')).toContain('claude mcp add unstuck -- npx -y @velmlabs/unstuck-engine --mcp --browser'); // the setup that works without a Chrome of your own
   });
 
+  it('the skill says to judge the page, not words on it, and to let Unstuck detect checks (detect(), check, MCP)', () => {
+    expect(skill).toContain('Judge the page, not words on it');
+    expect(skill).toContain("Don't write your own CAPTCHA detector from keywords");
+    expect(skill).toContain('page.unstuck.detect()');
+    expect(read('sdk-ts/src/browser/options.ts')).toMatch(/\bdetect\(\): Promise<HumanCheck \| null>/);
+    expect(read('sdk-py/src/unstuck/_wrap.py')).toContain('async def detect(self) -> HumanCheck | None');
+  });
+
   it('the skill has a name and a description an agent can match on', () => {
     const front = /^---\n([\s\S]*?)\n---\n/.exec(skill)[1];
     expect(front).toMatch(/^name: unstuck$/m);

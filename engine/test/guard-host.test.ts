@@ -142,6 +142,17 @@ describe('registerGuardMethods', () => {
     await h.engine.close();
   });
 
+  it('guard.detect names the check on the page and opens no takeover', async () => {
+    const h = harness(home);
+    const { guardId } = await h.sdk.request<{ guardId: string }>(Methods.guardOpen, { pageId: 'p1', browserKey: 'b1' });
+    await expect(h.sdk.request(Methods.guardDetect, { guardId })).resolves.toMatchObject({ kind: 'challenge' });
+    h.state.facts = facts();
+    await expect(h.sdk.request(Methods.guardDetect, { guardId })).resolves.toBeNull();
+    expect(h.links).toHaveLength(0);
+    expect(h.rescueNotes).toEqual([]);
+    await h.host.closeAll();
+  });
+
   it('guard.after with nothing detected returns null and opens no takeover', async () => {
     const h = harness(home);
     h.state.facts = facts();

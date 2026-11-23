@@ -1,4 +1,4 @@
-import type { CheckKind, RescueOutcome, SiteSession } from '@velmlabs/unstuck-protocol';
+import type { CheckKind, HumanCheck, RescueOutcome, SiteSession } from '@velmlabs/unstuck-protocol';
 import type { SessionStore } from '@velmlabs/unstuck-core';
 
 /** One rescue: what was detected, how it ended and how long the person took. */
@@ -31,6 +31,11 @@ export interface PageGuard {
   readonly lastRescue: RescueEvent | null;
   /** Looks at the page now and rescues a check it finds. Never throws for a failed rescue: read the status. */
   check(): Promise<RescueEvent | null>;
+  /**
+   * Says what human check the page shows now (a challenge, login, 2fa or approval) with Unstuck's detection rules, or
+   * null, without bringing anyone in. Use it instead of matching page text yourself: a page *about* CAPTCHAs is not one.
+   */
+  detect(): Promise<HumanCheck | null>;
   /** Brings a person in for something only they can do (a login, a code); counts toward the hourly limit. */
   askHuman(reason: string): Promise<RescueEvent>;
   /** The site's cookies and user agent, e.g. to hand to an HTTP client. */

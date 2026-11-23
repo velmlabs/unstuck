@@ -106,6 +106,8 @@ def handle(m):
             request("cdp.send", {"pageId": "nope", "method": "Runtime.evaluate", "params": {"expression": "0"}})
             out({"method": "guard.rescue", "params": {"guardId": "g1", "pageId": state["page"], "active": False}})
         out({"id": m["id"], "result": OUTCOMES.pop(0) if OUTCOMES else None})
+    elif method == "guard.detect":
+        out({"id": m["id"], "result": OUTCOMES.pop(0) if OUTCOMES else None})
     elif method == "guard.before":
         out({"id": m["id"], "result": None})
     elif method == "guard.getSession":

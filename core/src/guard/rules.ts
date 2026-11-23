@@ -2,7 +2,7 @@ import type { CheckKind, CheckVendor } from '@velmlabs/unstuck-protocol';
 
 /** One condition a rule needs; every signal of a rule must hold. */
 export type Signal =
-  | { title: RegExp }
+  | { title: RegExp; maxBodyText?: number }
   | { iframe: RegExp }
   | { marker: string }
   | { header: string; value: RegExp }
@@ -22,7 +22,7 @@ export interface DetectionRule {
 }
 
 /** Bumped whenever a rule is added, removed or changes meaning. */
-export const RULES_VERSION = 2;
+export const RULES_VERSION = 3;
 
 // Wording of sign-in approval prompts (push to a phone). Kept short-page only (maxBodyText) so articles don't match.
 const APPROVE = /\b(check your (phone|device)|tap yes|approve (this )?(sign-in|login|request)|we sent a (notification|prompt|push) to|open the .* app to (confirm|approve)|confirm it['\u2019]s you on your (phone|device))\b/i;
@@ -53,7 +53,8 @@ export const RULES: readonly DetectionRule[] = [
     all: [{ iframe: /^https:\/\/www\.(google|recaptcha)\.(com|net)\/recaptcha\/(api2|enterprise)\/(bframe|anchor\?(?![^#]*size=invisible))/ }, { tokenEmpty: 'g-recaptcha-response' }],
   },
   { id: 'hcaptcha', kind: 'challenge', vendor: 'hcaptcha', all: [{ iframe: /^https:\/\/([a-z0-9-]+\.)*hcaptcha\.com\// }, { tokenEmpty: 'h-captcha-response' }] },
-  { id: 'generic.title', kind: 'challenge', vendor: 'generic', all: [{ title: HUMAN }] },
+  // A title only names the page: an article titled "Are you a robot? How CAPTCHAs work" is not the check (short pages only, as for headings).
+  { id: 'generic.title', kind: 'challenge', vendor: 'generic', all: [{ title: HUMAN, maxBodyText: 3000 }] },
   { id: 'generic.heading', kind: 'challenge', vendor: 'generic', all: [{ heading: HUMAN, maxBodyText: 3000 }] },
   { id: 'login.redirect', kind: 'login', all: [{ password: true }, { redirectedTo: /\/(log-?in|sign-?in|auth|sso|session|account\/login)(\/|\?|$)/i }] },
   {

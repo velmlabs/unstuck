@@ -92,7 +92,7 @@ export function runStdioHost(opts: StdioHostOptions): Promise<void> {
       });
     }
     // Any minor of major 1 is served: an SDK only uses what `capabilities` lists.
-    return { engineVersion: opts.version, protocolVersion: PROTOCOL_VERSION, protocolMinor: PROTOCOL_MINOR, capabilities: ['guard', 'paintCheck', 'ask'] };
+    return { engineVersion: opts.version, protocolVersion: PROTOCOL_VERSION, protocolMinor: PROTOCOL_MINOR, capabilities: ['guard', 'paintCheck', 'ask', 'detect'] };
   });
 
   // Popups the SDK attached, routed to the takeover running on their opener page.

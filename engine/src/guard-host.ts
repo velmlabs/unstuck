@@ -140,6 +140,7 @@ export function registerGuardMethods(d: GuardHostDeps): { closeAll(): Promise<vo
     return guardOf(p.guardId).after({ requestedUrl: p.requestedUrl, mayNavigate: p.mayNavigate });
   });
   peer.handle(Methods.guardCheck, (raw) => guardOf((raw as GuardSiteParams).guardId).check());
+  peer.handle(Methods.guardDetect, (raw) => guardOf((raw as GuardSiteParams).guardId).detect());
   peer.handle(Methods.guardAskHuman, (raw) => {
     const p = raw as GuardAskParams;
     return guardOf(p.guardId).askHuman(p.reason);

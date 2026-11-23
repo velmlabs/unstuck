@@ -17,6 +17,24 @@ describe('createGuard', () => {
     await g.close();
   });
 
+  it('detect() says what check the page is, without bringing anyone in', async () => {
+    const run = runner();
+    const onRescue = vi.fn();
+    const g = await createGuard({ cdp: fakePage({ facts: blocked() }), takeover: run, store: createMemorySessionStore(), onRescue, widgetGraceMs: 5 });
+    expect(await g.detect()).toMatchObject({ kind: 'challenge', vendor: 'generic', ruleId: 'generic.heading', site: 'shop.example' });
+    expect(run).not.toHaveBeenCalled();
+    expect(onRescue).not.toHaveBeenCalled();
+    expect(g.lastRescue).toBeNull();
+  });
+
+  it('detect() is null on a normal page, and sees every kind (a login too) whatever the guard rescues', async () => {
+    const state = { facts: page() };
+    const g = await createGuard({ cdp: fakePage(state), takeover: runner(), store: createMemorySessionStore(), rescue: ['challenge'], widgetGraceMs: 5 });
+    expect(await g.detect()).toBeNull();
+    state.facts = page({ url: 'https://shop.example/login', passwordVisible: true });
+    expect(await g.detect({ requestedUrl: 'https://shop.example/orders' })).toMatchObject({ kind: 'login', ruleId: 'login.redirect' });
+  });
+
   it('rescues a detected check, records lastRescue and calls onRescue', async () => {
     const state = { facts: blocked() };
     const run = runner();

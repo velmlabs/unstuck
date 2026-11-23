@@ -110,6 +110,7 @@ export function createWrap(deps: WrapDeps): <P extends object>(page: P, o?: Wrap
         return current?.lastRescue ?? null;
       },
       check: async () => (await ensure()).check(),
+      detect: async () => (await ensure()).detect(),
       askHuman: async (reason) => (await ensure()).askHuman(reason),
       getSession: async (domain) => (await ensure()).getSession(domain),
       rememberSite: async (domain) => (await ensure()).rememberSite(domain),

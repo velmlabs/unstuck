@@ -10,7 +10,7 @@ from typing import Any, Awaitable, Callable
 
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 PROTOCOL_VERSION = 1
-PROTOCOL_MINOR = 2
+PROTOCOL_MINOR = 3
 
 
 class RpcCallError(Exception):

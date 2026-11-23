@@ -44,7 +44,7 @@ async def test_goto_returns_past_a_resolved_rescue(wrapped):
     assert opened["rescue"] == ["challenge", "approval"] and opened["profile"] == "default"
     assert engine.calls("guard.before")[0] == {"guardId": "g1", "url": "https://shop.example/shop"}
     assert engine.calls("guard.after")[0] == {"guardId": "g1", "requestedUrl": "https://shop.example/shop"}
-    assert engine.calls("engine.hello")[0]["protocolMinor"] == 2
+    assert engine.calls("engine.hello")[0]["protocolMinor"] == 3
 
 
 async def test_failed_rescue_raises_with_status_and_detail(wrapped):
@@ -71,6 +71,23 @@ async def test_no_check_no_error(wrapped):
     assert page.unstuck.last_rescue is None
     assert await page.unstuck.check() is None
     assert [c.get("mayNavigate") for c in engine.calls("guard.after")] == [None, None, False, True]
+
+
+async def test_detect_names_the_check_without_a_rescue(wrapped):
+    page, engine = await wrapped(outcomes=[CF, None], capabilities=("guard", "paintCheck", "detect"))
+    check = await page.unstuck.detect()
+    assert check == HumanCheck.from_wire(CF)
+    assert await page.unstuck.detect() is None
+    assert len(engine.calls("guard.detect")) == 2
+    assert engine.calls("guard.check") == [] and page.unstuck.last_rescue is None
+
+
+async def test_detect_on_an_engine_without_it_is_refused_clearly(wrapped):
+    page, _ = await wrapped()
+    await page.goto("https://shop.example/")
+    with pytest.raises(UnstuckEngineError) as e:
+        await page.unstuck.detect()
+    assert str(e.value) == "this engine can't detect checks (needs @velmlabs/unstuck-engine 0.6.0 or later)"
 
 
 async def test_sync_page_is_refused():

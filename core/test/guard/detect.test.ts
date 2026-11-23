@@ -34,6 +34,12 @@ describe('matchRules', () => {
   it('a long article that mentions CAPTCHAs is not a check', () =>
     expect(matchRules(facts({ headings: ['Are you a robot? How CAPTCHAs work'], bodyTextLength: 12_000 }), null, { scope: ['challenge'] })).toBeNull());
 
+  it('a long article titled with a check phrase is not a check (a title only names the page)', () =>
+    expect(matchRules(facts({ title: 'Are you a robot? How CAPTCHAs tell people from bots | Tech Weekly', bodyTextLength: 12_000 }), null, { scope: ['challenge'] })).toBeNull());
+
+  it('a short page titled as a human check is still a generic challenge', () =>
+    expect(matchRules(facts({ title: 'Human Verification', bodyTextLength: 200 }), null, { scope: ['challenge'] })).toMatchObject({ ruleId: 'generic.title', vendor: 'generic' }));
+
   it('a short "verify you are human" page is a generic challenge', () =>
     expect(matchRules(facts({ headings: ['Verify you are human'], bodyTextLength: 300 }), null, { scope: ['challenge'] })).toMatchObject({ ruleId: 'generic.heading', vendor: 'generic' }));
 
@@ -75,7 +81,7 @@ describe('matchRules', () => {
     expect(matchRules(facts({ url: 'https://www.shop.example.co.uk/x', title: 'Just a moment...', headings: ['Verify you are human'], bodyTextLength: 10 }), null, { scope: ['challenge'] })?.site).toBe('example.co.uk'));
 
   it('every rule id is unique and the table is versioned', () => {
-    expect(RULES_VERSION).toBe(2);
+    expect(RULES_VERSION).toBe(3);
     expect(new Set(RULES.map((r) => r.id)).size).toBe(RULES.length);
     expect(RULES.map((r) => r.id)).toEqual(['cloudflare.mitigated', 'cloudflare.interstitial', 'cloudflare.turnstile', 'recaptcha.v2', 'hcaptcha', 'generic.title', 'generic.heading', 'login.redirect', '2fa.code', 'approval.prompt']);
   });

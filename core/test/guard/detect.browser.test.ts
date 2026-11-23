@@ -123,6 +123,6 @@ describe('detectHumanCheck on vendor fixtures (real Chromium)', () => {
     it('approval is out of scope unless listed', async () => {
       expect(await detect('approval-google.html', { scope: ['challenge'] })).toBeNull();
     });
-    it('rules version 2', () => expect(RULES_VERSION).toBe(2));
+    it('rules version 3', () => expect(RULES_VERSION).toBe(3));
   });
 });

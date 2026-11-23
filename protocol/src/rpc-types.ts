@@ -21,8 +21,8 @@ import type { AlertKind, CheckKind } from './guard';
 
 export const PROTOCOL_VERSION = 1;
 /** Additions within major 1. An engine that sends no minor is minor 0 and has no capabilities. */
-export const PROTOCOL_MINOR = 2;
-export type EngineCapability = 'guard' | 'paintCheck' | 'ask';
+export const PROTOCOL_MINOR = 3;
+export type EngineCapability = 'guard' | 'paintCheck' | 'ask' | 'detect';
 
 /** Method names on the SDK <-> engine JSON-lines channel. */
 export const Methods = {
@@ -35,6 +35,8 @@ export const Methods = {
   guardBefore: 'guard.before',
   guardAfter: 'guard.after',
   guardCheck: 'guard.check',
+  /** Minor 3 (capability 'detect'): the check on the page now, or null; never brings anyone in. */
+  guardDetect: 'guard.detect',
   guardAskHuman: 'guard.askHuman',
   guardSession: 'guard.getSession',
   guardRemember: 'guard.rememberSite',

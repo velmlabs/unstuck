@@ -23,7 +23,10 @@ const hostOf = (u: string) => {
 };
 
 function signal(s: Signal, f: PageFacts, doc: DocResponse | null, requestedUrl: string | undefined): string | null {
-  if ('title' in s) return s.title.test(f.title) ? `title "${f.title}"` : null;
+  if ('title' in s) {
+    if (s.maxBodyText !== undefined && f.bodyTextLength > s.maxBodyText) return null;
+    return s.title.test(f.title) ? `title "${f.title}"` : null;
+  }
   if ('iframe' in s) {
     const hit = f.iframes.find((fr) => fr.visible && fr.width >= MIN_FRAME && fr.height >= MIN_FRAME && s.iframe.test(fr.src));
     return hit ? `iframe ${hostOf(hit.src)}` : null;

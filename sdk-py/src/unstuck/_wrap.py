@@ -10,7 +10,9 @@ from typing import TYPE_CHECKING, Any, Awaitable, Callable, Literal, Sequence
 from ._attach import AttachedPage, attach_page
 from ._errors import UnstuckConfigError, UnstuckEngineError, UnstuckRescueError
 from ._rpc import RpcCallError
-from ._types import CheckKind, RescueEvent, SiteSession
+
+ENGINE_TOO_OLD_FOR_DETECT = "this engine can't detect checks (needs @velmlabs/unstuck-engine 0.6.0 or later)"
+from ._types import CheckKind, HumanCheck, RescueEvent, SiteSession
 
 if TYPE_CHECKING:
     from ._client import Unstuck
@@ -182,6 +184,16 @@ class PageGuard:
     async def check(self) -> RescueEvent | None:
         """Looks at the page now and rescues a check it finds. Never raises for a failed rescue: read the status."""
         return self._event(await self._call("guard.check"))
+
+    async def detect(self) -> HumanCheck | None:
+        """Says what human check the page shows now (a challenge, login, 2fa or approval) with Unstuck's detection rules,
+        or None, without bringing anyone in. Use it instead of matching page text yourself: a page *about* CAPTCHAs is not one."""
+        await self._id()
+        assert self._engine is not None
+        if "detect" not in self._engine.capabilities:
+            raise UnstuckEngineError(ENGINE_TOO_OLD_FOR_DETECT)
+        found = await self._call("guard.detect")
+        return HumanCheck.from_wire(found) if found else None
 
     async def ask_human(self, reason: str) -> RescueEvent:
         """Brings a person in for something only they can do (a login, a code); counts toward the hourly limit."""

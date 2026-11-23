@@ -83,6 +83,18 @@ describe('wrap (Playwright)', () => {
     await ctx.close();
   });
 
+  it('page.unstuck.detect() names the check on the page without bringing anyone in (rescue: [] rescues nothing)', async () => {
+    const ctx = await shopContext();
+    const page = wrap(await ctx.newPage(), { rescue: [] });
+    await page.goto('https://shop.example/');
+    await expect(page.unstuck.detect()).resolves.toBeNull();
+    await page.goto('https://shop.example/shop');
+    await expect(page.unstuck.detect()).resolves.toMatchObject({ kind: 'challenge', vendor: 'cloudflare', site: 'shop.example' });
+    expect(takeover).not.toHaveBeenCalled();
+    expect(page.unstuck.lastRescue).toBeNull();
+    await ctx.close();
+  });
+
   it('a failed rescue throws UnstuckRescueError with status and detail; onRescueFail: return returns normally', async () => {
     takeover.mockImplementation(async () => result('resolved')); // "Done" without solving it
     const ctx = await shopContext();

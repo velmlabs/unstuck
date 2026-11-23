@@ -34,6 +34,11 @@ export interface Guard {
   /** After an action (or navigation): looks for a check and rescues it. */
   after(o?: { requestedUrl?: string; mayNavigate?: boolean }): Promise<RescueOutcome | null>;
   check(): Promise<RescueOutcome | null>;
+  /**
+   * Says what human check the page shows now (any kind: challenge, login, 2fa, approval), or null, with the same rules
+   * and widget grace as check(), without bringing anyone in or counting toward the hourly limit.
+   */
+  detect(o?: { requestedUrl?: string }): Promise<HumanCheck | null>;
   /** Asks a person for something only they can do (login, a code); counts toward the hourly limit. */
   askHuman(reason: string): Promise<RescueOutcome>;
   rememberSite(domain: string): Promise<void>;
@@ -43,6 +48,8 @@ export interface Guard {
   readonly lastRescue: RescueOutcome | null;
   close(): Promise<void>;
 }
+
+const ALL_KINDS: readonly CheckKind[] = ['challenge', 'approval', 'login', '2fa'];
 
 const hostOf = (u: string) => {
   try {
@@ -115,6 +122,8 @@ export async function createGuard(o: GuardOptions): Promise<Guard> {
       return look(requestedUrl);
     },
     check: () => look(),
+    detect: ({ requestedUrl } = {}) =>
+      detectHumanCheck(cdp, { scope: ALL_KINDS, requestedUrl, document: tracker.last(), widgetGraceMs: o.widgetGraceMs }),
     async askHuman(reason) {
       const url = await currentUrl();
       return run({ kind: 'ask', ruleId: 'ask_human', evidence: [reason], url, site: siteOf(hostOf(url)) }, reason);
