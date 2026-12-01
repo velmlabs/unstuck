@@ -234,7 +234,7 @@ console.log(resumed ? `free, except ${resumed} already published with these exac
 const head = sh('git', ['rev-parse', 'HEAD']).trim();
 const dirty = sh('git', ['status', '--porcelain', '--', '.', ':!release']).trim();
 if (dirty) {
-  console.log('\n✓ dry run passed, but the working tree has uncommitted changes: commit them and run it again before publishing');
+  console.log(`\n✓ dry run passed, but the working tree has uncommitted changes: commit them and run it again before publishing\n${dirty}`);
   process.exit(0);
 }
 writeManifest(OUT, [...Object.values(tarballs), ...wheels].map((f) => path.relative(OUT, f)), head);

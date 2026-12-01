@@ -21,3 +21,4 @@ dist-hosted/
 # Design notes and agent tooling never go in this repo (they live in the private repo).
 docs/superpowers/
 .claude/
+/.pw-browsers/
