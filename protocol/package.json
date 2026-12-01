@@ -1,6 +1,6 @@
 {
   "name": "@velmlabs/unstuck-protocol",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Wire protocol shared by the Unstuck engine, viewer and relays (frames, RPC, end-to-end encryption).",
   "keywords": [
     "ai",

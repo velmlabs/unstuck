@@ -1,6 +1,6 @@
 {
   "name": "@velmlabs/unstuck",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Human takeover for AI browser agents: when your agent gets stuck, a person takes over the live browser and hands it back.",
   "keywords": [
     "ai",
