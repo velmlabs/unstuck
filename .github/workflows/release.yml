@@ -8,6 +8,7 @@
 #   - GitHub → repository Settings → Environments → create `release` with required reviewers
 #
 # Run: Actions → Release → Run workflow (on main, after bumping the version and committing).
+# Before it: Unstuck Cloud hosts this version's viewer (view.unstuck.sh/v/<version>/); publish.mjs refuses otherwise.
 # Until the repository is public, its jobs are skipped: release from a developer machine with pnpm release /
 # pnpm release:publish (NPM_TOKEN and PYPI_TOKEN set only for the publish step).
 name: Release

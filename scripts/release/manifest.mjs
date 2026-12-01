@@ -49,3 +49,21 @@ export async function pypiState(project, version, filename, digest, get = fetch)
   if (!file) return 'free';
   return file.digests?.sha256 === digest ? 'same' : 'different';
 }
+
+/** Where the SDKs send people (core's CLOUD_VIEWER_URL): a version's links open <VIEWER_BASE>/<version>/. */
+export const VIEWER_BASE = 'https://view.unstuck.sh/v';
+
+/**
+ * Whether view.unstuck.sh hosts this version's viewer (its SHA256SUMS.json answers). Publishing a version it doesn't
+ * host ships links that open to "not found" (0.5.0 and 0.6.0 both did): Unstuck Cloud deploys it first.
+ */
+export async function viewerHosted(version, get = fetch) {
+  const res = await get(`${VIEWER_BASE}/${version}/SHA256SUMS.json`);
+  if (res.status !== 200) return false;
+  try {
+    await res.json();
+    return true;
+  } catch {
+    return false;
+  }
+}

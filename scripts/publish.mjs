@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { npmState, pypiState, sha1, sha256, verifyManifest } from './release/manifest.mjs';
+import { VIEWER_BASE, npmState, pypiState, sha1, sha256, verifyManifest, viewerHosted } from './release/manifest.mjs';
 import { PLATFORMS } from './release/platforms.mjs';
 import { publishCredentials, scrubbedEnv } from './release/env.mjs';
 
@@ -27,6 +27,13 @@ fs.writeFileSync(npmrc, '//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n', { mod
 process.on('exit', () => fs.rmSync(path.dirname(npmrc), { recursive: true, force: true })); // pass or fail
 const npmEnv = creds.mode === 'token' ? { ...creds.npmEnv, NPM_CONFIG_USERCONFIG: npmrc } : creds.npmEnv;
 if (creds.mode === 'token') console.log(`npm account: ${sh('npm', ['whoami'], { env: npmEnv }).trim() ? 'ok' : '?'}`);
+
+// Every link this version sends opens its own viewer folder on view.unstuck.sh: publishing before it's there ships links
+// that open to "not found". In unstuck-cloud: pnpm sync-vendor <this checkout> && pnpm deploy:viewer:prod.
+if (!(await viewerHosted(VERSION))) {
+  throw new Error(`${VIEWER_BASE}/${VERSION}/ isn't hosted yet: deploy viewer ${VERSION} to view.unstuck.sh (unstuck-cloud: pnpm sync-vendor, pnpm deploy:viewer:prod), then publish`);
+}
+console.log(`viewer: ${VIEWER_BASE}/${VERSION}/ is hosted`);
 
 console.log('\n▸ PyPI');
 const wheels = files.filter((f) => f.endsWith('.whl'));
