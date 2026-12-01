@@ -38,6 +38,22 @@ afterEach(() => {
 });
 
 describe('takeover session', () => {
+  it('brings the page to the front before streaming it (a background tab stops painting, so frames go stale)', async () => {
+    const t = setup();
+    await settle();
+    await t.join();
+    const m = t.cdp.methods();
+    expect(m).toContain('Page.bringToFront');
+    expect(m.indexOf('Page.bringToFront')).toBe(m.lastIndexOf('Page.startScreencast') - 1); // the earlier startScreencast is the capability probe
+  });
+
+  it('still streams when the page refuses Page.bringToFront', async () => {
+    const t = setupWith((cdp) => cdp.respond('Page.bringToFront', () => Promise.reject(new Error('not supported'))));
+    await settle();
+    await t.join();
+    expect(t.cdp.methods()).toContain('Page.startScreencast');
+  });
+
   it('happy path: link → join → frames → input → done → resolved', async () => {
     const t = setup();
     await settle();
