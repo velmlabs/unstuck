@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@mozilla/readability": "0.6.1",
+    "@mozilla/readability": "0.6.0",
     "@velmlabs/unstuck-core": "workspace:*",
     "@velmlabs/unstuck-protocol": "workspace:*",
     "pngjs": "^7.0.0",
