@@ -1,7 +1,7 @@
 {
   "name": "@velmlabs/unstuck-engine",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Unstuck engine: Node host for @velmlabs/unstuck-core (stdio bridge, embedded server, CLI, binary)",
   "license": "Apache-2.0",
   "type": "module",
@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
-    "@mozilla/readability": "0.6.0",
+    "@mozilla/readability": "0.6.1",
     "@velmlabs/unstuck-core": "workspace:*",
     "@velmlabs/unstuck-protocol": "workspace:*",
     "pngjs": "^7.0.0",

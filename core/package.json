@@ -1,6 +1,6 @@
 {
   "name": "@velmlabs/unstuck-core",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "The Unstuck takeover engine core: screencast, input, sessions and transports, usable in Node or Cloudflare Workers.",
   "keywords": [
     "ai",

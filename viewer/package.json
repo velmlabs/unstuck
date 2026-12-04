@@ -1,7 +1,7 @@
 {
   "name": "@velmlabs/unstuck-viewer",
   "private": true,
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Unstuck takeover viewer: the page a human uses to control the agent's browser",
   "license": "Apache-2.0",
   "type": "module",

@@ -1,7 +1,7 @@
 {
   "name": "unstuck",
   "description": "Hand a stuck browser step (CAPTCHA, login, 2FA) to a human on their phone, then carry on in the same session.",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "author": { "name": "Velm Labs" },
   "homepage": "https://unstuck.sh/docs/",
   "repository": "https://github.com/velmlabs/unstuck",
