@@ -65,7 +65,7 @@ describe('main', () => {
     await vi.waitFor(() => expect(lines).toHaveLength(1), { timeout: 4_000 });
     x.stdin.end();
     await expect(run).resolves.toBe(0);
-    expect(lines.map((l) => JSON.parse(l))).toEqual([{ id: 1, result: { engineVersion: VERSION, protocolVersion: 1, protocolMinor: 3, capabilities: ['guard', 'paintCheck', 'ask', 'detect'] } }]);
+    expect(lines.map((l) => JSON.parse(l))).toEqual([{ id: 1, result: { engineVersion: VERSION, protocolVersion: 1, protocolMinor: 4, capabilities: ['guard', 'paintCheck', 'ask', 'detect'] } }]);
     expect(x.err()).toMatch(/viewer server listening on http:\/\/127\.0\.0\.1:\d+/);
   });
 

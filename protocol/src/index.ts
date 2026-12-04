@@ -14,3 +14,4 @@ export {
   desktopHandshakeInit,
   type DesktopChannel,
 } from './desktop';
+export * from './desktop-relay';

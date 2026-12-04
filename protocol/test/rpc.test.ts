@@ -85,8 +85,9 @@ describe('protocol minor 1', () => {
   it('keeps major 1, adds minor 1 and the guard method names', async () => {
     const t = await import('../src/rpc-types');
     expect(t.PROTOCOL_VERSION).toBe(1);
-    expect(t.PROTOCOL_MINOR).toBe(3);
+    expect(t.PROTOCOL_MINOR).toBe(4);
     expect(t.Methods).toMatchObject({
+      desktopConnect: 'desktop.connect',
       guardDetect: 'guard.detect',
       guardOpen: 'guard.open',
       guardBefore: 'guard.before',
