@@ -14,6 +14,7 @@ describe('reasonFor', () => {
     expect(reasonFor(cfCheck)).toBe("Cloudflare asks to verify you're human on shop.example");
     expect(reasonFor(c({ vendor: 'recaptcha' }))).toBe("reCAPTCHA asks to verify you're human on shop.example");
     expect(reasonFor(c({ vendor: 'hcaptcha' }))).toBe("hCaptcha asks to verify you're human on shop.example");
+    expect(reasonFor(c({ vendor: 'tiktok', site: 'tiktokshop.com' }))).toBe("TikTok asks to verify you're human on tiktokshop.com");
     expect(reasonFor(c({ vendor: 'generic' }))).toBe("shop.example asks to verify you're human");
     expect(reasonFor(c({ kind: 'login', vendor: undefined }))).toBe('shop.example asks you to log in');
     expect(reasonFor(c({ kind: '2fa', vendor: undefined }))).toBe('shop.example asks for a verification code');

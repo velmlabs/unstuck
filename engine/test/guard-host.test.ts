@@ -15,6 +15,7 @@ const facts = (o: object = {}) => ({
   title: 'Shop',
   iframes: [],
   markers: [],
+  shown: [],
   tokenFields: {},
   passwordVisible: false,
   otpVisible: false,

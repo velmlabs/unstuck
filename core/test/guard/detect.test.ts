@@ -7,6 +7,7 @@ const facts = (o: Partial<PageFacts> = {}): PageFacts => ({
   title: 'Shop',
   iframes: [],
   markers: [],
+  shown: [],
   tokenFields: {},
   passwordVisible: false,
   otpVisible: false,
@@ -17,6 +18,17 @@ const facts = (o: Partial<PageFacts> = {}): PageFacts => ({
 });
 
 describe('matchRules', () => {
+  const TIKTOK = '#captcha-verify-image, #captcha-verify-container-main-page, .captcha-verify-container, #secsdk-captcha-drag-wrapper';
+  it("TikTok's in-page CAPTCHA, shown, is a TikTok challenge on a page of any length", () =>
+    expect(matchRules(facts({ shown: [TIKTOK], bodyTextLength: 20_000 }), null, { scope: ['challenge'] })).toMatchObject({
+      kind: 'challenge',
+      vendor: 'tiktok',
+      ruleId: 'tiktok.captcha',
+      evidence: [`shown ${TIKTOK}`],
+    }));
+  it("TikTok's CAPTCHA kept in the page but hidden is not a check", () =>
+    expect(matchRules(facts({ markers: [TIKTOK], shown: [] }), null, { scope: ['challenge'] })).toBeNull());
+
   it('cf-mitigated: challenge on the main document is a Cloudflare challenge', () =>
     expect(matchRules(facts({ url: 'https://shop.example/' }), { url: 'https://shop.example/', status: 403, headers: { 'cf-mitigated': 'challenge' } }, { scope: ['challenge'] })).toMatchObject({
       kind: 'challenge',
@@ -81,9 +93,9 @@ describe('matchRules', () => {
     expect(matchRules(facts({ url: 'https://www.shop.example.co.uk/x', title: 'Just a moment...', headings: ['Verify you are human'], bodyTextLength: 10 }), null, { scope: ['challenge'] })?.site).toBe('example.co.uk'));
 
   it('every rule id is unique and the table is versioned', () => {
-    expect(RULES_VERSION).toBe(3);
+    expect(RULES_VERSION).toBe(4);
     expect(new Set(RULES.map((r) => r.id)).size).toBe(RULES.length);
-    expect(RULES.map((r) => r.id)).toEqual(['cloudflare.mitigated', 'cloudflare.interstitial', 'cloudflare.turnstile', 'recaptcha.v2', 'hcaptcha', 'generic.title', 'generic.heading', 'login.redirect', '2fa.code', 'approval.prompt']);
+    expect(RULES.map((r) => r.id)).toEqual(['cloudflare.mitigated', 'cloudflare.interstitial', 'cloudflare.turnstile', 'recaptcha.v2', 'tiktok.captcha', 'hcaptcha', 'generic.title', 'generic.heading', 'login.redirect', '2fa.code', 'approval.prompt']);
   });
 
   // Review Focus 2

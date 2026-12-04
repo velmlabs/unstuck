@@ -13,7 +13,7 @@ export const APPROVAL_TIMEOUT_S = 300;
 /** Runs one takeover for a check (the SDKs and the engine each bind their own). */
 export type TakeoverRunner = (o: { reason: string; site: string; kind: AlertKind; mode?: 'approval'; timeoutS?: number }) => Promise<TakeoverResult>;
 
-const VENDOR_NAME = { cloudflare: 'Cloudflare', recaptcha: 'reCAPTCHA', hcaptcha: 'hCaptcha' } as const;
+const VENDOR_NAME = { cloudflare: 'Cloudflare', recaptcha: 'reCAPTCHA', hcaptcha: 'hCaptcha', tiktok: 'TikTok' } as const;
 
 /** What the person reads: who asks for what, on which site. */
 export function reasonFor(check: HumanCheck): string {

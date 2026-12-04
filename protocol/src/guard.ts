@@ -2,7 +2,7 @@
 import type { TakeoverResult } from './result';
 
 export type CheckKind = 'challenge' | 'approval' | 'login' | '2fa';
-export type CheckVendor = 'cloudflare' | 'recaptcha' | 'hcaptcha' | 'generic';
+export type CheckVendor = 'cloudflare' | 'recaptcha' | 'hcaptcha' | 'tiktok' | 'generic';
 
 /** A human check found on a page (`kind: 'ask'` when the agent asked for a person itself). */
 export interface HumanCheck {

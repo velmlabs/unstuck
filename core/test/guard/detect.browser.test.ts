@@ -76,6 +76,7 @@ describe('detectHumanCheck on vendor fixtures (real Chromium)', () => {
     ['cloudflare-turnstile-shadow.html', 'cloudflare.turnstile', ['challenge']],
     ['recaptcha-v2.html', 'recaptcha.v2', ['challenge']],
     ['hcaptcha.html', 'hcaptcha', ['challenge']],
+    ['tiktok-captcha.html', 'tiktok.captcha', ['challenge']],
     ['generic-verify.html', 'generic.heading', ['challenge']],
     ['otp.html', '2fa.code', ['challenge', '2fa']],
   ] as const)('%s → %s', async (name, ruleId, scope) => {
@@ -91,7 +92,7 @@ describe('detectHumanCheck on vendor fixtures (real Chromium)', () => {
     await expect(detectHumanCheck(cdp, { document: tracker.last() })).resolves.toMatchObject({ ruleId: 'cloudflare.mitigated', evidence: ['header cf-mitigated: challenge'] });
   });
 
-  it.each(['recaptcha-v3-badge.html', 'article-about-captcha.html', 'forbidden-403.html', 'login.html'])('%s is not a check', async (name) => {
+  it.each(['recaptcha-v3-badge.html', 'article-about-captcha.html', 'forbidden-403.html', 'login.html', 'tiktok-captcha-hidden.html'])('%s is not a check', async (name) => {
     await open(name);
     await expect(detectHumanCheck(cdp, { widgetGraceMs: 50, document: tracker.last() })).resolves.toBeNull();
   });
@@ -123,6 +124,6 @@ describe('detectHumanCheck on vendor fixtures (real Chromium)', () => {
     it('approval is out of scope unless listed', async () => {
       expect(await detect('approval-google.html', { scope: ['challenge'] })).toBeNull();
     });
-    it('rules version 3', () => expect(RULES_VERSION).toBe(3));
+    it('rules version 4', () => expect(RULES_VERSION).toBe(4));
   });
 });

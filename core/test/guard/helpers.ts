@@ -8,6 +8,7 @@ export const page = (o: Partial<PageFacts> = {}): PageFacts => ({
   title: 'Shop',
   iframes: [],
   markers: [],
+  shown: [],
   tokenFields: {},
   passwordVisible: false,
   otpVisible: false,
