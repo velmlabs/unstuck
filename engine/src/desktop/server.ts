@@ -10,12 +10,20 @@ export interface LocalDesktopServer {
   close(): Promise<void>;
 }
 
+export interface LocalDesktopServerOptions {
+  /** Loopback port to bind (default 0 for an ephemeral port). */
+  port?: number;
+}
+
 /**
- * Starts a loopback-only (127.0.0.1, random port) CDP WebSocket server at `/devtools/browser/<random 16B b64url>`
+ * Starts a loopback-only (127.0.0.1, random or specified port) CDP WebSocket server at `/devtools/browser/<random 16B b64url>`
  * and serves `/json/version` with `webSocketDebuggerUrl`. Accepts one tool connection at a time.
  * When the underlying tunnel closes remotely, closes the tool's socket with code 1011 and reason = DesktopError.
  */
-export async function startLocalDesktopServer(bridge: DesktopBridge): Promise<LocalDesktopServer> {
+export async function startLocalDesktopServer(
+  bridge: DesktopBridge,
+  opts?: LocalDesktopServerOptions,
+): Promise<LocalDesktopServer> {
   const token = b64urlEncode(crypto.randomBytes(16));
   const wsPath = `/devtools/browser/${token}`;
 
@@ -93,7 +101,7 @@ export async function startLocalDesktopServer(bridge: DesktopBridge): Promise<Lo
 
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => {
+    server.listen(opts?.port ?? 0, '127.0.0.1', () => {
       server.off('error', reject);
       resolve();
     });
