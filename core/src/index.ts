@@ -27,3 +27,15 @@ export { rescue, reasonFor, type RescueOptions, type TakeoverRunner } from './gu
 export { createGuard, type Guard, type GuardOptions } from './guard/guard';
 export { onceRenderCheck, BROWSER_CANNOT_RENDER_HINT, type RenderCheck } from './guard/render-check';
 export { inPageSource } from './guard/in-page';
+export {
+  connectDesktopBridge,
+  selectDesktop,
+  formatDesktopError,
+  isDesktopError,
+  DesktopBridgeError,
+  type DesktopInfo,
+  type DesktopRef,
+  type DesktopHumanCheckEvent,
+  type DesktopBridgeOptions,
+  type DesktopBridge,
+} from './desktop/bridge';
