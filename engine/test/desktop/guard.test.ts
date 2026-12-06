@@ -964,4 +964,120 @@ describe('attachDesktopGuard', () => {
     resolveTree({ frameTree: { frame: { id: 'MAIN' } } });
     await flush();
   });
+
+  it('prevents duplicate takeovers and dead-target takeovers during limiter.tryStart() yield', async () => {
+    const h = makeFakeProxy();
+    const onNeedsYou = vi.fn();
+    const onResolved = vi.fn();
+    const emitToAgent = vi.fn();
+    const tk = makeTakeoverStub();
+
+    const check: HumanCheck = {
+      kind: 'challenge',
+      vendor: 'cloudflare',
+      ruleId: 'cloudflare.interstitial',
+      evidence: ['title "Just a moment..."'],
+      url: 'https://shop.example/',
+      site: 'shop.example',
+    };
+    const detect = vi.fn(async () => check);
+
+    const guard = attachDesktopGuard({
+      proxy: h.proxy,
+      credential: 'usk_cred',
+      relayUrl: 'wss://relay.unstuck.sh',
+      viewerBase: 'https://view.unstuck.sh/v/0.5.0',
+      onNeedsYou,
+      onResolved,
+      emitToAgent,
+      detect,
+      startTakeover: tk.startTakeover,
+      maxRescuesPerHour: 2,
+    });
+
+    const t1 = h.addTarget('t1', cfInterstitial());
+    const t2 = h.addTarget('t2', cfInterstitial());
+    await flush();
+
+    // Trigger load on t1; after one microtask detect() has resolved and startCheck() is yielded at await limiter.tryStart()
+    t1.emit('Page.loadEventFired');
+    await Promise.resolve();
+    // Second load during limiter.tryStart() must coalesce with in-flight checking, not re-detect or double-consume quota
+    t1.emit('Page.loadEventFired');
+    await flush();
+
+    expect(detect).toHaveBeenCalledTimes(1);
+    expect(tk.startTakeover).toHaveBeenCalledTimes(1);
+
+    // Trigger load on t2, then destroy t2 while startCheck() is yielded at await limiter.tryStart()
+    t2.emit('Page.loadEventFired');
+    await Promise.resolve();
+    expect(h.held.has('t2')).toBe(true);
+    h.destroyTarget('t2');
+    await flush();
+
+    // Held commands on t2 were failed with check_failed and no takeover was started for t2
+    expect(h.held.has('t2')).toBe(false);
+    expect(h.failHeldCalls).toContainEqual({ targetId: 't2', error: 'check_failed' });
+    expect(tk.startTakeover).toHaveBeenCalledTimes(1);
+
+    guard.dispose();
+  });
+
+  it('fails held pre-Input commands with check_failed if target is destroyed mid-detect', async () => {
+    const h = makeFakeProxy();
+    const onNeedsYou = vi.fn();
+    const onResolved = vi.fn();
+    const emitToAgent = vi.fn();
+    const tk = makeTakeoverStub();
+
+    let resolveDetect!: (v: HumanCheck | null) => void;
+    const detect = vi.fn(
+      () =>
+        new Promise<HumanCheck | null>((r) => {
+          resolveDetect = r;
+        }),
+    );
+
+    const guard = attachDesktopGuard({
+      proxy: h.proxy,
+      credential: 'usk_cred',
+      relayUrl: 'wss://relay.unstuck.sh',
+      viewerBase: 'https://view.unstuck.sh/v/0.5.0',
+      onNeedsYou,
+      onResolved,
+      emitToAgent,
+      detect,
+      startTakeover: tk.startTakeover,
+    });
+
+    h.addTarget('t1', cleanPage());
+    await flush();
+
+    // First Input.* holds target while detect() is pending (not yet in activeChecks)
+    h.triggerBeforeAgentCommand('t1', 'Input.dispatchMouseEvent');
+    expect(h.held.has('t1')).toBe(true);
+    expect(detect).toHaveBeenCalledTimes(1);
+
+    // Target is destroyed before detect() resolves -> queued Input.* must be failed with check_failed
+    h.destroyTarget('t1');
+    expect(h.held.has('t1')).toBe(false);
+    expect(h.failHeldCalls).toEqual([{ targetId: 't1', error: 'check_failed' }]);
+
+    // Even if detect() later resolves with a check, no takeover or hold happens
+    resolveDetect({
+      kind: 'challenge',
+      vendor: 'cloudflare',
+      ruleId: 'cloudflare.interstitial',
+      evidence: ['title "Just a moment..."'],
+      url: 'https://shop.example/',
+      site: 'shop.example',
+    });
+    await flush();
+
+    expect(tk.startTakeover).not.toHaveBeenCalled();
+    expect(h.held.has('t1')).toBe(false);
+
+    guard.dispose();
+  });
 });

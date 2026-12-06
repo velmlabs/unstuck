@@ -172,32 +172,8 @@ export function attachDesktopGuard(o: AttachDesktopGuardOptions): DesktopGuard {
     }
   };
 
-  const handleDetectedCheck = async (target: TargetState, check: HumanCheck): Promise<void> => {
-    if (disposed || activeChecks.has(target.targetId)) return;
-
-    if (!target.heldForPreInput) {
-      proxy.hold(target.targetId);
-    }
-    target.heldForPreInput = false;
-
-    const slot = await limiter.tryStart();
-    if (disposed) return;
-    if (!slot.ok) {
-      target.needsPreInputCheck = false;
-      proxy.failHeld(target.targetId, 'check_failed');
-      o.onResolved({ outcome: 'failed' });
-      return;
-    }
-
-    const active: ActiveCheck = {
-      targetId: target.targetId,
-      target,
-      check,
-      settled: false,
-      rechecking: false,
-    };
-    activeChecks.set(target.targetId, active);
-
+  const runTakeover = async (active: ActiveCheck): Promise<void> => {
+    const { target, check } = active;
     const req: DesktopTakeoverRequest = {
       cdp: target.cdp,
       targetId: target.targetId,
@@ -243,6 +219,34 @@ export function attachDesktopGuard(o: AttachDesktopGuardOptions): DesktopGuard {
     }
   };
 
+  const startCheck = async (target: TargetState, check: HumanCheck): Promise<void> => {
+    if (!target.heldForPreInput) {
+      proxy.hold(target.targetId);
+      target.heldForPreInput = true;
+    }
+
+    const slot = await limiter.tryStart();
+    if (disposed || !targets.has(target.targetId)) return;
+
+    target.heldForPreInput = false;
+    if (!slot.ok) {
+      target.needsPreInputCheck = false;
+      proxy.failHeld(target.targetId, 'check_failed');
+      o.onResolved({ outcome: 'failed' });
+      return;
+    }
+
+    const active: ActiveCheck = {
+      targetId: target.targetId,
+      target,
+      check,
+      settled: false,
+      rechecking: false,
+    };
+    activeChecks.set(target.targetId, active);
+    void runTakeover(active);
+  };
+
   const checkTarget = (target: TargetState, clearPreInputOnClean: boolean): Promise<HumanCheck | null> => {
     if (disposed || activeChecks.has(target.targetId)) return Promise.resolve(null);
     if (target.checking) return target.checking;
@@ -251,7 +255,7 @@ export function attachDesktopGuard(o: AttachDesktopGuardOptions): DesktopGuard {
       const check = await runDetect(target);
       if (disposed || !targets.has(target.targetId)) return null;
       if (check) {
-        void handleDetectedCheck(target, check);
+        await startCheck(target, check);
         return check;
       }
       if (clearPreInputOnClean) {
@@ -279,6 +283,10 @@ export function attachDesktopGuard(o: AttachDesktopGuardOptions): DesktopGuard {
     const target = targets.get(targetId);
     if (!target) return;
     targets.delete(targetId);
+    if (!active && target.heldForPreInput) {
+      target.heldForPreInput = false;
+      proxy.failHeld(targetId, 'check_failed');
+    }
     target.tracker.stop();
     for (const unsub of target.unsubs) unsub();
     target.unsubs.length = 0;
