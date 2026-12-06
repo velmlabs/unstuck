@@ -35,15 +35,38 @@ Full guide: [unstuck.sh/docs/self-host](https://unstuck.sh/docs/self-host/).
 
 | Variable | Meaning |
 |---|---|
-| `UNSTUCK_AGENT_KEYS` | Comma-separated keys allowed to register takeovers. Required unless open mode. |
-| `UNSTUCK_RELAY_OPEN=1` | Accept any agent. **Local testing only**; it warns at start and on every agent connection. |
+| `UNSTUCK_AGENT_KEYS` | Comma-separated keys allowed to register takeovers and connect to desktops. Supports optional `name:key` entries (plain keys display as `key …<last4>`). Required unless open mode. |
+| `UNSTUCK_RELAY_OPEN=1` | Accept any agent for takeovers. **Local testing only**; it warns at start and on every agent connection, and **never** opens desktops (`403 desktops need UNSTUCK_AGENT_KEYS`). |
+| `UNSTUCK_DATA_DIR` | Directory where paired desktop state (`desktops.json`) is stored. Defaults to `/data` in the Docker image. |
+| `UNSTUCK_PUBLIC_URL` | Public URL of this relay (e.g. `https://relay.example.com`) shown in pairing instructions and returned by desktop connect. |
 | `PORT` | Port (default 8787), or `--port`. `--host` sets the bind address (default `0.0.0.0`). |
 | `UNSTUCK_TRUST_PROXY=1` | Take client IPs from `X-Forwarded-For`. Only behind a proxy you control. The value is how many proxies you trust (usually `1`): the client is that many entries from the right, so entries a client adds on the left are ignored. |
 | `UNSTUCK_HSTS=1` | Send `Strict-Transport-Security: max-age=31536000`. Only when clients reach the relay over https (e.g. behind a TLS proxy). |
 
+## Desktops
+
+Mount `/data` (or set `UNSTUCK_DATA_DIR`) and configure `UNSTUCK_AGENT_KEYS` to pair Unstuck Desktop hosts with your self-hosted relay:
+
+```bash
+docker run -d --name unstuck-relay -p 8787:8787 \
+  -v unstuck-relay-data:/data \
+  -e UNSTUCK_AGENT_KEYS="ci:change-me" \
+  -e UNSTUCK_PUBLIC_URL="https://relay.example.com" \
+  ghcr.io/velmlabs/unstuck-relay:latest
+
+# Generate a 10-minute single-use pairing code:
+docker exec unstuck-relay node relay.mjs desktop add "Work Mac"
+
+# List or remove paired desktops:
+docker exec unstuck-relay node relay.mjs desktop list
+docker exec unstuck-relay node relay.mjs desktop remove "Work Mac"
+```
+
+Pairing codes and desktop tokens are stored as SHA-256 hashes in `$UNSTUCK_DATA_DIR/desktops.json`. Agents authenticate with `Authorization: Bearer <key>` against `GET /v1/desktops` and `POST /v1/desktops/:id/connect`.
+
 ## What it keeps
 
-Nothing on disk. Each takeover lives in memory for at most its expiry (capped at 1 hour) plus a 60-second grace; a sweep every 60 seconds removes anything older. Usage events (`session_opened`, `takeover_opened`, `session_closed`, …) are printed as JSON lines on stderr.
+Takeovers keep nothing on disk: each takeover lives in memory for at most its expiry (capped at 1 hour) plus a 60-second grace, and a sweep every 60 seconds removes anything older. When `UNSTUCK_DATA_DIR` is set, only paired desktop metadata and SHA-256 hashes of tokens/codes are written to `desktops.json`. Usage events (`session_opened`, `takeover_opened`, `session_closed`, `desktop_online`, `desktop_session_opened`, `desktop_session_closed`, …) are printed as JSON lines on stderr.
 
 ## Embedding
 

@@ -4,8 +4,30 @@ import path from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { KEY_SUBPROTOCOL_PREFIX, RELAY_CLOSE, RELAY_LIMITS, RELAY_SUBPROTOCOL, SESSION_ID_RE } from '@velmlabs/unstuck-protocol';
-import { createRateLimiter, hashKey, ipKey, newRecord, refusalReason, RelaySession, type Authorize, type OnEvent, type RelaySocket } from '@velmlabs/unstuck-relay-core';
+import {
+  DESKTOP_LIMITS,
+  DESKTOP_SECRET_PREFIX,
+  DESKTOP_SUBPROTOCOL,
+  DESKTOP_TOKEN_PREFIX,
+  KEY_SUBPROTOCOL_PREFIX,
+  RELAY_CLOSE,
+  RELAY_LIMITS,
+  RELAY_SUBPROTOCOL,
+  SESSION_ID_RE,
+} from '@velmlabs/unstuck-protocol';
+import {
+  createRateLimiter,
+  DesktopHub,
+  hashKey,
+  ipKey,
+  newRecord,
+  refusalReason,
+  RelaySession,
+  type Authorize,
+  type OnEvent,
+  type RelaySocket,
+} from '@velmlabs/unstuck-relay-core';
+import type { DesktopApi } from './desktop-api';
 
 export interface NodeRelayOptions {
   port?: number;
@@ -27,6 +49,8 @@ export interface NodeRelayOptions {
   hsts?: boolean;
   /** Called on every accepted agent connection (the CLI warns in open mode). */
   onAgent?: () => void;
+  /** Optional Unstuck Desktop API and authorizer (paired hosts + agent connect API). */
+  desktops?: DesktopApi;
 }
 
 export interface NodeRelay {
@@ -66,6 +90,41 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
 
   // One timer per session at its next deadline (expiry, grace, heartbeat, idle); the sweep is only a backstop.
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  const desktopHubs = new Map<string, DesktopHub>();
+  const desktopTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  opts.desktops?.setOnlineCheck((id) => desktopHubs.get(id)?.online ?? false);
+
+  const scheduleDesktop = (id: string) => {
+    clearTimeout(desktopTimers.get(id));
+    desktopTimers.delete(id);
+    const hub = desktopHubs.get(id);
+    if (!hub) return;
+    const d = hub.deadline();
+    if (d === null) {
+      if (!hub.online && !hub.persisted().session) desktopHubs.delete(id);
+      return;
+    }
+    const t = setTimeout(() => {
+      desktopTimers.delete(id);
+      hub.tick(now());
+      scheduleDesktop(id);
+    }, Math.max(0, d - now()));
+    t.unref();
+    desktopTimers.set(id, t);
+  };
+  const getOrCreateHub = (id: string) => {
+    let hub = desktopHubs.get(id);
+    if (!hub) {
+      hub = new DesktopHub({
+        onEvent: (e) => {
+          opts.desktops?.onEvent(e);
+          onEvent(e);
+        },
+      });
+      desktopHubs.set(id, hub);
+    }
+    return hub;
+  };
   const schedule = (id: string) => {
     clearTimeout(timers.get(id));
     timers.delete(id);
@@ -110,6 +169,10 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end('{"ok":true}');
     }
+    if (opts.desktops && p.startsWith('/v1/desktop')) {
+      const fallbackRelayUrl = `ws://${opts.host ?? '0.0.0.0'}:${(server.address() as AddressInfo).port}`;
+      if (await opts.desktops.handleHttp(req, res, url, fallbackRelayUrl)) return;
+    }
     const sess = /^\/s\/([^/]+)$/.exec(p);
     if (sess) {
       const ok = SESSION_ID_RE.test(sess[1]!) && live(sess[1]!);
@@ -151,6 +214,11 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
   });
   // Viewers get their own server so ws refuses (1009) anything over 64 KB before buffering it.
   const viewerWss = new WebSocketServer({ noServer: true, maxPayload: RELAY_LIMITS.viewerPayloadMax });
+  const desktopWss = new WebSocketServer({
+    noServer: true,
+    maxPayload: DESKTOP_LIMITS.chunkMax + 4,
+    handleProtocols: (protocols) => (protocols.has(DESKTOP_SUBPROTOCOL) ? DESKTOP_SUBPROTOCOL : false),
+  });
   const refuseHttp = (socket: Duplex, status: number, text: string) =>
     socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\n${opts.hsts ? `Strict-Transport-Security: ${HSTS}\r\n` : ''}Content-Length: 0\r\n\r\n`);
 
@@ -160,7 +228,61 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
   });
 
   async function onUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): Promise<unknown> {
-    const m = /^\/(agent|ws)\/([^/]+)$/.exec(new URL(req.url ?? '/', 'http://x').pathname);
+    const pathname = new URL(req.url ?? '/', 'http://x').pathname;
+    if (pathname === '/v1/desktop/host') {
+      if (!opts.desktops?.enabled) return refuseHttp(socket, 404, 'Not Found');
+      const offered = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((x) => x.trim());
+      const token = offered.find((p) => p.startsWith(DESKTOP_TOKEN_PREFIX))?.slice(DESKTOP_TOKEN_PREFIX.length) ?? '';
+      const verdict = token
+        ? await opts.desktops.authorizer.host(token).catch(() => ({ ok: false, status: 403 }) as const)
+        : ({ ok: false, status: 401 } as const);
+      return desktopWss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on('error', () => ws.terminate());
+        if (!verdict.ok) return ws.close(RELAY_CLOSE.refused(verdict.status), refusalReason(verdict.status === 401 ? 'unauthorized' : 'forbidden'));
+        const hub = getOrCreateHub(verdict.desktopId);
+        const rs = toSocket(ws);
+        hub.attachHost(rs, verdict.desktopId, verdict.account, now());
+        scheduleDesktop(verdict.desktopId);
+        ws.on('message', (data: Buffer, isBinary: boolean) => {
+          hub.onMessage('host', payload(data, isBinary), now(), rs);
+          scheduleDesktop(verdict.desktopId);
+        });
+        ws.on('close', () => {
+          hub.onClose('host', now(), rs);
+          scheduleDesktop(verdict.desktopId);
+        });
+      });
+    }
+    const desktopAgent = /^\/v1\/desktop\/([^/]+)\/agent$/.exec(pathname);
+    if (desktopAgent) {
+      if (!opts.desktops?.enabled) return refuseHttp(socket, 404, 'Not Found');
+      const desktopId = decodeURIComponent(desktopAgent[1]!);
+      const offered = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((x) => x.trim());
+      const secret = offered.find((p) => p.startsWith(DESKTOP_SECRET_PREFIX))?.slice(DESKTOP_SECRET_PREFIX.length) ?? '';
+      const verdict = secret
+        ? await opts.desktops.authorizer.agent(secret, desktopId).catch(() => ({ ok: false, status: 403, error: 'authorize_failed' }) as const)
+        : ({ ok: false, status: 401, error: 'unauthorized' } as const);
+      return desktopWss.handleUpgrade(req, socket, head, (ws) => {
+        ws.on('error', () => ws.terminate());
+        if (!verdict.ok) return ws.close(RELAY_CLOSE.refused(verdict.status), refusalReason(verdict.error));
+        const { ok: _ok, ...grant } = verdict;
+        const hub = getOrCreateHub(desktopId);
+        const rs = toSocket(ws);
+        const attached = hub.attachAgent(rs, grant, now());
+        if (attached !== 'ok') opts.desktops?.revokeSession(grant.sessionId);
+        scheduleDesktop(desktopId);
+        ws.on('message', (data: Buffer, isBinary: boolean) => {
+          hub.onMessage('agent', payload(data, isBinary), now(), rs);
+          scheduleDesktop(desktopId);
+        });
+        ws.on('close', () => {
+          hub.onClose('agent', now(), rs);
+          scheduleDesktop(desktopId);
+        });
+      });
+    }
+
+    const m = /^\/(agent|ws)\/([^/]+)$/.exec(pathname);
     if (!m || !SESSION_ID_RE.test(m[2]!)) return refuseHttp(socket, 404, 'Not Found');
     const [, kind, id] = m as unknown as [string, 'agent' | 'ws', string];
 
@@ -185,7 +307,10 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
     const verdict = await (async (): ReturnType<Authorize> => {
       // An IP over its failure budget is refused before authorizing, so it learns nothing about any key.
       if (!agentFailLimit.allowed(ip) || !agentLimit.take(keyHash)) return { ok: false, status: 429, error: 'rate_limited' };
-      const v = await opts.authorize(key, { sessionId: id, ip }).catch(() => ({ ok: false, status: 403, error: 'authorize_failed' }) as const);
+      const v =
+        key && opts.desktops?.isCredentialActive(key)
+          ? ({ ok: true, account: 'default' } as const)
+          : await opts.authorize(key, { sessionId: id, ip }).catch(() => ({ ok: false, status: 403, error: 'authorize_failed' }) as const);
       if (!v.ok) agentFailLimit.take(ip);
       return v;
     })();
@@ -217,6 +342,11 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
       if (s.tick() === 'ended') sessions.delete(id);
       else schedule(id);
     }
+    for (const [id, hub] of desktopHubs) {
+      hub.tick(t);
+      scheduleDesktop(id);
+    }
+    opts.desktops?.prune();
     viewerLimit.prune();
     agentLimit.prune();
     agentFailLimit.prune();
@@ -235,11 +365,15 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
       clearInterval(sweep);
       for (const t of timers.values()) clearTimeout(t);
       timers.clear();
-      for (const ws of [...wss.clients, ...viewerWss.clients]) ws.close(1001, 'relay shutting down');
+      for (const t of desktopTimers.values()) clearTimeout(t);
+      desktopTimers.clear();
+      for (const ws of [...wss.clients, ...viewerWss.clients, ...desktopWss.clients]) ws.close(1001, 'relay shutting down');
       for (const s of sessions.values()) s.end('shutdown');
       sessions.clear();
+      desktopHubs.clear();
+      opts.desktops?.close();
       const forced = setTimeout(() => {
-        for (const ws of [...wss.clients, ...viewerWss.clients]) ws.terminate();
+        for (const ws of [...wss.clients, ...viewerWss.clients, ...desktopWss.clients]) ws.terminate();
         server.closeAllConnections();
       }, 4000);
       await new Promise<void>((r) => server.close(() => r()));

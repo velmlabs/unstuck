@@ -27,9 +27,10 @@ WORKDIR /app
 COPY --from=build /src/relay-node/dist/relay.mjs ./relay.mjs
 COPY --from=build /src/viewer/dist ./viewer-dist
 COPY relay-node/LICENSE ./LICENSE
-RUN addgroup -S relay && adduser -S relay -G relay
+RUN addgroup -S relay && adduser -S relay -G relay && mkdir -p /data && chown relay:relay /data
 USER relay
-ENV NODE_ENV=production UNSTUCK_VIEWER_DIR=/app/viewer-dist PORT=8787
+VOLUME /data
+ENV NODE_ENV=production UNSTUCK_VIEWER_DIR=/app/viewer-dist PORT=8787 UNSTUCK_DATA_DIR=/data
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=3s CMD wget -qO- http://127.0.0.1:8787/healthz || exit 1
 CMD ["node", "relay.mjs"]
