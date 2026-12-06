@@ -5,4 +5,5 @@ const relay = createRelayWorker({ onEvent: (e) => console.log(JSON.stringify(e))
 
 export default { fetch: relay.fetch } satisfies ExportedHandler<import('./worker').RelayEnv>;
 export const RelaySessionDO = relay.RelaySessionDO;
+export const DesktopHubDO = relay.DesktopHubDO;
 export { createRelayWorker, type RelayEnv, type RelayWorkerOptions } from './worker';
