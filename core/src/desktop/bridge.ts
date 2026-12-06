@@ -267,27 +267,31 @@ export async function connectDesktopBridge(opts: DesktopBridgeOptions): Promise<
       }
 
       if (!isReady || closed) return;
-      void toBytes(data).then(async (bytes) => {
-        if (!bytes || closed) return;
-        const opened = await channel.open(bytes);
-        if (opened === 'pending') return;
-        if (opened === null) {
-          closeWithError('desktop_offline', 'channel decryption failed');
-          return;
-        }
-        const plain = parseDesktopPlaintext(dec.decode(opened));
-        if (!plain) return;
-        if (plain.k === 'cdp') {
-          const text = JSON.stringify(plain.m);
-          for (const h of [...cdpListeners]) h(text);
-        } else if (plain.k === 'event') {
-          const event: DesktopHumanCheckEvent = {
-            check: plain.check,
-            ...(plain.viewerUrl !== undefined ? { viewerUrl: plain.viewerUrl } : {}),
-          };
-          for (const h of [...humanCheckListeners]) h(event);
-        }
-      });
+      void toBytes(data)
+        .then(async (bytes) => {
+          if (!bytes || closed) return;
+          const opened = await channel.open(bytes);
+          if (opened === 'pending') return;
+          if (opened === null) {
+            closeWithError('desktop_offline', 'channel decryption failed');
+            return;
+          }
+          const plain = parseDesktopPlaintext(dec.decode(opened));
+          if (!plain) return;
+          if (plain.k === 'cdp') {
+            const text = JSON.stringify(plain.m);
+            for (const h of [...cdpListeners]) h(text);
+          } else if (plain.k === 'event') {
+            const event: DesktopHumanCheckEvent = {
+              check: plain.check,
+              ...(plain.viewerUrl !== undefined ? { viewerUrl: plain.viewerUrl } : {}),
+            };
+            for (const h of [...humanCheckListeners]) h(event);
+          }
+        })
+        .catch(() => {
+          closeWithError('desktop_offline', 'channel read failed');
+        });
     };
 
     ws.onerror = () => {
@@ -323,10 +327,14 @@ export async function connectDesktopBridge(opts: DesktopBridgeOptions): Promise<
       const plainBytes = enc.encode(JSON.stringify(envelope));
       sendQueue = sendQueue.then(async () => {
         if (closed || ws.readyState !== 1) return;
-        const chunks = await channel.seal(plainBytes);
-        for (const chunk of chunks) {
-          if (closed || ws.readyState !== 1) return;
-          ws.send(chunk);
+        try {
+          const chunks = await channel.seal(plainBytes);
+          for (const chunk of chunks) {
+            if (closed || ws.readyState !== 1) return;
+            ws.send(chunk);
+          }
+        } catch {
+          closeWithError('desktop_offline', 'send failed');
         }
       });
     },

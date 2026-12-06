@@ -57,6 +57,9 @@ export async function startLocalDesktopServer(bridge: DesktopBridge): Promise<Lo
     }
 
     wss.handleUpgrade(req, socket, head, (ws) => {
+      ws.on('error', () => {
+        if (activeSocket === ws) activeSocket = null;
+      });
       if (tunnelError) {
         ws.close(1011, tunnelError);
         return;

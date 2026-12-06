@@ -531,4 +531,51 @@ describe('connectDesktopBridge', () => {
       }),
     ).rejects.toThrow(/503/);
   });
+
+  it('catches ws.send and binary read failures without unhandled rejections and closes with desktop_offline', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      // 1. ws.send throws during sendCdp
+      const h1 = await setupHarness();
+      const b1 = await connectDesktopBridge({
+        apiBase: 'https://relay.example.test',
+        apiPathPrefix: '/v1/desktops',
+        token: 'k',
+        fetch: h1.fakeFetch,
+        WebSocketImpl: h1.WebSocketImpl,
+      });
+      const closed1: { error?: string; detail?: string }[] = [];
+      b1.onClose((error, detail) => closed1.push({ error, detail }));
+      h1.getSocket().send = () => {
+        throw new Error('socket broken');
+      };
+      b1.sendCdp(JSON.stringify({ id: 1, method: 'Browser.getVersion' }));
+      await vi.waitFor(() => expect(closed1).toHaveLength(1));
+      expect(closed1[0]).toEqual({ error: 'desktop_offline', detail: 'send failed' });
+
+      // 2. Blob.arrayBuffer rejects during onmessage
+      const h2 = await setupHarness();
+      const b2 = await connectDesktopBridge({
+        apiBase: 'https://relay.example.test',
+        apiPathPrefix: '/v1/desktops',
+        token: 'k',
+        fetch: h2.fakeFetch,
+        WebSocketImpl: h2.WebSocketImpl,
+      });
+      const closed2: { error?: string; detail?: string }[] = [];
+      b2.onClose((error, detail) => closed2.push({ error, detail }));
+      const badBlob = new Blob([new Uint8Array([1, 2, 3])]);
+      badBlob.arrayBuffer = () => Promise.reject(new Error('blob read failed'));
+      h2.getSocket().onmessage?.({ data: badBlob });
+      await vi.waitFor(() => expect(closed2).toHaveLength(1));
+      expect(closed2[0]).toEqual({ error: 'desktop_offline', detail: 'channel read failed' });
+
+      await new Promise((r) => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

@@ -165,4 +165,36 @@ describe('startLocalDesktopServer', () => {
       await server2.close();
     }
   });
+
+  it('handles abrupt tool socket errors (e.g. ECONNRESET) without uncaught exceptions and accepts a new tool', async () => {
+    const fake = createFakeBridge();
+    const server = await startLocalDesktopServer(fake.bridge);
+    try {
+      const ws1 = new WebSocket(server.wsEndpoint);
+      await new Promise<void>((res, rej) => {
+        ws1.once('open', res);
+        ws1.once('error', rej);
+      });
+
+      // Abruptly destroy the underlying TCP socket (triggers server-side socket reset/error/close)
+      const rawSocket = (ws1 as unknown as { _socket?: { resetAndDestroy?: () => void; destroy: () => void } })._socket;
+      if (rawSocket?.resetAndDestroy) rawSocket.resetAndDestroy();
+      else rawSocket?.destroy();
+
+      await new Promise((r) => setTimeout(r, 30));
+
+      // Server stays alive and accepts a new tool connection cleanly
+      const ws2 = new WebSocket(server.wsEndpoint);
+      await new Promise<void>((res, rej) => {
+        ws2.once('open', res);
+        ws2.once('error', rej);
+      });
+      const reply = new Promise<string>((res) => ws2.once('message', (d) => res(d.toString())));
+      fake.emitCdp(JSON.stringify({ id: 2, result: { ok: true } }));
+      expect(JSON.parse(await reply)).toEqual({ id: 2, result: { ok: true } });
+      ws2.close();
+    } finally {
+      await server.close();
+    }
+  });
 });
