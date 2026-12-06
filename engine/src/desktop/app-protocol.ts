@@ -1,0 +1,222 @@
+// Sidecar stdio JSON-lines protocol between the Desktop app and `unstuck-engine desktop-host`.
+import { DESKTOP_ERRORS, type CheckKind, type DesktopError } from '@velmlabs/unstuck-protocol';
+
+export type ApproveDecision = 'once' | 'always' | 'deny';
+export type NeedsYouOutcome = 'done' | 'cant_solve';
+export type SidecarStatusState = 'ready' | 'agent' | 'needs_you' | 'offline';
+export type SidecarErrorCode = DesktopError | 'auth_revoked' | 'profile_error';
+
+export interface SidecarTabInfo {
+  id: string;
+  title: string;
+  url: string;
+}
+
+export interface SidecarAgentInfo {
+  keyName: string;
+  profileId: string;
+  profileName: string;
+  site?: string;
+  tabs?: SidecarTabInfo[];
+}
+
+export interface SidecarProfileInfo {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  active: boolean;
+}
+
+export type AppToSidecar =
+  | {
+      t: 'start';
+      relayUrl: string;
+      desktopToken: string;
+      privateKeyJwk: JsonWebKey;
+      profilesDir: string;
+      downloadsDir: string;
+      allowPrivate: boolean;
+      askEveryConnect: boolean;
+      allowedKeys: string[];
+    }
+  | { t: 'approve'; sessionId: string; decision: ApproveDecision }
+  | { t: 'stop_agent' }
+  | { t: 'open_agent_browser'; profileId?: string }
+  | { t: 'profile_list' }
+  | { t: 'profile_create'; name: string }
+  | { t: 'profile_rename'; id: string; name: string }
+  | { t: 'profile_wipe'; id: string }
+  | { t: 'profile_delete'; id: string }
+  | { t: 'needs_you_answer'; outcome: NeedsYouOutcome }
+  | { t: 'settings'; allowPrivate: boolean; askEveryConnect: boolean; allowedKeys: string[] }
+  | { t: 'quit' };
+
+export type SidecarToApp =
+  | { t: 'status'; state: SidecarStatusState; agent?: SidecarAgentInfo }
+  | { t: 'profiles'; profiles: SidecarProfileInfo[] }
+  | { t: 'approve_request'; sessionId: string; keyName: string; keyHint: string; profileName: string }
+  | { t: 'needs_you'; site: string; kind: CheckKind }
+  | { t: 'activity'; at: number; text: string }
+  | { t: 'error'; error: SidecarErrorCode; detail?: string }
+  | { t: 'always_allowed'; keyHint: string };
+
+const CHECK_KINDS: readonly string[] = ['challenge', 'approval', 'login', '2fa'];
+const STATUS_STATES: readonly string[] = ['ready', 'agent', 'needs_you', 'offline'];
+const SIDECAR_ERRORS: readonly string[] = [...DESKTOP_ERRORS, 'auth_revoked', 'profile_error'];
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === 'string' && v.length > 0;
+}
+
+function isStringArray(v: unknown): v is string[] {
+  return Array.isArray(v) && v.every((x) => typeof x === 'string');
+}
+
+function isTabInfo(v: unknown): v is SidecarTabInfo {
+  return isObj(v) && typeof v.id === 'string' && typeof v.title === 'string' && typeof v.url === 'string';
+}
+
+function isAgentInfo(v: unknown): v is SidecarAgentInfo {
+  if (!isObj(v)) return false;
+  if (typeof v.keyName !== 'string' || typeof v.profileId !== 'string' || typeof v.profileName !== 'string') return false;
+  if (v.site !== undefined && typeof v.site !== 'string') return false;
+  if (v.tabs !== undefined && (!Array.isArray(v.tabs) || !v.tabs.every(isTabInfo))) return false;
+  return true;
+}
+
+function isProfileInfo(v: unknown): v is SidecarProfileInfo {
+  return (
+    isObj(v) &&
+    typeof v.id === 'string' &&
+    typeof v.name === 'string' &&
+    typeof v.isDefault === 'boolean' &&
+    typeof v.active === 'boolean'
+  );
+}
+
+export function parseAppToSidecar(raw: string): AppToSidecar | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isObj(v) || typeof v.t !== 'string') return null;
+
+  switch (v.t) {
+    case 'start':
+      if (
+        !isNonEmptyString(v.relayUrl) ||
+        !isNonEmptyString(v.desktopToken) ||
+        !isObj(v.privateKeyJwk) ||
+        !isNonEmptyString(v.profilesDir) ||
+        !isNonEmptyString(v.downloadsDir) ||
+        typeof v.allowPrivate !== 'boolean' ||
+        typeof v.askEveryConnect !== 'boolean' ||
+        !isStringArray(v.allowedKeys)
+      ) {
+        return null;
+      }
+      return v as AppToSidecar;
+
+    case 'approve':
+      if (!isNonEmptyString(v.sessionId)) return null;
+      if (v.decision !== 'once' && v.decision !== 'always' && v.decision !== 'deny') return null;
+      return v as AppToSidecar;
+
+    case 'stop_agent':
+    case 'profile_list':
+    case 'quit':
+      return { t: v.t };
+
+    case 'open_agent_browser':
+      if (v.profileId !== undefined && typeof v.profileId !== 'string') return null;
+      return v.profileId !== undefined ? { t: 'open_agent_browser', profileId: v.profileId } : { t: 'open_agent_browser' };
+
+    case 'profile_create':
+      if (typeof v.name !== 'string') return null;
+      return { t: 'profile_create', name: v.name };
+
+    case 'profile_rename':
+      if (!isNonEmptyString(v.id) || typeof v.name !== 'string') return null;
+      return { t: 'profile_rename', id: v.id, name: v.name };
+
+    case 'profile_wipe':
+    case 'profile_delete':
+      if (!isNonEmptyString(v.id)) return null;
+      return { t: v.t, id: v.id };
+
+    case 'needs_you_answer':
+      if (v.outcome !== 'done' && v.outcome !== 'cant_solve') return null;
+      return { t: 'needs_you_answer', outcome: v.outcome };
+
+    case 'settings':
+      if (typeof v.allowPrivate !== 'boolean' || typeof v.askEveryConnect !== 'boolean' || !isStringArray(v.allowedKeys)) {
+        return null;
+      }
+      return { t: 'settings', allowPrivate: v.allowPrivate, askEveryConnect: v.askEveryConnect, allowedKeys: v.allowedKeys };
+
+    default:
+      return null;
+  }
+}
+
+export function parseSidecarToApp(raw: string): SidecarToApp | null {
+  let v: unknown;
+  try {
+    v = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!isObj(v) || typeof v.t !== 'string') return null;
+
+  switch (v.t) {
+    case 'status':
+      if (typeof v.state !== 'string' || !STATUS_STATES.includes(v.state)) return null;
+      if (v.agent !== undefined && !isAgentInfo(v.agent)) return null;
+      return v as SidecarToApp;
+
+    case 'profiles':
+      if (!Array.isArray(v.profiles) || !v.profiles.every(isProfileInfo)) return null;
+      return v as SidecarToApp;
+
+    case 'approve_request':
+      if (
+        !isNonEmptyString(v.sessionId) ||
+        typeof v.keyName !== 'string' ||
+        typeof v.keyHint !== 'string' ||
+        typeof v.profileName !== 'string'
+      ) {
+        return null;
+      }
+      return v as SidecarToApp;
+
+    case 'needs_you':
+      if (typeof v.site !== 'string' || typeof v.kind !== 'string' || !CHECK_KINDS.includes(v.kind)) return null;
+      return v as SidecarToApp;
+
+    case 'activity':
+      if (typeof v.at !== 'number' || typeof v.text !== 'string') return null;
+      return v as SidecarToApp;
+
+    case 'error':
+      if (typeof v.error !== 'string' || !SIDECAR_ERRORS.includes(v.error)) return null;
+      if (v.detail !== undefined && typeof v.detail !== 'string') return null;
+      return v as SidecarToApp;
+
+    case 'always_allowed':
+      if (typeof v.keyHint !== 'string') return null;
+      return v as SidecarToApp;
+
+    default:
+      return null;
+  }
+}
+
+export function serializeSidecarMessage(msg: SidecarToApp): string {
+  return JSON.stringify(msg);
+}

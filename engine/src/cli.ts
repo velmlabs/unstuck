@@ -15,6 +15,7 @@ import type { CheckKind } from '@velmlabs/unstuck-protocol';
 import { formatReport, runDoctor } from './doctor';
 import { runCheck } from './shell/check';
 import { runCancel, runRequestChild, runStart, runWait } from './shell/start';
+import { runDesktopHost } from './desktop/host';
 import { buildTransport, cloudAlertsFor, selectTransport } from './transport-select';
 import { createCloudAlerter } from './cloud-alerts';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -35,6 +36,7 @@ export const USAGE = `Usage: unstuck-engine --stdio [--host <host>] [--port <por
                                [--timeout <s>] [--alerts …]
        unstuck-engine wait     <id> [--max-wait <s>]   (default 45, at most 120)
        unstuck-engine cancel   <id>
+       unstuck-engine desktop-host
        rescue, takeover and ask also take [--relay <url> --agent-key <key>] (or UNSTUCK_API_KEY for Unstuck Cloud)
        unstuck-engine --version | --help
 
@@ -221,6 +223,7 @@ const SHELL_COMMANDS: Record<string, (argv: string[], io: CliIO, env: Record<str
   ask: (argv, io, env) => runStart('ask', argv, io, env),
   wait: (argv, io, env) => runWait(argv, io, env),
   cancel: (argv, io, env) => runCancel(argv, io, env),
+  'desktop-host': (_argv, io) => runDesktopHost({ stdin: io.stdin, stdout: io.stdout, stderr: io.stderr }),
   __request: (_argv, io, env) => runRequestChild({ stdin: io.stdin, stdout: io.stdout, env, assets: io.assets }, () => process.exit(0)).then(() => new Promise<number>(() => {})),
 };
 

@@ -143,7 +143,7 @@ describe('runStdioHost', () => {
       engineVersion: '9.9.9',
       protocolVersion: 1,
       protocolMinor: 4,
-      capabilities: ['guard', 'paintCheck', 'ask', 'detect'],
+      capabilities: ['guard', 'paintCheck', 'ask', 'detect', 'desktop'],
     });
     // A newer SDK with a higher minor is still served.
     await expect(h.sdk.request(Methods.hello, { sdk: 'py', sdkVersion: '0', protocolVersion: PROTOCOL_VERSION, protocolMinor: 7 })).resolves.toMatchObject({ protocolMinor: 4 });

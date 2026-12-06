@@ -1,0 +1,143 @@
+import { describe, it, expect } from 'vitest';
+import {
+  parseAppToSidecar,
+  parseSidecarToApp,
+  serializeSidecarMessage,
+  type AppToSidecar,
+  type SidecarToApp,
+} from '../../src/desktop/app-protocol';
+
+describe('app-protocol', () => {
+  it('parses all valid AppToSidecar messages', () => {
+    const valid: AppToSidecar[] = [
+      {
+        t: 'start',
+        relayUrl: 'wss://relay.unstuck.sh',
+        desktopToken: 'dtok-123',
+        privateKeyJwk: { kty: 'EC', crv: 'P-256', x: 'a', y: 'b', d: 'c' },
+        profilesDir: '/tmp/profiles',
+        downloadsDir: '/tmp/downloads',
+        allowPrivate: false,
+        askEveryConnect: true,
+        allowedKeys: ['hint1'],
+      },
+      { t: 'approve', sessionId: 's1', decision: 'once' },
+      { t: 'approve', sessionId: 's1', decision: 'always' },
+      { t: 'approve', sessionId: 's1', decision: 'deny' },
+      { t: 'stop_agent' },
+      { t: 'open_agent_browser' },
+      { t: 'open_agent_browser', profileId: 'agent' },
+      { t: 'profile_list' },
+      { t: 'profile_create', name: 'Work' },
+      { t: 'profile_rename', id: 'work', name: 'Work 2' },
+      { t: 'profile_wipe', id: 'work' },
+      { t: 'profile_delete', id: 'work' },
+      { t: 'needs_you_answer', outcome: 'done' },
+      { t: 'needs_you_answer', outcome: 'cant_solve' },
+      { t: 'settings', allowPrivate: true, askEveryConnect: false, allowedKeys: [] },
+      { t: 'quit' },
+    ];
+
+    for (const msg of valid) {
+      expect(parseAppToSidecar(JSON.stringify(msg))).toEqual(msg);
+    }
+  });
+
+  it('rejects malformed or invalid AppToSidecar messages', () => {
+    const invalid = [
+      'not json',
+      'null',
+      '[]',
+      '{}',
+      JSON.stringify({ t: 'unknown' }),
+      JSON.stringify({ t: 'start', relayUrl: 'wss://r' }), // missing fields
+      JSON.stringify({
+        t: 'start',
+        relayUrl: 'wss://r',
+        desktopToken: 'tok',
+        privateKeyJwk: null,
+        profilesDir: '/p',
+        downloadsDir: '/d',
+        allowPrivate: false,
+        askEveryConnect: false,
+        allowedKeys: [],
+      }),
+      JSON.stringify({
+        t: 'start',
+        relayUrl: 'wss://r',
+        desktopToken: 'tok',
+        privateKeyJwk: { kty: 'EC' },
+        profilesDir: '/p',
+        downloadsDir: '/d',
+        allowPrivate: false,
+        askEveryConnect: false,
+        allowedKeys: [123],
+      }),
+      JSON.stringify({ t: 'approve', sessionId: 's1', decision: 'maybe' }),
+      JSON.stringify({ t: 'approve', sessionId: '', decision: 'once' }),
+      JSON.stringify({ t: 'open_agent_browser', profileId: 123 }),
+      JSON.stringify({ t: 'profile_create', name: 123 }),
+      JSON.stringify({ t: 'profile_rename', id: 'a' }),
+      JSON.stringify({ t: 'profile_wipe', id: '' }),
+      JSON.stringify({ t: 'profile_delete', id: 42 }),
+      JSON.stringify({ t: 'needs_you_answer', outcome: 'skip' }),
+      JSON.stringify({ t: 'settings', allowPrivate: 'yes', askEveryConnect: false, allowedKeys: [] }),
+    ];
+
+    for (const raw of invalid) {
+      expect(parseAppToSidecar(raw), raw).toBeNull();
+    }
+  });
+
+  it('serializes and parses all valid SidecarToApp messages', () => {
+    const valid: SidecarToApp[] = [
+      { t: 'status', state: 'ready' },
+      { t: 'status', state: 'offline' },
+      {
+        t: 'status',
+        state: 'agent',
+        agent: {
+          keyName: 'Claude',
+          profileId: 'agent',
+          profileName: 'Agent',
+          site: 'example.com',
+          tabs: [{ id: 't1', title: 'Example', url: 'https://example.com' }],
+        },
+      },
+      { t: 'status', state: 'needs_you', agent: { keyName: 'Claude', profileId: 'agent', profileName: 'Agent', site: 'bank.com' } },
+      { t: 'profiles', profiles: [{ id: 'agent', name: 'Agent', isDefault: true, active: false }] },
+      { t: 'approve_request', sessionId: 's1', keyName: 'Claude', keyHint: 'uk_1234', profileName: 'Agent' },
+      { t: 'needs_you', site: 'bank.com', kind: 'challenge' },
+      { t: 'activity', at: 1700000000000, text: 'Connected' },
+      { t: 'error', error: 'auth_revoked' },
+      { t: 'error', error: 'chrome_missing', detail: 'no chrome' },
+      { t: 'error', error: 'profile_error', detail: 'cannot delete default' },
+      { t: 'always_allowed', keyHint: 'uk_1234' },
+    ];
+
+    for (const msg of valid) {
+      const raw = serializeSidecarMessage(msg);
+      expect(parseSidecarToApp(raw)).toEqual(msg);
+    }
+  });
+
+  it('rejects malformed or invalid SidecarToApp messages', () => {
+    const invalid = [
+      'not json',
+      '{}',
+      JSON.stringify({ t: 'status', state: 'bogus' }),
+      JSON.stringify({ t: 'status', state: 'agent', agent: { keyName: 123 } }),
+      JSON.stringify({ t: 'profiles', profiles: 'bad' }),
+      JSON.stringify({ t: 'profiles', profiles: [{ id: 'a' }] }),
+      JSON.stringify({ t: 'approve_request', sessionId: 's1' }),
+      JSON.stringify({ t: 'needs_you', site: 'x', kind: 'nope' }),
+      JSON.stringify({ t: 'activity', at: 'now', text: 'hi' }),
+      JSON.stringify({ t: 'error', error: 'not_a_valid_error' }),
+      JSON.stringify({ t: 'always_allowed', keyHint: 5 }),
+    ];
+
+    for (const raw of invalid) {
+      expect(parseSidecarToApp(raw), raw).toBeNull();
+    }
+  });
+});
