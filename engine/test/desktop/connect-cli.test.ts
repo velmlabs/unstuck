@@ -17,6 +17,7 @@ import {
 } from '@velmlabs/unstuck-protocol';
 import { main } from '../../src/cli';
 import { runDesktopCli } from '../../src/desktop/connect-cli';
+import { startLocalDesktopServer } from '../../src/desktop/server';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -391,5 +392,28 @@ describe('unstuck desktop connect CLI', () => {
     });
     expect(await runDesktopCli(['connect', '--port', String(busyPort)], hBusy.io, hBusy.io.env)).toBe(3);
     expect(hBusy.stderr).toMatch(/EADDRINUSE|address already in use/i);
+  });
+
+  it('exits 3 with error code without hanging if bridge closes before startLocalDesktopServer resolves', async () => {
+    const relay = await startFakeRelay();
+    cleanups.push(() => relay.close());
+
+    const harness = makeIO({
+      UNSTUCK_RELAY_URL: relay.wsBase,
+      UNSTUCK_AGENT_KEY: 'ak_test',
+    });
+
+    const code = await runDesktopCli(['connect'], harness.io, harness.io.env, {
+      startServer: async (bridge, opts) => {
+        // Simulate remote desktop ending session while local server is binding
+        relay.endSession('desktop_stopped');
+        await new Promise((r) => setTimeout(r, 30));
+        return startLocalDesktopServer(bridge, opts);
+      },
+    });
+
+    expect(code).toBe(3);
+    expect(harness.stdout).toBe('');
+    expect(harness.stderr.trim()).toBe('desktop_stopped');
   });
 });

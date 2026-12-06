@@ -179,27 +179,30 @@ class RemoteBrowser:
 
         self._stderr_task = asyncio.ensure_future(_read_stderr())
 
-        raw_line = await proc.stdout.readline()
-        if not raw_line:
-            returncode = await proc.wait()
-            await asyncio.gather(self._stderr_task, return_exceptions=True)
-            self._proc = None
-            self._stderr_task = None
-            err_line = self._stderr_lines[-1] if self._stderr_lines else ""
-            code = err_line.split(":", 1)[0].strip() if err_line else "desktop_offline"
-            raise UnstuckDesktopError(code, err_line or f"desktop connect exited with code {returncode}")
-
         try:
-            data = json.loads(raw_line.decode("utf-8"))
-            ws_endpoint = data["wsEndpoint"]
-            desktop_raw = data["desktop"]
-            if not isinstance(ws_endpoint, str) or not isinstance(desktop_raw, dict):
-                raise ValueError("invalid desktop connect payload")
-            self.ws_endpoint = ws_endpoint
-            self.desktop = DesktopRef(id=str(desktop_raw["id"]), name=str(desktop_raw["name"]))
-        except (ValueError, KeyError, TypeError) as e:
+            raw_line = await proc.stdout.readline()
+            if not raw_line:
+                returncode = await proc.wait()
+                await asyncio.gather(self._stderr_task, return_exceptions=True)
+                self._proc = None
+                self._stderr_task = None
+                err_line = self._stderr_lines[-1] if self._stderr_lines else ""
+                code = err_line.split(":", 1)[0].strip() if err_line else "desktop_offline"
+                raise UnstuckDesktopError(code, err_line or f"desktop connect exited with code {returncode}")
+
+            try:
+                data = json.loads(raw_line.decode("utf-8"))
+                ws_endpoint = data["wsEndpoint"]
+                desktop_raw = data["desktop"]
+                if not isinstance(ws_endpoint, str) or not isinstance(desktop_raw, dict):
+                    raise ValueError("invalid desktop connect payload")
+                self.ws_endpoint = ws_endpoint
+                self.desktop = DesktopRef(id=str(desktop_raw["id"]), name=str(desktop_raw["name"]))
+            except (ValueError, KeyError, TypeError) as e:
+                raise UnstuckDesktopError("desktop_offline", f"invalid desktop connect output: {e}") from None
+        except BaseException:
             await self.close()
-            raise UnstuckDesktopError("desktop_offline", f"invalid desktop connect output: {e}") from None
+            raise
 
         return self
 

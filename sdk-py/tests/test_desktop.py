@@ -209,3 +209,39 @@ async def test_remote_browser_kills_stubborn_process_on_close(tmp_path, monkeypa
         assert rb.ws_endpoint == "ws://127.0.0.1:4555/devtools/browser/tok"
     # Calling close() again is idempotent
     await rb.close()
+
+
+async def test_remote_browser_cleans_up_subprocess_when_aenter_cancelled(tmp_path):
+    started = tmp_path / "started.txt"
+    terminated = tmp_path / "terminated.txt"
+    engine = _fake_desktop_engine(
+        tmp_path,
+        f"""
+        import signal, sys, time
+        def on_term(_sig, _frame):
+            with open({str(terminated)!r}, "w") as f:
+                f.write("terminated")
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, on_term)
+        with open({str(started)!r}, "w") as f:
+            f.write("started")
+        while True:
+            time.sleep(0.05)
+        """,
+    )
+
+    rb = Unstuck(engine_path=engine).remote_browser()
+    enter_task = asyncio.create_task(rb.__aenter__())
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while not started.exists():
+        assert asyncio.get_running_loop().time() < deadline, "fake engine did not start in time"
+        await asyncio.sleep(0.01)
+
+    enter_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await enter_task
+
+    assert started.read_text() == "started"
+    assert terminated.read_text() == "terminated"
+    assert rb._proc is None
+    assert rb._stderr_task is None

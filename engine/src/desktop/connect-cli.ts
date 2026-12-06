@@ -62,6 +62,7 @@ export async function runDesktopCli(
   argv: string[],
   io: DesktopCliIO,
   env: Record<string, string | undefined>,
+  deps?: { startServer?: typeof startLocalDesktopServer },
 ): Promise<number> {
   if (argv[0] === '--help' || argv[0] === '-h') {
     io.stdout.write(DESKTOP_USAGE);
@@ -142,54 +143,79 @@ export async function runDesktopCli(
     return 3;
   }
 
+  let closedEarly = false;
+  let earlyCloseError: DesktopError | undefined;
+  let onBridgeClose: ((error?: DesktopError) => void) | null = null;
+  const offClose = bridge.onClose((error?: DesktopError) => {
+    if (onBridgeClose) {
+      onBridgeClose(error);
+    } else {
+      closedEarly = true;
+      earlyCloseError = error;
+    }
+  });
+
+  const startServer = deps?.startServer ?? startLocalDesktopServer;
   let server;
   try {
-    server = await startLocalDesktopServer(bridge, port !== undefined ? { port } : undefined);
+    server = await startServer(bridge, port !== undefined ? { port } : undefined);
   } catch (e) {
+    offClose();
     await bridge.close();
     io.stderr.write(`${(e as Error).message}\n`);
     return 3;
   }
 
-  const offHumanCheck = bridge.onHumanCheck((event) => {
-    const suffix = event.viewerUrl ? ` ${event.viewerUrl}` : '';
-    io.stderr.write(`[unstuck] person needed: ${event.check.kind} on ${event.check.site}${suffix}\n`);
-  });
-
-  if (values.json) {
-    io.stdout.write(`${JSON.stringify({ wsEndpoint: server.wsEndpoint, desktop: bridge.desktop })}\n`);
-  } else {
-    io.stdout.write(`${server.wsEndpoint}\n`);
-  }
-
-  const signals = io.signals ?? process;
+  let offHumanCheck: (() => void) | undefined;
   let exitCode = 0;
 
   try {
+    if (closedEarly) {
+      if (earlyCloseError) {
+        io.stderr.write(`${earlyCloseError}\n`);
+        return 3;
+      }
+      return 0;
+    }
+
+    offHumanCheck = bridge.onHumanCheck((event) => {
+      const suffix = event.viewerUrl ? ` ${event.viewerUrl}` : '';
+      io.stderr.write(`[unstuck] person needed: ${event.check.kind} on ${event.check.site}${suffix}\n`);
+    });
+
+    if (values.json) {
+      io.stdout.write(`${JSON.stringify({ wsEndpoint: server.wsEndpoint, desktop: bridge.desktop })}\n`);
+    } else {
+      io.stdout.write(`${server.wsEndpoint}\n`);
+    }
+
+    const signals = io.signals ?? process;
     exitCode = await new Promise<number>((resolve) => {
       let settled = false;
       const done = (code: number) => {
         if (settled) return;
         settled = true;
+        onBridgeClose = null;
         for (const sig of STOP_SIGNALS) signals.off(sig, onSignal);
-        offClose();
         resolve(code);
       };
 
       const onSignal = () => done(0);
       for (const sig of STOP_SIGNALS) signals.once(sig, onSignal);
 
-      const offClose = bridge.onClose((error?: DesktopError) => {
+      onBridgeClose = (error?: DesktopError) => {
         if (error) {
           io.stderr.write(`${error}\n`);
           done(3);
         } else {
           done(0);
         }
-      });
+      };
     });
   } finally {
-    offHumanCheck();
+    onBridgeClose = null;
+    offClose();
+    offHumanCheck?.();
     await server.close();
     await bridge.close();
   }
