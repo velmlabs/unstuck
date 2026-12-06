@@ -30,6 +30,7 @@ export interface DesktopProxyOptions {
 export interface DesktopProxy {
   fromAgent(msg: object): Promise<void>;
   onToAgent(h: (msg: object) => void): () => void;
+  onBeforeAgentCommand?(h: (info: { targetId: string; method: string; sessionId: string }) => void): () => void;
   engine(): EngineCdp;
   hold(targetId: string): void;
   release(targetId: string): void;
@@ -141,6 +142,7 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
   let closeReason: DesktopError = 'desktop_stopped';
 
   const toAgentHandlers = new Set<(msg: object) => void>();
+  const beforeAgentCommandHandlers = new Set<(info: { targetId: string; method: string; sessionId: string }) => void>();
   const pendingAgent = new Map<number, PendingAgentEntry>();
   const pendingEngine = new Map<number, PendingEngineEntry>();
   const agentSessions = new Map<string, string>(); // sessionId -> targetId
@@ -457,9 +459,14 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
 
     if (sessionId !== undefined && isHoldableMethod(out.method)) {
       const targetId = agentSessions.get(sessionId);
-      if (targetId !== undefined && heldTargets.has(targetId)) {
-        heldQueues.get(targetId)!.push(out);
-        return;
+      if (targetId !== undefined) {
+        for (const h of [...beforeAgentCommandHandlers]) {
+          h({ targetId, method: out.method, sessionId });
+        }
+        if (heldTargets.has(targetId)) {
+          heldQueues.get(targetId)!.push(out);
+          return;
+        }
       }
     }
 
@@ -472,6 +479,12 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
       toAgentHandlers.add(h);
       return () => {
         toAgentHandlers.delete(h);
+      };
+    },
+    onBeforeAgentCommand(h: (info: { targetId: string; method: string; sessionId: string }) => void): () => void {
+      beforeAgentCommandHandlers.add(h);
+      return () => {
+        beforeAgentCommandHandlers.delete(h);
       };
     },
     engine: () => engineClient,
