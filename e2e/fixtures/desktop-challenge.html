@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Just a moment...</title>
+  </head>
+  <body>
+    <h1>shop.example</h1>
+    <div id="challenge-stage"><p>Checking if the site connection is secure</p></div>
+    <button id="go">Go</button>
+    <script>
+      window.clicks = 0;
+      document.getElementById('go').addEventListener('click', () => {
+        window.clicks++;
+      });
+      // The person "solves" the check: the interstitial goes away.
+      window.solve = () => {
+        document.getElementById('challenge-stage')?.remove();
+        document.title = 'Shop';
+      };
+    </script>
+  </body>
+</html>
