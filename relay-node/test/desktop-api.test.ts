@@ -239,14 +239,16 @@ describe('desktop pairing and agent HTTP API', () => {
     expect(conn.desktopPublicKey).toBe(desktopPub);
     expect(conn.credential).toMatch(/^uds_[A-Za-z0-9_-]{43}$/);
 
-    // Takeover authorizer accepts the session credential while desktop session is live
-    const takeover1 = connectWs(`${s.ws}/agent/TAKEOVER_LIVE_00000001`, [RELAY_SUBPROTOCOL, `key.${conn.credential}`]);
-    await takeover1.opened;
-    // Give server a moment to ensure it wasn't immediately closed with 4401
-    await new Promise((r) => setTimeout(r, 30));
-    expect(takeover1.closed()).toBeNull();
-    takeover1.ws.close(1000);
-    await takeover1.closePromise;
+    // (a) Before desktop session is attached, takeover authorizer rejects the credential
+    const takeoverBefore = connectWs(`${s.ws}/agent/TAKEOVER_PRE_000000001`, [RELAY_SUBPROTOCOL, `key.${conn.credential}`]);
+    expect((await takeoverBefore.closePromise).code).toBe(4401);
+
+    // (d) Aborted WS upgrade (missing unstuck-desktop.1) is refused, does NOT activate/leak credential, and does NOT consume the grant
+    const badProtoHost = connectWs(`${s.ws}/v1/desktop/host`, [`dtok.${token}`]);
+    await expect(badProtoHost.opened).rejects.toThrow();
+    const badProtoAgent = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [`dsec.${conn.secret}`]);
+    await expect(badProtoAgent.opened).rejects.toThrow();
+    expect(s.desktops.isCredentialActive(conn.credential)).toBe(false);
 
     // Agent connects via /v1/desktop/:id/agent (never echoes dsec)
     const agent = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${conn.secret}`]);
@@ -256,6 +258,14 @@ describe('desktop pairing and agent HTTP API', () => {
     // Secret is single-use
     const reuse = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${conn.secret}`]);
     expect((await reuse.closePromise).code).toBe(4401);
+
+    // (b) Takeover authorizer accepts the session credential while desktop session is live
+    const takeoverLive = connectWs(`${s.ws}/agent/TAKEOVER_LIVE_00000001`, [RELAY_SUBPROTOCOL, `key.${conn.credential}`]);
+    await takeoverLive.opened;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(takeoverLive.closed()).toBeNull();
+    takeoverLive.ws.close(1000);
+    await takeoverLive.closePromise;
 
     // Host receives agent grant with keyName, keyHint, agentPublicKey, credential, profile
     await waitFor(() => host.messages.length >= 1);
@@ -279,7 +289,7 @@ describe('desktop pairing and agent HTTP API', () => {
     await waitFor(() => host.messages.length >= 2);
     expect(Array.from(host.messages[1] as Uint8Array)).toEqual([1, 2, 3, 4]);
 
-    // Host ends desktop session -> desktop_session_closed fires -> takeover credential is immediately rejected
+    // (c) Host ends desktop session -> desktop_session_closed fires -> takeover credential is immediately rejected
     host.ws.send(JSON.stringify({ t: 'end', sessionId: conn.sessionId, error: 'desktop_stopped' }));
     await agent.closePromise;
     await waitFor(() => s.events.some((e) => e.name === 'desktop_session_closed'));

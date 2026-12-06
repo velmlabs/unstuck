@@ -27,7 +27,7 @@ export interface DesktopApi {
   readonly authorizer: DesktopAuthorizer;
   handleHttp(req: http.IncomingMessage, res: http.ServerResponse, url: URL, fallbackRelayUrl: string): Promise<boolean>;
   onEvent(ev: RelayEvent): void;
-  revokeSession(sessionId: string): void;
+  activateSession(sessionId: string, credential: string): void;
   isCredentialActive(key: string): boolean;
   setOnlineCheck(fn: (desktopId: string) => boolean): void;
   prune(): void;
@@ -142,11 +142,9 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
       if (!grant) return { ok: false, status: 401, error: 'unauthorized' };
       grants.delete(hash);
       if (now() > grant.expiresAt) {
-        activeCredentials.delete(grant.sessionId);
         return { ok: false, status: 401, error: 'unauthorized' };
       }
       if (grant.desktopId !== desktopId) {
-        activeCredentials.delete(grant.sessionId);
         return { ok: false, status: 403, error: 'forbidden' };
       }
       return {
@@ -241,7 +239,6 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
           expiresAt: now() + CONNECT_GRANT_TTL_MS,
         };
         grants.set(sha256Hex(secret), grant);
-        activeCredentials.set(sessionId, sha256Hex(credential));
 
         const relayUrl = opts.publicUrl
           ? toWsUrl(opts.publicUrl)
@@ -268,8 +265,8 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
       }
     },
 
-    revokeSession(sessionId: string): void {
-      activeCredentials.delete(sessionId);
+    activateSession(sessionId: string, credential: string): void {
+      activeCredentials.set(sessionId, sha256Hex(credential));
     },
 
     isCredentialActive(key: string): boolean {
@@ -287,7 +284,6 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
       for (const [k, g] of grants) {
         if (t > g.expiresAt) {
           grants.delete(k);
-          activeCredentials.delete(g.sessionId);
         }
       }
     },
