@@ -281,6 +281,30 @@ describe('launchDesktopChrome', () => {
     expect(proc.kill).toHaveBeenCalled();
   });
 
+  it('falls back to proc.kill on win32 if taskkill exits non-zero while proc is still running', async () => {
+    const { proc } = makeFakeProc(7779);
+    const killerProc = new EventEmitter() as ChildProcess;
+    const fakeSpawn = vi.fn((cmd: string) => {
+      if (cmd === 'taskkill') {
+        queueMicrotask(() => killerProc.emit('exit', 1, null));
+        return killerProc;
+      }
+      return proc;
+    });
+
+    const launched = await launchDesktopChrome({
+      browserPath: 'C:\\chrome.exe',
+      profileDir: 'C:\\profile',
+      downloadsDir: 'C:\\downloads',
+      spawn: fakeSpawn as unknown as typeof import('node:child_process').spawn,
+      platform: 'win32',
+      env: {},
+    });
+
+    await launched.close();
+    expect(proc.kill).toHaveBeenCalled();
+  });
+
   it('close() resolves immediately if process already exited', async () => {
     const { proc } = makeFakeProc(9004);
     proc.exitCode = 0;

@@ -136,16 +136,21 @@ export async function launchDesktopChrome(o: LaunchDesktopChromeOptions): Promis
       if (proc.exitCode !== null || proc.signalCode !== null) return;
       const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()));
       if (platform === 'win32') {
-        const killer = spawnImpl('taskkill', ['/PID', String(pid), '/T', '/F'], {
-          stdio: 'ignore',
-          windowsHide: true,
-        });
-        killer.once('error', () => {
+        const fallbackKill = () => {
+          if (proc.exitCode !== null || proc.signalCode !== null) return;
           try {
             proc.kill();
           } catch {
             // already exited
           }
+        };
+        const killer = spawnImpl('taskkill', ['/PID', String(pid), '/T', '/F'], {
+          stdio: 'ignore',
+          windowsHide: true,
+        });
+        killer.once('error', fallbackKill);
+        killer.once('exit', (code) => {
+          if (code !== 0) fallbackKill();
         });
         await exited;
       } else {
