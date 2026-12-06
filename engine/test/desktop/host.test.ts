@@ -844,4 +844,119 @@ describe('runDesktopHost', () => {
     expect(events[7]).toEqual({ t: 'close', code: 1000, reason: 'bye' });
     expect(closed).toEqual([{ code: 1000, reason: 'quit' }]);
   });
+
+  it('refuses concurrent agent with desktop_busy and aborts startSession on stop_agent / agent_gone / reconnect while Chrome is launching', async () => {
+    let resolveLaunch!: (c: LaunchedDesktopChrome) => void;
+    const h = setup({
+      launchChrome: () =>
+        new Promise<LaunchedDesktopChrome>((r) => {
+          resolveLaunch = r;
+        }),
+    });
+    h.startHost({ allowedKeys: ['uk_ok'] });
+    await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
+    const sock = h.sockets[0]!.sock;
+    sock.emitOpen();
+
+    const { agentPublicKey: pk1 } = await desktopHandshakeInit(desktopKeys.publicKey, 's-start-1');
+    const { agentPublicKey: pk2 } = await desktopHandshakeInit(desktopKeys.publicKey, 's-start-2');
+
+    // First agent starts launching Chrome (pending)
+    sock.emitText({
+      t: 'agent',
+      sessionId: 's-start-1',
+      keyName: 'Claude',
+      keyHint: 'uk_ok',
+      agentPublicKey: pk1,
+      credential: 'uk_cred',
+    });
+    await vi.waitFor(() => expect(resolveLaunch).toBeDefined());
+
+    // Second concurrent agent while Chrome is still launching -> desktop_busy
+    sock.emitText({
+      t: 'agent',
+      sessionId: 's-start-2',
+      keyName: 'Other',
+      keyHint: 'uk_ok',
+      agentPublicKey: pk2,
+      credential: 'uk_cred',
+    });
+    expect(sock.sentText).toContainEqual({ t: 'refuse', sessionId: 's-start-2', error: 'desktop_busy' });
+
+    // User triggers stop_agent while Chrome is still launching -> sends end and aborts without accept
+    h.sendApp({ t: 'stop_agent' });
+    await vi.waitFor(() =>
+      expect(sock.sentText).toContainEqual({ t: 'end', sessionId: 's-start-1', error: 'desktop_stopped' }),
+    );
+    const chrome1 = makeFakeChrome();
+    resolveLaunch(chrome1.launched);
+    await flushMicrotasks(15);
+    expect(sock.sentText.some((m) => m.t === 'accept' && m.sessionId === 's-start-1')).toBe(false);
+
+    // Close chrome1 so the next session launches Chrome again, then cancel via agent_gone
+    chrome1.closePipe();
+    await flushMicrotasks(10);
+    resolveLaunch = undefined as unknown as (c: LaunchedDesktopChrome) => void;
+
+    const { agentPublicKey: pk3 } = await desktopHandshakeInit(desktopKeys.publicKey, 's-start-3');
+    sock.emitText({
+      t: 'agent',
+      sessionId: 's-start-3',
+      keyName: 'Claude',
+      keyHint: 'uk_ok',
+      agentPublicKey: pk3,
+      credential: 'uk_cred',
+    });
+    await vi.waitFor(() => expect(resolveLaunch).toBeDefined());
+
+    sock.emitText({ t: 'agent_gone', sessionId: 's-start-3', reason: 'timeout' });
+    const chrome2 = makeFakeChrome();
+    resolveLaunch(chrome2.launched);
+    await flushMicrotasks(15);
+    expect(sock.sentText.some((m) => m.t === 'accept' && m.sessionId === 's-start-3')).toBe(false);
+
+    h.sendApp({ t: 'quit' });
+    await expect(h.done).resolves.toBe(0);
+  });
+
+  it('ignores stale binary decrypt failure after activeSession has been replaced', async () => {
+    const h = setup();
+    h.startHost({ allowedKeys: ['uk_ok'] });
+    await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
+    const sock = h.sockets[0]!.sock;
+    sock.emitOpen();
+
+    const { agentPublicKey: pk1 } = await desktopHandshakeInit(desktopKeys.publicKey, 's-old');
+    sock.emitText({
+      t: 'agent',
+      sessionId: 's-old',
+      keyName: 'Claude',
+      keyHint: 'uk_ok',
+      agentPublicKey: pk1,
+      credential: 'uk_cred',
+    });
+    await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'accept', sessionId: 's-old' }));
+
+    // Emit a corrupt binary frame for s-old, then immediately end s-old and start s-new before open() settles
+    sock.emitBinary(new Uint8Array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]));
+    sock.emitText({ t: 'agent_gone', sessionId: 's-old', reason: 'replaced' });
+
+    const { agentPublicKey: pk2 } = await desktopHandshakeInit(desktopKeys.publicKey, 's-new');
+    sock.emitText({
+      t: 'agent',
+      sessionId: 's-new',
+      keyName: 'Claude',
+      keyHint: 'uk_ok',
+      agentPublicKey: pk2,
+      credential: 'uk_cred',
+    });
+    await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'accept', sessionId: 's-new' }));
+    await flushMicrotasks(15);
+
+    // s-new must NOT have been torn down by s-old's stale decrypt failure
+    expect(sock.sentText.some((m) => m.t === 'end' && m.sessionId === 's-new')).toBe(false);
+
+    h.sendApp({ t: 'quit' });
+    await expect(h.done).resolves.toBe(0);
+  });
 });

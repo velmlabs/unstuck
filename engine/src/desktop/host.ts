@@ -130,6 +130,13 @@ interface PendingApproval {
   timer: ReturnType<typeof setTimeout>;
 }
 
+interface StartingSession {
+  sessionId: string;
+  keyName: string;
+  sock: HostSocket;
+  cancelled: boolean;
+}
+
 interface ActiveSession {
   sessionId: string;
   keyName: string;
@@ -178,6 +185,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
 
   let socket: HostSocket | null = null;
   let pendingApproval: PendingApproval | null = null;
+  let startingSession: StartingSession | null = null;
   let activeSession: ActiveSession | null = null;
   const browsers = new Map<string, LaunchedDesktopChrome>();
 
@@ -219,6 +227,17 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     clearTimeout(p.timer);
     pendingApproval = null;
     return p;
+  };
+
+  const cancelStartingSession = (notifyEnd: boolean): boolean => {
+    const st = startingSession;
+    if (!st) return false;
+    st.cancelled = true;
+    startingSession = null;
+    if (notifyEnd) {
+      sendRelay({ t: 'end', sessionId: st.sessionId, error: 'desktop_stopped' });
+    }
+    return true;
   };
 
   const stopActiveSession = async (reason: DesktopError, notifyRelay: boolean): Promise<void> => {
@@ -265,101 +284,118 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
   };
 
   const startSession = async (req: AgentRequest, profile: ProfileEntry): Promise<void> => {
-    const browser = await ensureChrome(profile);
-    if ('error' in browser) {
-      const detail = browser.error === 'chrome_missing' ? undefined : browser.error;
-      sendRelay({
-        t: 'refuse',
-        sessionId: req.sessionId,
-        error: 'chrome_missing',
-        ...(detail ? { detail } : {}),
-      });
-      emit({ t: 'error', error: 'chrome_missing', ...(detail ? { detail } : {}) });
-      return;
-    }
-
-    let channel: DesktopChannel;
-    try {
-      channel = await desktopHandshakeAccept(privateKey!, req.agentPublicKey, req.sessionId);
-    } catch {
-      sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: 'handshake failed' });
-      return;
-    }
-
-    if (quitting || !wsOpen) return;
-
-    const proxy = createProxy({
-      chrome: browser.cdp,
-      downloadsDir,
-      allowPrivate,
-    });
-
-    const session: ActiveSession = {
+    if (!socket || !wsOpen || quitting) return;
+    const starting: StartingSession = {
       sessionId: req.sessionId,
       keyName: req.keyName,
-      profileId: profile.id,
-      profileName: profile.name,
-      channel,
-      proxy,
-      guard: null as unknown as DesktopGuard,
-      needsYou: false,
-      sendQueue: Promise.resolve(),
-      enqueueSend(plain: DesktopPlaintext): Promise<void> {
-        const next = session.sendQueue
-          .then(async () => {
-            if (!socket || !wsOpen) return;
-            const chunks = await channel.seal(enc.encode(JSON.stringify(plain)));
-            for (const chunk of chunks) {
-              socket.send(chunk);
-            }
-          })
-          .catch(() => {
-            // Socket closed mid-send; teardown handles cleanup.
-          });
-        session.sendQueue = next;
-        return next;
-      },
+      sock: socket,
+      cancelled: false,
     };
+    startingSession = starting;
+    const aborted = () => starting.cancelled || socket !== starting.sock || quitting || !wsOpen;
 
-    proxy.onToAgent((cdpMsg) => {
-      void session.enqueueSend({ k: 'cdp', m: cdpMsg });
-    });
+    try {
+      const browser = await ensureChrome(profile);
+      if (aborted()) return;
+      if ('error' in browser) {
+        const detail = browser.error === 'chrome_missing' ? undefined : browser.error;
+        sendRelay({
+          t: 'refuse',
+          sessionId: req.sessionId,
+          error: 'chrome_missing',
+          ...(detail ? { detail } : {}),
+        });
+        emit({ t: 'error', error: 'chrome_missing', ...(detail ? { detail } : {}) });
+        return;
+      }
 
-    const viewerBase = deps.viewerBase ?? viewerBaseFromRelay(relayUrl);
-    session.guard = attachGuard({
-      proxy,
-      credential: req.credential,
-      relayUrl,
-      viewerBase,
-      now,
-      onNeedsYou: ({ site, kind }) => {
-        if (activeSession !== session) return;
-        session.needsYou = true;
-        session.site = site;
-        emitAgentStatus(session);
-        emit({ t: 'needs_you', site, kind });
-        emit({ t: 'activity', at: now(), text: `Needs you on ${site} (${kind})` });
-      },
-      onResolved: ({ outcome }) => {
-        if (activeSession !== session) return;
-        session.needsYou = false;
-        emitAgentStatus(session);
-        emit({ t: 'activity', at: now(), text: outcome === 'done' ? 'Check resolved' : 'Check failed' });
-      },
-      emitToAgent: (ev) => {
-        void session.enqueueSend({ k: 'event', ...ev });
-      },
-    });
+      let channel: DesktopChannel;
+      try {
+        channel = await desktopHandshakeAccept(privateKey!, req.agentPublicKey, req.sessionId);
+      } catch {
+        if (!aborted()) {
+          sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: 'handshake failed' });
+        }
+        return;
+      }
 
-    activeSession = session;
-    sendRelay({ t: 'accept', sessionId: req.sessionId });
-    emitAgentStatus(session);
-    emit({ t: 'activity', at: now(), text: `${req.keyName} connected (${profile.name})` });
-    emitProfiles();
+      if (aborted()) return;
+
+      const proxy = createProxy({
+        chrome: browser.cdp,
+        downloadsDir,
+        allowPrivate,
+      });
+
+      const session: ActiveSession = {
+        sessionId: req.sessionId,
+        keyName: req.keyName,
+        profileId: profile.id,
+        profileName: profile.name,
+        channel,
+        proxy,
+        guard: null as unknown as DesktopGuard,
+        needsYou: false,
+        sendQueue: Promise.resolve(),
+        enqueueSend(plain: DesktopPlaintext): Promise<void> {
+          const next = session.sendQueue
+            .then(async () => {
+              if (!socket || !wsOpen) return;
+              const chunks = await channel.seal(enc.encode(JSON.stringify(plain)));
+              for (const chunk of chunks) {
+                socket.send(chunk);
+              }
+            })
+            .catch(() => {
+              // Socket closed mid-send; teardown handles cleanup.
+            });
+          session.sendQueue = next;
+          return next;
+        },
+      };
+
+      proxy.onToAgent((cdpMsg) => {
+        void session.enqueueSend({ k: 'cdp', m: cdpMsg });
+      });
+
+      const viewerBase = deps.viewerBase ?? viewerBaseFromRelay(relayUrl);
+      session.guard = attachGuard({
+        proxy,
+        credential: req.credential,
+        relayUrl,
+        viewerBase,
+        now,
+        onNeedsYou: ({ site, kind }) => {
+          if (activeSession !== session) return;
+          session.needsYou = true;
+          session.site = site;
+          emitAgentStatus(session);
+          emit({ t: 'needs_you', site, kind });
+          emit({ t: 'activity', at: now(), text: `Needs you on ${site} (${kind})` });
+        },
+        onResolved: ({ outcome }) => {
+          if (activeSession !== session) return;
+          session.needsYou = false;
+          emitAgentStatus(session);
+          emit({ t: 'activity', at: now(), text: outcome === 'done' ? 'Check resolved' : 'Check failed' });
+        },
+        emitToAgent: (ev) => {
+          void session.enqueueSend({ k: 'event', ...ev });
+        },
+      });
+
+      activeSession = session;
+      sendRelay({ t: 'accept', sessionId: req.sessionId });
+      emitAgentStatus(session);
+      emit({ t: 'activity', at: now(), text: `${req.keyName} connected (${profile.name})` });
+      emitProfiles();
+    } finally {
+      if (startingSession === starting) startingSession = null;
+    }
   };
 
   const handleAgentRequest = (req: AgentRequest): void => {
-    if (activeSession || pendingApproval) {
+    if (activeSession || pendingApproval || startingSession) {
       sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_busy' });
       return;
     }
@@ -401,6 +437,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     const session = activeSession;
     if (!session) return;
     const opened = await session.channel.open(chunk);
+    if (activeSession !== session) return;
     if (opened === 'pending') return;
     if (opened === null) {
       await stopActiveSession('desktop_stopped', true);
@@ -449,6 +486,8 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       } else if (parsed.t === 'agent_gone') {
         if (pendingApproval?.req.sessionId === parsed.sessionId) {
           clearPendingApproval();
+        } else if (startingSession?.sessionId === parsed.sessionId) {
+          cancelStartingSession(false);
         } else if (activeSession?.sessionId === parsed.sessionId) {
           void stopActiveSession('desktop_stopped', false);
           emit({ t: 'activity', at: now(), text: `Agent disconnected (${parsed.reason})` });
@@ -461,6 +500,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       socket = null;
       wsOpen = false;
       clearPendingApproval();
+      cancelStartingSession(false);
       void stopActiveSession('desktop_stopped', false);
 
       if (AUTH_REVOKED_CODES.has(code)) {
@@ -490,6 +530,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
         reconnectTimer = null;
       }
       clearPendingApproval();
+      cancelStartingSession(true);
       await stopActiveSession('desktop_stopped', true);
       if (socket) {
         const s = socket;
@@ -551,7 +592,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
           allowedKeys.add(req.keyHint);
           emit({ t: 'always_allowed', keyHint: req.keyHint });
         }
-        await startSession(req, profile);
+        void startSession(req, profile);
         return;
       }
 
@@ -559,6 +600,9 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
         const pending = clearPendingApproval();
         if (pending) {
           sendRelay({ t: 'refuse', sessionId: pending.req.sessionId, error: 'desktop_stopped' });
+        }
+        if (cancelStartingSession(true)) {
+          emit({ t: 'activity', at: now(), text: 'Agent stopped' });
         }
         if (activeSession) {
           await stopActiveSession('desktop_stopped', true);
