@@ -2,13 +2,12 @@
 // filters commands, checks navigation/target URLs, remaps command ids so engine and agent
 // traffic never collide, isolates engine sessions, and supports per-target command holds.
 //
-// Two-session Fetch.enable chaining note (spike in engine/test/desktop/fetch-chain.spike.test.ts,
-// runnable with UNSTUCK_SPIKE=1):
-// In Chromium's DevTools backend, each CDP session on a target owns its own FetchHandler
-// interceptor on the target's DevToolsAgentHost. When both the engine session (network guard)
-// and an agent session enable Fetch on the same target, Chromium chains both interceptors so
-// each session receives Fetch.requestPaused in interceptor order; Fetch.continueRequest passes
-// the request to the next interceptor, while Fetch.failRequest aborts it immediately.
+// Two-session Fetch.enable chaining note:
+// The live-Chrome spike in engine/test/desktop/fetch-chain.spike.test.ts (runnable with
+// UNSTUCK_SPIKE=1) attaches two separate sessions (engine + agent) to the same target,
+// enables Fetch on both, and verifies that both interceptors see Fetch.requestPaused along
+// with the exact observed order. If a target Chrome build does not chain Fetch across
+// sessions, the fallback is Network.requestWillBeSent + Page.stopLoading.
 import type { CdpClient } from '@velmlabs/unstuck-core';
 import type { DesktopError } from '@velmlabs/unstuck-protocol';
 import { blockedUrl, type Lookup } from '../browser/network-guard';
@@ -45,22 +44,30 @@ interface PendingAgentEntry {
   sessionId?: string;
 }
 
+interface PendingEngineAttach {
+  targetId: string;
+  hub: CdpEventHub;
+}
+
 interface PendingEngineEntry {
   resolve: (result: any) => void;
   reject: (err: Error) => void;
   sessionId?: string;
+  attach?: PendingEngineAttach;
 }
 
 interface CdpEventHub {
   on(event: string, handler: (params: any) => void): () => void;
   onClose(handler: (reason: string) => void): () => void;
   emit(event: string, params: any): void;
+  arm(): void;
   fireClose(reason: string): void;
 }
 
-function createEventHub(): CdpEventHub {
+function createEventHub(bufferEarly = false): CdpEventHub {
   const listeners = new Map<string, Set<(params: any) => void>>();
   const closeHandlers = new Set<(reason: string) => void>();
+  let earlyEvents: Array<{ event: string; params: any }> | null = bufferEarly ? [] : null;
   let closed = false;
   let reason = '';
 
@@ -72,6 +79,14 @@ function createEventHub(): CdpEventHub {
         listeners.set(event, set);
       }
       set.add(handler);
+      if (earlyEvents && earlyEvents.length > 0) {
+        const remaining: Array<{ event: string; params: any }> = [];
+        for (const item of earlyEvents) {
+          if (item.event === event) handler(item.params);
+          else remaining.push(item);
+        }
+        earlyEvents = remaining;
+      }
       return () => {
         set!.delete(handler);
       };
@@ -88,13 +103,20 @@ function createEventHub(): CdpEventHub {
     },
     emit(event, params) {
       const set = listeners.get(event);
-      if (!set) return;
-      for (const h of [...set]) h(params);
+      if (set && set.size > 0) {
+        for (const h of [...set]) h(params);
+      } else if (earlyEvents) {
+        earlyEvents.push({ event, params });
+      }
+    },
+    arm() {
+      earlyEvents = null;
     },
     fireClose(r) {
       if (closed) return;
       closed = true;
       reason = r;
+      earlyEvents = null;
       for (const h of [...closeHandlers]) h(r);
       closeHandlers.clear();
       listeners.clear();
@@ -124,6 +146,7 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
   const agentSessions = new Map<string, string>(); // sessionId -> targetId
   const engineSessions = new Map<string, CdpEventHub>();
   const pendingEngineAttaches = new Map<string, number>(); // targetId -> count
+  const bufferedAttachedEvents = new Map<string, any[]>(); // targetId -> buffered Target.attachedToTarget events
   const heldTargets = new Set<string>();
   const heldQueues = new Map<string, CdpCommand[]>();
 
@@ -131,6 +154,37 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
 
   const emitToAgent = (msg: object) => {
     for (const h of [...toAgentHandlers]) h(msg);
+  };
+
+  const deliverBrowserAttached = (ev: any) => {
+    const childSid = ev.params?.sessionId;
+    const childTid = ev.params?.targetInfo?.targetId;
+    if (typeof childSid === 'string' && typeof childTid === 'string') {
+      agentSessions.set(childSid, childTid);
+    }
+    browserHub.emit(ev.method, ev.params);
+    emitToAgent(ev);
+  };
+
+  const finishEngineAttach = (targetId: string, engineSessionId?: string) => {
+    const remaining = (pendingEngineAttaches.get(targetId) ?? 1) - 1;
+    if (remaining <= 0) pendingEngineAttaches.delete(targetId);
+    else pendingEngineAttaches.set(targetId, remaining);
+
+    const buffered = bufferedAttachedEvents.get(targetId);
+    if (!buffered) return;
+
+    const kept =
+      engineSessionId !== undefined
+        ? buffered.filter((ev) => ev.params?.sessionId !== engineSessionId)
+        : buffered;
+
+    if (remaining <= 0) {
+      bufferedAttachedEvents.delete(targetId);
+      for (const ev of kept) deliverBrowserAttached(ev);
+    } else {
+      bufferedAttachedEvents.set(targetId, kept);
+    }
   };
 
   const forwardAgentCommand = (cmd: CdpCommand) => {
@@ -149,14 +203,19 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
     }
   };
 
-  const sendEngineCommand = <T = unknown>(method: string, params?: object, sessionId?: string): Promise<T> => {
+  const sendEngineCommand = <T = unknown>(
+    method: string,
+    params?: object,
+    sessionId?: string,
+    attach?: PendingEngineAttach,
+  ): Promise<T> => {
     if (closed) return Promise.reject(new Error(closeReason));
     if (sessionId !== undefined && !engineSessions.has(sessionId)) {
       return Promise.reject(new Error('detached'));
     }
     const proxyId = nextProxyId++;
     return new Promise<T>((resolve, reject) => {
-      pendingEngine.set(proxyId, { resolve, reject, sessionId });
+      pendingEngine.set(proxyId, { resolve, reject, sessionId, attach });
       const msg: Record<string, unknown> = { id: proxyId, method };
       if (params !== undefined) msg.params = params;
       if (sessionId !== undefined) msg.sessionId = sessionId;
@@ -164,6 +223,7 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
         chrome.send(msg);
       } catch (err) {
         pendingEngine.delete(proxyId);
+        if (attach) finishEngineAttach(attach.targetId);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
@@ -177,6 +237,14 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
       const eng = pendingEngine.get(msg.id);
       if (eng) {
         pendingEngine.delete(msg.id);
+        if (eng.attach) {
+          if (!msg.error && typeof msg.result?.sessionId === 'string') {
+            engineSessions.set(msg.result.sessionId, eng.attach.hub);
+            finishEngineAttach(eng.attach.targetId, msg.result.sessionId);
+          } else {
+            finishEngineAttach(eng.attach.targetId);
+          }
+        }
         if (msg.error) {
           eng.reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
         } else {
@@ -237,7 +305,16 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
       const childSid = msg.params?.sessionId;
       const childTid = msg.params?.targetInfo?.targetId;
       if (typeof childSid === 'string') {
-        if (engineSessions.has(childSid) || (typeof childTid === 'string' && (pendingEngineAttaches.get(childTid) ?? 0) > 0)) {
+        if (engineSessions.has(childSid)) {
+          return;
+        }
+        if (typeof childTid === 'string' && (pendingEngineAttaches.get(childTid) ?? 0) > 0) {
+          let list = bufferedAttachedEvents.get(childTid);
+          if (!list) {
+            list = [];
+            bufferedAttachedEvents.set(childTid, list);
+          }
+          list.push(msg);
           return;
         }
         if (typeof childTid === 'string') {
@@ -292,9 +369,12 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
     heldTargets.clear();
 
     for (const entry of pendingEngine.values()) {
+      entry.attach?.hub.fireClose(reason);
       entry.reject(new Error(reason));
     }
     pendingEngine.clear();
+    pendingEngineAttaches.clear();
+    bufferedAttachedEvents.clear();
 
     for (const hub of engineSessions.values()) {
       hub.fireClose(reason);
@@ -309,24 +389,21 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
     on: (event, handler) => browserHub.on(event, handler),
     onClose: (handler) => browserHub.onClose(handler),
     attach: async (targetId: string): Promise<CdpClient> => {
+      if (closed) throw new Error(closeReason);
+      const hub = createEventHub(true);
       pendingEngineAttaches.set(targetId, (pendingEngineAttaches.get(targetId) ?? 0) + 1);
-      try {
-        const { sessionId } = await sendEngineCommand<{ sessionId: string }>('Target.attachToTarget', {
-          targetId,
-          flatten: true,
-        });
-        const hub = createEventHub();
-        engineSessions.set(sessionId, hub);
-        return {
-          send: <T = unknown>(method: string, params?: object) => sendEngineCommand<T>(method, params, sessionId),
-          on: (event, handler) => hub.on(event, handler),
-          onClose: (handler) => hub.onClose(handler),
-        };
-      } finally {
-        const count = (pendingEngineAttaches.get(targetId) ?? 1) - 1;
-        if (count <= 0) pendingEngineAttaches.delete(targetId);
-        else pendingEngineAttaches.set(targetId, count);
-      }
+      const { sessionId } = await sendEngineCommand<{ sessionId: string }>(
+        'Target.attachToTarget',
+        { targetId, flatten: true },
+        undefined,
+        { targetId, hub },
+      );
+      setImmediate(() => hub.arm());
+      return {
+        send: <T = unknown>(method: string, params?: object) => sendEngineCommand<T>(method, params, sessionId),
+        on: (event, handler) => hub.on(event, handler),
+        onClose: (handler) => hub.onClose(handler),
+      };
     },
   };
 

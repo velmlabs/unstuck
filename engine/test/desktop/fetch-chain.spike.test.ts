@@ -44,7 +44,7 @@ describe('two-session Fetch.enable chaining spike', () => {
           allowPrivate: true,
         });
 
-        const order: string[] = [];
+        const seen: string[] = [];
         const { targetId } = await proxy.engine().send<{ targetId: string }>('Target.createTarget', {
           url: 'about:blank',
         });
@@ -52,7 +52,7 @@ describe('two-session Fetch.enable chaining spike', () => {
         // Session 1: engine session
         const engineSession = await proxy.engine().attach(targetId);
         engineSession.on('Fetch.requestPaused', (p: { requestId: string; request: { url: string } }) => {
-          if (p.request.url === url) order.push('engine');
+          if (p.request.url === url) seen.push('engine');
           void engineSession.send('Fetch.continueRequest', { requestId: p.requestId });
         });
         await engineSession.send('Fetch.enable', { patterns: [{ urlPattern: '*', requestStage: 'Request' }] });
@@ -76,7 +76,7 @@ describe('two-session Fetch.enable chaining spike', () => {
               r(msg);
             }
           } else if (msg.method === 'Fetch.requestPaused' && msg.sessionId === agentSessionId) {
-            if (msg.params?.request?.url === url) order.push('agent');
+            if (msg.params?.request?.url === url) seen.push('agent');
             void sendAgent('Fetch.continueRequest', { requestId: msg.params.requestId }, agentSessionId);
           }
         });
@@ -95,8 +95,9 @@ describe('two-session Fetch.enable chaining spike', () => {
         await sendAgent('Page.navigate', { url }, agentSessionId);
         await navDone;
 
-        expect(order).toContain('engine');
-        expect(order).toContain('agent');
+        console.log('Fetch.enable two-session chaining order:', seen);
+        expect(seen).toHaveLength(2);
+        expect(new Set(seen)).toEqual(new Set(['engine', 'agent']));
         proxy.close('desktop_stopped');
       } finally {
         await launched.close();

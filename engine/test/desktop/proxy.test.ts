@@ -7,6 +7,7 @@ interface FakeChrome {
   pipe: PipeCdp;
   sent: any[];
   sendFromChrome: (msg: object) => void;
+  sendChunkFromChrome: (msgs: object[]) => void;
   closePipe: () => void;
 }
 
@@ -32,6 +33,9 @@ function makeFakeChrome(): FakeChrome {
     sent,
     sendFromChrome: (msg: object) => {
       fromChrome.write(`${JSON.stringify(msg)}\0`);
+    },
+    sendChunkFromChrome: (msgs: object[]) => {
+      fromChrome.write(msgs.map((m) => `${JSON.stringify(m)}\0`).join(''));
     },
     closePipe: () => {
       fromChrome.end();
@@ -750,5 +754,109 @@ describe('createDesktopProxy', () => {
 
     proxy.close('desktop_stopped');
     expect(unsubbedClose).not.toHaveBeenCalled();
+  });
+
+  it('buffers Target.attachedToTarget during concurrent engine attach so agent auto-attach events are not swallowed', async () => {
+    const chrome = makeFakeChrome();
+    const proxy = createDesktopProxy({
+      chrome: chrome.pipe,
+      downloadsDir: '/tmp/dl',
+      allowPrivate: false,
+      lookup: publicLookup,
+    });
+
+    const toAgent: any[] = [];
+    proxy.onToAgent((m) => toAgent.push(m));
+
+    // Engine begins attaching to T1
+    const engAttach = proxy.engine().attach('T1');
+    const attachReqId = chrome.sent[0].id;
+
+    // While engine attach is in flight, Chrome emits both an agent auto-attach and the engine's own attachedToTarget for T1
+    chrome.sendFromChrome({
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'S_AGENT_AUTO', targetInfo: { targetId: 'T1' } },
+    });
+    chrome.sendFromChrome({
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'S_ENG1', targetInfo: { targetId: 'T1' } },
+    });
+    expect(toAgent).toEqual([]); // buffered until engine attach resolves
+
+    // Engine attach resolves with S_ENG1: S_ENG1 is dropped, S_AGENT_AUTO is flushed to agent
+    chrome.sendFromChrome({ id: attachReqId, result: { sessionId: 'S_ENG1' } });
+    await engAttach;
+
+    expect(toAgent).toEqual([
+      {
+        method: 'Target.attachedToTarget',
+        params: { sessionId: 'S_AGENT_AUTO', targetInfo: { targetId: 'T1' } },
+      },
+    ]);
+
+    // Agent can route commands and receive events on S_AGENT_AUTO
+    await proxy.fromAgent({
+      id: 80,
+      sessionId: 'S_AGENT_AUTO',
+      method: 'Page.captureScreenshot',
+    });
+    expect(chrome.sent[1]).toMatchObject({
+      sessionId: 'S_AGENT_AUTO',
+      method: 'Page.captureScreenshot',
+    });
+
+    // If an engine attach fails with an error, buffered attachedToTarget events are still flushed
+    const failAttach = proxy.engine().attach('T2');
+    const failReqId = chrome.sent[2].id;
+    chrome.sendFromChrome({
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'S_AGENT_T2', targetInfo: { targetId: 'T2' } },
+    });
+    chrome.sendFromChrome({ id: failReqId, error: { code: -32000, message: 'target gone' } });
+    await expect(failAttach).rejects.toThrow('target gone');
+    expect(toAgent[1]).toEqual({
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'S_AGENT_T2', targetInfo: { targetId: 'T2' } },
+    });
+  });
+
+  it('delivers same-chunk session events arriving with Target.attachToTarget response to the engine session and not the agent', async () => {
+    const chrome = makeFakeChrome();
+    const proxy = createDesktopProxy({
+      chrome: chrome.pipe,
+      downloadsDir: '/tmp/dl',
+      allowPrivate: false,
+      lookup: publicLookup,
+    });
+
+    const toAgent: any[] = [];
+    proxy.onToAgent((m) => toAgent.push(m));
+
+    const attachPromise = proxy.engine().attach('T1');
+    const attachReqId = chrome.sent[0].id;
+
+    // Chrome sends attach response + two session events in the exact same chunk
+    chrome.sendChunkFromChrome([
+      { id: attachReqId, result: { sessionId: 'S_ENG_FAST' } },
+      { sessionId: 'S_ENG_FAST', method: 'Page.frameNavigated', params: { frame: { id: 'f1' } } },
+      { sessionId: 'S_ENG_FAST', method: 'Log.entryAdded', params: { text: 'hi' } },
+    ]);
+
+    const engSession = await attachPromise;
+    const navigated: any[] = [];
+    engSession.on('Page.frameNavigated', (p) => navigated.push(p));
+
+    expect(navigated).toEqual([{ frame: { id: 'f1' } }]);
+    expect(toAgent).toEqual([]);
+
+    // After setImmediate arming, early buffer is discarded
+    await new Promise((r) => setImmediate(r));
+    const logs: any[] = [];
+    engSession.on('Log.entryAdded', (p) => logs.push(p));
+    expect(logs).toEqual([]);
+
+    // attach() after close rejects with closeReason
+    proxy.close('desktop_stopped');
+    await expect(proxy.engine().attach('T1')).rejects.toThrow('desktop_stopped');
   });
 });
