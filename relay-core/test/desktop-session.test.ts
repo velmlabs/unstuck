@@ -270,6 +270,39 @@ describe('DesktopHub', () => {
     expect(hub.persisted().session?.accepted).toBe(false);
   });
 
+  it('different agent connecting after graceMs expired before tick() expires the dead session and connects', () => {
+    const { hub, host, grant } = acceptedSession({ keyName: 'first-key' });
+    hub.onClose('agent', now + 100);
+
+    const secondAgent = new FakeSocket();
+    const secondGrant = makeGrant({ sessionId: 'dsess_second_after_grace', keyName: 'second-key' });
+    const connectAt = now + 100 + DESKTOP_LIMITS.graceMs;
+
+    // No tick() called yet: attachAgent itself must expire the dead session rather than returning desktop_busy
+    expect(hub.attachAgent(secondAgent, secondGrant, connectAt)).toBe('ok');
+    expect(secondAgent.closed).toBeNull();
+    expect(host.json()).toContainEqual({
+      t: 'agent_gone',
+      sessionId: grant.sessionId,
+      reason: 'agent_disconnected',
+    });
+    expect(host.json().at(-1)).toMatchObject({
+      t: 'agent',
+      sessionId: secondGrant.sessionId,
+      keyName: 'second-key',
+    });
+    expect(hub.persisted().session).toMatchObject({
+      sessionId: secondGrant.sessionId,
+      keyName: 'second-key',
+      accepted: false,
+    });
+    expect(events.at(-1)).toMatchObject({
+      name: 'desktop_session_closed',
+      sessionId: grant.sessionId,
+      error: null,
+    });
+  });
+
   it('host closing closes the agent with desktop_offline', () => {
     const { hub, agent, grant } = acceptedSession();
     hub.onMessage('agent', new Uint8Array([10, 20]), now + 100);
@@ -433,6 +466,12 @@ describe('DesktopHub', () => {
     hub.onMessage('host', new Uint8Array([5, 6]), now + 200);
 
     const snap = hub.persisted();
+    // Never persist bearer credentials or unused grant metadata in durable hibernation state
+    expect(snap.session).not.toHaveProperty('credential');
+    expect(snap.session).not.toHaveProperty('agentPublicKey');
+    expect(snap.session).not.toHaveProperty('keyHint');
+    expect(snap.session).not.toHaveProperty('profile');
+    expect(JSON.stringify(snap)).not.toContain(grant.credential);
     // Mutating the snapshot must not mutate the original hub
     snap.desktopId = 'mutated';
     expect(hub.persisted().desktopId).toBe('desk_1');

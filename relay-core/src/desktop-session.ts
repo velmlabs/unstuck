@@ -9,15 +9,11 @@ import {
 import type { DesktopAgentGrant, OnEvent, RelayEvent } from './hooks';
 import type { RelaySocket } from './session';
 
-/** Per-session state persisted across Durable Object hibernation. Never holds ciphertext or payloads. */
+/** Per-session state persisted across Durable Object hibernation. Never holds ciphertext, payloads, or bearer credentials. */
 export interface DesktopSessionRecord {
   sessionId: string;
   account: string;
   keyName: string;
-  keyHint: string;
-  agentPublicKey: string;
-  credential: string;
-  profile?: string;
   accepted: boolean;
   createdAt: number;
   lastFrameAt: number;
@@ -161,12 +157,11 @@ export class DesktopHub {
 
     const cur = this.rec.session;
     if (cur) {
-      if (cur.sessionId !== grant.sessionId) {
-        sendClosed(socket, 'desktop_busy', cur.keyName);
-        return 'desktop_busy';
-      }
       if (cur.agentDownSince !== null && now >= cur.agentDownSince + DESKTOP_LIMITS.graceMs) {
         this.endSessionNotifyHost('agent_disconnected', now);
+      } else if (cur.sessionId !== grant.sessionId) {
+        sendClosed(socket, 'desktop_busy', cur.keyName);
+        return 'desktop_busy';
       } else {
         const oldAgent = this.agent;
         this.agent = socket;
@@ -187,10 +182,6 @@ export class DesktopHub {
       sessionId: grant.sessionId,
       account: grant.account,
       keyName: grant.keyName,
-      keyHint: grant.keyHint,
-      agentPublicKey: grant.agentPublicKey,
-      credential: grant.credential,
-      ...(grant.profile !== undefined ? { profile: grant.profile } : {}),
       accepted: false,
       createdAt: now,
       lastFrameAt: now,
