@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import { DESKTOP_SUBPROTOCOL } from '@velmlabs/unstuck-protocol';
+import { DESKTOP_LIMITS, DESKTOP_SUBPROTOCOL } from '@velmlabs/unstuck-protocol';
 import {
   DesktopHub,
   type DesktopAgentGrant,
@@ -76,18 +76,20 @@ export function makeDesktopHubDO<E>(opts: DesktopDoOptions<E>) {
       }
     }
 
-    private async load(): Promise<DesktopHub | null> {
+    private async load(closing?: WebSocket): Promise<DesktopHub | null> {
       if (this.hub) return this.hub;
       const rec = await this.ctx.storage.get<DesktopHubRecord>('rec');
       if (!rec) return null;
       const hub = new DesktopHub({ record: rec, onEvent: this.onEvent });
       let host: RelaySocket | null = null;
       let agent: RelaySocket | null = null;
-      for (const ws of this.ctx.getWebSockets()) {
+      const sockets = this.ctx.getWebSockets();
+      const candidates = closing && !sockets.includes(closing) ? [...sockets, closing] : sockets;
+      for (const ws of candidates) {
         const a = ws.deserializeAttachment() as DesktopAttachment | null;
-        if (!a || !a.active || ws.readyState !== OPEN) continue;
+        if (!a || !a.active || (ws.readyState !== OPEN && ws !== closing)) continue;
         if (a.role === 'host') host = this.wrap(ws);
-        else agent = this.wrap(ws);
+        else if (rec.session) agent = this.wrap(ws);
       }
       hub.rebind({ host, agent });
       this.hub = hub;
@@ -106,11 +108,13 @@ export function makeDesktopHubDO<E>(opts: DesktopDoOptions<E>) {
       }
       const r = hub.persisted();
       const s = r.session;
+      const bucket = DESKTOP_LIMITS.heartbeatMs;
       const key = JSON.stringify([
         r.desktopId,
         r.account,
         r.hostOnline,
-        s ? [s.sessionId, s.account, s.keyName, s.accepted, s.createdAt, s.agentDownSince] : null,
+        Math.floor(r.hostLastSeen / bucket),
+        s ? [s.sessionId, s.account, s.keyName, s.accepted, s.createdAt, s.agentDownSince, Math.floor(s.lastFrameAt / bucket)] : null,
       ]);
       if (flush || key !== this.savedKey) {
         this.savedKey = key;
@@ -163,7 +167,7 @@ export function makeDesktopHubDO<E>(opts: DesktopDoOptions<E>) {
     }
 
     override async webSocketClose(ws: WebSocket): Promise<void> {
-      const hub = await this.load();
+      const hub = await this.load(ws);
       if (!hub) return;
       const a = ws.deserializeAttachment() as DesktopAttachment | null;
       if (!a) return;

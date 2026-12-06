@@ -37,6 +37,14 @@ async function openDesktopWs(path: string, protocols: string[]) {
   return { ws, texts, binaries, closeInfo: () => closeInfo };
 }
 
+async function waitForAsync(cond: () => Promise<boolean>, ms = 5000) {
+  const end = Date.now() + ms;
+  while (!(await cond())) {
+    if (Date.now() > end) throw new Error('timed out waiting');
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 async function closeCodeOf(res: Response): Promise<{ code: number; reason: string }> {
   const ws = res.webSocket!;
   ws.accept();
@@ -317,6 +325,92 @@ describe('DesktopHubDO end-to-end and hibernation', () => {
     });
     await waitFor(() => probe.events.some((e) => e.name === 'desktop_offline' && e.desktopId === 'desk-err'));
     host3.ws.close();
+  });
+
+  it('hibernation: host disconnect immediately after eviction still emits desktop_offline and closes agent', async () => {
+    const host = await openDesktopWs('/v1/desktop/host', [DESKTOP_SUBPROTOCOL, `${DESKTOP_TOKEN_PREFIX}desk-hib-host-close`]);
+    const agent = await openDesktopWs('/v1/desktop/desk-hib-host-close/agent', [
+      DESKTOP_SUBPROTOCOL,
+      `${DESKTOP_SECRET_PREFIX}sess-hib-host-close`,
+    ]);
+    await waitFor(() => host.texts.some((t) => JSON.parse(t).t === 'agent'));
+    host.ws.send(JSON.stringify({ t: 'accept', sessionId: 'sess-hib-host-close' }));
+    await waitFor(() => agent.texts.some((t) => JSON.parse(t).t === 'ready'));
+
+    // Evict DO, then close host without any prior waking message
+    await evictDurableObject(desktopStub('desk-hib-host-close'));
+    host.ws.close(1000, 'hibernated bye');
+
+    await waitFor(() => agent.closeInfo() !== null);
+    expect(agent.texts.some((t) => JSON.parse(t).error === 'desktop_offline')).toBe(true);
+    await waitFor(() => probe.events.some((e) => e.name === 'desktop_offline' && e.desktopId === 'desk-hib-host-close'));
+    const left = await runInDurableObject(desktopStub('desk-hib-host-close'), async (_i, state) => ({
+      keys: (await state.storage.list()).size,
+      alarm: await state.storage.getAlarm(),
+    }));
+    expect(left).toEqual({ keys: 0, alarm: null });
+  });
+
+  it('hibernation: agent disconnect immediately after eviction starts graceMs and notifies host after grace expires', async () => {
+    const host = await openDesktopWs('/v1/desktop/host', [DESKTOP_SUBPROTOCOL, `${DESKTOP_TOKEN_PREFIX}desk-hib-agent-close`]);
+    const agent = await openDesktopWs('/v1/desktop/desk-hib-agent-close/agent', [
+      DESKTOP_SUBPROTOCOL,
+      `${DESKTOP_SECRET_PREFIX}sess-hib-agent-close`,
+    ]);
+    await waitFor(() => host.texts.some((t) => JSON.parse(t).t === 'agent'));
+    host.ws.send(JSON.stringify({ t: 'accept', sessionId: 'sess-hib-agent-close' }));
+    await waitFor(() => agent.texts.some((t) => JSON.parse(t).t === 'ready'));
+
+    // Evict DO, then close agent without any prior waking message
+    await evictDurableObject(desktopStub('desk-hib-agent-close'));
+    agent.ws.close(1000, 'agent gone');
+
+    await waitForAsync(async () => {
+      const rec = await runInDurableObject(desktopStub('desk-hib-agent-close'), async (_i, state) =>
+        state.storage.get<DesktopHubRecord>('rec'),
+      );
+      return rec?.session?.agentDownSince !== null && rec?.session?.agentDownSince !== undefined;
+    });
+
+    probe.offset += DESKTOP_LIMITS.graceMs + 1;
+    await runDurableObjectAlarm(desktopStub('desk-hib-agent-close'));
+    await waitFor(() => host.texts.some((t) => JSON.parse(t).t === 'agent_gone'));
+    await waitFor(() =>
+      probe.events.some((e) => e.name === 'desktop_session_closed' && e.sessionId === 'sess-hib-agent-close'),
+    );
+    host.ws.close();
+  });
+
+  it('hibernation: warm pong persists hostLastSeen across eviction so host is not killed as idle', async () => {
+    const host = await openDesktopWs('/v1/desktop/host', [DESKTOP_SUBPROTOCOL, `${DESKTOP_TOKEN_PREFIX}desk-hib-pong`]);
+    await waitFor(() => probe.events.some((e) => e.name === 'desktop_online' && e.desktopId === 'desk-hib-pong'));
+
+    // Trigger ping via alarm, then reply with pong while DO is warm
+    probe.offset += DESKTOP_LIMITS.heartbeatMs + 1;
+    await runDurableObjectAlarm(desktopStub('desk-hib-pong'));
+    await waitFor(() => host.texts.some((t) => JSON.parse(t).t === 'ping'));
+
+    host.ws.send(JSON.stringify({ t: 'pong' }));
+    // Wait until pong has been processed and persisted
+    const tAfterConnect = Date.now();
+    await waitForAsync(async () => {
+      const rec = await runInDurableObject(desktopStub('desk-hib-pong'), async (_i, state) =>
+        state.storage.get<DesktopHubRecord>('rec'),
+      );
+      return (rec?.hostLastSeen ?? 0) >= tAfterConnect + DESKTOP_LIMITS.heartbeatMs;
+    });
+
+    // Evict DO, then advance past initial idleMs (still within heartbeatMs of idle from pong)
+    await evictDurableObject(desktopStub('desk-hib-pong'));
+    probe.offset = DESKTOP_LIMITS.idleMs + 1;
+    await runDurableObjectAlarm(desktopStub('desk-hib-pong'));
+
+    // Host must remain online and receive another ping, not be closed as idle
+    await waitFor(() => host.texts.filter((t) => JSON.parse(t).t === 'ping').length >= 2);
+    expect(host.closeInfo()).toBeNull();
+    expect(probe.events.some((e) => e.name === 'desktop_offline' && e.desktopId === 'desk-hib-pong')).toBe(false);
+
+    host.ws.close();
   });
 });
 
