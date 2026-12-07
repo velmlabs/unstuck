@@ -196,6 +196,16 @@ function createMockCloudApi(overrides: Partial<CloudApi> = {}): CloudApi {
     getPortalUrl: vi.fn(async () => 'https://polar.sh/portal/abc'),
     renameSelf: vi.fn(async (name) => ({ id: 'desk_1', name })),
     deleteSelf: vi.fn(async () => undefined),
+    listDevices: vi.fn(async () => []),
+    renameDevice: vi.fn(async () => undefined),
+    deleteDevice: vi.fn(async () => undefined),
+    testDevice: vi.fn(async () => []),
+    createPairingCode: vi.fn(async () => ({
+      code: 'ABCD2345',
+      display: 'ABCD-2345',
+      url: 'https://view.unstuck.sh/pair#c=ABCD2345',
+      expiresAt: 1700000600000,
+    })),
     ...overrides,
   };
 }

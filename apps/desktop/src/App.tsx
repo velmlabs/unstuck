@@ -23,6 +23,7 @@ import { createInboxPoller, validateViewerUrl, type InboxPoller, type InboxState
 import { Approve } from './screens/Approve';
 import { Billing } from './screens/Billing';
 import { Browsers } from './screens/Browsers';
+import { Devices } from './screens/Devices';
 import { FirstRun } from './screens/FirstRun';
 import { History } from './screens/History';
 import { Inbox } from './screens/Inbox';
@@ -582,6 +583,10 @@ export function App({
                 : undefined
             }
           />
+        ) : null}
+
+        {activeTab === 'devices' && session.mode === 'cloud' && cloudApi ? (
+          <Devices cloudApi={cloudApi} onCopy={copyText} currentDesktopId={session.desktopId} />
         ) : null}
 
         {activeTab === 'history' || activeTab === 'activity' ? (

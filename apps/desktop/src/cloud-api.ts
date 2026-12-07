@@ -50,6 +50,38 @@ export interface CloudRelayUsage {
   capBytes: number;
 }
 
+export type CloudDeviceKind = 'phone' | 'browser' | 'android' | 'desktop';
+
+export interface CloudDeviceInfo {
+  id: string;
+  label: string;
+  createdAt: number;
+  lastSeenAt: number;
+  push: boolean;
+  telegram: boolean;
+  pushSubscribed: boolean;
+  telegramLinked: boolean;
+  telegramAnyBrowser?: boolean;
+  app?: boolean;
+  appRegistered?: boolean;
+  kind?: CloudDeviceKind;
+  platform?: string;
+  online?: boolean;
+  connectedAgent?: string | null;
+}
+
+export interface CloudPairingCode {
+  code: string;
+  display: string;
+  url: string;
+  expiresAt: number;
+}
+
+export interface CloudDeviceTestResult {
+  channel: string;
+  status: string;
+}
+
 export interface CloudBilling {
   month: string;
   freeUsed: number;
@@ -92,6 +124,11 @@ export interface CloudApi {
   getPortalUrl(): Promise<string | null>;
   renameSelf(name: string): Promise<{ id: string; name: string }>;
   deleteSelf(desktopToken: string): Promise<void>;
+  listDevices(): Promise<CloudDeviceInfo[]>;
+  renameDevice(id: string, label: string): Promise<void>;
+  deleteDevice(id: string): Promise<void>;
+  testDevice(id: string): Promise<CloudDeviceTestResult[]>;
+  createPairingCode(): Promise<CloudPairingCode>;
 }
 
 export interface CloudApiOptions {
@@ -201,6 +238,35 @@ export function createCloudApi(opts: CloudApiOptions): CloudApi {
 
     async deleteSelf(desktopToken: string) {
       await request('/api/v1/desktop/self', { method: 'DELETE' }, desktopToken);
+    },
+
+    async listDevices() {
+      const res = await request<{ devices: CloudDeviceInfo[] }>('/api/v1/devices');
+      return res.devices;
+    },
+
+    async renameDevice(id: string, label: string) {
+      await request(`/api/v1/devices/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ label }),
+      });
+    },
+
+    async deleteDevice(id: string) {
+      await request(`/api/v1/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    },
+
+    async testDevice(id: string) {
+      const res = await request<{ results: CloudDeviceTestResult[] }>(`/api/v1/devices/${encodeURIComponent(id)}/test`, {
+        method: 'POST',
+      });
+      return res.results;
+    },
+
+    createPairingCode() {
+      return request<CloudPairingCode>('/api/v1/devices/pairing-codes', {
+        method: 'POST',
+      });
     },
   };
 }
