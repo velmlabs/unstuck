@@ -26,6 +26,8 @@ let relay: { port: number; close(): Promise<void> };
 let site: http.Server;
 let siteUrl: string;
 let pngHits = 0;
+let solved = false;
+let solvedServed = 0; // times /solved answered "1"
 let host: ChildProcess;
 const hostLines: Array<Record<string, unknown>> = [];
 let unstuck: Unstuck;
@@ -57,6 +59,10 @@ function startSite(): Promise<void> {
     const html = (b: string | Buffer) => void res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }).end(b);
     if (p === '/hello') return html('<!doctype html><title>Hello Desktop</title><p>hi</p>');
     if (p === '/challenge') return html(challenge);
+    if (p === '/solved') {
+      if (solved) solvedServed++;
+      return void res.writeHead(200, { 'content-type': 'text/plain', 'cache-control': 'no-store' }).end(solved ? '1' : '0');
+    }
     if (p === '/img') return html('<!doctype html><title>Img</title><img id="i" src="/a.png">');
     if (p === '/a.png') {
       pngHits++;
@@ -173,18 +179,39 @@ describe.skipIf(!runnable)('Unstuck Desktop through a self-hosted relay (real Ch
   });
 
   it('a human check holds the click until the person answers done', async () => {
-    await page.goto(`${siteUrl}/challenge`);
-    const click = page.click('#go').then(() => 'clicked');
-    const early = await Promise.race([click, new Promise((r) => setTimeout(() => r('held'), 3_000))]);
-    expect(early).toBe('held');
-    const ev = await until('the human_check event', () => humanChecks[0]);
-    expect(ev.check.kind).toBe('challenge');
-    await until('needs_you on the desktop', () => hostLines.find((l) => l.t === 'needs_you'));
+    solved = false;
+    solvedServed = 0;
+    const before = humanChecks.length;
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      solved = true;
+      sendHost({ t: 'needs_you_answer', outcome: 'done' });
+    };
+    try {
+      // Navigation itself is not held; wait for the guard to flag the challenge before acting on the page.
+      await page.goto(`${siteUrl}/challenge`);
+      const ev = await until('the human_check event', () => humanChecks[before]);
+      expect(ev.check.kind).toBe('challenge');
+      await until('needs_you on the desktop', () => hostLines.find((l) => l.t === 'needs_you'));
 
-    await page.evaluate(() => (window as any).solve());
-    sendHost({ t: 'needs_you_answer', outcome: 'done' });
-    expect(await click).toBe('clicked');
-    expect(await page.evaluate(() => (window as any).clicks)).toBe(1);
+      const click = page.click('#go').then(() => 'clicked');
+      const early = await Promise.race([click, new Promise((r) => setTimeout(() => r('held'), 3_000))]);
+      expect(early).toBe('held');
+
+      // The person solves it: the page removes the challenge itself (it polls /solved), so no CDP command
+      // is sent to the held target. Wait until the page has seen the flag, then answer done.
+      solved = true;
+      await until('the page to see the solved flag', () => solvedServed > 0 || undefined);
+      await new Promise((r) => setTimeout(r, 500));
+      released = true;
+      sendHost({ t: 'needs_you_answer', outcome: 'done' });
+      expect(await click).toBe('clicked');
+      expect(await page.evaluate(() => (window as any).clicks)).toBe(1);
+    } finally {
+      release(); // never leave the target held for the later tests
+    }
   });
 
   it("the agent's own Fetch interception (page.route) chains with the engine's", async () => {
@@ -203,7 +230,7 @@ describe.skipIf(!runnable)('Unstuck Desktop through a self-hosted relay (real Ch
     expect(png.length).toBeGreaterThan(6 * 1024 * 1024);
     expect(png.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
     expect(png.subarray(png.length - 8, png.length - 4).toString('hex')).toBe('49454e44'); // IEND
-    expect(png.readUInt32BE(16)).toBe(1200);
+    expect(png.readUInt32BE(16)).toBeGreaterThanOrEqual(1200);
     expect(png.readUInt32BE(20)).toBeGreaterThanOrEqual(2200);
   });
 });

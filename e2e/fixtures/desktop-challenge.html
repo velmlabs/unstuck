@@ -18,6 +18,16 @@
         document.getElementById('challenge-stage')?.remove();
         document.title = 'Shop';
       };
+      // The test flips a server-side flag; the page notices and solves itself (no CDP command to a held page).
+      const poll = setInterval(async () => {
+        try {
+          const r = await fetch('/solved', { cache: 'no-store' });
+          if ((await r.text()).trim() === '1') {
+            clearInterval(poll);
+            window.solve();
+          }
+        } catch {}
+      }, 200);
     </script>
   </body>
 </html>
