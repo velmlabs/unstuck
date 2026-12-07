@@ -114,7 +114,7 @@ export function parseAuthCallback(callbackUrl: string): { code: string; state: s
 }
 
 export async function generateDeviceKeyPair(): Promise<DeviceKeyPair> {
-  const pair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const pair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
   const rawPublic = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
   const privateKeyJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
   return {

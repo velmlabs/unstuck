@@ -886,7 +886,118 @@ describe('Hub shell integration (App)', () => {
 
     await click(findButton('Sign out'));
     expect(cloudApi.deleteSelf).toHaveBeenCalledWith('usdt_cloud_1');
+    expect(fake.sent).toContainEqual({ t: 'quit' });
     expect(container.textContent).toContain('Sign in with Unstuck');
+  });
+
+  it('opens and closes auxiliary windows on approve_request/needs_you transitions and syncs initial prompt without touching tray or auth', async () => {
+    const fake = createFakeTransport();
+    const bridge = createSidecarBridge(fake.transport);
+    const secrets = createMemorySecrets({
+      mode: 'self-hosted',
+      'relay-url': 'wss://relay.self.test',
+      'desktop-token': 'usdt_self',
+      'private-key-jwk': JSON.stringify({ kty: 'EC', crv: 'P-256', d: 'abc', x: 'x', y: 'y' }),
+    });
+    const settingsStore = createBrowserSettingsStore();
+    settingsStore.save({
+      computerName: 'Win Box',
+      startAtLogin: false,
+      askEveryConnect: true,
+      allowPrivate: false,
+      allowedKeys: [],
+      firstRunDone: true,
+    });
+
+    const windows = {
+      openApprove: vi.fn(async () => undefined),
+      openNeedsYou: vi.fn(async () => undefined),
+      closeAuxiliary: vi.fn(async () => undefined),
+      getInitialPrompt: vi.fn(async (label: 'approve' | 'needs-you') =>
+        label === 'approve'
+          ? { sessionId: 's_init', keyName: 'Cursor', keyHint: 'cd34', profileName: 'Finance' }
+          : { site: 'chase.com', kind: '2fa' as const },
+      ),
+    };
+
+    await render(<App bridge={bridge} secrets={secrets} settingsStore={settingsStore} windows={windows} />);
+
+    // Trigger approve_request -> opens approve auxiliary window
+    fake.emit({ t: 'approve_request', sessionId: 's_aux', keyName: 'Claude', keyHint: 'ab12', profileName: 'Work' });
+    expect(windows.openApprove).toHaveBeenCalledWith({
+      sessionId: 's_aux',
+      keyName: 'Claude',
+      keyHint: 'ab12',
+      profileName: 'Work',
+    });
+
+    // Clear approval -> closes approve auxiliary window
+    await click(findButton('Allow once'));
+    expect(windows.closeAuxiliary).toHaveBeenCalledWith('approve');
+
+    // Trigger needs_you -> opens needs-you auxiliary window
+    fake.emit({ t: 'needs_you', site: 'bank.example', kind: '2fa' });
+    expect(windows.openNeedsYou).toHaveBeenCalledWith({ site: 'bank.example', kind: '2fa' });
+
+    // Answer needs_you -> closes needs-you auxiliary window
+    await click(findButton('Done'));
+    expect(windows.closeAuxiliary).toHaveBeenCalledWith('needs-you');
+
+    // Auxiliary approve window renders initial prompt from Rust state and does NOT call onStatusChange / secrets.get / subscribeDeepLink
+    const auxFake = createFakeTransport();
+    const auxBridge = createSidecarBridge(auxFake.transport);
+    const spySecrets: SecretStorage = {
+      get: vi.fn(async () => null),
+      set: vi.fn(async () => undefined),
+      delete: vi.fn(async () => undefined),
+      clearAll: vi.fn(async () => undefined),
+    };
+    const onStatusChange = vi.fn();
+    const subscribeDeepLink = vi.fn(() => () => undefined);
+
+    act(() => {
+      root?.unmount();
+    });
+    await render(
+      <App
+        bridge={auxBridge}
+        secrets={spySecrets}
+        windowKind="approve"
+        windows={windows}
+        onStatusChange={onStatusChange}
+        subscribeDeepLink={subscribeDeepLink}
+      />,
+    );
+    expect(onStatusChange).not.toHaveBeenCalled();
+    expect(spySecrets.get).not.toHaveBeenCalled();
+    expect(subscribeDeepLink).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('Cursor');
+    expect(container.textContent).toContain('Finance');
+
+    await click(findButton('Allow once'));
+    expect(auxFake.sent).toContainEqual({ t: 'approve', sessionId: 's_init', decision: 'once' });
+    expect(windows.closeAuxiliary).toHaveBeenCalledWith('approve');
+
+    // Auxiliary needs-you window renders initial prompt from Rust state
+    act(() => {
+      root?.unmount();
+    });
+    await render(
+      <App
+        bridge={auxBridge}
+        secrets={spySecrets}
+        windowKind="needs-you"
+        windows={windows}
+        onStatusChange={onStatusChange}
+        subscribeDeepLink={subscribeDeepLink}
+      />,
+    );
+    expect(onStatusChange).not.toHaveBeenCalled();
+    expect(container.textContent).toContain('Your agent needs you: 2fa on chase.com');
+
+    await click(findButton('Done'));
+    expect(auxFake.sent).toContainEqual({ t: 'needs_you_answer', outcome: 'done' });
+    expect(windows.closeAuxiliary).toHaveBeenCalledWith('needs-you');
   });
 
   it('supports short-code sign-in, OwnRelay back button, and standalone approve/needs-you windows', async () => {

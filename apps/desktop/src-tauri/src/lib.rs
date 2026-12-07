@@ -9,6 +9,7 @@ use tauri_plugin_autostart::MacosLauncher;
 use crate::secrets::SecretsState;
 use crate::sidecar::SidecarManager;
 use crate::tray::TrayManager;
+use crate::windows::AuxiliaryPromptState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -28,6 +29,7 @@ pub fn run() {
         .manage(SecretsState::default())
         .manage(SidecarManager::new())
         .manage(TrayManager::new())
+        .manage(AuxiliaryPromptState::default())
         .invoke_handler(tauri::generate_handler![
             sidecar::sidecar_send,
             secrets::secrets_get,
@@ -37,11 +39,14 @@ pub fn run() {
             tray::tray_set_status,
             windows::window_open_approve,
             windows::window_open_needs_you,
+            windows::window_get_prompt,
             windows::window_close_auxiliary,
         ])
         .setup(|app| {
             let sidecar = app.state::<SidecarManager>();
             sidecar.spawn_loop(app.handle().clone());
+            let tray = app.state::<TrayManager>();
+            tray::init_tray(app.handle(), tray.current_state())?;
             Ok(())
         })
         .on_window_event(|window, event| {

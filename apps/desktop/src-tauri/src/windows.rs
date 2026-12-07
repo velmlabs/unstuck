@@ -1,8 +1,46 @@
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use std::sync::Mutex;
+
+use serde_json::Value;
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const APPROVE_WINDOW_LABEL: &str = "approve";
 pub const NEEDS_YOU_WINDOW_LABEL: &str = "needs-you";
+
+#[derive(Default)]
+struct AuxiliaryPrompts {
+    approve: Option<Value>,
+    needs_you: Option<Value>,
+}
+
+#[derive(Default)]
+pub struct AuxiliaryPromptState {
+    inner: Mutex<AuxiliaryPrompts>,
+}
+
+impl AuxiliaryPromptState {
+    pub fn set(&self, label: &str, prompt: Option<Value>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            match label {
+                APPROVE_WINDOW_LABEL => guard.approve = prompt,
+                NEEDS_YOU_WINDOW_LABEL => guard.needs_you = prompt,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn get(&self, label: &str) -> Option<Value> {
+        self.inner.lock().ok().and_then(|guard| match label {
+            APPROVE_WINDOW_LABEL => guard.approve.clone(),
+            NEEDS_YOU_WINDOW_LABEL => guard.needs_you.clone(),
+            _ => None,
+        })
+    }
+
+    pub fn clear(&self, label: &str) {
+        self.set(label, None);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AuxiliaryWindowSpec {
@@ -64,12 +102,25 @@ pub fn open_auxiliary_window(app: &AppHandle, spec: &AuxiliaryWindowSpec) -> Res
         return Ok(());
     }
 
-    WebviewWindowBuilder::new(app, spec.label, WebviewUrl::App(spec.url_path.into()))
+    let mut builder = WebviewWindowBuilder::new(app, spec.label, WebviewUrl::App(spec.url_path.into()))
         .title(spec.title)
         .inner_size(spec.width, spec.height)
         .always_on_top(spec.always_on_top)
         .resizable(spec.resizable)
-        .decorations(spec.decorations)
+        .decorations(spec.decorations);
+
+    if spec.label == NEEDS_YOU_WINDOW_LABEL {
+        let screen_width = app
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map(|m| m.size().width as f64 / m.scale_factor())
+            .unwrap_or(1440.0);
+        let (x, y) = needs_you_banner_position(screen_width, spec.width, 20.0);
+        builder = builder.position(x, y);
+    }
+
+    builder
         .build()
         .map_err(|e| format!("failed to open {} window: {e}", spec.label))?;
     Ok(())
@@ -85,20 +136,50 @@ pub fn close_auxiliary_window(app: &AppHandle, label: &str) {
 }
 
 #[tauri::command]
-pub fn window_open_approve(app: AppHandle) -> Result<(), String> {
+pub fn window_open_approve(
+    app: AppHandle,
+    state: State<'_, AuxiliaryPromptState>,
+    prompt: Option<Value>,
+) -> Result<(), String> {
+    if prompt.is_some() {
+        state.set(APPROVE_WINDOW_LABEL, prompt);
+    }
     open_auxiliary_window(&app, &approve_window_spec())
 }
 
 #[tauri::command]
-pub fn window_open_needs_you(app: AppHandle) -> Result<(), String> {
+pub fn window_open_needs_you(
+    app: AppHandle,
+    state: State<'_, AuxiliaryPromptState>,
+    prompt: Option<Value>,
+) -> Result<(), String> {
+    if prompt.is_some() {
+        state.set(NEEDS_YOU_WINDOW_LABEL, prompt);
+    }
     open_auxiliary_window(&app, &needs_you_window_spec())
 }
 
 #[tauri::command]
-pub fn window_close_auxiliary(app: AppHandle, label: String) -> Result<(), String> {
+pub fn window_get_prompt(
+    state: State<'_, AuxiliaryPromptState>,
+    label: String,
+) -> Result<Option<Value>, String> {
     if label != APPROVE_WINDOW_LABEL && label != NEEDS_YOU_WINDOW_LABEL {
         return Err(format!("unsupported auxiliary window label: {label}"));
     }
+    Ok(state.get(&label))
+}
+
+#[tauri::command]
+pub fn window_close_auxiliary(
+    app: AppHandle,
+    state: State<'_, AuxiliaryPromptState>,
+    label: String,
+) -> Result<(), String> {
+    if label != APPROVE_WINDOW_LABEL && label != NEEDS_YOU_WINDOW_LABEL {
+        return Err(format!("unsupported auxiliary window label: {label}"));
+    }
+    state.clear(&label);
     close_auxiliary_window(&app, &label);
     Ok(())
 }
@@ -126,5 +207,29 @@ mod tests {
     fn needs_you_banner_position_places_top_right_and_clamps() {
         assert_eq!(needs_you_banner_position(1440.0, 420.0, 20.0), (1000.0, 20.0));
         assert_eq!(needs_you_banner_position(300.0, 420.0, 20.0), (0.0, 20.0));
+    }
+
+    #[test]
+    fn auxiliary_prompt_state_stores_and_clears_prompts() {
+        let state = AuxiliaryPromptState::default();
+        assert_eq!(state.get(APPROVE_WINDOW_LABEL), None);
+        assert_eq!(state.get(NEEDS_YOU_WINDOW_LABEL), None);
+
+        let approve_payload = serde_json::json!({
+            "sessionId": "s1",
+            "keyName": "Claude",
+            "keyHint": "ab12",
+            "profileName": "Work"
+        });
+        state.set(APPROVE_WINDOW_LABEL, Some(approve_payload.clone()));
+        assert_eq!(state.get(APPROVE_WINDOW_LABEL), Some(approve_payload));
+
+        let needs_you_payload = serde_json::json!({ "site": "bank.example", "kind": "2fa" });
+        state.set(NEEDS_YOU_WINDOW_LABEL, Some(needs_you_payload.clone()));
+        assert_eq!(state.get(NEEDS_YOU_WINDOW_LABEL), Some(needs_you_payload));
+
+        state.clear(APPROVE_WINDOW_LABEL);
+        assert_eq!(state.get(APPROVE_WINDOW_LABEL), None);
+        assert!(state.get(NEEDS_YOU_WINDOW_LABEL).is_some());
     }
 }

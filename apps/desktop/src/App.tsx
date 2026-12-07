@@ -9,7 +9,14 @@ import {
   type SecretStorage,
   type StoredAuthSession,
 } from './auth';
-import type { ActivityEntry, DesktopAppState, SidecarBridge, SidecarStatusState } from './bridge';
+import type {
+  ActivityEntry,
+  DesktopAppState,
+  NeedsYouPrompt,
+  PendingApproval,
+  SidecarBridge,
+  SidecarStatusState,
+} from './bridge';
 import { createCloudApi, type CloudApi } from './cloud-api';
 import { Sidebar } from './components/Sidebar';
 import { Approve } from './screens/Approve';
@@ -35,6 +42,13 @@ import {
 
 export type WindowKind = 'main' | 'approve' | 'needs-you';
 
+export interface AuxiliaryWindows {
+  openApprove: (approval: PendingApproval) => Promise<void>;
+  openNeedsYou: (prompt: NeedsYouPrompt) => Promise<void>;
+  closeAuxiliary: (label: 'approve' | 'needs-you') => Promise<void>;
+  getInitialPrompt?: (label: 'approve' | 'needs-you') => Promise<PendingApproval | NeedsYouPrompt | null>;
+}
+
 export interface AppProps {
   bridge: SidecarBridge;
   secrets: SecretStorage;
@@ -47,6 +61,7 @@ export interface AppProps {
   onStatusChange?: (status: SidecarStatusState) => void;
   subscribeDeepLink?: (handler: (url: string) => void) => Promise<() => void> | (() => void);
   cloudApiFactory?: (token: string, onUnauthorized: () => void) => CloudApi;
+  windows?: AuxiliaryWindows;
   windowKind?: WindowKind;
   profilesDir?: string;
   downloadsDir?: string;
@@ -68,6 +83,7 @@ export function App({
   onStatusChange,
   subscribeDeepLink,
   cloudApiFactory,
+  windows,
   windowKind = 'main',
   profilesDir = 'profiles',
   downloadsDir = 'downloads',
@@ -83,7 +99,11 @@ export function App({
   const [authError, setAuthError] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
   const [activeTab, setActiveTab] = useState<HubTab>('overview');
+  const [initialApprove, setInitialApprove] = useState<PendingApproval | null>(null);
+  const [initialNeedsYou, setInitialNeedsYou] = useState<NeedsYouPrompt | null>(null);
   const pendingPkceRef = useRef<PkceSession | null>(null);
+  const openApprovalIdRef = useRef<string | null>(null);
+  const openNeedsYouKeyRef = useRef<string | null>(null);
   pendingPkceRef.current = pendingPkce;
 
   const handleAuthRevoked = useCallback(async () => {
@@ -106,8 +126,26 @@ export function App({
     };
   }, [bridge]);
 
-  // Load stored secrets on boot
+  // Load initial prompt for auxiliary windows
   useEffect(() => {
+    if (windowKind === 'main' || !windows?.getInitialPrompt) return;
+    let cancelled = false;
+    void windows.getInitialPrompt(windowKind).then((prompt) => {
+      if (cancelled || !prompt) return;
+      if (windowKind === 'approve' && 'sessionId' in prompt) {
+        setInitialApprove(prompt);
+      } else if (windowKind === 'needs-you' && 'site' in prompt) {
+        setInitialNeedsYou(prompt);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [windowKind, windows]);
+
+  // Load stored secrets on boot (main window only)
+  useEffect(() => {
+    if (windowKind !== 'main') return;
     let cancelled = false;
     void loadStoredSession(secrets).then((stored) => {
       if (!cancelled) {
@@ -118,12 +156,43 @@ export function App({
     return () => {
       cancelled = true;
     };
-  }, [secrets]);
+  }, [secrets, windowKind]);
 
-  // React to sidecar status, activity, always_allowed, and auth_revoked
+  // React to sidecar status, activity, always_allowed, and auth_revoked (main window only)
   useEffect(() => {
+    if (windowKind !== 'main') return;
     onStatusChange?.(sidecarState.status);
-  }, [sidecarState.status, onStatusChange]);
+  }, [windowKind, sidecarState.status, onStatusChange]);
+
+  // Open/close always-on-top auxiliary windows when prompts appear or clear (main window only)
+  useEffect(() => {
+    if (windowKind !== 'main' || !windows) return;
+    const approval = sidecarState.pendingApproval;
+    if (approval) {
+      if (openApprovalIdRef.current !== approval.sessionId) {
+        openApprovalIdRef.current = approval.sessionId;
+        void windows.openApprove(approval);
+      }
+    } else if (openApprovalIdRef.current !== null) {
+      openApprovalIdRef.current = null;
+      void windows.closeAuxiliary('approve');
+    }
+  }, [windowKind, windows, sidecarState.pendingApproval]);
+
+  useEffect(() => {
+    if (windowKind !== 'main' || !windows) return;
+    const prompt = sidecarState.needsYou;
+    const key = prompt ? `${prompt.kind}:${prompt.site}` : null;
+    if (prompt && key) {
+      if (openNeedsYouKeyRef.current !== key) {
+        openNeedsYouKeyRef.current = key;
+        void windows.openNeedsYou(prompt);
+      }
+    } else if (openNeedsYouKeyRef.current !== null) {
+      openNeedsYouKeyRef.current = null;
+      void windows.closeAuxiliary('needs-you');
+    }
+  }, [windowKind, windows, sidecarState.needsYou]);
 
   useEffect(() => {
     if (sidecarState.lastError?.error === 'auth_revoked' && session) {
@@ -156,6 +225,7 @@ export function App({
 
   const startSidecar = useCallback(
     async (auth: StoredAuthSession, currentSettings: LocalSettings) => {
+      await bridge.start();
       await bridge.send({
         t: 'start',
         relayUrl: auth.relayUrl,
@@ -171,9 +241,9 @@ export function App({
     [bridge, profilesDir, downloadsDir],
   );
 
-  // Deep link callback listener for Cloud PKCE sign-in
+  // Deep link callback listener for Cloud PKCE sign-in (main window only)
   useEffect(() => {
-    if (!subscribeDeepLink) return;
+    if (windowKind !== 'main' || !subscribeDeepLink) return;
     let cleanup: (() => void) | undefined;
     let cancelled = false;
     void Promise.resolve(
@@ -209,7 +279,7 @@ export function App({
       cancelled = true;
       cleanup?.();
     };
-  }, [subscribeDeepLink, secrets, fetchFn, settings, startSidecar]);
+  }, [windowKind, subscribeDeepLink, secrets, fetchFn, settings, startSidecar]);
 
   const cloudApi = useMemo(() => {
     if (!session || session.mode !== 'cloud' || !session.userSessionToken) return null;
@@ -252,10 +322,18 @@ export function App({
 
   // Standalone auxiliary window modes
   if (windowKind === 'approve') {
+    const approval = sidecarState.pendingApproval ?? initialApprove;
     return (
       <main style={{ padding: 16 }}>
-        {sidecarState.pendingApproval ? (
-          <Approve approval={sidecarState.pendingApproval} onDecision={(id, d) => bridge.approve(id, d)} />
+        {approval ? (
+          <Approve
+            approval={approval}
+            onDecision={(id, d) => {
+              setInitialApprove(null);
+              void bridge.approve(id, d);
+              void windows?.closeAuxiliary('approve');
+            }}
+          />
         ) : (
           <p className="muted">No pending approval.</p>
         )}
@@ -264,12 +342,17 @@ export function App({
   }
 
   if (windowKind === 'needs-you') {
+    const prompt = sidecarState.needsYou ?? initialNeedsYou;
     return (
       <main style={{ padding: 12 }}>
-        {sidecarState.needsYou ? (
+        {prompt ? (
           <NeedsYou
-            prompt={sidecarState.needsYou}
-            onAnswer={(outcome) => bridge.answerNeedsYou(outcome)}
+            prompt={prompt}
+            onAnswer={(outcome) => {
+              setInitialNeedsYou(null);
+              void bridge.answerNeedsYou(outcome);
+              void windows?.closeAuxiliary('needs-you');
+            }}
             onNotify={sendNotification}
           />
         ) : (
@@ -458,6 +541,8 @@ export function App({
               if (session.mode === 'cloud' && cloudApi) {
                 await cloudApi.deleteSelf(session.desktopToken).catch(() => undefined);
               }
+              await bridge.send({ t: 'quit' }).catch(() => undefined);
+              bridge.stop();
               await clearStoredSession(secrets);
               setSession(null);
               setAuthView('signin');

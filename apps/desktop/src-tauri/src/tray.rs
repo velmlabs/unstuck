@@ -1,10 +1,14 @@
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Manager, State, Wry};
 
 use crate::sidecar::SidecarManager;
 use crate::windows;
+
+pub const TRAY_ID: &str = "unstuck-tray";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -159,11 +163,53 @@ pub fn dispatch_menu_action(app: &AppHandle, action: TrayMenuAction) {
     }
 }
 
+pub fn build_tray_menu(app: &AppHandle, state: TrayState) -> tauri::Result<Menu<Wry>> {
+    let mut builder = MenuBuilder::new(app);
+    for spec in state.menu_items() {
+        let item = MenuItemBuilder::with_id(spec.id, spec.label)
+            .enabled(spec.enabled)
+            .build(app)?;
+        builder = builder.item(&item);
+    }
+    builder.build()
+}
+
+pub fn init_tray(app: &AppHandle, initial: TrayState) -> tauri::Result<()> {
+    let menu = build_tray_menu(app, initial)?;
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+        .tooltip(initial.tooltip())
+        .menu(&menu)
+        .on_menu_event(|app, event| {
+            if let Some(action) = menu_action_from_id(event.id.as_ref()) {
+                dispatch_menu_action(app, action);
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    let _tray = builder.build(app)?;
+    Ok(())
+}
+
+pub fn sync_tray(app: &AppHandle, state: TrayState) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let _ = tray.set_tooltip(Some(state.tooltip()));
+        if let Ok(menu) = build_tray_menu(app, state) {
+            let _ = tray.set_menu(Some(menu));
+        }
+    }
+}
+
 #[tauri::command]
-pub fn tray_set_status(state: State<'_, TrayManager>, status: String) -> Result<(), String> {
+pub fn tray_set_status(
+    app: AppHandle,
+    state: State<'_, TrayManager>,
+    status: String,
+) -> Result<(), String> {
     let parsed = TrayState::from_status_str(&status)
         .ok_or_else(|| format!("invalid tray status: {status}"))?;
     state.set_state(parsed);
+    sync_tray(&app, parsed);
     Ok(())
 }
 

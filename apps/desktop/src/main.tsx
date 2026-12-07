@@ -7,7 +7,7 @@ import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { sendNotification } from '@tauri-apps/plugin-notification';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { createTauriSecretStorage } from './auth';
-import { createSidecarBridge, createTauriTransport } from './bridge';
+import { createSidecarBridge, createTauriTransport, type NeedsYouPrompt, type PendingApproval } from './bridge';
 import { App, type WindowKind } from './App';
 import './styles.css';
 
@@ -36,6 +36,19 @@ if (rootEl) {
         }}
         onStatusChange={(status) => {
           void invoke('tray_set_status', { status }).catch(() => undefined);
+        }}
+        windows={{
+          openApprove: async (prompt) => {
+            await invoke('window_open_approve', { prompt }).catch(() => undefined);
+          },
+          openNeedsYou: async (prompt) => {
+            await invoke('window_open_needs_you', { prompt }).catch(() => undefined);
+          },
+          closeAuxiliary: async (label) => {
+            await invoke('window_close_auxiliary', { label }).catch(() => undefined);
+          },
+          getInitialPrompt: async (label) =>
+            invoke<PendingApproval | NeedsYouPrompt | null>('window_get_prompt', { label }).catch(() => null),
         }}
         subscribeDeepLink={(handler) =>
           onOpenUrl((urls) => {

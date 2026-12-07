@@ -8,6 +8,7 @@ import {
   createPkceSession,
   createTauriSecretStorage,
   exchangeCloudAuth,
+  generateDeviceKeyPair,
   loadStoredSession,
   pairSelfHostedRelay,
   parseAuthCallback,
@@ -74,6 +75,26 @@ describe('PKCE and URL helpers', () => {
 
   it('encodes raw bytes as unpadded base64url', () => {
     expect(b64urlEncode(new Uint8Array([0xfb, 0xff, 0xfe]))).toBe('-__-');
+  });
+
+  it('generates a P-256 ECDH device key pair whose privateKeyJwk imports for deriveBits', async () => {
+    const { publicKey, privateKeyJwk } = await generateDeviceKeyPair();
+    expect(typeof publicKey).toBe('string');
+    expect(publicKey.length).toBeGreaterThan(0);
+    expect(privateKeyJwk.kty).toBe('EC');
+    expect(privateKeyJwk.crv).toBe('P-256');
+    expect(privateKeyJwk.d).toBeTruthy();
+
+    const imported = await crypto.subtle.importKey(
+      'jwk',
+      privateKeyJwk,
+      { name: 'ECDH', namedCurve: 'P-256' },
+      false,
+      ['deriveBits'],
+    );
+    expect(imported.type).toBe('private');
+    expect(imported.algorithm.name).toBe('ECDH');
+    expect(imported.usages).toContain('deriveBits');
   });
 });
 
