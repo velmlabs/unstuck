@@ -9,8 +9,9 @@
     "stage:sidecar": "node scripts/stage-sidecar.mjs",
     "dev": "node scripts/stage-sidecar.mjs && tauri dev",
     "dev:web": "vite",
-    "build": "node scripts/stage-sidecar.mjs && tsc -p tsconfig.json --noEmit && vite build && tauri build",
+    "build": "tsc -p tsconfig.json --noEmit && vite build",
     "build:web": "tsc -p tsconfig.json --noEmit && vite build",
+    "build:app": "node scripts/stage-sidecar.mjs && tauri build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run --coverage",
     "tauri": "tauri"

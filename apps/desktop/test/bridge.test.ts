@@ -268,4 +268,50 @@ describe('createSidecarBridge', () => {
     bridge.stop();
     expect(fake.unlisten).toHaveBeenCalledTimes(1);
   });
+
+  it('cleans up an in-flight start() listener if stop() is called before listen resolves', async () => {
+    const resolvers: Array<() => void> = [];
+    const unlistenSpies = [vi.fn(), vi.fn()];
+    const activeHandlers = new Set<(event: SidecarToApp) => void>();
+
+    const transport: SidecarTransport = {
+      async send() {},
+      listen(handler) {
+        const idx = resolvers.length;
+        const off = unlistenSpies[idx]!;
+        activeHandlers.add(handler);
+        return new Promise<() => void>((resolve) => {
+          resolvers.push(() => {
+            resolve(() => {
+              activeHandlers.delete(handler);
+              off();
+            });
+          });
+        });
+      },
+    };
+
+    const bridge = createSidecarBridge(transport);
+    // Simulate React StrictMode: mount (start) -> immediate unmount (stop) -> remount (start)
+    const firstStart = bridge.start();
+    bridge.stop();
+    const secondStart = bridge.start();
+
+    // First listen resolves after stop() + second start() -> must immediately unlisten
+    resolvers[0]!();
+    await firstStart;
+    expect(unlistenSpies[0]).toHaveBeenCalledTimes(1);
+    expect(activeHandlers.size).toBe(1);
+
+    // Second listen resolves -> remains active
+    resolvers[1]!();
+    await secondStart;
+    expect(unlistenSpies[1]).not.toHaveBeenCalled();
+    expect(activeHandlers.size).toBe(1);
+
+    // Stopping cleans up the second listener
+    bridge.stop();
+    expect(unlistenSpies[1]).toHaveBeenCalledTimes(1);
+    expect(activeHandlers.size).toBe(0);
+  });
 });

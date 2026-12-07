@@ -82,6 +82,12 @@ impl SidecarEvent {
         }
     }
 
+    /// Returns `true` only for healthy connected states so restart backoff is not
+    /// reset by `"offline"` status frames.
+    pub fn should_reset_backoff(&self) -> bool {
+        matches!(self.status_state(), Some("ready" | "agent" | "needs_you"))
+    }
+
     /// Returns `Some(true)` while an agent session is active (`agent` or `needs_you`),
     /// `Some(false)` when idle/offline (`ready` or `offline`), and `None` for events
     /// that do not affect sleep prevention.
@@ -96,11 +102,12 @@ impl SidecarEvent {
     }
 }
 
-/// Incremental JSON-lines parser that cleanly handles partial reads split across
-/// arbitrary chunk boundaries.
+/// Incremental JSON-lines parser that buffers raw bytes so multi-byte UTF-8
+/// characters and partial JSON frames split across arbitrary chunk boundaries
+/// decode cleanly.
 #[derive(Default)]
 pub struct JsonLineParser {
-    buf: String,
+    buf: Vec<u8>,
 }
 
 impl JsonLineParser {
@@ -109,12 +116,17 @@ impl JsonLineParser {
     }
 
     pub fn push(&mut self, chunk: &str) -> Vec<Result<SidecarEvent, String>> {
-        self.buf.push_str(chunk);
+        self.push_bytes(chunk.as_bytes())
+    }
+
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<Result<SidecarEvent, String>> {
+        self.buf.extend_from_slice(chunk);
         let mut events = Vec::new();
 
-        while let Some(newline_idx) = self.buf.find('\n') {
-            let line: String = self.buf.drain(..=newline_idx).collect();
-            let trimmed = line.trim();
+        while let Some(newline_idx) = self.buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.buf.drain(..=newline_idx).collect();
+            let decoded = String::from_utf8_lossy(&line);
+            let trimmed = decoded.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -126,7 +138,8 @@ impl JsonLineParser {
 
     pub fn flush(&mut self) -> Option<Result<SidecarEvent, String>> {
         let remaining = std::mem::take(&mut self.buf);
-        let trimmed = remaining.trim();
+        let decoded = String::from_utf8_lossy(&remaining);
+        let trimmed = decoded.trim();
         if trimmed.is_empty() {
             None
         } else {
@@ -282,10 +295,9 @@ impl SidecarManager {
                 while let Some(event) = rx.recv().await {
                     match event {
                         CommandEvent::Stdout(bytes) => {
-                            let chunk = String::from_utf8_lossy(&bytes);
-                            for parsed in parser.push(&chunk) {
+                            for parsed in parser.push_bytes(&bytes) {
                                 if let Ok(ev) = parsed {
-                                    if ev.status_state().is_some() {
+                                    if ev.should_reset_backoff() {
                                         attempt = 0;
                                     }
                                     if let Some(active) = ev.should_keep_awake() {
@@ -466,5 +478,40 @@ mod tests {
         assert_eq!(ready.should_keep_awake(), Some(false));
         assert_eq!(offline.should_keep_awake(), Some(false));
         assert_eq!(activity.should_keep_awake(), None);
+    }
+
+    #[test]
+    fn json_line_parser_preserves_multibyte_utf8_across_chunks() {
+        let mut parser = JsonLineParser::new();
+        let line = "{\"t\":\"activity\",\"at\":1,\"text\":\"Launch 🚀 日本語\"}\n";
+        let bytes = line.as_bytes();
+        // Find the 4-byte emoji '🚀' (starts with 0xF0) and split right in the middle of it.
+        let emoji_start = bytes
+            .iter()
+            .position(|&b| b == 0xF0)
+            .expect("emoji byte present");
+        let split_at = emoji_start + 2;
+
+        assert!(parser.push_bytes(&bytes[..split_at]).is_empty());
+        let events = parser.push_bytes(&bytes[split_at..]);
+        assert_eq!(events.len(), 1);
+        let ev = events[0].as_ref().expect("valid utf-8 json line");
+        assert_eq!(ev.0["text"], "Launch 🚀 日本語");
+    }
+
+    #[test]
+    fn backoff_reset_only_on_healthy_status_states() {
+        let ready = SidecarEvent(serde_json::json!({ "t": "status", "state": "ready" }));
+        let agent = SidecarEvent(serde_json::json!({ "t": "status", "state": "agent" }));
+        let needs_you = SidecarEvent(serde_json::json!({ "t": "status", "state": "needs_you" }));
+        let offline = SidecarEvent(serde_json::json!({ "t": "status", "state": "offline" }));
+        let activity =
+            SidecarEvent(serde_json::json!({ "t": "activity", "at": 1, "text": "tick" }));
+
+        assert!(ready.should_reset_backoff());
+        assert!(agent.should_reset_backoff());
+        assert!(needs_you.should_reset_backoff());
+        assert!(!offline.should_reset_backoff());
+        assert!(!activity.should_reset_backoff());
     }
 }

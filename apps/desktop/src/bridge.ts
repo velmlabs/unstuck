@@ -283,6 +283,8 @@ export function createSidecarBridge(transport: SidecarTransport): SidecarBridge 
   let state = createInitialState();
   const listeners = new Set<StateListener>();
   let unlisten: (() => void) | null = null;
+  let started = false;
+  let generation = 0;
 
   function setState(next: DesktopAppState): void {
     if (next === state) return;
@@ -303,13 +305,22 @@ export function createSidecarBridge(transport: SidecarTransport): SidecarBridge 
     },
 
     async start(): Promise<void> {
-      if (unlisten) return;
-      unlisten = await transport.listen((event) => {
+      if (started) return;
+      started = true;
+      const gen = ++generation;
+      const off = await transport.listen((event) => {
         setState(reduceSidecarEvent(state, event));
       });
+      if (!started || gen !== generation) {
+        off();
+        return;
+      }
+      unlisten = off;
     },
 
     stop(): void {
+      started = false;
+      generation += 1;
       if (!unlisten) return;
       unlisten();
       unlisten = null;
