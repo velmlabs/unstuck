@@ -1,0 +1,349 @@
+// UI bridge between the Tauri sidecar event stream and Desktop app state.
+import { DESKTOP_ERRORS, type CheckKind, type DesktopError } from '@velmlabs/unstuck-protocol';
+
+export type ApproveDecision = 'once' | 'always' | 'deny';
+export type NeedsYouOutcome = 'done' | 'cant_solve';
+export type SidecarStatusState = 'ready' | 'agent' | 'needs_you' | 'offline';
+export type SidecarErrorCode = DesktopError | 'auth_revoked' | 'profile_error';
+
+export interface SidecarTabInfo {
+  id: string;
+  title: string;
+  url: string;
+}
+
+export interface SidecarAgentInfo {
+  keyName: string;
+  profileId: string;
+  profileName: string;
+  site?: string;
+  tabs?: SidecarTabInfo[];
+}
+
+export interface SidecarProfileInfo {
+  id: string;
+  name: string;
+  isDefault: boolean;
+  active: boolean;
+}
+
+export type AppToSidecar =
+  | {
+      t: 'start';
+      relayUrl: string;
+      desktopToken: string;
+      privateKeyJwk: JsonWebKey;
+      profilesDir: string;
+      downloadsDir: string;
+      allowPrivate: boolean;
+      askEveryConnect: boolean;
+      allowedKeys: string[];
+    }
+  | { t: 'approve'; sessionId: string; decision: ApproveDecision }
+  | { t: 'stop_agent' }
+  | { t: 'open_agent_browser'; profileId?: string }
+  | { t: 'profile_list' }
+  | { t: 'profile_create'; name: string }
+  | { t: 'profile_rename'; id: string; name: string }
+  | { t: 'profile_wipe'; id: string }
+  | { t: 'profile_delete'; id: string }
+  | { t: 'needs_you_answer'; outcome: NeedsYouOutcome }
+  | { t: 'settings'; allowPrivate: boolean; askEveryConnect: boolean; allowedKeys: string[] }
+  | { t: 'quit' };
+
+export type SidecarToApp =
+  | { t: 'status'; state: SidecarStatusState; agent?: SidecarAgentInfo }
+  | { t: 'profiles'; profiles: SidecarProfileInfo[] }
+  | { t: 'approve_request'; sessionId: string; keyName: string; keyHint: string; profileName: string }
+  | { t: 'needs_you'; site: string; kind: CheckKind }
+  | { t: 'activity'; at: number; text: string }
+  | { t: 'error'; error: SidecarErrorCode; detail?: string }
+  | { t: 'always_allowed'; keyHint: string };
+
+export interface ActivityEntry {
+  at: number;
+  text: string;
+}
+
+export interface PendingApproval {
+  sessionId: string;
+  keyName: string;
+  keyHint: string;
+  profileName: string;
+}
+
+export interface NeedsYouPrompt {
+  site: string;
+  kind: CheckKind;
+}
+
+export interface SidecarErrorState {
+  error: SidecarErrorCode;
+  detail?: string;
+}
+
+export interface DesktopAppState {
+  status: SidecarStatusState;
+  agent: SidecarAgentInfo | null;
+  profiles: SidecarProfileInfo[];
+  pendingApproval: PendingApproval | null;
+  needsYou: NeedsYouPrompt | null;
+  activity: ActivityEntry[];
+  lastError: SidecarErrorState | null;
+  alwaysAllowedHints: string[];
+}
+
+export const MAX_ACTIVITY_ENTRIES = 200;
+
+const CHECK_KINDS: readonly string[] = ['challenge', 'approval', 'login', '2fa'];
+const STATUS_STATES: readonly string[] = ['ready', 'agent', 'needs_you', 'offline'];
+const SIDECAR_ERRORS: readonly string[] = [...DESKTOP_ERRORS, 'auth_revoked', 'profile_error'];
+
+function isObj(v: unknown): v is Record<string, unknown> {
+  return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isTabInfo(v: unknown): v is SidecarTabInfo {
+  return isObj(v) && typeof v.id === 'string' && typeof v.title === 'string' && typeof v.url === 'string';
+}
+
+function isAgentInfo(v: unknown): v is SidecarAgentInfo {
+  if (!isObj(v)) return false;
+  if (typeof v.keyName !== 'string' || typeof v.profileId !== 'string' || typeof v.profileName !== 'string') return false;
+  if (v.site !== undefined && typeof v.site !== 'string') return false;
+  if (v.tabs !== undefined && (!Array.isArray(v.tabs) || !v.tabs.every(isTabInfo))) return false;
+  return true;
+}
+
+function isProfileInfo(v: unknown): v is SidecarProfileInfo {
+  return (
+    isObj(v) &&
+    typeof v.id === 'string' &&
+    typeof v.name === 'string' &&
+    typeof v.isDefault === 'boolean' &&
+    typeof v.active === 'boolean'
+  );
+}
+
+export function isSidecarEvent(v: unknown): v is SidecarToApp {
+  if (!isObj(v) || typeof v.t !== 'string') return false;
+
+  switch (v.t) {
+    case 'status':
+      return (
+        typeof v.state === 'string' &&
+        STATUS_STATES.includes(v.state) &&
+        (v.agent === undefined || isAgentInfo(v.agent))
+      );
+    case 'profiles':
+      return Array.isArray(v.profiles) && v.profiles.every(isProfileInfo);
+    case 'approve_request':
+      return (
+        typeof v.sessionId === 'string' &&
+        v.sessionId.length > 0 &&
+        typeof v.keyName === 'string' &&
+        typeof v.keyHint === 'string' &&
+        typeof v.profileName === 'string'
+      );
+    case 'needs_you':
+      return typeof v.site === 'string' && typeof v.kind === 'string' && CHECK_KINDS.includes(v.kind);
+    case 'activity':
+      return typeof v.at === 'number' && typeof v.text === 'string';
+    case 'error':
+      return (
+        typeof v.error === 'string' &&
+        SIDECAR_ERRORS.includes(v.error) &&
+        (v.detail === undefined || typeof v.detail === 'string')
+      );
+    case 'always_allowed':
+      return typeof v.keyHint === 'string';
+    default:
+      return false;
+  }
+}
+
+export function createInitialState(): DesktopAppState {
+  return {
+    status: 'offline',
+    agent: null,
+    profiles: [],
+    pendingApproval: null,
+    needsYou: null,
+    activity: [],
+    lastError: null,
+    alwaysAllowedHints: [],
+  };
+}
+
+export function reduceSidecarEvent(state: DesktopAppState, event: SidecarToApp): DesktopAppState {
+  switch (event.t) {
+    case 'status':
+      return {
+        ...state,
+        status: event.state,
+        agent: event.agent ?? null,
+        needsYou: event.state === 'needs_you' ? state.needsYou : null,
+        pendingApproval: event.state === 'offline' ? null : state.pendingApproval,
+        lastError: event.state === 'ready' || event.state === 'agent' ? null : state.lastError,
+      };
+
+    case 'profiles':
+      return {
+        ...state,
+        profiles: [...event.profiles],
+      };
+
+    case 'approve_request':
+      return {
+        ...state,
+        pendingApproval: {
+          sessionId: event.sessionId,
+          keyName: event.keyName,
+          keyHint: event.keyHint,
+          profileName: event.profileName,
+        },
+      };
+
+    case 'needs_you':
+      return {
+        ...state,
+        status: 'needs_you',
+        needsYou: {
+          site: event.site,
+          kind: event.kind,
+        },
+      };
+
+    case 'activity': {
+      const next = [...state.activity, { at: event.at, text: event.text }];
+      const trimmed = next.length > MAX_ACTIVITY_ENTRIES ? next.slice(next.length - MAX_ACTIVITY_ENTRIES) : next;
+      return {
+        ...state,
+        activity: trimmed,
+      };
+    }
+
+    case 'error':
+      return {
+        ...state,
+        lastError: event.detail !== undefined ? { error: event.error, detail: event.detail } : { error: event.error },
+      };
+
+    case 'always_allowed':
+      return state.alwaysAllowedHints.includes(event.keyHint)
+        ? state
+        : {
+            ...state,
+            alwaysAllowedHints: [...state.alwaysAllowedHints, event.keyHint],
+          };
+  }
+}
+
+export interface SidecarTransport {
+  send(cmd: AppToSidecar): Promise<void>;
+  listen(handler: (event: SidecarToApp) => void): Promise<() => void>;
+}
+
+export interface TauriIpcDeps {
+  invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  listen: <T = unknown>(event: string, handler: (event: { payload: T }) => void) => Promise<() => void>;
+}
+
+export function createTauriTransport(deps: TauriIpcDeps): SidecarTransport {
+  return {
+    async send(cmd: AppToSidecar): Promise<void> {
+      await deps.invoke('sidecar_send', { cmd });
+    },
+    async listen(handler: (event: SidecarToApp) => void): Promise<() => void> {
+      return deps.listen('sidecar', (raw) => {
+        if (isSidecarEvent(raw.payload)) {
+          handler(raw.payload);
+        }
+      });
+    },
+  };
+}
+
+export type StateListener = (state: DesktopAppState) => void;
+
+export interface SidecarBridge {
+  getState(): DesktopAppState;
+  subscribe(listener: StateListener): () => void;
+  start(): Promise<void>;
+  stop(): void;
+  send(cmd: AppToSidecar): Promise<void>;
+  approve(sessionId: string, decision: ApproveDecision): Promise<void>;
+  stopAgent(): Promise<void>;
+  openAgentBrowser(profileId?: string): Promise<void>;
+  answerNeedsYou(outcome: NeedsYouOutcome): Promise<void>;
+  dismissError(): void;
+}
+
+export function createSidecarBridge(transport: SidecarTransport): SidecarBridge {
+  let state = createInitialState();
+  const listeners = new Set<StateListener>();
+  let unlisten: (() => void) | null = null;
+
+  function setState(next: DesktopAppState): void {
+    if (next === state) return;
+    state = next;
+    for (const listener of listeners) {
+      listener(state);
+    }
+  }
+
+  return {
+    getState: () => state,
+
+    subscribe(listener: StateListener): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+
+    async start(): Promise<void> {
+      if (unlisten) return;
+      unlisten = await transport.listen((event) => {
+        setState(reduceSidecarEvent(state, event));
+      });
+    },
+
+    stop(): void {
+      if (!unlisten) return;
+      unlisten();
+      unlisten = null;
+    },
+
+    async send(cmd: AppToSidecar): Promise<void> {
+      await transport.send(cmd);
+    },
+
+    async approve(sessionId: string, decision: ApproveDecision): Promise<void> {
+      if (state.pendingApproval?.sessionId === sessionId) {
+        setState({ ...state, pendingApproval: null });
+      }
+      await transport.send({ t: 'approve', sessionId, decision });
+    },
+
+    async stopAgent(): Promise<void> {
+      await transport.send({ t: 'stop_agent' });
+    },
+
+    async openAgentBrowser(profileId?: string): Promise<void> {
+      const cmd: AppToSidecar = profileId !== undefined ? { t: 'open_agent_browser', profileId } : { t: 'open_agent_browser' };
+      await transport.send(cmd);
+    },
+
+    async answerNeedsYou(outcome: NeedsYouOutcome): Promise<void> {
+      setState({ ...state, needsYou: null });
+      await transport.send({ t: 'needs_you_answer', outcome });
+    },
+
+    dismissError(): void {
+      if (state.lastError) {
+        setState({ ...state, lastError: null });
+      }
+    },
+  };
+}

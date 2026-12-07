@@ -1,0 +1,261 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  MAX_ACTIVITY_ENTRIES,
+  createInitialState,
+  createSidecarBridge,
+  createTauriTransport,
+  isSidecarEvent,
+  reduceSidecarEvent,
+  type AppToSidecar,
+  type SidecarToApp,
+  type SidecarTransport,
+} from '../src/bridge';
+
+function createFakeTransport() {
+  const sent: AppToSidecar[] = [];
+  let handler: ((event: SidecarToApp) => void) | null = null;
+  const unlisten = vi.fn(() => {
+    handler = null;
+  });
+
+  const transport: SidecarTransport = {
+    async send(cmd) {
+      sent.push(cmd);
+    },
+    async listen(h) {
+      handler = h;
+      return unlisten;
+    },
+  };
+
+  return {
+    transport,
+    sent,
+    unlisten,
+    emit(event: SidecarToApp) {
+      handler?.(event);
+    },
+  };
+}
+
+describe('isSidecarEvent', () => {
+  it('accepts all valid SidecarToApp payloads', () => {
+    const valid: SidecarToApp[] = [
+      { t: 'status', state: 'ready' },
+      {
+        t: 'status',
+        state: 'agent',
+        agent: {
+          keyName: 'Claude',
+          profileId: 'default',
+          profileName: 'Default',
+          site: 'example.com',
+          tabs: [{ id: 'tab-1', title: 'Example', url: 'https://example.com' }],
+        },
+      },
+      { t: 'profiles', profiles: [{ id: 'default', name: 'Default', isDefault: true, active: false }] },
+      { t: 'approve_request', sessionId: 'sess-1', keyName: 'Claude', keyHint: 'usk_ab12', profileName: 'Default' },
+      { t: 'needs_you', site: 'bank.example', kind: '2fa' },
+      { t: 'activity', at: 1700000000000, text: 'Opened example.com' },
+      { t: 'error', error: 'auth_revoked', detail: 'token expired' },
+      { t: 'error', error: 'profile_error' },
+      { t: 'always_allowed', keyHint: 'usk_ab12' },
+    ];
+    for (const msg of valid) {
+      expect(isSidecarEvent(msg)).toBe(true);
+    }
+  });
+
+  it('rejects malformed payloads', () => {
+    expect(isSidecarEvent(null)).toBe(false);
+    expect(isSidecarEvent('status')).toBe(false);
+    expect(isSidecarEvent([])).toBe(false);
+    expect(isSidecarEvent({ t: 'unknown' })).toBe(false);
+    expect(isSidecarEvent({ t: 'status', state: 'bogus' })).toBe(false);
+    expect(isSidecarEvent({ t: 'status', state: 'agent', agent: null })).toBe(false);
+    expect(isSidecarEvent({ t: 'status', state: 'agent', agent: { keyName: 1, profileId: 'a', profileName: 'b' } })).toBe(false);
+    expect(
+      isSidecarEvent({ t: 'status', state: 'agent', agent: { keyName: 'a', profileId: 'b', profileName: 'c', site: 42 } }),
+    ).toBe(false);
+    expect(
+      isSidecarEvent({
+        t: 'status',
+        state: 'agent',
+        agent: { keyName: 'a', profileId: 'b', profileName: 'c', tabs: [{ id: '1', title: 2, url: 'x' }] },
+      }),
+    ).toBe(false);
+    expect(isSidecarEvent({ t: 'profiles', profiles: [{ id: '1' }] })).toBe(false);
+    expect(isSidecarEvent({ t: 'approve_request', sessionId: '', keyName: 'a', keyHint: 'b', profileName: 'c' })).toBe(false);
+    expect(isSidecarEvent({ t: 'needs_you', site: 'x', kind: 'unknown' })).toBe(false);
+    expect(isSidecarEvent({ t: 'activity', at: 'now', text: 'hi' })).toBe(false);
+    expect(isSidecarEvent({ t: 'error', error: 'not_a_real_error' })).toBe(false);
+    expect(isSidecarEvent({ t: 'error', error: 'auth_revoked', detail: 123 })).toBe(false);
+    expect(isSidecarEvent({ t: 'always_allowed', keyHint: 123 })).toBe(false);
+  });
+});
+
+describe('reduceSidecarEvent', () => {
+  it('maps status transitions and clears stale prompts/errors appropriately', () => {
+    let state = createInitialState();
+    state = reduceSidecarEvent(state, { t: 'error', error: 'desktop_offline', detail: 'reconnecting' });
+    state = reduceSidecarEvent(state, {
+      t: 'approve_request',
+      sessionId: 's1',
+      keyName: 'Agent',
+      keyHint: 'usk_1234',
+      profileName: 'Default',
+    });
+
+    state = reduceSidecarEvent(state, { t: 'status', state: 'ready' });
+    expect(state.status).toBe('ready');
+    expect(state.agent).toBeNull();
+    expect(state.lastError).toBeNull();
+    expect(state.pendingApproval?.sessionId).toBe('s1');
+
+    state = reduceSidecarEvent(state, {
+      t: 'status',
+      state: 'agent',
+      agent: { keyName: 'Agent', profileId: 'p1', profileName: 'Work', site: 'github.com' },
+    });
+    expect(state.status).toBe('agent');
+    expect(state.agent?.site).toBe('github.com');
+
+    state = reduceSidecarEvent(state, { t: 'needs_you', site: 'github.com', kind: 'login' });
+    expect(state.status).toBe('needs_you');
+    expect(state.needsYou).toEqual({ site: 'github.com', kind: 'login' });
+
+    // Staying in needs_you preserves the prompt
+    state = reduceSidecarEvent(state, {
+      t: 'status',
+      state: 'needs_you',
+      agent: { keyName: 'Agent', profileId: 'p1', profileName: 'Work' },
+    });
+    expect(state.needsYou).toEqual({ site: 'github.com', kind: 'login' });
+
+    // Going offline clears pendingApproval and needsYou, preserves error
+    state = reduceSidecarEvent(state, { t: 'error', error: 'auth_revoked' });
+    state = reduceSidecarEvent(state, { t: 'status', state: 'offline' });
+    expect(state.status).toBe('offline');
+    expect(state.needsYou).toBeNull();
+    expect(state.pendingApproval).toBeNull();
+    expect(state.lastError).toEqual({ error: 'auth_revoked' });
+  });
+
+  it('updates profiles, deduplicates always_allowed hints, and bounds activity log', () => {
+    let state = createInitialState();
+    state = reduceSidecarEvent(state, {
+      t: 'profiles',
+      profiles: [
+        { id: 'default', name: 'Default', isDefault: true, active: true },
+        { id: 'work', name: 'Work', isDefault: false, active: false },
+      ],
+    });
+    expect(state.profiles).toHaveLength(2);
+
+    state = reduceSidecarEvent(state, { t: 'always_allowed', keyHint: 'usk_1111' });
+    const sameRef = reduceSidecarEvent(state, { t: 'always_allowed', keyHint: 'usk_1111' });
+    expect(sameRef).toBe(state);
+    expect(state.alwaysAllowedHints).toEqual(['usk_1111']);
+
+    for (let i = 0; i < MAX_ACTIVITY_ENTRIES + 5; i++) {
+      state = reduceSidecarEvent(state, { t: 'activity', at: i, text: `step-${i}` });
+    }
+    expect(state.activity).toHaveLength(MAX_ACTIVITY_ENTRIES);
+    expect(state.activity[0]).toEqual({ at: 5, text: 'step-5' });
+    expect(state.activity[MAX_ACTIVITY_ENTRIES - 1]).toEqual({
+      at: MAX_ACTIVITY_ENTRIES + 4,
+      text: `step-${MAX_ACTIVITY_ENTRIES + 4}`,
+    });
+  });
+});
+
+describe('createTauriTransport', () => {
+  it('invokes sidecar_send and filters incoming sidecar events', async () => {
+    const invoke = vi.fn(async () => undefined);
+    let captured: ((e: { payload: unknown }) => void) | null = null;
+    const unlisten = vi.fn();
+    const listen = vi.fn(async (_event: string, cb: (e: { payload: unknown }) => void) => {
+      captured = cb;
+      return unlisten;
+    });
+
+    const transport = createTauriTransport({ invoke, listen });
+    await transport.send({ t: 'stop_agent' });
+    expect(invoke).toHaveBeenCalledWith('sidecar_send', { cmd: { t: 'stop_agent' } });
+
+    const received: SidecarToApp[] = [];
+    const off = await transport.listen((ev) => received.push(ev));
+    expect(listen).toHaveBeenCalledWith('sidecar', expect.any(Function));
+
+    captured?.({ payload: { t: 'invalid' } });
+    captured?.({ payload: { t: 'status', state: 'ready' } });
+    expect(received).toEqual([{ t: 'status', state: 'ready' }]);
+
+    off();
+    expect(unlisten).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('createSidecarBridge', () => {
+  it('subscribes to events, notifies listeners, and sends helper commands', async () => {
+    const fake = createFakeTransport();
+    const bridge = createSidecarBridge(fake.transport);
+    const states: string[] = [];
+    const unsubscribe = bridge.subscribe((s) => states.push(s.status));
+
+    await bridge.start();
+    // Second start() is a no-op
+    await bridge.start();
+
+    fake.emit({ t: 'status', state: 'ready' });
+    expect(bridge.getState().status).toBe('ready');
+    expect(states).toEqual(['ready']);
+
+    fake.emit({
+      t: 'approve_request',
+      sessionId: 'sess-9',
+      keyName: 'Cursor',
+      keyHint: 'usk_9999',
+      profileName: 'Default',
+    });
+    await bridge.approve('sess-9', 'once');
+    expect(bridge.getState().pendingApproval).toBeNull();
+    expect(fake.sent).toContainEqual({ t: 'approve', sessionId: 'sess-9', decision: 'once' });
+
+    // Approving a non-matching sessionId still sends without clobbering state
+    await bridge.approve('other', 'deny');
+    expect(fake.sent).toContainEqual({ t: 'approve', sessionId: 'other', decision: 'deny' });
+
+    await bridge.stopAgent();
+    await bridge.openAgentBrowser();
+    await bridge.openAgentBrowser('work');
+    await bridge.send({ t: 'profile_list' });
+
+    fake.emit({ t: 'needs_you', site: 'stripe.com', kind: 'challenge' });
+    await bridge.answerNeedsYou('done');
+    expect(bridge.getState().needsYou).toBeNull();
+
+    fake.emit({ t: 'error', error: 'profile_error', detail: 'locked' });
+    expect(bridge.getState().lastError).toEqual({ error: 'profile_error', detail: 'locked' });
+    bridge.dismissError();
+    expect(bridge.getState().lastError).toBeNull();
+    // Second dismissError() is a no-op
+    bridge.dismissError();
+
+    expect(fake.sent).toEqual([
+      { t: 'approve', sessionId: 'sess-9', decision: 'once' },
+      { t: 'approve', sessionId: 'other', decision: 'deny' },
+      { t: 'stop_agent' },
+      { t: 'open_agent_browser' },
+      { t: 'open_agent_browser', profileId: 'work' },
+      { t: 'profile_list' },
+      { t: 'needs_you_answer', outcome: 'done' },
+    ]);
+
+    unsubscribe();
+    bridge.stop();
+    // Second stop() is a no-op
+    bridge.stop();
+    expect(fake.unlisten).toHaveBeenCalledTimes(1);
+  });
+});
