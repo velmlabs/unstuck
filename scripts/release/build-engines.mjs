@@ -3,7 +3,8 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { PLATFORMS } from './platforms.mjs';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '../..');
 
@@ -106,4 +107,30 @@ function codeDirectoryMatches(d, blob, blobs, cd, sigOff) {
     } else if (n <= nSpecial && !slot(-n).every((b) => b === 0)) return false;
   }
   return true;
+}
+
+/** Resolves `--only <platform-id>` to a non-empty subset of PLATFORMS. */
+export function selectPlatforms(only) {
+  if (!only) return PLATFORMS;
+  const match = PLATFORMS.find((p) => p.id === only);
+  if (!match) {
+    throw new Error(`unknown platform "${only}" (expected one of: ${PLATFORMS.map((p) => p.id).join(', ')})`);
+  }
+  return [match];
+}
+
+/* v8 ignore next 12 */
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  const args = process.argv.slice(2);
+  const onlyIdx = args.indexOf('--only');
+  const outIdx = args.indexOf('--out');
+  const only = onlyIdx >= 0 ? args[onlyIdx + 1] : undefined;
+  const out = outIdx >= 0 ? args[outIdx + 1] : path.join(root, 'release', 'engines');
+  const targets = selectPlatforms(only);
+  execFileSync('node', ['engine/scripts/embed-readability.mjs'], { cwd: root, stdio: 'inherit' });
+  embedViewer();
+  for (const p of targets) {
+    const file = buildEngine(p, out);
+    console.log(`built ${path.relative(root, file)}`);
+  }
 }

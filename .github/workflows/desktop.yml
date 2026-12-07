@@ -1,0 +1,178 @@
+# Builds unsigned Unstuck Desktop installers (.dmg on macOS, NSIS .exe on Windows), signs Tauri updater bundles,
+# generates desktop-latest.json and SHA256SUMS.txt, and opens a draft GitHub Release on `desktop-v*` tags.
+#
+# One-time setup (repository owner, before pushing the first `desktop-v*` tag):
+#   1. Generate an updater keypair locally: `pnpm --filter @velmlabs/unstuck-desktop exec tauri signer generate`
+#   2. Put the public key into `apps/desktop/src-tauri/tauri.conf.json` (`plugins.updater.pubkey`).
+#   3. Add `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` as GitHub repository secrets.
+#   4. Never commit the private key.
+name: Desktop release
+on:
+  push:
+    tags:
+      - 'desktop-v*'
+permissions:
+  contents: read
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            triple: aarch64-apple-darwin
+            engine_platform: darwin-arm64
+            updater_target: darwin-aarch64
+            ext: ''
+            tauri_bundles: 'app,dmg'
+          - os: macos-13
+            triple: x86_64-apple-darwin
+            engine_platform: darwin-x64
+            updater_target: darwin-x86_64
+            ext: ''
+            tauri_bundles: 'app,dmg'
+          - os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            engine_platform: win32-x64
+            updater_target: windows-x86_64
+            ext: '.exe'
+            tauri_bundles: 'nsis'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d # v4.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
+        with:
+          bun-version: 1.4.4
+      - name: Add Rust target
+        shell: bash
+        run: rustup target add "${{ matrix.triple }}"
+      - name: Install dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+      - name: Build workspace packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter @velmlabs/unstuck-protocol build
+          pnpm --filter @velmlabs/unstuck-core build
+      - name: Build engine sidecar
+        shell: bash
+        run: node scripts/release/build-engines.mjs --only "${{ matrix.engine_platform }}"
+      - name: Stage engine sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/src-tauri/binaries
+          src="release/engines/${{ matrix.engine_platform }}/unstuck-engine${{ matrix.ext }}"
+          dest="apps/desktop/src-tauri/binaries/unstuck-engine-${{ matrix.triple }}${{ matrix.ext }}"
+          cp "$src" "$dest"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            chmod +x "$dest"
+            codesign --force -s - "$dest"
+          fi
+      - name: Build desktop installer and updater bundle
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+          TAURI_ENV_TARGET_TRIPLE: ${{ matrix.triple }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          pnpm --filter @velmlabs/unstuck-desktop exec tauri build \
+            --target "${{ matrix.triple }}" \
+            --bundles "${{ matrix.tauri_bundles }}"
+      - name: Verify ad-hoc macOS code signature
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle_dir="apps/desktop/src-tauri/target/${{ matrix.triple }}/release/bundle/macos"
+          for app in "$bundle_dir"/*.app; do
+            codesign --verify --deep --strict "$app" || codesign --force --deep -s - "$app"
+          done
+      - name: Collect release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle_dir="apps/desktop/src-tauri/target/${{ matrix.triple }}/release/bundle"
+          mkdir -p dist-desktop
+          find "$bundle_dir" -type f \( \
+            -name '*.dmg' -o \
+            -name '*.app.tar.gz' -o \
+            -name '*.app.tar.gz.sig' -o \
+            -name '*-setup.exe' -o \
+            -name '*-setup.exe.sig' \
+          \) -exec cp {} dist-desktop/ \;
+          ls -la dist-desktop/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-${{ matrix.updater_target }}
+          path: dist-desktop/
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: desktop-*
+          path: release-artifacts
+          merge-multiple: false
+      - name: Generate desktop-latest.json and SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          NOTES_FILE=".github/release-notes/${TAG}.md"
+          [[ -s "$NOTES_FILE" ]] || { echo "missing release notes: $NOTES_FILE"; exit 1; }
+          node scripts/release/desktop-manifest.mjs \
+            --artifacts release-artifacts \
+            --out release-out \
+            --tag "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --notes-file "$NOTES_FILE"
+      - name: Create draft GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#desktop-v}"
+          NOTES_FILE=".github/release-notes/${TAG}.md"
+          mkdir -p release-upload
+          find release-artifacts -type f \( \
+            -name '*.dmg' -o \
+            -name '*.app.tar.gz' -o \
+            -name '*.app.tar.gz.sig' -o \
+            -name '*-setup.exe' -o \
+            -name '*-setup.exe.sig' \
+          \) -exec cp {} release-upload/ \;
+          cp release-out/desktop-latest.json release-out/SHA256SUMS.txt release-upload/
+          gh release create "$TAG" release-upload/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --title "Unstuck Desktop $VERSION" \
+            --notes-file "$NOTES_FILE"
