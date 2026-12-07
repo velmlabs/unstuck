@@ -9,6 +9,7 @@ import {
   type AppToSidecar,
   type SidecarToApp,
   type SidecarTransport,
+  type TauriIpcDeps,
 } from '../src/bridge';
 
 function createFakeTransport() {
@@ -171,24 +172,33 @@ describe('reduceSidecarEvent', () => {
 
 describe('createTauriTransport', () => {
   it('invokes sidecar_send and filters incoming sidecar events', async () => {
-    const invoke = vi.fn(async () => undefined);
-    let captured: ((e: { payload: unknown }) => void) | null = null;
+    const invokeSpy = vi.fn(async (_cmd: string, _args?: Record<string, unknown>) => undefined);
+    const holder: { cb: ((e: { payload: unknown }) => void) | null } = { cb: null };
     const unlisten = vi.fn();
-    const listen = vi.fn(async (_event: string, cb: (e: { payload: unknown }) => void) => {
-      captured = cb;
+    const listenSpy = vi.fn(async (_event: string, cb: (e: { payload: unknown }) => void) => {
+      holder.cb = cb;
       return unlisten;
     });
 
-    const transport = createTauriTransport({ invoke, listen });
+    const deps: TauriIpcDeps = {
+      invoke: async <T = unknown>(cmd: string, args?: Record<string, unknown>) => {
+        await invokeSpy(cmd, args);
+        return undefined as T;
+      },
+      listen: async <T = unknown>(event: string, handler: (event: { payload: T }) => void) =>
+        listenSpy(event, handler as (e: { payload: unknown }) => void),
+    };
+
+    const transport = createTauriTransport(deps);
     await transport.send({ t: 'stop_agent' });
-    expect(invoke).toHaveBeenCalledWith('sidecar_send', { cmd: { t: 'stop_agent' } });
+    expect(invokeSpy).toHaveBeenCalledWith('sidecar_send', { cmd: { t: 'stop_agent' } });
 
     const received: SidecarToApp[] = [];
     const off = await transport.listen((ev) => received.push(ev));
-    expect(listen).toHaveBeenCalledWith('sidecar', expect.any(Function));
+    expect(listenSpy).toHaveBeenCalledWith('sidecar', expect.any(Function));
 
-    captured?.({ payload: { t: 'invalid' } });
-    captured?.({ payload: { t: 'status', state: 'ready' } });
+    holder.cb?.({ payload: { t: 'invalid' } });
+    holder.cb?.({ payload: { t: 'status', state: 'ready' } });
     expect(received).toEqual([{ t: 'status', state: 'ready' }]);
 
     off();
