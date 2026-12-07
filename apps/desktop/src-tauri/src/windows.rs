@@ -198,7 +198,10 @@ pub fn validate_viewer_url(raw_url: &str) -> Result<Url, String> {
 pub fn window_open_viewer(app: AppHandle, url: String) -> Result<(), String> {
     let parsed = validate_viewer_url(&url)?;
     if let Some(existing) = app.get_webview_window(VIEWER_WINDOW_LABEL) {
-        let _ = existing.close();
+        existing.navigate(parsed).map_err(|e| e.to_string())?;
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
     }
     WebviewWindowBuilder::new(&app, VIEWER_WINDOW_LABEL, WebviewUrl::External(parsed))
         .title("Unstuck Viewer")

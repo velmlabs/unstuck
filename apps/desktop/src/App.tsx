@@ -75,6 +75,14 @@ const defaultCopyText = async (text: string) => {
   await navigator.clipboard?.writeText(text);
 };
 
+const EMPTY_INBOX_STATE: InboxState = {
+  items: [],
+  waitingCount: 0,
+  loading: false,
+  error: null,
+  rejectedCount: 0,
+};
+
 export function App({
   bridge,
   secrets,
@@ -106,13 +114,7 @@ export function App({
   const [activeTab, setActiveTab] = useState<HubTab>('overview');
   const [initialApprove, setInitialApprove] = useState<PendingApproval | null>(null);
   const [initialNeedsYou, setInitialNeedsYou] = useState<NeedsYouPrompt | null>(null);
-  const [inboxState, setInboxState] = useState<InboxState>({
-    items: [],
-    waitingCount: 0,
-    loading: false,
-    error: null,
-    rejectedCount: 0,
-  });
+  const [inboxState, setInboxState] = useState<InboxState>(EMPTY_INBOX_STATE);
   const inboxPollerRef = useRef<InboxPoller | null>(null);
   const pendingPkceRef = useRef<PkceSession | null>(null);
   const openApprovalIdRef = useRef<string | null>(null);
@@ -314,6 +316,9 @@ export function App({
   useEffect(() => {
     if (windowKind !== 'main' || !session || session.mode !== 'cloud' || !settings.firstRunDone) {
       inboxPollerRef.current = null;
+      if (!session || session.mode !== 'cloud') {
+        setInboxState(EMPTY_INBOX_STATE);
+      }
       return;
     }
     const poller = createInboxPoller({
@@ -326,6 +331,9 @@ export function App({
         const body = item.question ? `${item.site}: ${item.question}` : `${item.site} — ${item.reason}`;
         void sendNotification?.(`${item.agentName} needs you`, body);
       },
+      onUnauthorized: () => {
+        void handleAuthRevoked();
+      },
     });
     inboxPollerRef.current = poller;
     const off = poller.subscribe((next) => {
@@ -337,7 +345,7 @@ export function App({
       poller.stop();
       inboxPollerRef.current = null;
     };
-  }, [windowKind, session, settings.firstRunDone, inboxPollIntervalMs, fetchFn, sendNotification]);
+  }, [windowKind, session, settings.firstRunDone, inboxPollIntervalMs, fetchFn, sendNotification, handleAuthRevoked]);
 
   // Ensure activeTab is valid when switching mode
   useEffect(() => {

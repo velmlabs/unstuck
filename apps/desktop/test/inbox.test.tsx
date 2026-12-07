@@ -421,6 +421,123 @@ describe('createInboxPoller', () => {
     off();
     expect(states.length).toBeGreaterThan(0);
   });
+
+  it('guards against emitting or notifying after stop() or when overlapping polls resolve out of order', async () => {
+    const keyPair = await generateDeviceKeyPair();
+    const deviceId = 'dev_guard';
+    const payloadOld: AlertPayload = {
+      t: 't_old',
+      k: 'k_old',
+      reason: 'Old alert',
+      site: 'old.example',
+      expiresAt: Date.now() + 600_000,
+      mode: 'control',
+    };
+    const payloadNew: AlertPayload = {
+      t: 't_new',
+      k: 'k_new',
+      reason: 'New alert',
+      site: 'new.example',
+      expiresAt: Date.now() + 600_000,
+      mode: 'control',
+    };
+    const blobOld = await sealAlert(keyPair.publicKey, deviceId, 'sess_old', payloadOld);
+    const blobNew = await sealAlert(keyPair.publicKey, deviceId, 'sess_new', payloadNew);
+
+    type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void };
+    function defer<T>(): Deferred<T> {
+      let resolve!: (v: T) => void;
+      let reject!: (e: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    }
+
+    const req1 = defer<Response>();
+    const req2 = defer<Response>();
+    const req3 = defer<Response>();
+    const req4 = defer<Response>();
+    const queue = [req1, req2, req3, req4];
+    const fetchFn = vi.fn(() => queue.shift()!.promise);
+
+    const onNewAlert = vi.fn();
+    const onUnauthorized = vi.fn();
+    const poller = createInboxPoller({
+      desktopToken: 'usdt_guard',
+      privateKeyJwk: keyPair.privateKeyJwk,
+      deviceId,
+      fetchFn: fetchFn as unknown as typeof fetch,
+      onNewAlert,
+      onUnauthorized,
+    });
+
+    // Overlapping polls: start poll 1 (slow) then poll 2 (fast)
+    const p1 = poller.pollOnce();
+    const p2 = poller.pollOnce();
+
+    req2.resolve(
+      new Response(
+        JSON.stringify({
+          alerts: [
+            {
+              sessionId: 'sess_new',
+              createdAt: 2,
+              expiresAt: payloadNew.expiresAt,
+              blob: blobNew,
+              viewerUrl: `https://view.unstuck.sh/s/sess_new#x=${deviceId}.${blobNew}`,
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+    await p2;
+    expect(poller.getState().items.map((i) => i.sessionId)).toEqual(['sess_new']);
+    expect(onNewAlert).toHaveBeenCalledTimes(1);
+
+    // Now poll 1 resolves late — must be ignored
+    req1.resolve(
+      new Response(
+        JSON.stringify({
+          alerts: [
+            {
+              sessionId: 'sess_old',
+              createdAt: 1,
+              expiresAt: payloadOld.expiresAt,
+              blob: blobOld,
+              viewerUrl: `https://view.unstuck.sh/s/sess_old#x=${deviceId}.${blobOld}`,
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+    await p1;
+    expect(poller.getState().items.map((i) => i.sessionId)).toEqual(['sess_new']);
+    expect(onNewAlert).toHaveBeenCalledTimes(1);
+
+    // Stop while poll 3 (rejects) and poll 4 (resolves) are in flight
+    const listener = vi.fn();
+    poller.subscribe(listener);
+    const p3 = poller.pollOnce();
+    const p4 = poller.pollOnce();
+    listener.mockClear();
+
+    poller.stop();
+    req3.reject(new Error('late network error'));
+    req4.resolve(new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }));
+    await Promise.all([p3, p4]);
+
+    expect(listener).not.toHaveBeenCalled();
+    expect(onUnauthorized).not.toHaveBeenCalled();
+
+    // Calling pollOnce after stop() is a no-op
+    const fetchCountBefore = fetchFn.mock.calls.length;
+    await poller.pollOnce();
+    expect(fetchFn.mock.calls.length).toBe(fetchCountBefore);
+  });
 });
 
 describe('Inbox screen and Sidebar badge', () => {
@@ -760,5 +877,44 @@ describe('App live Inbox integration', () => {
 
     expect(findButton(/Inbox/)).toBeNull();
     expect(selfFetch).not.toHaveBeenCalled();
+  });
+
+  it('revokes auth and resets inbox state when inbox poll returns 401', async () => {
+    const keyPair = await generateDeviceKeyPair();
+    const fetch401 = vi.fn(async () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }));
+    const secrets = createMemorySecrets({
+      mode: 'cloud',
+      'relay-url': 'wss://relay.unstuck.sh',
+      'desktop-token': 'usdt_revoked',
+      'user-session-token': 'uss_revoked',
+      'private-key-jwk': JSON.stringify(keyPair.privateKeyJwk),
+    });
+    const settingsStore = createBrowserSettingsStore();
+    settingsStore.save({
+      computerName: 'Desktop Mac',
+      startAtLogin: false,
+      askEveryConnect: true,
+      allowPrivate: false,
+      allowedKeys: [],
+      firstRunDone: true,
+    });
+
+    await render(
+      <App
+        bridge={createSidecarBridge(createFakeTransport())}
+        secrets={secrets}
+        settingsStore={settingsStore}
+        fetchFn={fetch401 as unknown as typeof fetch}
+        cloudApiFactory={() => createStubCloudApi()}
+        inboxPollIntervalMs={60_000}
+      />,
+    );
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+    });
+
+    expect(container.textContent).toContain('revoked');
+    expect(await secrets.get('desktop-token')).toBeNull();
   });
 });

@@ -115,6 +115,12 @@ export function createInboxPoller(opts: InboxPollerOptions): InboxPoller {
   const seenSessionIds = new Set<string>();
   let keyPromise: Promise<CryptoKey> | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
+  let stopped = false;
+  let seq = 0;
+
+  function isStale(mySeq: number): boolean {
+    return stopped || mySeq !== seq;
+  }
 
   function emit(patch: Partial<InboxState>) {
     state = { ...state, ...patch };
@@ -131,6 +137,8 @@ export function createInboxPoller(opts: InboxPollerOptions): InboxPoller {
   }
 
   async function pollOnce(): Promise<InboxItem[]> {
+    if (stopped) return state.items;
+    const mySeq = ++seq;
     emit({ loading: true });
     try {
       const headers = new Headers({ authorization: `Bearer ${opts.desktopToken}` });
@@ -139,12 +147,14 @@ export function createInboxPoller(opts: InboxPollerOptions): InboxPoller {
       }
 
       const res = await fetchFn(`${cloudOrigin}/api/v1/devices/self/inbox`, { headers });
+      if (isStale(mySeq)) return state.items;
       if (res.status === 401) {
         opts.onUnauthorized?.();
         emit({ loading: false, error: 'Inbox unauthorized (401)' });
         return state.items;
       }
       const body = (await res.json().catch(() => null)) as (RawInboxResponse & { error?: string }) | null;
+      if (isStale(mySeq)) return state.items;
       if (!res.ok) {
         emit({ loading: false, error: body?.error ?? `Inbox request failed (${res.status})` });
         return state.items;
@@ -189,6 +199,8 @@ export function createInboxPoller(opts: InboxPollerOptions): InboxPoller {
         });
       }
 
+      if (isStale(mySeq)) return state.items;
+
       emit({
         items: unsealed,
         waitingCount: unsealed.length,
@@ -206,6 +218,7 @@ export function createInboxPoller(opts: InboxPollerOptions): InboxPoller {
 
       return unsealed;
     } catch (err) {
+      if (isStale(mySeq)) return state.items;
       const msg = err instanceof Error && err.message ? err.message : 'Failed to poll inbox';
       emit({ loading: false, error: msg });
       return state.items;
@@ -236,12 +249,15 @@ export function createInboxPoller(opts: InboxPollerOptions): InboxPoller {
     pollOnce,
     start() {
       if (timer !== null) return;
+      stopped = false;
       void pollOnce();
       timer = setInterval(() => {
         void pollOnce();
       }, pollIntervalMs);
     },
     stop() {
+      stopped = true;
+      seq += 1;
       if (timer !== null) {
         clearInterval(timer);
         timer = null;
