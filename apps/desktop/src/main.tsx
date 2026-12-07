@@ -1,41 +1,48 @@
-import { StrictMode, useEffect, useState } from 'react';
+import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { createSidecarBridge, createTauriTransport, type DesktopAppState } from './bridge';
+import { disable as disableAutostart, enable as enableAutostart } from '@tauri-apps/plugin-autostart';
+import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
+import { sendNotification } from '@tauri-apps/plugin-notification';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import { createTauriSecretStorage } from './auth';
+import { createSidecarBridge, createTauriTransport } from './bridge';
+import { App, type WindowKind } from './App';
+import './styles.css';
 
 const bridge = createSidecarBridge(createTauriTransport({ invoke, listen }));
+const secrets = createTauriSecretStorage(invoke);
 
-function App() {
-  const [state, setState] = useState<DesktopAppState>(() => bridge.getState());
-
-  useEffect(() => {
-    const unsubscribe = bridge.subscribe(setState);
-    void bridge.start();
-    return () => {
-      unsubscribe();
-      bridge.stop();
-    };
-  }, []);
-
-  return (
-    <main style={{ fontFamily: 'system-ui, sans-serif', padding: 24 }}>
-      <h1>Unstuck</h1>
-      <p>Status: {state.status}</p>
-      {state.agent ? (
-        <p>
-          Agent: {state.agent.keyName} ({state.agent.profileName})
-        </p>
-      ) : null}
-    </main>
-  );
-}
+const params = new URLSearchParams(window.location.search);
+const rawKind = params.get('window');
+const windowKind: WindowKind = rawKind === 'approve' || rawKind === 'needs-you' ? rawKind : 'main';
 
 const rootEl = document.getElementById('root');
 if (rootEl) {
   createRoot(rootEl).render(
     <StrictMode>
-      <App />
+      <App
+        bridge={bridge}
+        secrets={secrets}
+        windowKind={windowKind}
+        openExternal={(url) => openUrl(url)}
+        sendNotification={async (title, body) => {
+          sendNotification({ title, body });
+        }}
+        setAutostart={async (enabled) => {
+          if (enabled) await enableAutostart();
+          else await disableAutostart();
+        }}
+        onStatusChange={(status) => {
+          void invoke('tray_set_status', { status }).catch(() => undefined);
+        }}
+        subscribeDeepLink={(handler) =>
+          onOpenUrl((urls) => {
+            for (const u of urls) handler(u);
+          })
+        }
+      />
     </StrictMode>,
   );
 }

@@ -1,0 +1,132 @@
+import { useEffect, useState, type FormEvent } from 'react';
+import type { AppToSidecar, SidecarAgentInfo, SidecarProfileInfo } from '../bridge';
+
+export interface BrowsersProps {
+  profiles: SidecarProfileInfo[];
+  agent: SidecarAgentInfo | null;
+  onSend: (cmd: AppToSidecar) => Promise<void> | void;
+  onOpenBrowser: (profileId?: string) => Promise<void> | void;
+  onStopAgent: () => Promise<void> | void;
+}
+
+export function Browsers({ profiles, agent, onSend, onOpenBrowser, onStopAgent }: BrowsersProps) {
+  const [newName, setNewName] = useState('');
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editingName, setEditingName] = useState('');
+
+  useEffect(() => {
+    void onSend({ t: 'profile_list' });
+  }, [onSend]);
+
+  async function handleCreate(e: FormEvent) {
+    e.preventDefault();
+    if (!newName.trim()) return;
+    await onSend({ t: 'profile_create', name: newName.trim() });
+    setNewName('');
+  }
+
+  async function handleRename(id: string) {
+    if (!editingName.trim()) return;
+    await onSend({ t: 'profile_rename', id, name: editingName.trim() });
+    setEditingId(null);
+    setEditingName('');
+  }
+
+  return (
+    <div className="stack">
+      <h1 style={{ margin: 0 }}>Browsers &amp; Sessions</h1>
+
+      {agent ? (
+        <section className="card stack">
+          <div className="between">
+            <div>
+              <strong>Active agent: {agent.keyName}</strong>
+              <div className="muted" style={{ fontSize: 12 }}>
+                Profile: {agent.profileName}
+                {agent.site ? ` · ${agent.site}` : ''}
+              </div>
+            </div>
+            <button type="button" className="btn btn-danger" onClick={() => void onStopAgent()}>
+              Stop agent
+            </button>
+          </div>
+          {agent.tabs && agent.tabs.length > 0 ? (
+            <ul style={{ margin: 0, paddingLeft: 18 }}>
+              {agent.tabs.map((tab) => (
+                <li key={tab.id}>
+                  <strong>{tab.title || tab.url}</strong> <span className="muted">({tab.url})</span>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </section>
+      ) : null}
+
+      <section className="card stack">
+        <h2 style={{ margin: 0, fontSize: 15 }}>Isolated Chrome profiles</h2>
+        <form className="row" onSubmit={(e) => void handleCreate(e)}>
+          <input
+            className="input"
+            placeholder="New profile name"
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+          />
+          <button type="submit" className="btn btn-primary" disabled={!newName.trim()}>
+            Create profile
+          </button>
+        </form>
+
+        <div className="stack">
+          {profiles.map((p) => (
+            <div key={p.id} className="between" style={{ padding: '8px 0', borderBottom: '1px solid var(--color-muted)' }}>
+              <div>
+                {editingId === p.id ? (
+                  <div className="row">
+                    <input
+                      className="input"
+                      aria-label="Rename profile"
+                      value={editingName}
+                      onChange={(e) => setEditingName(e.target.value)}
+                    />
+                    <button type="button" className="btn btn-primary" onClick={() => void handleRename(p.id)}>
+                      Save
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    <strong>{p.name}</strong>
+                    {p.isDefault ? <span className="muted"> (default)</span> : null}
+                    {p.active ? <span className="badge badge-agent" style={{ marginLeft: 8 }}>Active</span> : null}
+                  </>
+                )}
+              </div>
+              <div className="row">
+                <button type="button" className="btn" onClick={() => void onOpenBrowser(p.id)}>
+                  Open
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    setEditingId(p.id);
+                    setEditingName(p.name);
+                  }}
+                >
+                  Rename
+                </button>
+                <button type="button" className="btn" onClick={() => void onSend({ t: 'profile_wipe', id: p.id })}>
+                  Wipe
+                </button>
+                {!p.isDefault ? (
+                  <button type="button" className="btn btn-danger" onClick={() => void onSend({ t: 'profile_delete', id: p.id })}>
+                    Delete
+                  </button>
+                ) : null}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+}
