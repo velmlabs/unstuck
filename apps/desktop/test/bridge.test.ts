@@ -55,6 +55,7 @@ describe('isSidecarEvent', () => {
         },
       },
       { t: 'profiles', profiles: [{ id: 'default', name: 'Default', isDefault: true, active: false }] },
+      { t: 'profile_sites', id: 'default', sites: [{ domain: 'github.com', cookieCount: 2 }] },
       { t: 'approve_request', sessionId: 'sess-1', keyName: 'Claude', keyHint: 'usk_ab12', profileName: 'Default' },
       { t: 'needs_you', site: 'bank.example', kind: '2fa' },
       { t: 'activity', at: 1700000000000, text: 'Opened example.com' },
@@ -86,6 +87,8 @@ describe('isSidecarEvent', () => {
       }),
     ).toBe(false);
     expect(isSidecarEvent({ t: 'profiles', profiles: [{ id: '1' }] })).toBe(false);
+    expect(isSidecarEvent({ t: 'profile_sites', id: '', sites: [] })).toBe(false);
+    expect(isSidecarEvent({ t: 'profile_sites', id: 'default', sites: [{ domain: 'x.com', cookieCount: -1 }] })).toBe(false);
     expect(isSidecarEvent({ t: 'approve_request', sessionId: '', keyName: 'a', keyHint: 'b', profileName: 'c' })).toBe(false);
     expect(isSidecarEvent({ t: 'needs_you', site: 'x', kind: 'unknown' })).toBe(false);
     expect(isSidecarEvent({ t: 'activity', at: 'now', text: 'hi' })).toBe(false);
@@ -152,6 +155,13 @@ describe('reduceSidecarEvent', () => {
       ],
     });
     expect(state.profiles).toHaveLength(2);
+
+    state = reduceSidecarEvent(state, {
+      t: 'profile_sites',
+      id: 'work',
+      sites: [{ domain: 'github.com', cookieCount: 3 }],
+    });
+    expect(state.profileSitesById.work).toEqual([{ domain: 'github.com', cookieCount: 3 }]);
 
     state = reduceSidecarEvent(state, { t: 'always_allowed', keyHint: 'usk_1111' });
     const sameRef = reduceSidecarEvent(state, { t: 'always_allowed', keyHint: 'usk_1111' });
@@ -239,6 +249,8 @@ describe('createSidecarBridge', () => {
     await bridge.stopAgent();
     await bridge.openAgentBrowser();
     await bridge.openAgentBrowser('work');
+    await bridge.listProfileSites('work');
+    await bridge.clearProfileSite('work', 'github.com');
     await bridge.send({ t: 'profile_list' });
 
     fake.emit({ t: 'needs_you', site: 'stripe.com', kind: 'challenge' });
@@ -258,6 +270,8 @@ describe('createSidecarBridge', () => {
       { t: 'stop_agent' },
       { t: 'open_agent_browser' },
       { t: 'open_agent_browser', profileId: 'work' },
+      { t: 'profile_sites', id: 'work' },
+      { t: 'profile_clear_site', id: 'work', domain: 'github.com' },
       { t: 'profile_list' },
       { t: 'needs_you_answer', outcome: 'done' },
     ]);

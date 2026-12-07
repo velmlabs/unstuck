@@ -959,4 +959,155 @@ describe('runDesktopHost', () => {
     h.sendApp({ t: 'quit' });
     await expect(h.done).resolves.toBe(0);
   });
+
+  it('handles profile_sites and profile_clear_site for idle, running, unknown, and missing-chrome profiles', async () => {
+    let storedCookies = [
+      { name: 'sid', domain: '.github.com', path: '/' },
+      { name: 'tok', domain: 'github.com', path: '/' },
+      { name: 'auth', domain: '.linear.app', path: '/' },
+    ];
+    let browserMissing = false;
+
+    const makeCookieChrome = () => {
+      const toChrome = new PassThrough();
+      const fromChrome = new PassThrough();
+      let buf = Buffer.alloc(0);
+      toChrome.on('data', (chunk: Buffer) => {
+        buf = Buffer.concat([buf, chunk]);
+        let idx: number;
+        while ((idx = buf.indexOf(0)) !== -1) {
+          const frame = buf.subarray(0, idx).toString('utf8');
+          buf = buf.subarray(idx + 1);
+          if (!frame) continue;
+          const req = JSON.parse(frame);
+          if (req.method === 'Storage.getCookies') {
+            fromChrome.write(`${JSON.stringify({ id: req.id, result: { cookies: storedCookies } })}\0`);
+          } else if (req.method === 'Network.deleteCookies') {
+            storedCookies = storedCookies.filter(
+              (c) => !(c.name === req.params.name && c.domain === req.params.domain),
+            );
+            fromChrome.write(`${JSON.stringify({ id: req.id, result: {} })}\0`);
+          } else if (req.method === 'Storage.clearDataForOrigin') {
+            fromChrome.write(`${JSON.stringify({ id: req.id, result: {} })}\0`);
+          }
+        }
+      });
+      const cdp = new PipeCdp(toChrome, fromChrome);
+      const closeSpy = vi.fn(async () => {
+        fromChrome.end();
+        toChrome.end();
+      });
+      return { launched: { cdp, pid: 7777, close: closeSpy }, closeSpy };
+    };
+
+    const launchCalls: Array<{ headless?: boolean }> = [];
+    const h = setup({
+      findBrowser: () => (browserMissing ? null : { path: '/usr/bin/chrome', kind: 'chrome' }),
+      launchChrome: async (opts) => {
+        launchCalls.push({ headless: opts.headless });
+        return makeCookieChrome().launched;
+      },
+    });
+    h.startHost();
+    await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
+
+    // Idle profile: launches headless Chrome, emits profile_sites
+    h.sendApp({ t: 'profile_sites', id: 'agent' });
+    await vi.waitFor(() =>
+      expect(h.out).toContainEqual({
+        t: 'profile_sites',
+        id: 'agent',
+        sites: [
+          { domain: 'github.com', cookieCount: 2 },
+          { domain: 'linear.app', cookieCount: 1 },
+        ],
+      }),
+    );
+    expect(launchCalls[0]).toEqual({ headless: true });
+
+    // Clear one domain on idle profile -> emits updated profile_sites
+    h.sendApp({ t: 'profile_clear_site', id: 'agent', domain: 'github.com' });
+    await vi.waitFor(() =>
+      expect(h.out).toContainEqual({
+        t: 'profile_sites',
+        id: 'agent',
+        sites: [{ domain: 'linear.app', cookieCount: 1 }],
+      }),
+    );
+
+    // Open browser (running profile) -> reuses existing browser without launching headless Chrome
+    const beforeOpenLaunches = launchCalls.length;
+    h.sendApp({ t: 'open_agent_browser', profileId: 'agent' });
+    await vi.waitFor(() => expect(launchCalls.length).toBe(beforeOpenLaunches + 1));
+    h.out.length = 0;
+    h.sendApp({ t: 'profile_sites', id: 'agent' });
+    await vi.waitFor(() =>
+      expect(h.out).toContainEqual({
+        t: 'profile_sites',
+        id: 'agent',
+        sites: [{ domain: 'linear.app', cookieCount: 1 }],
+      }),
+    );
+    expect(launchCalls.length).toBe(beforeOpenLaunches + 1);
+
+    // Unknown profile -> profile_error
+    h.sendApp({ t: 'profile_sites', id: 'nonexistent' });
+    h.sendApp({ t: 'profile_clear_site', id: 'nonexistent', domain: 'linear.app' });
+    await vi.waitFor(() =>
+      expect(h.out.filter((m) => m.t === 'error' && m.error === 'profile_error').length).toBeGreaterThanOrEqual(2),
+    );
+
+    // Missing browser on a new idle profile -> chrome_missing
+    h.sendApp({ t: 'profile_create', name: 'Idle' });
+    await vi.waitFor(() => expect(h.out.some((m) => m.t === 'profiles' && m.profiles.some((p) => p.id === 'idle'))).toBe(true));
+    browserMissing = true;
+    h.sendApp({ t: 'profile_sites', id: 'idle' });
+    h.sendApp({ t: 'profile_clear_site', id: 'idle', domain: 'example.com' });
+    await vi.waitFor(() =>
+      expect(h.out.filter((m) => m.t === 'error' && m.error === 'chrome_missing').length).toBeGreaterThanOrEqual(2),
+    );
+
+    // Non-chrome_missing error on profile_sites / profile_clear_site -> profile_error
+    h.out.length = 0;
+    h.sendApp({ t: 'profile_clear_site', id: 'agent', domain: '...' });
+    await vi.waitFor(() =>
+      expect(h.out.some((m) => m.t === 'error' && m.error === 'profile_error')).toBe(true),
+    );
+
+    // Active agent session reuses proxy.engine()
+    browserMissing = false;
+    const sock = h.sockets[0]!.sock;
+    sock.emitOpen();
+    h.sendApp({ t: 'settings', allowPrivate: false, askEveryConnect: false, allowedKeys: ['uk_ok'] });
+    const { agentPublicKey } = await desktopHandshakeInit(desktopKeys.publicKey, 's-cookie');
+    sock.emitText({
+      t: 'agent',
+      sessionId: 's-cookie',
+      keyName: 'Claude',
+      keyHint: 'uk_ok',
+      agentPublicKey,
+      credential: 'uk_cred',
+    });
+    await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'accept', sessionId: 's-cookie' }));
+    h.out.length = 0;
+    h.sendApp({ t: 'profile_sites', id: 'agent' });
+    await vi.waitFor(() =>
+      expect(h.out).toContainEqual({
+        t: 'profile_sites',
+        id: 'agent',
+        sites: [{ domain: 'linear.app', cookieCount: 1 }],
+      }),
+    );
+    h.sendApp({ t: 'profile_clear_site', id: 'agent', domain: 'linear.app' });
+    await vi.waitFor(() =>
+      expect(h.out).toContainEqual({
+        t: 'profile_sites',
+        id: 'agent',
+        sites: [],
+      }),
+    );
+
+    h.sendApp({ t: 'quit' });
+    await expect(h.done).resolves.toBe(0);
+  });
 });

@@ -23,6 +23,7 @@ import {
   type LaunchDesktopChromeOptions,
   type LaunchedDesktopChrome,
 } from './chrome';
+import { clearProfileSiteByPath, inspectProfileSites } from './cookies';
 import { attachDesktopGuard, type AttachDesktopGuardOptions, type DesktopGuard } from './guard';
 import { createProfileRegistry, type ProfileEntry, type ProfileRegistry } from './profiles';
 import { createDesktopProxy, type DesktopProxy, type DesktopProxyOptions } from './proxy';
@@ -666,6 +667,67 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
           emitProfiles();
         } catch (err) {
           emit({ t: 'error', error: 'profile_error', detail: errorText(err) });
+        }
+        return;
+      }
+
+      case 'profile_sites': {
+        const exists = registry.listProfiles().some((p) => p.id === msg.id);
+        if (!exists) {
+          emit({ t: 'error', error: 'profile_error', detail: `unknown profile: ${msg.id}` });
+          return;
+        }
+        const activeCdp =
+          activeSession?.profileId === msg.id
+            ? activeSession.proxy.engine()
+            : browsers.get(msg.id)?.cdp ?? null;
+        try {
+          const sites = await inspectProfileSites({
+            profileDir: registry.profileDir(msg.id),
+            downloadsDir,
+            activeCdp,
+            findBrowser,
+            launchChrome,
+          });
+          emit({ t: 'profile_sites', id: msg.id, sites });
+        } catch (err) {
+          const text = errorText(err);
+          if (text === 'chrome_missing') {
+            emit({ t: 'error', error: 'chrome_missing' });
+          } else {
+            emit({ t: 'error', error: 'profile_error', detail: text });
+          }
+        }
+        return;
+      }
+
+      case 'profile_clear_site': {
+        const exists = registry.listProfiles().some((p) => p.id === msg.id);
+        if (!exists) {
+          emit({ t: 'error', error: 'profile_error', detail: `unknown profile: ${msg.id}` });
+          return;
+        }
+        const activeCdp =
+          activeSession?.profileId === msg.id
+            ? activeSession.proxy.engine()
+            : browsers.get(msg.id)?.cdp ?? null;
+        try {
+          const sites = await clearProfileSiteByPath({
+            profileDir: registry.profileDir(msg.id),
+            downloadsDir,
+            domain: msg.domain,
+            activeCdp,
+            findBrowser,
+            launchChrome,
+          });
+          emit({ t: 'profile_sites', id: msg.id, sites });
+        } catch (err) {
+          const text = errorText(err);
+          if (text === 'chrome_missing') {
+            emit({ t: 'error', error: 'chrome_missing' });
+          } else {
+            emit({ t: 'error', error: 'profile_error', detail: text });
+          }
         }
         return;
       }

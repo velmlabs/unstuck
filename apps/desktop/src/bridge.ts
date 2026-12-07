@@ -27,6 +27,11 @@ export interface SidecarProfileInfo {
   active: boolean;
 }
 
+export interface SidecarProfileSiteInfo {
+  domain: string;
+  cookieCount: number;
+}
+
 export type AppToSidecar =
   | {
       t: 'start';
@@ -47,6 +52,8 @@ export type AppToSidecar =
   | { t: 'profile_rename'; id: string; name: string }
   | { t: 'profile_wipe'; id: string }
   | { t: 'profile_delete'; id: string }
+  | { t: 'profile_sites'; id: string }
+  | { t: 'profile_clear_site'; id: string; domain: string }
   | { t: 'needs_you_answer'; outcome: NeedsYouOutcome }
   | { t: 'settings'; allowPrivate: boolean; askEveryConnect: boolean; allowedKeys: string[] }
   | { t: 'quit' };
@@ -54,6 +61,7 @@ export type AppToSidecar =
 export type SidecarToApp =
   | { t: 'status'; state: SidecarStatusState; agent?: SidecarAgentInfo }
   | { t: 'profiles'; profiles: SidecarProfileInfo[] }
+  | { t: 'profile_sites'; id: string; sites: SidecarProfileSiteInfo[] }
   | { t: 'approve_request'; sessionId: string; keyName: string; keyHint: string; profileName: string }
   | { t: 'needs_you'; site: string; kind: CheckKind }
   | { t: 'activity'; at: number; text: string }
@@ -86,6 +94,7 @@ export interface DesktopAppState {
   status: SidecarStatusState;
   agent: SidecarAgentInfo | null;
   profiles: SidecarProfileInfo[];
+  profileSitesById: Record<string, SidecarProfileSiteInfo[]>;
   pendingApproval: PendingApproval | null;
   needsYou: NeedsYouPrompt | null;
   activity: ActivityEntry[];
@@ -125,6 +134,16 @@ function isProfileInfo(v: unknown): v is SidecarProfileInfo {
   );
 }
 
+function isProfileSiteInfo(v: unknown): v is SidecarProfileSiteInfo {
+  return (
+    isObj(v) &&
+    typeof v.domain === 'string' &&
+    typeof v.cookieCount === 'number' &&
+    Number.isFinite(v.cookieCount) &&
+    v.cookieCount >= 0
+  );
+}
+
 export function isSidecarEvent(v: unknown): v is SidecarToApp {
   if (!isObj(v) || typeof v.t !== 'string') return false;
 
@@ -137,6 +156,8 @@ export function isSidecarEvent(v: unknown): v is SidecarToApp {
       );
     case 'profiles':
       return Array.isArray(v.profiles) && v.profiles.every(isProfileInfo);
+    case 'profile_sites':
+      return typeof v.id === 'string' && v.id.length > 0 && Array.isArray(v.sites) && v.sites.every(isProfileSiteInfo);
     case 'approve_request':
       return (
         typeof v.sessionId === 'string' &&
@@ -167,6 +188,7 @@ export function createInitialState(): DesktopAppState {
     status: 'offline',
     agent: null,
     profiles: [],
+    profileSitesById: {},
     pendingApproval: null,
     needsYou: null,
     activity: [],
@@ -191,6 +213,15 @@ export function reduceSidecarEvent(state: DesktopAppState, event: SidecarToApp):
       return {
         ...state,
         profiles: [...event.profiles],
+      };
+
+    case 'profile_sites':
+      return {
+        ...state,
+        profileSitesById: {
+          ...state.profileSitesById,
+          [event.id]: [...event.sites],
+        },
       };
 
     case 'approve_request':
@@ -275,6 +306,8 @@ export interface SidecarBridge {
   approve(sessionId: string, decision: ApproveDecision): Promise<void>;
   stopAgent(): Promise<void>;
   openAgentBrowser(profileId?: string): Promise<void>;
+  listProfileSites(id: string): Promise<void>;
+  clearProfileSite(id: string, domain: string): Promise<void>;
   answerNeedsYou(outcome: NeedsYouOutcome): Promise<void>;
   dismissError(): void;
 }
@@ -344,6 +377,14 @@ export function createSidecarBridge(transport: SidecarTransport): SidecarBridge 
     async openAgentBrowser(profileId?: string): Promise<void> {
       const cmd: AppToSidecar = profileId !== undefined ? { t: 'open_agent_browser', profileId } : { t: 'open_agent_browser' };
       await transport.send(cmd);
+    },
+
+    async listProfileSites(id: string): Promise<void> {
+      await transport.send({ t: 'profile_sites', id });
+    },
+
+    async clearProfileSite(id: string, domain: string): Promise<void> {
+      await transport.send({ t: 'profile_clear_site', id, domain });
     },
 
     async answerNeedsYou(outcome: NeedsYouOutcome): Promise<void> {

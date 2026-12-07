@@ -550,6 +550,7 @@ export function App({
           <Browsers
             profiles={sidecarState.profiles}
             agent={sidecarState.agent}
+            profileSitesById={sidecarState.profileSitesById}
             onSend={(cmd) => bridge.send(cmd)}
             onOpenBrowser={(profileId) => bridge.openAgentBrowser(profileId)}
             onStopAgent={() => bridge.stopAgent()}

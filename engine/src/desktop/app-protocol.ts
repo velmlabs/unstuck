@@ -27,6 +27,11 @@ export interface SidecarProfileInfo {
   active: boolean;
 }
 
+export interface SidecarProfileSiteInfo {
+  domain: string;
+  cookieCount: number;
+}
+
 export type AppToSidecar =
   | {
       t: 'start';
@@ -47,6 +52,8 @@ export type AppToSidecar =
   | { t: 'profile_rename'; id: string; name: string }
   | { t: 'profile_wipe'; id: string }
   | { t: 'profile_delete'; id: string }
+  | { t: 'profile_sites'; id: string }
+  | { t: 'profile_clear_site'; id: string; domain: string }
   | { t: 'needs_you_answer'; outcome: NeedsYouOutcome }
   | { t: 'settings'; allowPrivate: boolean; askEveryConnect: boolean; allowedKeys: string[] }
   | { t: 'quit' };
@@ -54,6 +61,7 @@ export type AppToSidecar =
 export type SidecarToApp =
   | { t: 'status'; state: SidecarStatusState; agent?: SidecarAgentInfo }
   | { t: 'profiles'; profiles: SidecarProfileInfo[] }
+  | { t: 'profile_sites'; id: string; sites: SidecarProfileSiteInfo[] }
   | { t: 'approve_request'; sessionId: string; keyName: string; keyHint: string; profileName: string }
   | { t: 'needs_you'; site: string; kind: CheckKind }
   | { t: 'activity'; at: number; text: string }
@@ -96,6 +104,10 @@ function isProfileInfo(v: unknown): v is SidecarProfileInfo {
     typeof v.isDefault === 'boolean' &&
     typeof v.active === 'boolean'
   );
+}
+
+function isProfileSiteInfo(v: unknown): v is SidecarProfileSiteInfo {
+  return isObj(v) && typeof v.domain === 'string' && typeof v.cookieCount === 'number' && Number.isFinite(v.cookieCount) && v.cookieCount >= 0;
 }
 
 export function parseAppToSidecar(raw: string): AppToSidecar | null {
@@ -147,8 +159,13 @@ export function parseAppToSidecar(raw: string): AppToSidecar | null {
 
     case 'profile_wipe':
     case 'profile_delete':
+    case 'profile_sites':
       if (!isNonEmptyString(v.id)) return null;
       return { t: v.t, id: v.id };
+
+    case 'profile_clear_site':
+      if (!isNonEmptyString(v.id) || !isNonEmptyString(v.domain)) return null;
+      return { t: 'profile_clear_site', id: v.id, domain: v.domain };
 
     case 'needs_you_answer':
       if (v.outcome !== 'done' && v.outcome !== 'cant_solve') return null;
@@ -182,6 +199,10 @@ export function parseSidecarToApp(raw: string): SidecarToApp | null {
 
     case 'profiles':
       if (!Array.isArray(v.profiles) || !v.profiles.every(isProfileInfo)) return null;
+      return v as SidecarToApp;
+
+    case 'profile_sites':
+      if (!isNonEmptyString(v.id) || !Array.isArray(v.sites) || !v.sites.every(isProfileSiteInfo)) return null;
       return v as SidecarToApp;
 
     case 'approve_request':
