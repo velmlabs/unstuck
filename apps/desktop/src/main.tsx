@@ -47,6 +47,9 @@ if (rootEl) {
           closeAuxiliary: async (label) => {
             await invoke('window_close_auxiliary', { label }).catch(() => undefined);
           },
+          openViewer: async (url) => {
+            await invoke('window_open_viewer', { url });
+          },
           getInitialPrompt: async (label) =>
             invoke<PendingApproval | NeedsYouPrompt | null>('window_get_prompt', { label }).catch(() => null),
         }}

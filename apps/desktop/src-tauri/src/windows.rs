@@ -1,11 +1,13 @@
 use std::sync::Mutex;
 
 use serde_json::Value;
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const APPROVE_WINDOW_LABEL: &str = "approve";
 pub const NEEDS_YOU_WINDOW_LABEL: &str = "needs-you";
+pub const VIEWER_WINDOW_LABEL: &str = "viewer";
+pub const VIEWER_ALLOWED_HOST: &str = "view.unstuck.sh";
 
 #[derive(Default)]
 struct AuxiliaryPrompts {
@@ -170,6 +172,44 @@ pub fn window_get_prompt(
     Ok(state.get(&label))
 }
 
+/// Validates that a viewer URL is strictly `https://view.unstuck.sh` (default HTTPS port,
+/// no userinfo). Rejects every other scheme, host, port, or malformed URL.
+pub fn validate_viewer_url(raw_url: &str) -> Result<Url, String> {
+    let parsed = Url::parse(raw_url).map_err(|e| format!("invalid viewer URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(format!("viewer URL must use https scheme: {}", parsed.scheme()));
+    }
+    if parsed.host_str() != Some(VIEWER_ALLOWED_HOST) {
+        return Err(format!(
+            "viewer URL host is not allowed: {:?}",
+            parsed.host_str()
+        ));
+    }
+    if parsed.port().is_some() {
+        return Err("viewer URL must use the default HTTPS port".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("viewer URL must not contain credentials".to_string());
+    }
+    Ok(parsed)
+}
+
+#[tauri::command]
+pub fn window_open_viewer(app: AppHandle, url: String) -> Result<(), String> {
+    let parsed = validate_viewer_url(&url)?;
+    if let Some(existing) = app.get_webview_window(VIEWER_WINDOW_LABEL) {
+        let _ = existing.close();
+    }
+    WebviewWindowBuilder::new(&app, VIEWER_WINDOW_LABEL, WebviewUrl::External(parsed))
+        .title("Unstuck Viewer")
+        .inner_size(1100.0, 760.0)
+        .resizable(true)
+        .on_navigation(|nav_url| validate_viewer_url(nav_url.as_str()).is_ok())
+        .build()
+        .map_err(|e| format!("failed to open viewer window: {e}"))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub fn window_close_auxiliary(
     app: AppHandle,
@@ -231,5 +271,33 @@ mod tests {
         state.clear(APPROVE_WINDOW_LABEL);
         assert_eq!(state.get(APPROVE_WINDOW_LABEL), None);
         assert!(state.get(NEEDS_YOU_WINDOW_LABEL).is_some());
+    }
+
+    #[test]
+    fn validate_viewer_url_allows_only_https_view_unstuck_sh() {
+        let ok = validate_viewer_url("https://view.unstuck.sh/s/sess_123#x=dev.blob");
+        assert!(ok.is_ok());
+        assert_eq!(
+            ok.unwrap().as_str(),
+            "https://view.unstuck.sh/s/sess_123#x=dev.blob"
+        );
+
+        let rejected = [
+            "http://view.unstuck.sh/s/sess_123",
+            "https://evil.example/s/sess_123",
+            "https://view.unstuck.sh.evil.example/s/sess_123",
+            "https://view.unstuck.sh:8443/s/sess_123",
+            "https://user@view.unstuck.sh/s/sess_123",
+            "https://user:pass@view.unstuck.sh/s/sess_123",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "not a valid url",
+        ];
+        for bad in rejected {
+            assert!(
+                validate_viewer_url(bad).is_err(),
+                "expected viewer URL to be rejected: {bad}"
+            );
+        }
     }
 }

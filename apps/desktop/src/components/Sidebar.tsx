@@ -7,6 +7,7 @@ export interface SidebarProps {
   activeTab: HubTab;
   status: SidecarStatusState;
   computerName: string;
+  inboxWaitingCount?: number;
   includePhase2Slots?: boolean;
   onSelectTab: (tab: HubTab) => void;
 }
@@ -16,6 +17,7 @@ export function Sidebar({
   activeTab,
   status,
   computerName,
+  inboxWaitingCount = 0,
   includePhase2Slots = false,
   onSelectTab,
 }: SidebarProps) {
@@ -42,6 +44,14 @@ export function Sidebar({
             onClick={() => onSelectTab(tab.id)}
           >
             {tab.label}
+            {tab.id === 'inbox' && inboxWaitingCount > 0 ? (
+              <>
+                {' '}
+                <span className="badge badge-needs_you" data-testid="inbox-badge">
+                  ({inboxWaitingCount})
+                </span>
+              </>
+            ) : null}
           </button>
         ))}
       </nav>

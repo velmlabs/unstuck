@@ -105,6 +105,7 @@ export interface TabDescriptor {
 const CLOUD_TABS: TabDescriptor[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'browsers', label: 'Browsers & Sessions' },
+  { id: 'inbox', label: 'Inbox' },
   { id: 'history', label: 'History' },
   { id: 'keys', label: 'API Keys' },
   { id: 'billing', label: 'Billing' },
@@ -112,7 +113,6 @@ const CLOUD_TABS: TabDescriptor[] = [
 ];
 
 const PHASE2_CLOUD_SLOTS: TabDescriptor[] = [
-  { id: 'inbox', label: 'Inbox' },
   { id: 'devices', label: 'Devices' },
 ];
 
@@ -126,7 +126,7 @@ const SELF_HOSTED_TABS: TabDescriptor[] = [
 export function visibleTabsForMode(mode: AuthMode, opts?: { includePhase2?: boolean }): TabDescriptor[] {
   if (mode === 'self-hosted') return SELF_HOSTED_TABS;
   if (opts?.includePhase2) {
-    return [CLOUD_TABS[0]!, CLOUD_TABS[1]!, ...PHASE2_CLOUD_SLOTS, ...CLOUD_TABS.slice(2)];
+    return [CLOUD_TABS[0]!, CLOUD_TABS[1]!, CLOUD_TABS[2]!, ...PHASE2_CLOUD_SLOTS, ...CLOUD_TABS.slice(3)];
   }
   return CLOUD_TABS;
 }

@@ -39,6 +39,7 @@ pub fn run() {
             tray::tray_set_status,
             windows::window_open_approve,
             windows::window_open_needs_you,
+            windows::window_open_viewer,
             windows::window_get_prompt,
             windows::window_close_auxiliary,
         ])

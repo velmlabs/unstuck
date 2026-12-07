@@ -19,11 +19,13 @@ import type {
 } from './bridge';
 import { createCloudApi, type CloudApi } from './cloud-api';
 import { Sidebar } from './components/Sidebar';
+import { createInboxPoller, validateViewerUrl, type InboxPoller, type InboxState } from './inbox';
 import { Approve } from './screens/Approve';
 import { Billing } from './screens/Billing';
 import { Browsers } from './screens/Browsers';
 import { FirstRun } from './screens/FirstRun';
 import { History } from './screens/History';
+import { Inbox } from './screens/Inbox';
 import { Keys } from './screens/Keys';
 import { NeedsYou } from './screens/NeedsYou';
 import { Overview } from './screens/Overview';
@@ -46,6 +48,7 @@ export interface AuxiliaryWindows {
   openApprove: (approval: PendingApproval) => Promise<void>;
   openNeedsYou: (prompt: NeedsYouPrompt) => Promise<void>;
   closeAuxiliary: (label: 'approve' | 'needs-you') => Promise<void>;
+  openViewer?: (url: string) => Promise<void>;
   getInitialPrompt?: (label: 'approve' | 'needs-you') => Promise<PendingApproval | NeedsYouPrompt | null>;
 }
 
@@ -63,6 +66,7 @@ export interface AppProps {
   cloudApiFactory?: (token: string, onUnauthorized: () => void) => CloudApi;
   windows?: AuxiliaryWindows;
   windowKind?: WindowKind;
+  inboxPollIntervalMs?: number;
   profilesDir?: string;
   downloadsDir?: string;
 }
@@ -85,6 +89,7 @@ export function App({
   cloudApiFactory,
   windows,
   windowKind = 'main',
+  inboxPollIntervalMs,
   profilesDir = 'profiles',
   downloadsDir = 'downloads',
 }: AppProps) {
@@ -101,6 +106,14 @@ export function App({
   const [activeTab, setActiveTab] = useState<HubTab>('overview');
   const [initialApprove, setInitialApprove] = useState<PendingApproval | null>(null);
   const [initialNeedsYou, setInitialNeedsYou] = useState<NeedsYouPrompt | null>(null);
+  const [inboxState, setInboxState] = useState<InboxState>({
+    items: [],
+    waitingCount: 0,
+    loading: false,
+    error: null,
+    rejectedCount: 0,
+  });
+  const inboxPollerRef = useRef<InboxPoller | null>(null);
   const pendingPkceRef = useRef<PkceSession | null>(null);
   const openApprovalIdRef = useRef<string | null>(null);
   const openNeedsYouKeyRef = useRef<string | null>(null);
@@ -297,6 +310,35 @@ export function App({
     });
   }, [session, cloudApiFactory, fetchFn, handleAuthRevoked]);
 
+  // Poll cross-agent live Inbox in Cloud mode only (main window, after first run)
+  useEffect(() => {
+    if (windowKind !== 'main' || !session || session.mode !== 'cloud' || !settings.firstRunDone) {
+      inboxPollerRef.current = null;
+      return;
+    }
+    const poller = createInboxPoller({
+      desktopToken: session.desktopToken,
+      privateKeyJwk: session.privateKeyJwk,
+      deviceId: session.desktopId,
+      pollIntervalMs: inboxPollIntervalMs,
+      fetchFn,
+      onNewAlert: (item) => {
+        const body = item.question ? `${item.site}: ${item.question}` : `${item.site} — ${item.reason}`;
+        void sendNotification?.(`${item.agentName} needs you`, body);
+      },
+    });
+    inboxPollerRef.current = poller;
+    const off = poller.subscribe((next) => {
+      setInboxState(next);
+    });
+    poller.start();
+    return () => {
+      off();
+      poller.stop();
+      inboxPollerRef.current = null;
+    };
+  }, [windowKind, session, settings.firstRunDone, inboxPollIntervalMs, fetchFn, sendNotification]);
+
   // Ensure activeTab is valid when switching mode
   useEffect(() => {
     if (!session) return;
@@ -471,6 +513,7 @@ export function App({
         activeTab={activeTab}
         status={sidecarState.status}
         computerName={settings.computerName}
+        inboxWaitingCount={session.mode === 'cloud' ? inboxState.waitingCount : 0}
         onSelectTab={setActiveTab}
       />
       <main className="hub-main">
@@ -501,6 +544,35 @@ export function App({
             onSend={(cmd) => bridge.send(cmd)}
             onOpenBrowser={(profileId) => bridge.openAgentBrowser(profileId)}
             onStopAgent={() => bridge.stopAgent()}
+          />
+        ) : null}
+
+        {activeTab === 'inbox' && session.mode === 'cloud' ? (
+          <Inbox
+            items={inboxState.items}
+            loading={inboxState.loading}
+            error={inboxState.error}
+            onRefresh={async () => {
+              await inboxPollerRef.current?.pollOnce();
+            }}
+            onOpenViewer={async (url) => {
+              const safe = validateViewerUrl(url);
+              if (!safe) throw new Error('Untrusted viewer URL origin');
+              if (windows?.openViewer) {
+                await windows.openViewer(safe);
+              } else {
+                await openExternal?.(safe);
+              }
+            }}
+            onOpenInBrowser={
+              openExternal
+                ? async (url) => {
+                    const safe = validateViewerUrl(url);
+                    if (!safe) throw new Error('Untrusted viewer URL origin');
+                    await openExternal(safe);
+                  }
+                : undefined
+            }
           />
         ) : null}
 
