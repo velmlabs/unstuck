@@ -182,21 +182,17 @@ describe.skipIf(!runnable)('Unstuck Desktop through a self-hosted relay (real Ch
     solved = false;
     solvedServed = 0;
     const before = humanChecks.length;
+    const hb = hostLines.length;
     let released = false;
-    const release = () => {
-      if (released) return;
-      released = true;
-      solved = true;
-      sendHost({ t: 'needs_you_answer', outcome: 'done' });
-    };
     try {
       // Navigation itself is not held; wait for the guard to flag the challenge before acting on the page.
       await page.goto(`${siteUrl}/challenge`);
       const ev = await until('the human_check event', () => humanChecks[before]);
       expect(ev.check.kind).toBe('challenge');
-      await until('needs_you on the desktop', () => hostLines.find((l) => l.t === 'needs_you'));
+      await until('needs_you on the desktop', () => hostLines.slice(hb).find((l) => l.t === 'needs_you'));
 
       const click = page.click('#go').then(() => 'clicked');
+      click.catch(() => {}); // on the failure path the queued click is failed by failHeld; do not leave it unhandled
       const early = await Promise.race([click, new Promise((r) => setTimeout(() => r('held'), 3_000))]);
       expect(early).toBe('held');
 
@@ -210,7 +206,13 @@ describe.skipIf(!runnable)('Unstuck Desktop through a self-hosted relay (real Ch
       expect(await click).toBe('clicked');
       expect(await page.evaluate(() => (window as any).clicks)).toBe(1);
     } finally {
-      release(); // never leave the target held for the later tests
+      if (!released) {
+        // Failure path: cant_solve fails the held queue deterministically (guard.cantSolve -> failHeld), unlike
+        // done, which re-checks the page and would keep the hold while the challenge is still showing.
+        released = true;
+        solved = true;
+        sendHost({ t: 'needs_you_answer', outcome: 'cant_solve' });
+      }
     }
   });
 
