@@ -27,6 +27,7 @@ def _default_on_link(link: TakeoverLink) -> None:
 
 
 ENGINE_TOO_OLD_FOR_ASK = "this engine can't ask questions (needs @velmlabs/unstuck-engine 0.4.0 or later)"
+ENGINE_TOO_OLD_FOR_DESKTOP = "this engine can't connect to Unstuck Desktop (needs @velmlabs/unstuck-engine 0.7.0 or later)"
 
 
 # What JavaScript's String.prototype.trim() strips (core's checkAsk uses it); Python's str.strip() differs (it also
@@ -106,6 +107,7 @@ class RemoteBrowser:
         relay: str | None,
         agent_key: str | None,
         agent_name: str | None,
+        client: "Unstuck | None" = None,
     ) -> None:
         self._engine_path = engine_path
         self._desktop = desktop
@@ -114,12 +116,38 @@ class RemoteBrowser:
         self._relay = relay
         self._agent_key = agent_key
         self._agent_name = agent_name
+        self._client = client
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_lines: list[str] = []
         self._human_check_handlers: list[Callable[[DesktopHumanCheckEvent], None]] = []
         self.ws_endpoint: str = ""
         self.desktop: DesktopRef = DesktopRef(id="", name="")
+
+    async def _ensure_desktop_capability(self, path: str) -> None:
+        running = self._client._engine if self._client is not None else None
+        if (
+            running is not None
+            and running.done()
+            and not running.cancelled()
+            and running.exception() is None
+            and running.result().returncode is None
+        ):
+            if "desktop" not in running.result().capabilities:
+                raise UnstuckEngineError(ENGINE_TOO_OLD_FOR_DESKTOP)
+            return
+        probe = await spawn_engine(
+            path,
+            relay=self._relay,
+            agent_key=self._agent_key,
+            agent_name=self._agent_name,
+        )
+        try:
+            if "desktop" not in probe.capabilities:
+                raise UnstuckEngineError(ENGINE_TOO_OLD_FOR_DESKTOP)
+        finally:
+            probe.kill()
+            await probe.wait()
 
     def on_human_check(self, cb: Callable[[DesktopHumanCheckEvent], None]) -> Callable[[], None]:
         """Registers a callback invoked when the remote desktop detects a human check; returns an unsubscribe function."""
@@ -133,6 +161,7 @@ class RemoteBrowser:
 
     async def __aenter__(self) -> "RemoteBrowser":
         path = resolve_engine_path(self._engine_path)
+        await self._ensure_desktop_capability(path)
         args = ["desktop", "connect", "--json"]
         if self._desktop is not None:
             args += ["--desktop", self._desktop]
@@ -446,6 +475,7 @@ class Unstuck:
             relay=self._relay,
             agent_key=self._agent_key,
             agent_name=self._agent_name,
+            client=self,
         )
 
     def _background(self, aw: Awaitable[Any]) -> None:

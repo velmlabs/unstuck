@@ -46,6 +46,9 @@ export class UnstuckRescueError extends UnstuckError {
   }
 }
 
+/** Error message when an older engine binary lacks the `desktop` capability. */
+export const ENGINE_TOO_OLD_FOR_DESKTOP = "this engine can't connect to Unstuck Desktop (needs @velmlabs/unstuck-engine 0.7.0 or later)";
+
 /** Connecting to or using an Unstuck Desktop failed (see `code`). */
 export class UnstuckDesktopError extends UnstuckError {
   constructor(

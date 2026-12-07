@@ -146,3 +146,63 @@ async def test_hello_sends_minor_4_and_reads_capabilities(tmp_path):
     assert engine.capabilities == frozenset()
     engine.kill()
     await engine.wait()
+
+
+async def test_remote_browser_rejects_engine_without_desktop_capability(tmp_path):
+    from conftest import GuardEngine
+    from unstuck import Unstuck
+
+    expected = "this engine can't connect to Unstuck Desktop (needs @velmlabs/unstuck-engine 0.7.0 or later)"
+    for name, caps in (("none", None), ("v060", ("guard", "paintCheck", "ask", "detect"))):
+        sub = tmp_path / name
+        sub.mkdir()
+        old = GuardEngine(sub, [], capabilities=caps)
+        async with Unstuck(engine_path=old.path) as client:
+            with pytest.raises(UnstuckEngineError, match=re.escape(expected)):
+                async with client.remote_browser():
+                    pass
+
+
+async def test_remote_browser_reuses_running_engine_capabilities(tmp_path):
+    from conftest import GuardEngine
+    from unstuck import Unstuck
+
+    expected = "this engine can't connect to Unstuck Desktop (needs @velmlabs/unstuck-engine 0.7.0 or later)"
+    old_dir = tmp_path / "old"
+    old_dir.mkdir()
+    old = GuardEngine(old_dir, [], capabilities=("guard", "ask", "detect"))
+    async with Unstuck(engine_path=old.path) as client:
+        # Start the engine first so _client._engine is already running.
+        await client._ensure_engine()
+        with pytest.raises(UnstuckEngineError, match=re.escape(expected)):
+            async with client.remote_browser():
+                pass
+
+    new_dir = tmp_path / "new"
+    new_dir.mkdir()
+    new_engine = write_engine(
+        new_dir,
+        """
+        import json, signal, sys, time
+        if len(sys.argv) > 1 and sys.argv[1] == "--stdio":
+            for line in sys.stdin:
+                m = json.loads(line)
+                if m.get("method") == "engine.hello":
+                    sys.stdout.write(json.dumps({"id": m["id"], "result": {"engineVersion": "0.7.0", "protocolVersion": 1, "protocolMinor": 4, "capabilities": ["desktop"]}}) + "\\n")
+                    sys.stdout.flush()
+                elif m.get("method") == "shutdown":
+                    sys.stdout.write(json.dumps({"id": m["id"], "result": {}}) + "\\n")
+                    sys.stdout.flush()
+                    sys.exit(0)
+            sys.exit(0)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        sys.stdout.write(json.dumps({"wsEndpoint": "ws://127.0.0.1:9999/devtools/browser/ok", "desktop": {"id": "dsk_ok", "name": "Mac"}}) + "\\n")
+        sys.stdout.flush()
+        while True:
+            time.sleep(0.05)
+        """,
+    )
+    async with Unstuck(engine_path=new_engine) as client:
+        await client._ensure_engine()
+        async with client.remote_browser() as rb:
+            assert rb.ws_endpoint == "ws://127.0.0.1:9999/devtools/browser/ok"

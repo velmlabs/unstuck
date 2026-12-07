@@ -20,13 +20,14 @@ import { nodeStoreFs, unstuckHome } from './browser/node-store-fs';
 import type { WrapOptions, Wrapped } from './browser/options';
 import { openRemoteBrowser, openRemoteBrowserTransport, type RemoteBrowser, type RemoteBrowserOptions, type RemoteBrowserTransport } from './desktop';
 import { resolveEnginePath, spawnEngine, type EngineProcess } from './engine-process';
-import { UnstuckConfigError, UnstuckEngineError } from './errors';
+import { ENGINE_TOO_OLD_FOR_DESKTOP, UnstuckConfigError, UnstuckEngineError } from './errors';
 import { InProcessUnstuck } from './in-process';
 import { askParams, callUserOnLink, optionEnv, validateOptions, type AskOptions, type TakeoverLink, type TakeoverOptions, type UnstuckOptions } from './options';
 
 export type { TakeoverLink, UnstuckOptions, AskOptions };
 
 export const ENGINE_TOO_OLD_FOR_ASK = "this engine can't ask questions (needs @velmlabs/unstuck-engine 0.4.0 or later)";
+export { ENGINE_TOO_OLD_FOR_DESKTOP };
 
 // Never prints a 6-digit code: requireCode needs its own onLink, so the code travels apart from the link.
 const defaultOnLink = (l: TakeoverLink) => process.stderr.write(`Unstuck: a human is needed (${l.reason}) → ${l.url}\n`);
@@ -211,7 +212,13 @@ export class Unstuck {
    * Connects to an online Unstuck Desktop and exposes a local loopback CDP WebSocket endpoint
    * (`ws://127.0.0.1:<port>/devtools/browser/<token>`) for Playwright/Puppeteer/CDP clients.
    */
-  remoteBrowser(o?: RemoteBrowserOptions): Promise<RemoteBrowser> {
+  async remoteBrowser(o?: RemoteBrowserOptions): Promise<RemoteBrowser> {
+    if (!this.inProcess && (this.engine || this.opts.enginePath || process.env.UNSTUCK_ENGINE_PATH)) {
+      const engine = await this.ensureEngine();
+      if (!engine.capabilities.includes('desktop')) {
+        throw new UnstuckEngineError(ENGINE_TOO_OLD_FOR_DESKTOP, undefined, 'engine_too_old');
+      }
+    }
     return openRemoteBrowser(this.opts, process.env, o, startLocalDesktopServer);
   }
 

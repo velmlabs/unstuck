@@ -13,8 +13,25 @@ from unstuck import (
 from conftest import write_engine
 
 
+_STDIO_PRELUDE = """
+import json as _json, sys as _sys
+if len(_sys.argv) > 1 and _sys.argv[1] == "--stdio":
+    for _line in _sys.stdin:
+        _m = _json.loads(_line)
+        if _m.get("method") == "engine.hello":
+            _sys.stdout.write(_json.dumps({"id": _m["id"], "result": {"engineVersion": "0.7.0", "protocolVersion": 1, "protocolMinor": 4, "capabilities": ["guard", "paintCheck", "ask", "detect", "desktop"]}}) + "\\n")
+            _sys.stdout.flush()
+        elif _m.get("method") == "shutdown":
+            _sys.stdout.write(_json.dumps({"id": _m["id"], "result": {}}) + "\\n")
+            _sys.stdout.flush()
+            _sys.exit(0)
+    _sys.exit(0)
+"""
+
+
 def _fake_desktop_engine(tmp_path, script: str) -> str:
-    return write_engine(tmp_path, script)
+    import textwrap
+    return write_engine(tmp_path, _STDIO_PRELUDE + "\n" + textwrap.dedent(script))
 
 
 async def test_remote_browser_connects_passes_flags_and_cleans_up(tmp_path):
