@@ -45,7 +45,7 @@ Full guide: [unstuck.sh/docs/self-host](https://unstuck.sh/docs/self-host/).
 
 ## Desktops
 
-Mount `/data` (or set `UNSTUCK_DATA_DIR`) and configure `UNSTUCK_AGENT_KEYS` to pair Unstuck Desktop hosts with your self-hosted relay:
+Mount `/data` (or set `UNSTUCK_DATA_DIR`) and configure `UNSTUCK_AGENT_KEYS` to pair [Unstuck Desktop](https://unstuck.sh/docs/desktop/) hosts with your self-hosted relay:
 
 ```bash
 docker run -d --name unstuck-relay -p 8787:8787 \

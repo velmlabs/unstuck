@@ -83,6 +83,8 @@ Open the printed link, solve the check, tap **Done**. `takeover()` returns `reso
 
 **Shell agents:** `npm install -g @velmlabs/unstuck-engine`, then `unstuck check`, `unstuck rescue` and `unstuck wait "$(… | jq -r .id)"` after each navigation ([agent-browser guide](https://unstuck.sh/docs/agent-browser/)).
 
+**Unstuck Desktop:** want remote agents to run the browser where your accounts live? Install [Unstuck Desktop](https://unstuck.sh/docs/desktop/) on macOS or Windows and connect Playwright, Puppeteer, Python, `agent-browser`, or Cloudflare Workers to an isolated Agent Chrome profile on your own computer over an end-to-end encrypted tunnel.
+
 ## 📱 How the person gets the link
 
 - **Local, free, no account:** the link opens on the machine your agent runs on (and your local network).
