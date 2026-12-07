@@ -40,25 +40,30 @@ function isPipeCdp(cdp: CookieCdpClient | PipeCdp): cdp is PipeCdp {
   return typeof (cdp as PipeCdp).onMessage === 'function';
 }
 
+let nextPipeCdpId = 1_000_000;
+
 function createPipeCdpClient(pipe: PipeCdp): CookieCdpClient {
-  let nextId = 1_000_000;
   return {
     send<T = unknown>(method: string, params?: object): Promise<T> {
-      const id = nextId++;
+      const id = nextPipeCdpId++;
       return new Promise<T>((resolve, reject) => {
         let settled = false;
-        let offMsg = () => {};
-        let offClose = () => {};
+        let offMsg: (() => void) | undefined;
+        let offClose: (() => void) | undefined;
         const cleanup = () => {
           settled = true;
-          offMsg();
-          offClose();
+          offMsg?.();
+          offClose?.();
         };
         offMsg = pipe.onMessage((msg: any) => {
-          if (!msg || msg.id !== id) return;
+          if (msg?.id !== id) return;
           cleanup();
           if (msg.error) {
-            reject(new Error(msg.error.message ?? JSON.stringify(msg.error)));
+            const err = new Error(msg.error.message ?? JSON.stringify(msg.error)) as Error & { code?: number };
+            if (typeof msg.error.code === 'number') {
+              err.code = msg.error.code;
+            }
+            reject(err);
           } else {
             resolve(msg.result as T);
           }
@@ -98,6 +103,30 @@ export async function listProfileSites(cdp: CookieCdpClient | PipeCdp): Promise<
     .map(([domain, cookieCount]) => ({ domain, cookieCount }));
 }
 
+function isCdpMethodNotFound(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === -32601) return true;
+  const message = err instanceof Error ? err.message : String(err);
+  return message.includes('-32601') || /wasn't found/i.test(message);
+}
+
+async function deleteMatchingCookies(client: CookieCdpClient, cookies: CdpCookie[]): Promise<void> {
+  for (const cookie of cookies) {
+    const params: Record<string, string> = { name: cookie.name, domain: cookie.domain };
+    if (cookie.path !== undefined) {
+      params.path = cookie.path;
+    }
+    try {
+      await client.send('Network.deleteCookies', params);
+    } catch (err) {
+      if (isCdpMethodNotFound(err)) {
+        break;
+      }
+      throw err;
+    }
+  }
+}
+
 /** Clears cookies and origin storage for a single domain without affecting other domains. */
 export async function clearProfileSite(cdp: CookieCdpClient | PipeCdp, domain: string): Promise<void> {
   const target = normalizeCookieDomain(domain);
@@ -107,13 +136,7 @@ export async function clearProfileSite(cdp: CookieCdpClient | PipeCdp, domain: s
   const client = toClient(cdp);
   const res = await client.send<{ cookies?: CdpCookie[] }>('Storage.getCookies');
   const matching = (res?.cookies ?? []).filter((c) => normalizeCookieDomain(c.domain ?? '') === target);
-  for (const cookie of matching) {
-    const params: Record<string, string> = { name: cookie.name, domain: cookie.domain };
-    if (cookie.path !== undefined) {
-      params.path = cookie.path;
-    }
-    await client.send('Network.deleteCookies', params);
-  }
+  await deleteMatchingCookies(client, matching);
   await client.send('Storage.clearDataForOrigin', {
     origin: `https://${target}`,
     storageTypes: 'all',
@@ -128,7 +151,7 @@ async function withProfileCdp<T>(opts: ProfileCdpOptions, fn: (cdp: CookieCdpCli
   if (opts.activeCdp) {
     return fn(toClient(opts.activeCdp));
   }
-  const findBrowser = opts.findBrowser ?? (() => findDesktopBrowser());
+  const findBrowser = opts.findBrowser ?? findDesktopBrowser;
   const match = findBrowser();
   if (!match) {
     throw new Error('chrome_missing');

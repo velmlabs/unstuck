@@ -271,8 +271,27 @@ describe('cookies', () => {
     });
     await expect(listProfileSites(pipe2)).rejects.toThrow(/closed/i);
 
-    // Pipe already closed before send() throws synchronously
+    // Pipe already closed before send() triggers onClose synchronously
     await expect(listProfileSites(pipe2)).rejects.toThrow(/closed/i);
+
+    // Pipe whose send() throws synchronously (both Error and non-Error) rejects cleanly
+    const throwingPipe = {
+      onMessage: () => () => {},
+      onClose: () => () => {},
+      send: () => {
+        throw new Error('write failed');
+      },
+    } as unknown as PipeCdp;
+    await expect(listProfileSites(throwingPipe)).rejects.toThrow('write failed');
+
+    const throwingStringPipe = {
+      onMessage: () => () => {},
+      onClose: () => () => {},
+      send: () => {
+        throw 'string failure';
+      },
+    } as unknown as PipeCdp;
+    await expect(listProfileSites(throwingStringPipe)).rejects.toThrow('string failure');
   });
 
   it('handles empty/missing cookies array and cookies without path', async () => {
@@ -283,6 +302,7 @@ describe('cookies', () => {
       },
     };
     expect(await listProfileSites(emptyClient)).toEqual([]);
+    await expect(clearProfileSite(emptyClient, 'example.com')).resolves.toBeUndefined();
 
     const fake = createFakeCookieCdp([{ name: 'no_path', domain: 'example.com' }]);
     await clearProfileSite(fake.client, 'example.com');
@@ -291,5 +311,159 @@ describe('cookies', () => {
       params: { name: 'no_path', domain: 'example.com' },
     });
     expect(fake.getCookies()).toEqual([]);
+  });
+
+  it('falls back cleanly to Storage.clearDataForOrigin when Network.deleteCookies returns -32601 on browser-level CDP', async () => {
+    const calls: Array<{ method: string; params?: any }> = [];
+    const browserLevelClient: CookieCdpClient = {
+      async send<T = unknown>(method: string, params?: any): Promise<T> {
+        calls.push({ method, params });
+        if (method === 'Storage.getCookies') {
+          return {
+            cookies: [
+              { name: 'session', domain: '.github.com', path: '/' },
+              { name: 'logged_in', domain: 'github.com', path: '/' },
+            ],
+          } as T;
+        }
+        if (method === 'Network.deleteCookies') {
+          const err = new Error("'Network.deleteCookies' wasn't found") as Error & { code?: number };
+          err.code = -32601;
+          throw err;
+        }
+        if (method === 'Storage.clearDataForOrigin') {
+          return {} as T;
+        }
+        throw new Error(`unexpected CDP method: ${method}`);
+      },
+    };
+
+    await expect(clearProfileSite(browserLevelClient, 'github.com')).resolves.toBeUndefined();
+
+    // Stops attempting Network.deleteCookies after first -32601 and still clears both origins
+    expect(calls.filter((c) => c.method === 'Network.deleteCookies')).toHaveLength(1);
+    expect(calls.filter((c) => c.method === 'Storage.clearDataForOrigin')).toEqual([
+      { method: 'Storage.clearDataForOrigin', params: { origin: 'https://github.com', storageTypes: 'all' } },
+      { method: 'Storage.clearDataForOrigin', params: { origin: 'http://github.com', storageTypes: 'all' } },
+    ]);
+
+    // Also handles message-only "wasn't found" and string "-32601" errors without a numeric code
+    const messageOnlyCalls: Array<{ method: string; params?: any }> = [];
+    const messageOnlyClient: CookieCdpClient = {
+      async send<T = unknown>(method: string, params?: any): Promise<T> {
+        messageOnlyCalls.push({ method, params });
+        if (method === 'Storage.getCookies') {
+          return { cookies: [{ name: 'sid', domain: 'linear.app', path: '/' }] } as T;
+        }
+        if (method === 'Network.deleteCookies') {
+          throw new Error("'Network.deleteCookies' wasn't found");
+        }
+        return {} as T;
+      },
+    };
+    await expect(clearProfileSite(messageOnlyClient, 'linear.app')).resolves.toBeUndefined();
+    expect(messageOnlyCalls.filter((c) => c.method === 'Storage.clearDataForOrigin')).toEqual([
+      { method: 'Storage.clearDataForOrigin', params: { origin: 'https://linear.app', storageTypes: 'all' } },
+      { method: 'Storage.clearDataForOrigin', params: { origin: 'http://linear.app', storageTypes: 'all' } },
+    ]);
+
+    const stringCodeClient: CookieCdpClient = {
+      async send<T = unknown>(method: string): Promise<T> {
+        if (method === 'Storage.getCookies') {
+          return { cookies: [{ name: 'sid', domain: 'linear.app', path: '/' }] } as T;
+        }
+        if (method === 'Network.deleteCookies') {
+          throw '-32601';
+        }
+        return {} as T;
+      },
+    };
+    await expect(clearProfileSite(stringCodeClient, 'linear.app')).resolves.toBeUndefined();
+
+    // Also handles -32601 returned as a PipeCdp error response
+    const toChrome = new PassThrough();
+    const fromChrome = new PassThrough();
+    const pipe = new PipeCdp(toChrome, fromChrome);
+    const pipeMethods: string[] = [];
+    let buf = Buffer.alloc(0);
+    toChrome.on('data', (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      let idx: number;
+      while ((idx = buf.indexOf(0)) !== -1) {
+        const frame = buf.subarray(0, idx).toString('utf8');
+        buf = buf.subarray(idx + 1);
+        if (!frame) continue;
+        const req = JSON.parse(frame);
+        pipeMethods.push(req.method);
+        if (req.method === 'Storage.getCookies') {
+          fromChrome.write(
+            `${JSON.stringify({ id: req.id, result: { cookies: [{ name: 's', domain: 'pipe.test', path: '/' }] } })}\0`,
+          );
+        } else if (req.method === 'Network.deleteCookies') {
+          fromChrome.write(
+            `${JSON.stringify({ id: req.id, error: { code: -32601, message: "'Network.deleteCookies' wasn't found" } })}\0`,
+          );
+        } else {
+          fromChrome.write(`${JSON.stringify({ id: req.id, result: {} })}\0`);
+        }
+      }
+    });
+    await expect(clearProfileSite(pipe, 'pipe.test')).resolves.toBeUndefined();
+    expect(pipeMethods).toEqual([
+      'Storage.getCookies',
+      'Network.deleteCookies',
+      'Storage.clearDataForOrigin',
+      'Storage.clearDataForOrigin',
+    ]);
+
+    // Non--32601 errors from Network.deleteCookies still propagate
+    const failingClient: CookieCdpClient = {
+      async send<T = unknown>(method: string): Promise<T> {
+        if (method === 'Storage.getCookies') {
+          return { cookies: [{ name: 'sid', domain: 'linear.app', path: '/' }] } as T;
+        }
+        throw new Error('target crashed');
+      },
+    };
+    await expect(clearProfileSite(failingClient, 'linear.app')).rejects.toThrow('target crashed');
+  });
+
+  it('uses distinct CDP request IDs across concurrent PipeCdp client calls on the same PipeCdp', async () => {
+    const toChrome = new PassThrough();
+    const fromChrome = new PassThrough();
+    const pipe = new PipeCdp(toChrome, fromChrome);
+
+    const seenReqs: Array<{ id: number; method: string }> = [];
+    let buf = Buffer.alloc(0);
+    toChrome.on('data', (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      let idx: number;
+      while ((idx = buf.indexOf(0)) !== -1) {
+        const frame = buf.subarray(0, idx).toString('utf8');
+        buf = buf.subarray(idx + 1);
+        if (!frame) continue;
+        seenReqs.push(JSON.parse(frame));
+      }
+      if (seenReqs.length === 2) {
+        // Reply out of order to confirm each call correlates strictly on its unique id
+        const [first, second] = seenReqs;
+        if (first && second) {
+          fromChrome.write(
+            `${JSON.stringify({ id: second.id, result: { cookies: [{ name: 'b', domain: 'second.test' }] } })}\0`,
+          );
+          fromChrome.write(
+            `${JSON.stringify({ id: first.id, result: { cookies: [{ name: 'a', domain: 'first.test' }] } })}\0`,
+          );
+        }
+      }
+    });
+
+    const [res1, res2] = await Promise.all([listProfileSites(pipe), listProfileSites(pipe)]);
+    expect(seenReqs).toHaveLength(2);
+    expect(seenReqs[0]?.id).toBeTypeOf('number');
+    expect(seenReqs[1]?.id).toBeTypeOf('number');
+    expect(seenReqs[0]?.id).not.toBe(seenReqs[1]?.id);
+    expect(res1).toEqual([{ domain: 'first.test', cookieCount: 1 }]);
+    expect(res2).toEqual([{ domain: 'second.test', cookieCount: 1 }]);
   });
 });
