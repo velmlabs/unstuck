@@ -22,7 +22,14 @@ export function normalizeVersion(tagOrVersion) {
 }
 
 /** Builds Tauri v2's `latest.json` payload for the desktop updater. */
-export function buildLatestJson({ version, notes = '', pubDate = new Date().toISOString(), baseUrl = '', platforms }) {
+export function buildLatestJson({
+  version,
+  notes = '',
+  pubDate = new Date().toISOString(),
+  baseUrl = '',
+  platforms,
+  requireAll = false,
+}) {
   const normalizedVersion = normalizeVersion(version);
   const entries = Object.entries(platforms ?? {});
   if (entries.length === 0) {
@@ -30,6 +37,8 @@ export function buildLatestJson({ version, notes = '', pubDate = new Date().toIS
   }
   const cleanBase = baseUrl.replace(/\/+$/, '');
   const outPlatforms = {};
+  const seenBasenames = new Map();
+  const seenUrls = new Map();
   for (const [platform, info] of entries) {
     if (!PLATFORM_SET.has(platform)) {
       throw new Error(`Unsupported desktop platform: "${platform}"`);
@@ -38,8 +47,27 @@ export function buildLatestJson({ version, notes = '', pubDate = new Date().toIS
     if (!signature) {
       throw new Error(`Missing signature for platform "${platform}"`);
     }
+    if (info?.file) {
+      const basename = path.basename(info.file);
+      if (seenBasenames.has(basename)) {
+        throw new Error(
+          `Duplicate artifact basename "${basename}" shared by platforms "${seenBasenames.get(basename)}" and "${platform}"`,
+        );
+      }
+      seenBasenames.set(basename, platform);
+    }
     const url = info.url ?? `${cleanBase}/${encodeURIComponent(path.basename(info.file))}`;
+    if (seenUrls.has(url)) {
+      throw new Error(`Duplicate updater URL "${url}" shared by platforms "${seenUrls.get(url)}" and "${platform}"`);
+    }
+    seenUrls.set(url, platform);
     outPlatforms[platform] = { signature, url };
+  }
+  if (requireAll) {
+    const missing = DESKTOP_PLATFORMS.filter((p) => !Object.prototype.hasOwnProperty.call(outPlatforms, p));
+    if (missing.length > 0) {
+      throw new Error(`Missing required desktop platform(s): ${missing.join(', ')}`);
+    }
   }
   return {
     version: normalizedVersion,
@@ -52,9 +80,17 @@ export function buildLatestJson({ version, notes = '', pubDate = new Date().toIS
 /** Emits GNU sha256sum lines (`<hex>  <filename>\n`), sorted by filename. */
 export function buildSha256Sums(files) {
   if (!files.length) return '';
+  const seen = new Set();
+  const entries = files.map((file) => {
+    const name = path.basename(file);
+    if (seen.has(name)) {
+      throw new Error(`Duplicate artifact basename in SHA256SUMS: "${name}"`);
+    }
+    seen.add(name);
+    return { name, digest: sha256(file) };
+  });
   return (
-    files
-      .map((file) => ({ name: path.basename(file), digest: sha256(file) }))
+    entries
       .sort((a, b) => a.name.localeCompare(b.name))
       .map(({ digest, name }) => `${digest}  ${name}`)
       .join('\n') + '\n'
@@ -125,6 +161,7 @@ export function writeDesktopReleaseManifests({
   notes,
   notesFile,
   pubDate = new Date().toISOString(),
+  requireAll = false,
 }) {
   const { platforms, checksumFiles } = discoverArtifacts(artifactsDir);
   const resolvedNotes = notesFile ? fs.readFileSync(notesFile, 'utf8') : (notes ?? '');
@@ -135,6 +172,7 @@ export function writeDesktopReleaseManifests({
     pubDate,
     baseUrl,
     platforms,
+    requireAll,
   });
   const sha256sums = buildSha256Sums(checksumFiles);
 
@@ -157,10 +195,13 @@ export function parseCliArgs(argv) {
     else if (arg === '--repo') opts.repo = argv[++i];
     else if (arg === '--notes-file') opts.notesFile = argv[++i];
     else if (arg === '--pub-date') opts.pubDate = argv[++i];
+    else if (arg === '--require-all') opts.requireAll = true;
     else throw new Error(`Unknown argument: ${arg}`);
   }
   if (!opts.artifactsDir || !opts.outDir || !opts.tag) {
-    throw new Error('Usage: desktop-manifest.mjs --artifacts <dir> --out <dir> --tag <desktop-vX.Y.Z> [--repo <owner/repo>] [--notes-file <path>] [--pub-date <iso>]');
+    throw new Error(
+      'Usage: desktop-manifest.mjs --artifacts <dir> --out <dir> --tag <desktop-vX.Y.Z> [--repo <owner/repo>] [--notes-file <path>] [--pub-date <iso>] [--require-all]',
+    );
   }
   return opts;
 }

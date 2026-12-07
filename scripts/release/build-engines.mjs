@@ -27,7 +27,11 @@ export function checkBunVersion(actual = execFileSync('bun', ['--version'], { en
 
 /** Builds the viewer and embeds it into the engine sources (once, before compiling any target). */
 export function embedViewer() {
-  execFileSync('pnpm', ['--filter', '@velmlabs/unstuck-viewer', 'build'], { cwd: root, stdio: 'ignore' });
+  execFileSync('pnpm', ['--filter', '@velmlabs/unstuck-viewer', 'build'], {
+    cwd: root,
+    stdio: 'ignore',
+    shell: process.platform === 'win32',
+  });
   execFileSync('node', ['engine/scripts/embed-viewer.mjs'], { cwd: root, stdio: 'ignore' });
 }
 

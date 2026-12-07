@@ -99,7 +99,7 @@ jobs:
           set -euo pipefail
           bundle_dir="apps/desktop/src-tauri/target/${{ matrix.triple }}/release/bundle/macos"
           for app in "$bundle_dir"/*.app; do
-            codesign --verify --deep --strict "$app" || codesign --force --deep -s - "$app"
+            codesign --verify --deep --strict "$app"
           done
       - name: Collect release artifacts
         shell: bash
@@ -109,11 +109,19 @@ jobs:
           mkdir -p dist-desktop
           find "$bundle_dir" -type f \( \
             -name '*.dmg' -o \
-            -name '*.app.tar.gz' -o \
-            -name '*.app.tar.gz.sig' -o \
             -name '*-setup.exe' -o \
             -name '*-setup.exe.sig' \
           \) -exec cp {} dist-desktop/ \;
+          while IFS= read -r -d '' file; do
+            base="$(basename "$file")"
+            if [[ "$base" == *.app.tar.gz.sig ]]; then
+              stem="${base%.app.tar.gz.sig}"
+              cp "$file" "dist-desktop/${stem}_${{ matrix.updater_target }}.app.tar.gz.sig"
+            elif [[ "$base" == *.app.tar.gz ]]; then
+              stem="${base%.app.tar.gz}"
+              cp "$file" "dist-desktop/${stem}_${{ matrix.updater_target }}.app.tar.gz"
+            fi
+          done < <(find "$bundle_dir" -type f \( -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \) -print0)
           ls -la dist-desktop/
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -152,7 +160,8 @@ jobs:
             --out release-out \
             --tag "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
-            --notes-file "$NOTES_FILE"
+            --notes-file "$NOTES_FILE" \
+            --require-all
       - name: Create draft GitHub release
         shell: bash
         env:

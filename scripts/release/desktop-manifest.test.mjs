@@ -147,6 +147,65 @@ describe('buildLatestJson', () => {
       /at least one platform/i,
     );
   });
+
+  it('rejects duplicate basenames and duplicate URLs across platforms', () => {
+    assert.throws(
+      () =>
+        buildLatestJson({
+          version: '0.2.0',
+          pubDate: '2026-12-08T12:00:00Z',
+          baseUrl: 'https://example.com',
+          platforms: {
+            'darwin-aarch64': { file: '/tmp/arm64/Unstuck.app.tar.gz', signature: 'SIG_ARM' },
+            'darwin-x86_64': { file: '/tmp/x64/Unstuck.app.tar.gz', signature: 'SIG_X64' },
+          },
+        }),
+      /duplicate artifact basename "Unstuck\.app\.tar\.gz"/i,
+    );
+
+    assert.throws(
+      () =>
+        buildLatestJson({
+          version: '0.2.0',
+          pubDate: '2026-12-08T12:00:00Z',
+          platforms: {
+            'darwin-aarch64': { url: 'https://example.com/Unstuck.app.tar.gz', signature: 'SIG_ARM' },
+            'darwin-x86_64': { url: 'https://example.com/Unstuck.app.tar.gz', signature: 'SIG_X64' },
+          },
+        }),
+      /duplicate updater url/i,
+    );
+  });
+
+  it('enforces all desktop platforms when requireAll is true', () => {
+    const complete = buildLatestJson({
+      version: '0.2.0',
+      pubDate: '2026-12-08T12:00:00Z',
+      baseUrl: 'https://example.com',
+      requireAll: true,
+      platforms: {
+        'darwin-aarch64': { file: 'Unstuck_darwin-aarch64.app.tar.gz', signature: 'SIG_ARM' },
+        'darwin-x86_64': { file: 'Unstuck_darwin-x86_64.app.tar.gz', signature: 'SIG_X64' },
+        'windows-x86_64': { file: 'Unstuck_0.2.0_x64-setup.exe', signature: 'SIG_WIN' },
+      },
+    });
+    assert.deepEqual(Object.keys(complete.platforms), DESKTOP_PLATFORMS);
+
+    assert.throws(
+      () =>
+        buildLatestJson({
+          version: '0.2.0',
+          pubDate: '2026-12-08T12:00:00Z',
+          baseUrl: 'https://example.com',
+          requireAll: true,
+          platforms: {
+            'darwin-aarch64': { file: 'Unstuck_darwin-aarch64.app.tar.gz', signature: 'SIG_ARM' },
+            'windows-x86_64': { file: 'Unstuck_0.2.0_x64-setup.exe', signature: 'SIG_WIN' },
+          },
+        }),
+      /missing required desktop platform\(s\): darwin-x86_64/i,
+    );
+  });
 });
 
 describe('buildSha256Sums', () => {
@@ -172,6 +231,23 @@ describe('buildSha256Sums', () => {
 
   it('returns an empty string for an empty file list', () => {
     assert.equal(buildSha256Sums([]), '');
+  });
+
+  it('rejects duplicate basenames across different directories', () => {
+    const root = tmpDir();
+    const armDir = path.join(root, 'darwin-aarch64');
+    const x64Dir = path.join(root, 'darwin-x86_64');
+    fs.mkdirSync(armDir, { recursive: true });
+    fs.mkdirSync(x64Dir, { recursive: true });
+    const armTgz = path.join(armDir, 'Unstuck.app.tar.gz');
+    const x64Tgz = path.join(x64Dir, 'Unstuck.app.tar.gz');
+    fs.writeFileSync(armTgz, 'arm');
+    fs.writeFileSync(x64Tgz, 'x64');
+
+    assert.throws(
+      () => buildSha256Sums([armTgz, x64Tgz]),
+      /duplicate artifact basename in sha256sums: "Unstuck\.app\.tar\.gz"/i,
+    );
   });
 });
 
@@ -257,8 +333,37 @@ describe('discoverArtifacts & writeDesktopReleaseManifests', () => {
       outDir,
       tag: 'desktop-v0.1.0',
       notes: 'Inline notes',
+      requireAll: true,
     });
     assert.equal(resWithNotes.latest.notes, 'Inline notes');
+  });
+
+  it('throws when requireAll is true and a platform omits its .sig file', () => {
+    const root = tmpDir();
+    const artifactsDir = path.join(root, 'artifacts');
+    const outDir = path.join(root, 'out');
+    const armDir = path.join(artifactsDir, 'desktop-darwin-aarch64');
+    const x64Dir = path.join(artifactsDir, 'desktop-darwin-x86_64');
+    const winDir = path.join(artifactsDir, 'desktop-windows-x86_64');
+    for (const d of [armDir, x64Dir, winDir]) fs.mkdirSync(d, { recursive: true });
+
+    fs.writeFileSync(path.join(armDir, 'Unstuck_darwin-aarch64.app.tar.gz'), 'arm-tgz');
+    fs.writeFileSync(path.join(armDir, 'Unstuck_darwin-aarch64.app.tar.gz.sig'), 'ARM_SIG\n');
+    fs.writeFileSync(path.join(x64Dir, 'Unstuck_darwin-x86_64.app.tar.gz'), 'x64-tgz');
+    // intentionally omit .sig for darwin-x86_64
+    fs.writeFileSync(path.join(winDir, 'Unstuck_0.1.0_x64-setup.exe'), 'win-exe');
+    fs.writeFileSync(path.join(winDir, 'Unstuck_0.1.0_x64-setup.exe.sig'), 'WIN_SIG\n');
+
+    assert.throws(
+      () =>
+        writeDesktopReleaseManifests({
+          artifactsDir,
+          outDir,
+          tag: 'desktop-v0.1.0',
+          requireAll: true,
+        }),
+      /missing required desktop platform\(s\): darwin-x86_64/i,
+    );
   });
 });
 
@@ -278,6 +383,7 @@ describe('parseCliArgs', () => {
         'notes.md',
         '--pub-date',
         '2026-12-07T00:00:00Z',
+        '--require-all',
       ]),
       {
         artifactsDir: 'in',
@@ -286,6 +392,7 @@ describe('parseCliArgs', () => {
         repo: 'velmlabs/unstuck',
         notesFile: 'notes.md',
         pubDate: '2026-12-07T00:00:00Z',
+        requireAll: true,
       },
     );
   });
