@@ -1,0 +1,306 @@
+use std::sync::Mutex;
+
+use serde_json::Value;
+use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
+
+pub const MAIN_WINDOW_LABEL: &str = "main";
+pub const APPROVE_WINDOW_LABEL: &str = "approve";
+pub const NEEDS_YOU_WINDOW_LABEL: &str = "needs-you";
+pub const VIEWER_WINDOW_LABEL: &str = "viewer";
+pub const VIEWER_ALLOWED_HOST: &str = "view.unstuck.sh";
+
+#[derive(Default)]
+struct AuxiliaryPrompts {
+    approve: Option<Value>,
+    needs_you: Option<Value>,
+}
+
+#[derive(Default)]
+pub struct AuxiliaryPromptState {
+    inner: Mutex<AuxiliaryPrompts>,
+}
+
+impl AuxiliaryPromptState {
+    pub fn set(&self, label: &str, prompt: Option<Value>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            match label {
+                APPROVE_WINDOW_LABEL => guard.approve = prompt,
+                NEEDS_YOU_WINDOW_LABEL => guard.needs_you = prompt,
+                _ => {}
+            }
+        }
+    }
+
+    pub fn get(&self, label: &str) -> Option<Value> {
+        self.inner.lock().ok().and_then(|guard| match label {
+            APPROVE_WINDOW_LABEL => guard.approve.clone(),
+            NEEDS_YOU_WINDOW_LABEL => guard.needs_you.clone(),
+            _ => None,
+        })
+    }
+
+    pub fn clear(&self, label: &str) {
+        self.set(label, None);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuxiliaryWindowSpec {
+    pub label: &'static str,
+    pub title: &'static str,
+    pub url_path: &'static str,
+    pub width: f64,
+    pub height: f64,
+    pub always_on_top: bool,
+    pub resizable: bool,
+    pub decorations: bool,
+}
+
+pub fn approve_window_spec() -> AuxiliaryWindowSpec {
+    AuxiliaryWindowSpec {
+        label: APPROVE_WINDOW_LABEL,
+        title: "Approve agent connection — Unstuck",
+        url_path: "index.html?window=approve",
+        width: 440.0,
+        height: 240.0,
+        always_on_top: true,
+        resizable: false,
+        decorations: true,
+    }
+}
+
+pub fn needs_you_window_spec() -> AuxiliaryWindowSpec {
+    AuxiliaryWindowSpec {
+        label: NEEDS_YOU_WINDOW_LABEL,
+        title: "Your agent needs you — Unstuck",
+        url_path: "index.html?window=needs-you",
+        width: 420.0,
+        height: 150.0,
+        always_on_top: true,
+        resizable: false,
+        decorations: true,
+    }
+}
+
+/// Computes a top-right screen position (with 20px margin) for the always-on-top
+/// "Needs you" banner next to Chrome, clamping to non-negative coordinates.
+pub fn needs_you_banner_position(screen_width: f64, window_width: f64, margin: f64) -> (f64, f64) {
+    let x = (screen_width - window_width - margin).max(0.0);
+    let y = margin.max(0.0);
+    (x, y)
+}
+
+pub fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+pub fn open_auxiliary_window(app: &AppHandle, spec: &AuxiliaryWindowSpec) -> Result<(), String> {
+    if let Some(existing) = app.get_webview_window(spec.label) {
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+
+    let mut builder = WebviewWindowBuilder::new(app, spec.label, WebviewUrl::App(spec.url_path.into()))
+        .title(spec.title)
+        .inner_size(spec.width, spec.height)
+        .always_on_top(spec.always_on_top)
+        .resizable(spec.resizable)
+        .decorations(spec.decorations);
+
+    if spec.label == NEEDS_YOU_WINDOW_LABEL {
+        let screen_width = app
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .map(|m| m.size().width as f64 / m.scale_factor())
+            .unwrap_or(1440.0);
+        let (x, y) = needs_you_banner_position(screen_width, spec.width, 20.0);
+        builder = builder.position(x, y);
+    }
+
+    builder
+        .build()
+        .map_err(|e| format!("failed to open {} window: {e}", spec.label))?;
+    Ok(())
+}
+
+pub fn close_auxiliary_window(app: &AppHandle, label: &str) {
+    if label == MAIN_WINDOW_LABEL {
+        return;
+    }
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.close();
+    }
+}
+
+#[tauri::command]
+pub fn window_open_approve(
+    app: AppHandle,
+    state: State<'_, AuxiliaryPromptState>,
+    prompt: Option<Value>,
+) -> Result<(), String> {
+    if prompt.is_some() {
+        state.set(APPROVE_WINDOW_LABEL, prompt);
+    }
+    open_auxiliary_window(&app, &approve_window_spec())
+}
+
+#[tauri::command]
+pub fn window_open_needs_you(
+    app: AppHandle,
+    state: State<'_, AuxiliaryPromptState>,
+    prompt: Option<Value>,
+) -> Result<(), String> {
+    if prompt.is_some() {
+        state.set(NEEDS_YOU_WINDOW_LABEL, prompt);
+    }
+    open_auxiliary_window(&app, &needs_you_window_spec())
+}
+
+#[tauri::command]
+pub fn window_get_prompt(
+    state: State<'_, AuxiliaryPromptState>,
+    label: String,
+) -> Result<Option<Value>, String> {
+    if label != APPROVE_WINDOW_LABEL && label != NEEDS_YOU_WINDOW_LABEL {
+        return Err(format!("unsupported auxiliary window label: {label}"));
+    }
+    Ok(state.get(&label))
+}
+
+/// Validates that a viewer URL is strictly `https://view.unstuck.sh` (default HTTPS port,
+/// no userinfo). Rejects every other scheme, host, port, or malformed URL.
+pub fn validate_viewer_url(raw_url: &str) -> Result<Url, String> {
+    let parsed = Url::parse(raw_url).map_err(|e| format!("invalid viewer URL: {e}"))?;
+    if parsed.scheme() != "https" {
+        return Err(format!("viewer URL must use https scheme: {}", parsed.scheme()));
+    }
+    if parsed.host_str() != Some(VIEWER_ALLOWED_HOST) {
+        return Err(format!(
+            "viewer URL host is not allowed: {:?}",
+            parsed.host_str()
+        ));
+    }
+    if parsed.port().is_some() {
+        return Err("viewer URL must use the default HTTPS port".to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("viewer URL must not contain credentials".to_string());
+    }
+    Ok(parsed)
+}
+
+#[tauri::command]
+pub fn window_open_viewer(app: AppHandle, url: String) -> Result<(), String> {
+    let parsed = validate_viewer_url(&url)?;
+    if let Some(existing) = app.get_webview_window(VIEWER_WINDOW_LABEL) {
+        existing.navigate(parsed).map_err(|e| e.to_string())?;
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        return Ok(());
+    }
+    WebviewWindowBuilder::new(&app, VIEWER_WINDOW_LABEL, WebviewUrl::External(parsed))
+        .title("Unstuck Viewer")
+        .inner_size(1100.0, 760.0)
+        .resizable(true)
+        .on_navigation(|nav_url| validate_viewer_url(nav_url.as_str()).is_ok())
+        .build()
+        .map_err(|e| format!("failed to open viewer window: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn window_close_auxiliary(
+    app: AppHandle,
+    state: State<'_, AuxiliaryPromptState>,
+    label: String,
+) -> Result<(), String> {
+    if label != APPROVE_WINDOW_LABEL && label != NEEDS_YOU_WINDOW_LABEL {
+        return Err(format!("unsupported auxiliary window label: {label}"));
+    }
+    state.clear(&label);
+    close_auxiliary_window(&app, &label);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approve_and_needs_you_specs_are_always_on_top() {
+        let approve = approve_window_spec();
+        assert_eq!(approve.label, APPROVE_WINDOW_LABEL);
+        assert_eq!(approve.url_path, "index.html?window=approve");
+        assert!(approve.always_on_top);
+        assert!(!approve.resizable);
+
+        let needs_you = needs_you_window_spec();
+        assert_eq!(needs_you.label, NEEDS_YOU_WINDOW_LABEL);
+        assert_eq!(needs_you.url_path, "index.html?window=needs-you");
+        assert!(needs_you.always_on_top);
+        assert!(!needs_you.resizable);
+    }
+
+    #[test]
+    fn needs_you_banner_position_places_top_right_and_clamps() {
+        assert_eq!(needs_you_banner_position(1440.0, 420.0, 20.0), (1000.0, 20.0));
+        assert_eq!(needs_you_banner_position(300.0, 420.0, 20.0), (0.0, 20.0));
+    }
+
+    #[test]
+    fn auxiliary_prompt_state_stores_and_clears_prompts() {
+        let state = AuxiliaryPromptState::default();
+        assert_eq!(state.get(APPROVE_WINDOW_LABEL), None);
+        assert_eq!(state.get(NEEDS_YOU_WINDOW_LABEL), None);
+
+        let approve_payload = serde_json::json!({
+            "sessionId": "s1",
+            "keyName": "Claude",
+            "keyHint": "ab12",
+            "profileName": "Work"
+        });
+        state.set(APPROVE_WINDOW_LABEL, Some(approve_payload.clone()));
+        assert_eq!(state.get(APPROVE_WINDOW_LABEL), Some(approve_payload));
+
+        let needs_you_payload = serde_json::json!({ "site": "bank.example", "kind": "2fa" });
+        state.set(NEEDS_YOU_WINDOW_LABEL, Some(needs_you_payload.clone()));
+        assert_eq!(state.get(NEEDS_YOU_WINDOW_LABEL), Some(needs_you_payload));
+
+        state.clear(APPROVE_WINDOW_LABEL);
+        assert_eq!(state.get(APPROVE_WINDOW_LABEL), None);
+        assert!(state.get(NEEDS_YOU_WINDOW_LABEL).is_some());
+    }
+
+    #[test]
+    fn validate_viewer_url_allows_only_https_view_unstuck_sh() {
+        let ok = validate_viewer_url("https://view.unstuck.sh/s/sess_123#x=dev.blob");
+        assert!(ok.is_ok());
+        assert_eq!(
+            ok.unwrap().as_str(),
+            "https://view.unstuck.sh/s/sess_123#x=dev.blob"
+        );
+
+        let rejected = [
+            "http://view.unstuck.sh/s/sess_123",
+            "https://evil.example/s/sess_123",
+            "https://view.unstuck.sh.evil.example/s/sess_123",
+            "https://view.unstuck.sh:8443/s/sess_123",
+            "https://user@view.unstuck.sh/s/sess_123",
+            "https://user:pass@view.unstuck.sh/s/sess_123",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "not a valid url",
+        ];
+        for bad in rejected {
+            assert!(
+                validate_viewer_url(bad).is_err(),
+                "expected viewer URL to be rejected: {bad}"
+            );
+        }
+    }
+}

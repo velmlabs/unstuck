@@ -1,0 +1,39 @@
+{
+  "name": "@velmlabs/unstuck-desktop",
+  "private": true,
+  "version": "0.5.0",
+  "description": "Unstuck Desktop: Tauri 2 shell wrapping the unstuck-engine sidecar",
+  "license": "Apache-2.0",
+  "type": "module",
+  "scripts": {
+    "stage:sidecar": "node scripts/stage-sidecar.mjs",
+    "dev": "node scripts/stage-sidecar.mjs && tauri dev",
+    "dev:web": "vite",
+    "build": "tsc -p tsconfig.json --noEmit && vite build",
+    "build:web": "tsc -p tsconfig.json --noEmit && vite build",
+    "build:app": "node scripts/stage-sidecar.mjs && tauri build",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run --coverage",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.5.0",
+    "@tauri-apps/plugin-autostart": "^2.3.0",
+    "@tauri-apps/plugin-deep-link": "^2.2.1",
+    "@tauri-apps/plugin-notification": "^2.2.2",
+    "@tauri-apps/plugin-opener": "^2.2.6",
+    "@tauri-apps/plugin-shell": "^2.2.1",
+    "@tauri-apps/plugin-updater": "^2.7.1",
+    "@velmlabs/unstuck-protocol": "workspace:*",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.5.0",
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "@vitejs/plugin-react": "^4.4.1",
+    "jsdom": "^25.0.1",
+    "vite": "^6.4.6"
+  }
+}

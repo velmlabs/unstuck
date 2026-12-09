@@ -1,0 +1,29 @@
+[package]
+name = "unstuck-desktop"
+version = "0.5.0"
+description = "Unstuck Desktop: Tauri 2 shell wrapping the unstuck-engine sidecar"
+authors = ["Velm Labs"]
+license = "Apache-2.0"
+edition = "2021"
+
+[lib]
+name = "unstuck_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+tauri-plugin-deep-link = "2"
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tauri-plugin-shell = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+tauri-plugin-updater = "2"
+keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
+keepawake = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time", "rt"] }

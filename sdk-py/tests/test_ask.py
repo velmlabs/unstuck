@@ -17,7 +17,7 @@ async def test_ask_answer(tmp_path):
     assert sent["private"] is True and "allowText" not in sent and sent["linkId"].startswith("ask-")
     # Only the link echoing this ask's linkId arrives (the "other" one is ignored), and nothing goes to the client's on_link.
     assert [(l.url, l.code, l.reason) for l in links] == [("https://x.example/a#t=1", "123456", "Ship it?")] and other == []
-    assert engine.calls("engine.hello")[0]["protocolMinor"] == 3
+    assert engine.calls("engine.hello")[0]["protocolMinor"] == 4
 
 
 async def test_ask_default_link_printer(tmp_path, capsys):

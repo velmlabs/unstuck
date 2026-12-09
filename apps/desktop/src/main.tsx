@@ -1,0 +1,64 @@
+import { StrictMode } from 'react';
+import { createRoot } from 'react-dom/client';
+import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
+import { disable as disableAutostart, enable as enableAutostart } from '@tauri-apps/plugin-autostart';
+import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
+import { sendNotification } from '@tauri-apps/plugin-notification';
+import { openUrl } from '@tauri-apps/plugin-opener';
+import { createTauriSecretStorage } from './auth';
+import { createSidecarBridge, createTauriTransport, type NeedsYouPrompt, type PendingApproval } from './bridge';
+import { App, type WindowKind } from './App';
+import './styles.css';
+
+const bridge = createSidecarBridge(createTauriTransport({ invoke, listen }));
+const secrets = createTauriSecretStorage(invoke);
+
+const params = new URLSearchParams(window.location.search);
+const rawKind = params.get('window');
+const windowKind: WindowKind = rawKind === 'approve' || rawKind === 'needs-you' ? rawKind : 'main';
+
+const rootEl = document.getElementById('root');
+if (rootEl) {
+  createRoot(rootEl).render(
+    <StrictMode>
+      <App
+        bridge={bridge}
+        secrets={secrets}
+        windowKind={windowKind}
+        openExternal={(url) => openUrl(url)}
+        sendNotification={async (title, body) => {
+          sendNotification({ title, body });
+        }}
+        setAutostart={async (enabled) => {
+          if (enabled) await enableAutostart();
+          else await disableAutostart();
+        }}
+        onStatusChange={(status) => {
+          void invoke('tray_set_status', { status }).catch(() => undefined);
+        }}
+        windows={{
+          openApprove: async (prompt) => {
+            await invoke('window_open_approve', { prompt }).catch(() => undefined);
+          },
+          openNeedsYou: async (prompt) => {
+            await invoke('window_open_needs_you', { prompt }).catch(() => undefined);
+          },
+          closeAuxiliary: async (label) => {
+            await invoke('window_close_auxiliary', { label }).catch(() => undefined);
+          },
+          openViewer: async (url) => {
+            await invoke('window_open_viewer', { url });
+          },
+          getInitialPrompt: async (label) =>
+            invoke<PendingApproval | NeedsYouPrompt | null>('window_get_prompt', { label }).catch(() => null),
+        }}
+        subscribeDeepLink={(handler) =>
+          onOpenUrl((urls) => {
+            for (const u of urls) handler(u);
+          })
+        }
+      />
+    </StrictMode>,
+  );
+}

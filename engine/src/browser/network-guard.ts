@@ -19,8 +19,10 @@ export function isPrivateAddress(ip: string): boolean {
   return family === 4 ? PRIVATE.check(ip, 'ipv4') : family === 6 ? PRIVATE.check(ip, 'ipv6') : false;
 }
 
-type Lookup = (host: string) => Promise<{ address: string }[]>;
+export type Lookup = (host: string) => Promise<{ address: string }[]>;
 const defaultLookup: Lookup = (host) => dnsLookup(host, { all: true });
+
+const WEB_SCHEMES = new Set(['http:', 'https:', 'ws:', 'wss:']);
 
 /** Whether a host is (or resolves to) a private address. A name that doesn't resolve is the browser's to fail. */
 export async function blockedHost(host: string, lookup: Lookup = defaultLookup): Promise<boolean> {
@@ -34,12 +36,25 @@ export async function blockedHost(host: string, lookup: Lookup = defaultLookup):
   }
 }
 
+/** Whether a URL should be refused: malformed URLs, non-web schemes (other than about:blank and data:), or private hosts unless allowPrivate. */
+export async function blockedUrl(url: string, o: { allowPrivate: boolean; lookup?: Lookup }): Promise<boolean> {
+  let u: URL;
+  try {
+    u = new URL(url);
+  } catch {
+    return true;
+  }
+  if (u.protocol === 'data:') return false;
+  if (u.protocol === 'about:') return u.pathname !== 'blank';
+  if (!WEB_SCHEMES.has(u.protocol)) return true;
+  return o.allowPrivate ? false : blockedHost(u.hostname, o.lookup);
+}
+
 /**
- * Pauses every request the tab makes (redirects too) and fails the ones bound for a private address. `onBlock` gets
- * the host, so a failed navigation can say why.
+ * Pauses every request the tab makes (redirects too) and fails the ones bound for a private address or non-web scheme.
+ * `onBlock` gets the host (or scheme for hostless URLs), so a failed navigation can say why.
  */
 export async function guardNetwork(cdp: CdpClient, o: { isBlocked?: (u: URL) => Promise<boolean>; onBlock: (host: string) => void }): Promise<void> {
-  const isBlocked = o.isBlocked ?? ((u: URL) => blockedHost(u.hostname));
   cdp.on('Fetch.requestPaused', (p: { requestId: string; request: { url: string } }) => {
     void (async () => {
       let url: URL | null = null;
@@ -48,9 +63,15 @@ export async function guardNetwork(cdp: CdpClient, o: { isBlocked?: (u: URL) => 
       } catch {
         // not a URL we can judge: let the browser handle it
       }
-      const block = !!url && (url.protocol === 'http:' || url.protocol === 'https:' || url.protocol === 'ws:' || url.protocol === 'wss:') && (await isBlocked(url));
+      const block = !url
+        ? false
+        : o.isBlocked
+          ? WEB_SCHEMES.has(url.protocol)
+            ? await o.isBlocked(url)
+            : await blockedUrl(p.request.url, { allowPrivate: true })
+          : await blockedUrl(p.request.url, { allowPrivate: false });
       if (block) {
-        o.onBlock(url!.hostname);
+        o.onBlock(url!.hostname || url!.protocol);
         await cdp.send('Fetch.failRequest', { requestId: p.requestId, errorReason: 'BlockedByClient' }).catch(() => {});
       } else await cdp.send('Fetch.continueRequest', { requestId: p.requestId }).catch(() => {});
     })();

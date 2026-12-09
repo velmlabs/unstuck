@@ -1,9 +1,10 @@
 export { Unstuck } from './unstuck';
 export type { UnstuckOptions, TakeoverLink, TakeoverOptions, AskOptions } from './options';
-export { UnstuckEngineError, UnstuckConfigError, UnstuckRescueError } from './errors';
+export { UnstuckError, UnstuckEngineError, UnstuckConfigError, UnstuckRescueError, UnstuckDesktopError } from './errors';
+export type { RemoteBrowser, RemoteBrowserOptions, RemoteBrowserTransport, HumanCheckEvent } from './desktop';
 export type { WrapOptions, PageGuard, RescueEvent, Wrapped } from './browser/options';
 export type { SessionStore, SiteRecord } from '@velmlabs/unstuck-core';
-export type { StoredCookie, SiteSession, HumanCheck, RescueStatus } from '@velmlabs/unstuck-protocol';
+export type { StoredCookie, SiteSession, HumanCheck, RescueStatus, DesktopError } from '@velmlabs/unstuck-protocol';
 export { siteOf } from '@velmlabs/unstuck-core';
 export { PageClosedError } from './attach';
 export type { TakeoverResult, TakeoverStatus, AskResult, AskAnswer } from '@velmlabs/unstuck-protocol';

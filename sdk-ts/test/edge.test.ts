@@ -33,6 +33,10 @@ describe('edge entry', () => {
     expectTypeOf<edge.AskResult>().toEqualTypeOf<node.AskResult>();
     expectTypeOf<edge.Unstuck['wrap']>().toEqualTypeOf<node.Unstuck['wrap']>();
     expectTypeOf<edge.WrapOptions>().toEqualTypeOf<node.WrapOptions>();
+    expectTypeOf<typeof edge.UnstuckError>().toEqualTypeOf<typeof node.UnstuckError>();
+    expectTypeOf<typeof edge.UnstuckDesktopError>().toEqualTypeOf<typeof node.UnstuckDesktopError>();
+    expectTypeOf<edge.Unstuck['remoteBrowser']>().toEqualTypeOf<node.Unstuck['remoteBrowser']>();
+    expectTypeOf<edge.Unstuck['remoteBrowserTransport']>().toEqualTypeOf<node.Unstuck['remoteBrowserTransport']>();
   });
 
   it('re-exports the same type-only names as the Node entry (the list the type-level test above covers)', () => {
@@ -41,7 +45,31 @@ describe('edge entry', () => {
         .flatMap((m) => m[1]!.split(',').map((n) => n.trim()))
         .sort();
     expect(typeNames('edge.ts')).toEqual(typeNames('index.ts'));
-    expect(typeNames('edge.ts')).toEqual(['AskAnswer', 'AskOptions', 'AskResult', 'HumanCheck', 'PageGuard', 'RescueEvent', 'RescueStatus', 'SessionStore', 'SiteRecord', 'SiteSession', 'StoredCookie', 'TakeoverLink', 'TakeoverOptions', 'TakeoverResult', 'TakeoverStatus', 'UnstuckOptions', 'WrapOptions', 'Wrapped']);
+    expect(typeNames('edge.ts')).toEqual([
+      'AskAnswer',
+      'AskOptions',
+      'AskResult',
+      'DesktopError',
+      'HumanCheck',
+      'HumanCheckEvent',
+      'PageGuard',
+      'RemoteBrowser',
+      'RemoteBrowserOptions',
+      'RemoteBrowserTransport',
+      'RescueEvent',
+      'RescueStatus',
+      'SessionStore',
+      'SiteRecord',
+      'SiteSession',
+      'StoredCookie',
+      'TakeoverLink',
+      'TakeoverOptions',
+      'TakeoverResult',
+      'TakeoverStatus',
+      'UnstuckOptions',
+      'WrapOptions',
+      'Wrapped',
+    ]);
   });
 
   it('validates options in the constructor', () => {

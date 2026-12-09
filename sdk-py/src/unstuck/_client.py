@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import re
 import sys
 from typing import Any, Awaitable, Callable, Literal, Sequence
 from urllib.parse import urlparse
 
 from ._attach import AttachedPage, attach_page
-from ._engine import EngineProcess, resolve_engine_path, spawn_engine
-from ._errors import PageClosedError, UnstuckConfigError, UnstuckEngineError
+from ._engine import HINT, EngineProcess, resolve_engine_path, spawn_engine
+from ._errors import PageClosedError, UnstuckConfigError, UnstuckDesktopError, UnstuckEngineError
 from ._rpc import RpcCallError
-from ._types import AskResult, CheckKind, RescueEvent, TakeoverLink, TakeoverResult
+from ._types import AskResult, CheckKind, DesktopHumanCheckEvent, DesktopRef, RescueEvent, TakeoverLink, TakeoverResult
 from ._wrap import wrap_page
 
 SHUTDOWN_GRACE_S = 2.0
@@ -25,6 +27,7 @@ def _default_on_link(link: TakeoverLink) -> None:
 
 
 ENGINE_TOO_OLD_FOR_ASK = "this engine can't ask questions (needs @velmlabs/unstuck-engine 0.4.0 or later)"
+ENGINE_TOO_OLD_FOR_DESKTOP = "this engine can't connect to Unstuck Desktop (needs @velmlabs/unstuck-engine 0.7.0 or later)"
 
 
 # What JavaScript's String.prototype.trim() strips (core's checkAsk uses it); Python's str.strip() differs (it also
@@ -86,6 +89,168 @@ def _site_of(url: str) -> str | None:
         return urlparse(url).hostname or None
     except ValueError:
         return None
+
+
+_HUMAN_CHECK_RE = re.compile(r"^\[unstuck\] person needed: (\S+) on (\S+)(?: (\S+))?$")
+
+
+class RemoteBrowser:
+    """Async context manager exposing a remote Unstuck Desktop browser's loopback CDP WebSocket endpoint."""
+
+    def __init__(
+        self,
+        *,
+        engine_path: str | None,
+        desktop: str | None,
+        profile: str | None,
+        port: int | None,
+        relay: str | None,
+        agent_key: str | None,
+        agent_name: str | None,
+        client: "Unstuck | None" = None,
+    ) -> None:
+        self._engine_path = engine_path
+        self._desktop = desktop
+        self._profile = profile
+        self._port = port
+        self._relay = relay
+        self._agent_key = agent_key
+        self._agent_name = agent_name
+        self._client = client
+        self._proc: asyncio.subprocess.Process | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_lines: list[str] = []
+        self._human_check_handlers: list[Callable[[DesktopHumanCheckEvent], None]] = []
+        self.ws_endpoint: str = ""
+        self.desktop: DesktopRef = DesktopRef(id="", name="")
+
+    async def _ensure_desktop_capability(self, path: str) -> None:
+        running = self._client._engine if self._client is not None else None
+        if (
+            running is not None
+            and running.done()
+            and not running.cancelled()
+            and running.exception() is None
+            and running.result().returncode is None
+        ):
+            if "desktop" not in running.result().capabilities:
+                raise UnstuckEngineError(ENGINE_TOO_OLD_FOR_DESKTOP)
+            return
+        probe = await spawn_engine(
+            path,
+            relay=self._relay,
+            agent_key=self._agent_key,
+            agent_name=self._agent_name,
+        )
+        try:
+            if "desktop" not in probe.capabilities:
+                raise UnstuckEngineError(ENGINE_TOO_OLD_FOR_DESKTOP)
+        finally:
+            probe.kill()
+            await probe.wait()
+
+    def on_human_check(self, cb: Callable[[DesktopHumanCheckEvent], None]) -> Callable[[], None]:
+        """Registers a callback invoked when the remote desktop detects a human check; returns an unsubscribe function."""
+        self._human_check_handlers.append(cb)
+
+        def unsubscribe() -> None:
+            if cb in self._human_check_handlers:
+                self._human_check_handlers.remove(cb)
+
+        return unsubscribe
+
+    async def __aenter__(self) -> "RemoteBrowser":
+        path = resolve_engine_path(self._engine_path)
+        await self._ensure_desktop_capability(path)
+        args = ["desktop", "connect", "--json"]
+        if self._desktop is not None:
+            args += ["--desktop", self._desktop]
+        if self._profile is not None:
+            args += ["--profile", self._profile]
+        if self._port is not None:
+            args += ["--port", str(self._port)]
+
+        env = dict(os.environ)
+        if self._relay:
+            env["UNSTUCK_RELAY_URL"] = self._relay
+        if self._agent_key:
+            env["UNSTUCK_AGENT_KEY"] = self._agent_key
+        if self._agent_name:
+            env["UNSTUCK_AGENT_NAME"] = self._agent_name
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                path,
+                *args,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+        except OSError as e:
+            raise UnstuckEngineError(f"could not start the Unstuck engine at {path}: {e.strerror or e}. {HINT}", path) from e
+
+        assert proc.stdout is not None and proc.stderr is not None
+        self._proc = proc
+        stderr_stream = proc.stderr
+
+        async def _read_stderr() -> None:
+            while raw := await stderr_stream.readline():
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                self._stderr_lines.append(line)
+                m = _HUMAN_CHECK_RE.match(line)
+                if m:
+                    ev = DesktopHumanCheckEvent(kind=m.group(1), site=m.group(2), viewer_url=m.group(3))
+                    for h in list(self._human_check_handlers):
+                        h(ev)
+
+        self._stderr_task = asyncio.ensure_future(_read_stderr())
+
+        try:
+            raw_line = await proc.stdout.readline()
+            if not raw_line:
+                returncode = await proc.wait()
+                await asyncio.gather(self._stderr_task, return_exceptions=True)
+                self._proc = None
+                self._stderr_task = None
+                err_line = self._stderr_lines[-1] if self._stderr_lines else ""
+                code = err_line.split(":", 1)[0].strip() if err_line else "desktop_offline"
+                raise UnstuckDesktopError(code, err_line or f"desktop connect exited with code {returncode}")
+
+            try:
+                data = json.loads(raw_line.decode("utf-8"))
+                ws_endpoint = data["wsEndpoint"]
+                desktop_raw = data["desktop"]
+                if not isinstance(ws_endpoint, str) or not isinstance(desktop_raw, dict):
+                    raise ValueError("invalid desktop connect payload")
+                self.ws_endpoint = ws_endpoint
+                self.desktop = DesktopRef(id=str(desktop_raw["id"]), name=str(desktop_raw["name"]))
+            except (ValueError, KeyError, TypeError) as e:
+                raise UnstuckDesktopError("desktop_offline", f"invalid desktop connect output: {e}") from None
+        except BaseException:
+            await self.close()
+            raise
+
+        return self
+
+    async def __aexit__(self, *exc: Any) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Stops the `desktop connect` subprocess and closes its local CDP server."""
+        proc, self._proc = self._proc, None
+        stderr_task, self._stderr_task = self._stderr_task, None
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=SHUTDOWN_GRACE_S)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+        if stderr_task is not None:
+            await asyncio.gather(stderr_task, return_exceptions=True)
 
 
 class Unstuck:
@@ -286,6 +451,31 @@ class Unstuck:
             on_rescue_fail=on_rescue_fail, on_rescue=on_rescue, timeout_s=timeout_s, allowed_sites=allowed_sites,
             alerts=alerts, require_code=require_code,
             approval_timeout_s=self._approval_timeout_s if approval_timeout_s is None else approval_timeout_s,
+        )
+
+    def remote_browser(
+        self,
+        desktop: str | None = None,
+        profile: str | None = None,
+        *,
+        port: int | None = None,
+    ) -> RemoteBrowser:
+        """Connects to an online Unstuck Desktop and exposes its Chrome browser over a local CDP WebSocket endpoint.
+
+        Usage::
+
+            async with Unstuck().remote_browser(desktop="Work Mac", profile="work") as rb:
+                browser = await playwright.chromium.connect_over_cdp(rb.ws_endpoint)
+        """
+        return RemoteBrowser(
+            engine_path=self._engine_path,
+            desktop=desktop,
+            profile=profile,
+            port=port,
+            relay=self._relay,
+            agent_key=self._agent_key,
+            agent_name=self._agent_name,
+            client=self,
         )
 
     def _background(self, aw: Awaitable[Any]) -> None:

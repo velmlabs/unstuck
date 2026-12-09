@@ -1,0 +1,30 @@
+{
+  "sessionId": "sess_desktop_vec_0001",
+  "desktopPrivateJwk": {
+    "key_ops": [
+      "deriveBits"
+    ],
+    "ext": true,
+    "kty": "EC",
+    "x": "eh89ZGe01ovXGy07GyrUtYp8VXOYm2A_vXXbBHYe8Ys",
+    "y": "70-pS5qoXcl4vUE_XUkDscYir-diy3wUy8BixY309GI",
+    "crv": "P-256",
+    "d": "21ah6mHR_2Kwy-sRRdYi8qj8KFaAmchSjTU5aD7Dy-E"
+  },
+  "desktopPublicKey": "BHofPWRntNaL1xstOxsq1LWKfFVzmJtgP7112wR2HvGL70-pS5qoXcl4vUE_XUkDscYir-diy3wUy8BixY309GI",
+  "agentPrivateJwk": {
+    "key_ops": [
+      "deriveBits"
+    ],
+    "ext": true,
+    "kty": "EC",
+    "x": "bePITVuI1qmrCHY2TkcmN23dWWQOqULGGEqpTVAdot8",
+    "y": "EUXhhnq22ED2B2Ds7-LRMMK_l0bAD-_eNI9EMcfNlWA",
+    "crv": "P-256",
+    "d": "j144MMAUC4tNEq4cvXb3qXo3hxb5u9yp6jKh9VON2x4"
+  },
+  "agentPublicKey": "BG3jyE1biNapqwh2Nk5HJjdt3VlkDqlCxhhKqU1QHaLfEUXhhnq22ED2B2Ds7-LRMMK_l0bAD-_eNI9EMcfNlWA",
+  "plaintext": "hello desktop",
+  "a2dChunk": "J28N191bur5fa-QrFvg2FdhaL4i6WVMMUsTn4iKhPOgRDQ",
+  "d2aChunk": "-iHTRegkkI2RQtnSFL8oy6Oo5KI6CTXd2o3_P-_XiiBjZw"
+}

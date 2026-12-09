@@ -1,9 +1,31 @@
-import { KEY_SUBPROTOCOL_PREFIX, RELAY_CLOSE, SESSION_ID_RE } from '@velmlabs/unstuck-protocol';
-import { createKeyAuthorizer, hashKey, ipKey, refusalReason, type Authorize, type RelayEvent } from '@velmlabs/unstuck-relay-core';
+import {
+  DESKTOP_SECRET_PREFIX,
+  DESKTOP_TOKEN_PREFIX,
+  KEY_SUBPROTOCOL_PREFIX,
+  RELAY_CLOSE,
+  SESSION_ID_RE,
+} from '@velmlabs/unstuck-protocol';
+import {
+  createKeyAuthorizer,
+  hashKey,
+  ipKey,
+  refusalReason,
+  type Authorize,
+  type DesktopAuthorizer,
+  type RelayEvent,
+} from '@velmlabs/unstuck-relay-core';
+import {
+  desktopUpgradeResponse,
+  H_DESKTOP_ACCOUNT,
+  H_DESKTOP_GRANT,
+  H_DESKTOP_ID,
+  makeDesktopHubDO,
+} from './desktop-object';
 import { H_ACCOUNT, H_IP, H_KEY_HASH, H_SESSION, makeRelaySessionDO, upgradeResponse } from './durable-object';
 
 export interface RelayEnv {
   RELAY_SESSION: DurableObjectNamespace;
+  DESKTOP_HUB?: DurableObjectNamespace;
   ASSETS: Fetcher;
   /** Comma-separated agent keys (wrangler secret put AGENT_KEYS). */
   AGENT_KEYS?: string;
@@ -18,6 +40,8 @@ export interface RelayEnv {
 export interface RelayWorkerOptions<E> {
   /** Replaces the default AGENT_KEYS / RELAY_OPEN check (Unstuck Cloud checks API keys and quota here). */
   authorize?: (key: string | null, ctx: { sessionId: string; ip: string }, env: E) => ReturnType<Authorize>;
+  /** Enables /v1/desktop/host and /v1/desktop/<desktopId>/agent when provided. */
+  desktops?: DesktopAuthorizer | ((env: E) => DesktopAuthorizer);
   onEvent?: (e: RelayEvent, env: E) => void | Promise<void>;
   now?: () => number;
 }
@@ -50,10 +74,18 @@ function refuse(status: number, error: string): Response {
   return upgradeResponse(client);
 }
 
+function refuseDesktop(status: number, error: string): Response {
+  const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+  server.accept();
+  server.close(RELAY_CLOSE.refused(status), refusalReason(error));
+  return desktopUpgradeResponse(client);
+}
+
 /** The Cloudflare relay (relay spec §5). Unstuck Cloud imports this with its own authorize/onEvent. */
 export function createRelayWorker<E extends RelayEnv = RelayEnv>(opts: RelayWorkerOptions<E> = {}) {
   const now = opts.now ?? Date.now;
   const RelaySessionDO = makeRelaySessionDO<E>({ onEvent: opts.onEvent, now });
+  const DesktopHubDO = makeDesktopHubDO<E>({ onEvent: opts.onEvent, now });
 
   /** Every response is served over https (workers.dev or a custom domain): HSTS everywhere. */
   async function fetch(req: Request, env: E): Promise<Response> {
@@ -81,6 +113,41 @@ export function createRelayWorker<E extends RelayEnv = RelayEnv>(opts: RelayWork
       if (status !== 204) return new Response(EXPIRED_HTML, { status: 404, headers: pageHeaders(EXPIRED_CSP) });
       const index = await env.ASSETS.fetch(new Request(new URL('/', url)));
       return new Response(index.body, { status: 200, headers: pageHeaders(CSP) });
+    }
+
+    if (path === '/v1/desktop/host') {
+      if (!opts.desktops || !env.DESKTOP_HUB) return new Response('not found', { status: 404 });
+      if (req.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response('expected a WebSocket upgrade', { status: 426 });
+      const offered = (req.headers.get('sec-websocket-protocol') ?? '').split(',').map((p) => p.trim());
+      const token = offered.find((p) => p.startsWith(DESKTOP_TOKEN_PREFIX))?.slice(DESKTOP_TOKEN_PREFIX.length) ?? '';
+      if (!token) return refuseDesktop(401, 'unauthorized');
+      const desktops = typeof opts.desktops === 'function' ? opts.desktops(env) : opts.desktops;
+      const verdict = await desktops.host(token).catch(() => ({ ok: false, status: 403 }) as const);
+      if (!verdict.ok) return refuseDesktop(verdict.status, verdict.status === 401 ? 'unauthorized' : 'forbidden');
+      const stub = env.DESKTOP_HUB.get(env.DESKTOP_HUB.idFromName(verdict.desktopId));
+      return stub.fetch('https://do/host', {
+        headers: { upgrade: 'websocket', [H_DESKTOP_ID]: verdict.desktopId, [H_DESKTOP_ACCOUNT]: verdict.account },
+      });
+    }
+
+    const desktopAgent = /^\/v1\/desktop\/([^/]+)\/agent$/.exec(path);
+    if (desktopAgent) {
+      if (!opts.desktops || !env.DESKTOP_HUB) return new Response('not found', { status: 404 });
+      if (req.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response('expected a WebSocket upgrade', { status: 426 });
+      const desktopId = desktopAgent[1]!;
+      const offered = (req.headers.get('sec-websocket-protocol') ?? '').split(',').map((p) => p.trim());
+      const secret = offered.find((p) => p.startsWith(DESKTOP_SECRET_PREFIX))?.slice(DESKTOP_SECRET_PREFIX.length) ?? '';
+      if (!secret) return refuseDesktop(401, 'unauthorized');
+      const desktops = typeof opts.desktops === 'function' ? opts.desktops(env) : opts.desktops;
+      const verdict = await desktops.agent(secret, desktopId).catch(
+        () => ({ ok: false, status: 403, error: 'authorize_failed' }) as const,
+      );
+      if (!verdict.ok) return refuseDesktop(verdict.status, verdict.error);
+      const { ok: _ok, ...grant } = verdict;
+      const stub = env.DESKTOP_HUB.get(env.DESKTOP_HUB.idFromName(desktopId));
+      return stub.fetch('https://do/agent', {
+        headers: { upgrade: 'websocket', [H_DESKTOP_GRANT]: encodeURIComponent(JSON.stringify(grant)) },
+      });
     }
 
     const sock = /^\/(agent|ws)\/([^/]+)$/.exec(path);
@@ -112,7 +179,7 @@ export function createRelayWorker<E extends RelayEnv = RelayEnv>(opts: RelayWork
     return stubFor(env, id).fetch('https://do/agent', { headers: { upgrade: 'websocket', [H_SESSION]: id, [H_ACCOUNT]: verdict.account, [H_KEY_HASH]: keyHash } });
   }
 
-  return { fetch, RelaySessionDO };
+  return { fetch, RelaySessionDO, DesktopHubDO };
 }
 
 const stubFor = (env: RelayEnv, id: string) => env.RELAY_SESSION.get(env.RELAY_SESSION.idFromName(id));
