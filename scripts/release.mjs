@@ -31,7 +31,7 @@ process.on('exit', () => fs.rmSync(path.dirname(emptyNpmrc), { recursive: true, 
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OUT = path.join(root, 'release');
-const VERSION = '0.5.0';
+const VERSION = '0.6.1';
 const TS = [
   { dir: 'protocol', name: '@velmlabs/unstuck-protocol' },
   { dir: 'core', name: '@velmlabs/unstuck-core' },
@@ -234,7 +234,7 @@ console.log(resumed ? `free, except ${resumed} already published with these exac
 const head = sh('git', ['rev-parse', 'HEAD']).trim();
 const dirty = sh('git', ['status', '--porcelain', '--', '.', ':!release']).trim();
 if (dirty) {
-  console.log('\n✓ dry run passed, but the working tree has uncommitted changes: commit them and run it again before publishing');
+  console.log(`\n✓ dry run passed, but the working tree has uncommitted changes: commit them and run it again before publishing\n${dirty}`);
   process.exit(0);
 }
 writeManifest(OUT, [...Object.values(tarballs), ...wheels].map((f) => path.relative(OUT, f)), head);

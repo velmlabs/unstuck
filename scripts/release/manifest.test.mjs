@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { npmState, pypiState, sha1, sha256, verifyManifest, writeManifest } from './manifest.mjs';
+import { VIEWER_BASE, npmState, pypiState, sha1, sha256, verifyManifest, viewerHosted, writeManifest } from './manifest.mjs';
 const madeDirs = [];
 /** A temporary folder this test file removes when it finishes (engine builds here are ~100 MB each). */
 const tmpDir = (prefix) => {
@@ -89,5 +89,31 @@ describe('PyPI state', () => {
     await pypiState('unstuck', '0.1.7', 'u.whl', 'abc', async (u) => ((url = u), { status: 404, ok: false }));
     expect(url).toBe('https://pypi.org/pypi/unstuck/0.1.7/json');
     await expect(pypiState('unstuck', '0.1.7', 'u.whl', 'abc', json(503, {}))).rejects.toThrow(/PyPI answered 503/);
+  });
+});
+
+describe('hosted viewer (links from this version open view.unstuck.sh/v/<version>/)', () => {
+  it('asks view.unstuck.sh for that version\'s SHA256SUMS.json', async () => {
+    let url;
+    await viewerHosted('0.6.0', async (u) => ((url = u), { status: 200, ok: true, json: async () => ({}) }));
+    expect(url).toBe('https://view.unstuck.sh/v/0.6.0/SHA256SUMS.json');
+  });
+
+  it('is hosted only when that file answers 200 with JSON', async () => {
+    expect(await viewerHosted('0.6.0', json(200, { 'index.html': 'x' }))).toBe(true);
+    expect(await viewerHosted('0.6.0', json(404, {}))).toBe(false);
+    expect(await viewerHosted('0.6.0', async () => ({ status: 200, ok: true, json: async () => { throw new Error('not json'); } }))).toBe(false);
+  });
+
+  it('uses the same viewer origin the SDKs link to', () => {
+    const transport = fs.readFileSync(path.join(import.meta.dirname, '../../core/src/cloud/transport.ts'), 'utf8');
+    expect(transport).toContain(`export const CLOUD_VIEWER_URL = '${VIEWER_BASE}';`);
+  });
+
+  it('publish.mjs checks it before uploading anything', () => {
+    const src = fs.readFileSync(path.join(import.meta.dirname, '../publish.mjs'), 'utf8');
+    const check = src.indexOf('viewerHosted(VERSION)');
+    expect(check).toBeGreaterThan(-1);
+    expect(check).toBeLessThan(src.indexOf("console.log('\\n▸ PyPI')"));
   });
 });

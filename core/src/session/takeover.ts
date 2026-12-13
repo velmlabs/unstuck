@@ -15,6 +15,7 @@ import type { EventLog, UnstuckEventType } from '../events';
 import type { Transport, ViewerConnection } from '../transport';
 import { startScreencast } from '../stream/screencast';
 import { startScreenshotPolling } from '../stream/poll';
+import { CAPTURE_TIMEOUT_MS, within } from '../stream/within';
 import { probeCapabilities, type Capabilities } from '../capabilities';
 import { applyInput } from '../stream/input';
 import { scanFields, focusedField } from '../stream/fields';
@@ -28,7 +29,6 @@ import { createViewerGate } from './gate';
 import { createResumeWatch, publishLink } from './link';
 import { watchApproval } from '../guard/approval-watch';
 import { STILL_BLOCKED_PREFIX, checkApproval } from '../guard/approval-verdict';
-import { CAPTURE_TIMEOUT_MS, within } from '../stream/within';
 
 export { HELLO_TIMEOUT_MS, MAX_CODE_ATTEMPTS } from './gate';
 export { RESUME_WINDOW_MS };
@@ -400,6 +400,10 @@ export function runTakeover(deps: TakeoverDeps, cdp: CdpClient, opts: TakeoverOp
     const target = active();
     let stop: () => Promise<void>;
     try {
+      // A background tab stops painting: the screencast goes quiet and the person sees a half-drawn page (a Browser Run
+      // browser where the agent opened another tab later). Bounded and optional: some targets don't answer it.
+      await within(target.cdp.send('Page.bringToFront'), CAPTURE_TIMEOUT_MS, 'Page.bringToFront').catch(() => {});
+      if (gen !== streamGen) return;
       const startFrames = target.caps.screencast ? startScreencast : startScreenshotPolling;
       stop = await startFrames(target.cdp, (f) => {
         if (gen !== streamGen) return;

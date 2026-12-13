@@ -12,6 +12,7 @@ export type { PageFacts } from './facts';
 export const WIDGET_GRACE_MS = 3000;
 const MIN_FRAME = 30;
 const MARKERS = RULES.flatMap((r) => r.all.flatMap((s) => ('marker' in s ? [s.marker] : [])));
+const SHOWN = RULES.flatMap((r) => r.all.flatMap((s) => ('shown' in s ? [s.shown] : [])));
 
 const noHash = (u: string) => u.split('#')[0];
 const hostOf = (u: string) => {
@@ -32,6 +33,7 @@ function signal(s: Signal, f: PageFacts, doc: DocResponse | null, requestedUrl: 
     return hit ? `iframe ${hostOf(hit.src)}` : null;
   }
   if ('marker' in s) return f.markers.includes(s.marker) ? `marker ${s.marker}` : null;
+  if ('shown' in s) return f.shown.includes(s.shown) ? `shown ${s.shown}` : null;
   if ('header' in s) {
     // Only the response of this very page counts, never one left over from an earlier document.
     const v = doc && noHash(doc.url) === noHash(f.url) ? doc.headers[s.header] : undefined;
@@ -135,7 +137,7 @@ async function shadowFrames(cdp: CdpClient): Promise<PageFacts['iframes']> {
 
 /** One read of the page's facts (with widget frames in closed shadow roots); null when the page can't be read. */
 export async function readFacts(cdp: CdpClient): Promise<PageFacts | null> {
-  const f = await collectFacts(cdp, MARKERS);
+  const f = await collectFacts(cdp, MARKERS, SHOWN);
   if (f && WIDGET_TOKENS.some((t) => f.tokenFields[t] === '')) f.iframes.push(...(await shadowFrames(cdp)));
   return f;
 }

@@ -8,6 +8,8 @@ export interface PageFacts {
   iframes: { src: string; width: number; height: number; visible: boolean }[];
   /** The marker selectors (from the rules) that match an element on the page. */
   markers: string[];
+  /** The `shown` selectors (from the rules) that match a visible element. */
+  shown: string[];
   /** Token fields of the CAPTCHA widgets (`*-response`), by name. */
   tokenFields: Record<string, string>;
   passwordVisible: boolean;
@@ -18,7 +20,7 @@ export interface PageFacts {
 }
 
 // Self-contained: serialized into the page, so it may not close over anything.
-function factsInPage(markers: string[]) {
+function factsInPage(markers: string[], shown: string[]) {
   const visible = (el: Element) => {
     const r = el.getBoundingClientRect();
     const s = getComputedStyle(el);
@@ -49,6 +51,13 @@ function factsInPage(markers: string[]) {
         return false;
       }
     }),
+    shown: shown.filter((m) => {
+      try {
+        return Array.from(document.querySelectorAll(m)).some(visible);
+      } catch {
+        return false;
+      }
+    }),
     tokenFields,
     passwordVisible: inputs.some((i) => i.type === 'password'),
     otpVisible,
@@ -63,10 +72,10 @@ function factsInPage(markers: string[]) {
 }
 
 /** Reads the page's facts in one `Runtime.evaluate`; null when the page can't be read (e.g. mid-navigation). */
-export async function collectFacts(cdp: CdpClient, markers: readonly string[]): Promise<PageFacts | null> {
+export async function collectFacts(cdp: CdpClient, markers: readonly string[], shown: readonly string[] = []): Promise<PageFacts | null> {
   try {
     const r = await cdp.send<{ result?: { value?: PageFacts }; exceptionDetails?: unknown }>('Runtime.evaluate', {
-      expression: `(${inPageSource(factsInPage)})(${JSON.stringify(markers)})`,
+      expression: `(${inPageSource(factsInPage)})(${JSON.stringify(markers)}, ${JSON.stringify(shown)})`,
       returnByValue: true,
     });
     return r.exceptionDetails || !r.result?.value ? null : r.result.value;
