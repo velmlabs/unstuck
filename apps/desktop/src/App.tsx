@@ -469,6 +469,8 @@ export function App({
           pendingPkce={pendingPkce}
           error={authError}
           busy={authBusy}
+          profileCount={sidecarState.profiles.length}
+          onNavigate={setActiveTab}
           onStartCloudSignIn={async () => {
             setAuthBusy(true);
             setAuthError(null);

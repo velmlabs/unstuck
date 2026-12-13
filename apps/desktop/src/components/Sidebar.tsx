@@ -187,7 +187,7 @@ export function Sidebar({
             {agent ? `${agent.keyName} · ${agent.profileName}` : modeLabel}
           </div>
         </div>
-        {mode === 'signed-out' && onConnectAccount ? (
+        {mode === 'signed-out' && activeTab !== 'overview' && onConnectAccount ? (
           <button type="button" className="btn btn-primary btn-sm" onClick={onConnectAccount}>
             Connect account
           </button>
