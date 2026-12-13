@@ -14,6 +14,7 @@ import {
   parseAuthCallback,
   relayHttpOrigin,
   relayWsUrl,
+  resolveCloudOrigin,
   type SecretStorage,
 } from '../src/auth';
 
@@ -37,6 +38,14 @@ function createMemorySecrets(): SecretStorage & { store: Map<string, string> } {
 }
 
 describe('PKCE and URL helpers', () => {
+  it('resolves cloud origin with default fallback and trailing-slash trimming', () => {
+    expect(resolveCloudOrigin()).toBe('https://unstuck.sh');
+    expect(resolveCloudOrigin('')).toBe('https://unstuck.sh');
+    expect(resolveCloudOrigin('   ')).toBe('https://unstuck.sh');
+    expect(resolveCloudOrigin('http://localhost:8787/')).toBe('http://localhost:8787');
+    expect(resolveCloudOrigin(' https://staging.unstuck.sh/// ')).toBe('https://staging.unstuck.sh');
+  });
+
   it('computes PKCE S256 challenge as b64url(SHA-256(verifier))', async () => {
     // RFC 7636 Appendix B test vector
     const verifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';

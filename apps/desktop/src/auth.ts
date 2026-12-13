@@ -1,5 +1,12 @@
 // Cloud PKCE sign-in, self-hosted relay pairing, P-256 key generation, and keychain storage.
-export const CLOUD_ORIGIN = 'https://unstuck.sh';
+export function resolveCloudOrigin(override?: string): string {
+  const trimmed = override?.trim();
+  return (trimmed && trimmed.length > 0 ? trimmed : 'https://unstuck.sh').replace(/\/+$/, '');
+}
+
+export const CLOUD_ORIGIN = resolveCloudOrigin(
+  (import.meta as { env?: { VITE_CLOUD_ORIGIN?: string } }).env?.VITE_CLOUD_ORIGIN,
+);
 
 export const SECRET_KEY_DESKTOP_TOKEN = 'desktop-token';
 export const SECRET_KEY_USER_SESSION_TOKEN = 'user-session-token';
