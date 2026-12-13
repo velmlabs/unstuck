@@ -37,11 +37,24 @@ import {
   createBrowserSettingsStore,
   errorMessage,
   MAX_PERSISTED_LOCAL_ACTIVITY,
+  statusLabel,
   visibleTabsForMode,
   type DesktopSettingsStore,
   type HubTab,
   type LocalSettings,
 } from './state';
+
+const TAB_TITLES: Record<HubTab, string> = {
+  overview: 'Overview',
+  browsers: 'Browsers & Sessions',
+  inbox: 'Live Inbox',
+  devices: 'Devices',
+  history: 'History',
+  activity: 'Activity',
+  keys: 'API Keys',
+  billing: 'Billing',
+  settings: 'Settings',
+};
 
 export type WindowKind = 'main' | 'approve' | 'needs-you';
 
@@ -422,8 +435,8 @@ export function App({
   }
 
   if (!session) {
-    if (authView === 'own-relay') {
-      return (
+    const authContent =
+      authView === 'own-relay' ? (
         <OwnRelay
           defaultComputerName={settings.computerName}
           error={authError}
@@ -441,6 +454,7 @@ export function App({
               setSettings(nextSettings);
               settingsStore.save(nextSettings);
               setSession(stored);
+              setActiveTab('overview');
               await startSidecar(stored, nextSettings);
             } catch (err) {
               setAuthError(errorMessage(err, 'Relay pairing failed'));
@@ -449,54 +463,143 @@ export function App({
             }
           }}
         />
+      ) : (
+        <SignIn
+          computerName={settings.computerName}
+          pendingPkce={pendingPkce}
+          error={authError}
+          busy={authBusy}
+          onStartCloudSignIn={async () => {
+            setAuthBusy(true);
+            setAuthError(null);
+            try {
+              const pkce = await createPkceSession(settings.computerName);
+              setPendingPkce(pkce);
+              await openExternal?.(pkce.loginUrl);
+            } catch (err) {
+              setAuthError(errorMessage(err, 'Could not open browser'));
+            } finally {
+              setAuthBusy(false);
+            }
+          }}
+          onSubmitShortCode={async (shortCode) => {
+            setAuthBusy(true);
+            setAuthError(null);
+            try {
+              const pkce = pendingPkce ?? (await createPkceSession(settings.computerName));
+              const stored = await exchangeCloudAuth({
+                pending: pkce,
+                shortCode,
+                computerName: settings.computerName,
+                secrets,
+                fetchFn,
+              });
+              setSession(stored);
+              setPendingPkce(null);
+              setActiveTab('overview');
+              await startSidecar(stored, settings);
+            } catch (err) {
+              setAuthError(errorMessage(err, 'Invalid code'));
+            } finally {
+              setAuthBusy(false);
+            }
+          }}
+          onUseOwnRelay={() => {
+            setAuthError(null);
+            setAuthView('own-relay');
+          }}
+        />
       );
-    }
 
     return (
-      <SignIn
-        computerName={settings.computerName}
-        pendingPkce={pendingPkce}
-        error={authError}
-        busy={authBusy}
-        onStartCloudSignIn={async () => {
-          setAuthBusy(true);
-          setAuthError(null);
-          try {
-            const pkce = await createPkceSession(settings.computerName);
-            setPendingPkce(pkce);
-            await openExternal?.(pkce.loginUrl);
-          } catch (err) {
-            setAuthError(errorMessage(err, 'Could not open browser'));
-          } finally {
-            setAuthBusy(false);
-          }
-        }}
-        onSubmitShortCode={async (shortCode) => {
-          setAuthBusy(true);
-          setAuthError(null);
-          try {
-            const pkce = pendingPkce ?? (await createPkceSession(settings.computerName));
-            const stored = await exchangeCloudAuth({
-              pending: pkce,
-              shortCode,
-              computerName: settings.computerName,
-              secrets,
-              fetchFn,
-            });
-            setSession(stored);
-            setPendingPkce(null);
-            await startSidecar(stored, settings);
-          } catch (err) {
-            setAuthError(errorMessage(err, 'Invalid code'));
-          } finally {
-            setAuthBusy(false);
-          }
-        }}
-        onUseOwnRelay={() => {
-          setAuthError(null);
-          setAuthView('own-relay');
-        }}
-      />
+      <div className="hub-layout">
+        <Sidebar
+          mode="signed-out"
+          activeTab={activeTab === 'browsers' || activeTab === 'settings' ? activeTab : 'overview'}
+          status={sidecarState.status}
+          computerName={settings.computerName}
+          profileCount={sidecarState.profiles.length}
+          onSelectTab={(tab) => {
+            setActiveTab(tab);
+          }}
+          onConnectAccount={() => {
+            setActiveTab('overview');
+            setAuthView('signin');
+          }}
+        />
+        <div className="hub-shell">
+          <header className="topbar">
+            <div className="topbar-title">
+              <span>{activeTab === 'browsers' || activeTab === 'settings' ? TAB_TITLES[activeTab] : 'Connect Unstuck Desktop'}</span>
+              <span className="topbar-crumb">{settings.computerName}</span>
+            </div>
+            <div className="topbar-actions">
+              <span className="badge badge-offline">
+                <span className="status-dot status-dot-offline" aria-hidden="true" />
+                Not connected
+              </span>
+            </div>
+          </header>
+          <main className="hub-main">
+            <div className="hub-content">
+              {activeTab === 'browsers' || activeTab === 'settings' ? (
+                <div className="connect-banner">
+                  <div>
+                    <strong>Connect your account</strong>
+                    <div className="muted" style={{ fontSize: 12 }}>
+                      Sign in with Unstuck Cloud or pair a self-hosted relay to let agents use your browser profiles.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => {
+                      setActiveTab('overview');
+                      setAuthView('signin');
+                    }}
+                  >
+                    Sign in
+                  </button>
+                </div>
+              ) : null}
+
+              {activeTab === 'browsers' ? (
+                <Browsers
+                  profiles={sidecarState.profiles}
+                  agent={sidecarState.agent}
+                  profileSitesById={sidecarState.profileSitesById}
+                  onSend={(cmd) => bridge.send(cmd)}
+                  onOpenBrowser={(profileId) => bridge.openAgentBrowser(profileId)}
+                  onStopAgent={() => bridge.stopAgent()}
+                />
+              ) : activeTab === 'settings' ? (
+                <Settings
+                  mode="self-hosted"
+                  relayUrl="Not connected"
+                  settings={settings}
+                  onUpdateSettings={updateSettings}
+                  onRenameComputer={async (name) => {
+                    const next = { ...settings, computerName: name };
+                    setSettings(next);
+                    settingsStore.save(next);
+                  }}
+                  onToggleAutostart={async (enabled) => {
+                    await setAutostart?.(enabled);
+                    const next = { ...settings, startAtLogin: enabled };
+                    setSettings(next);
+                    settingsStore.save(next);
+                  }}
+                  onSignOut={async () => {
+                    setActiveTab('overview');
+                  }}
+                />
+              ) : (
+                authContent
+              )}
+            </div>
+          </main>
+        </div>
+      </div>
     );
   }
 
@@ -522,29 +625,66 @@ export function App({
         activeTab={activeTab}
         status={sidecarState.status}
         computerName={settings.computerName}
+        agent={sidecarState.agent}
+        profileCount={sidecarState.profiles.length}
         inboxWaitingCount={session.mode === 'cloud' ? inboxState.waitingCount : 0}
         onSelectTab={setActiveTab}
       />
-      <main className="hub-main">
-        {sidecarState.needsYou ? (
-          <NeedsYou
-            prompt={sidecarState.needsYou}
-            onAnswer={(outcome) => bridge.answerNeedsYou(outcome)}
-            onNotify={sendNotification}
-          />
-        ) : null}
+      <div className="hub-shell">
+        <header className="topbar">
+          <div className="topbar-title">
+            <span>{TAB_TITLES[activeTab]}</span>
+            <span className="topbar-crumb">
+              {settings.computerName} · {session.mode === 'cloud' ? 'Cloud' : 'Self-hosted'}
+            </span>
+          </div>
+          <div className="topbar-actions">
+            {session.mode === 'cloud' && inboxState.waitingCount > 0 ? (
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => setActiveTab('inbox')}
+              >
+                <span className="status-dot status-dot-needs_you" aria-hidden="true" />
+                {inboxState.waitingCount} waiting
+              </button>
+            ) : null}
+            {sidecarState.agent ? (
+              <button type="button" className="btn btn-danger btn-sm" onClick={() => void bridge.stopAgent()}>
+                Stop {sidecarState.agent.keyName}
+              </button>
+            ) : null}
+            <span className={`badge badge-${sidecarState.status}`}>
+              <span className={`status-dot status-dot-${sidecarState.status}`} aria-hidden="true" />
+              {statusLabel(sidecarState.status)}
+            </span>
+          </div>
+        </header>
+        <main className="hub-main">
+          <div className="hub-content">
+            {sidecarState.needsYou ? (
+              <NeedsYou
+                prompt={sidecarState.needsYou}
+                onAnswer={(outcome) => bridge.answerNeedsYou(outcome)}
+                onNotify={sendNotification}
+              />
+            ) : null}
 
-        {activeTab === 'overview' ? (
-          <Overview
-            mode={session.mode}
-            status={sidecarState.status}
-            agent={sidecarState.agent}
-            computerName={settings.computerName}
-            cloudApi={cloudApi}
-            onStopAgent={() => bridge.stopAgent()}
-            onCopy={copyText}
-          />
-        ) : null}
+            {activeTab === 'overview' ? (
+              <Overview
+                mode={session.mode}
+                status={sidecarState.status}
+                agent={sidecarState.agent}
+                computerName={settings.computerName}
+                cloudApi={cloudApi}
+                profileCount={sidecarState.profiles.length}
+                inboxWaitingCount={session.mode === 'cloud' ? inboxState.waitingCount : 0}
+                localActivity={localActivity}
+                onNavigate={setActiveTab}
+                onStopAgent={() => bridge.stopAgent()}
+                onCopy={copyText}
+              />
+            ) : null}
 
         {activeTab === 'browsers' ? (
           <Browsers
@@ -636,7 +776,9 @@ export function App({
             }}
           />
         ) : null}
-      </main>
+          </div>
+        </main>
+      </div>
 
       {sidecarState.pendingApproval ? (
         <div className="modal-backdrop">

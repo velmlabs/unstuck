@@ -64,33 +64,50 @@ export function Billing({ cloudApi, openExternal }: BillingProps) {
 
       {billing ? (
         <>
+          <div className="kpi-grid">
+            <div className="kpi-card">
+              <span className="kpi-label">Free takeovers ({billing.month})</span>
+              <div className="kpi-value">
+                {billing.freeUsed} / {billing.freeLimit}
+              </div>
+              <div className="progress-track">
+                <div
+                  className={`progress-fill${billing.freeLimit > 0 && billing.freeUsed / billing.freeLimit >= 0.85 ? ' warn' : ''}`}
+                  style={{ width: `${billing.freeLimit > 0 ? Math.min(100, (billing.freeUsed / billing.freeLimit) * 100) : 0}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="kpi-card">
+              <span className="kpi-label">Credits balance</span>
+              <div className="kpi-value">{billing.credits}</div>
+              <span className="kpi-sub">Used after monthly free tier</span>
+            </div>
+
+            {billing.relayUsage ? (
+              <div className="kpi-card">
+                <span className="kpi-label">Monthly relay usage</span>
+                <div className="kpi-value" style={{ fontSize: 19 }}>
+                  {formatGb(billing.relayUsage.bytes)} / {formatGb(billing.relayUsage.capBytes)}
+                </div>
+                <div className="progress-track">
+                  <div
+                    className={`progress-fill${billing.relayUsage.capBytes > 0 && billing.relayUsage.bytes / billing.relayUsage.capBytes >= 0.85 ? ' warn' : ''}`}
+                    style={{
+                      width: `${billing.relayUsage.capBytes > 0 ? Math.min(100, (billing.relayUsage.bytes / billing.relayUsage.capBytes) * 100) : 0}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            ) : null}
+          </div>
+
           <section className="card stack">
-            <h2 style={{ margin: 0, fontSize: 15 }}>Balance ({billing.month})</h2>
-            <div className="row" style={{ gap: 24 }}>
+            <div className="card-header" style={{ marginBottom: 0 }}>
               <div>
-                <div className="muted" style={{ fontSize: 12 }}>
-                  Free takeovers
-                </div>
-                <strong>
-                  {billing.freeUsed} / {billing.freeLimit}
-                </strong>
+                <h2 className="card-title">Top up credits</h2>
+                <p className="card-subtitle">Opens Polar checkout in your system browser</p>
               </div>
-              <div>
-                <div className="muted" style={{ fontSize: 12 }}>
-                  Credits
-                </div>
-                <strong>{billing.credits}</strong>
-              </div>
-              {billing.relayUsage ? (
-                <div>
-                  <div className="muted" style={{ fontSize: 12 }}>
-                    Monthly relay usage
-                  </div>
-                  <strong>
-                    {formatGb(billing.relayUsage.bytes)} / {formatGb(billing.relayUsage.capBytes)}
-                  </strong>
-                </div>
-              ) : null}
             </div>
             <div className="row">
               <button type="button" className="btn btn-primary" onClick={() => void handleCheckout('p500')}>

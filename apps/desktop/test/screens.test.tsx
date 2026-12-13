@@ -1081,4 +1081,72 @@ describe('Hub shell integration (App)', () => {
     await click(findButton("Can't solve"));
     expect(fake.sent).toContainEqual({ t: 'needs_you_answer', outcome: 'cant_solve' });
   });
+
+  it('pre-auth desktop shell exposes Sidebar, Browsers, Settings, and Connect account banner', async () => {
+    const fake = createFakeTransport();
+    const bridge = createSidecarBridge(fake.transport);
+    const secrets = createMemorySecrets();
+
+    await render(<App bridge={bridge} secrets={secrets} />);
+    expect(container.querySelector('aside.sidebar')).not.toBeNull();
+    expect(container.textContent).toContain('Not connected');
+    expect(container.textContent).toContain('Sign in with Unstuck');
+
+    // Switch to Browsers & Sessions before signing in
+    await click(findButton('Browsers & Sessions'));
+    expect(container.textContent).toContain('Connect your account');
+    expect(container.textContent).toContain('Isolated Chrome profiles');
+
+    // Switch to Settings before signing in
+    await click(findButton('Settings'));
+    expect(container.textContent).toContain('Relay');
+
+    // Jump back to Sign in via banner button
+    await click(findButton('Sign in'));
+    expect(container.textContent).toContain('Sign in with Unstuck');
+
+    // Sidebar footer Connect account CTA also returns to Sign in
+    await click(findButton('Settings'));
+    await click(findButton('Connect account'));
+    expect(container.textContent).toContain('Sign in with Unstuck');
+  });
+
+  it('Overview renders KPI quick links, local activity timeline, and JS/CLI snippet tabs', async () => {
+    const cloudApi = createMockCloudApi();
+    const onNavigate = vi.fn();
+
+    await render(
+      <Overview
+        mode="cloud"
+        status="ready"
+        agent={null}
+        computerName="Work Mac"
+        cloudApi={cloudApi}
+        profileCount={2}
+        inboxWaitingCount={3}
+        localActivity={[{ at: Date.now(), text: 'Agent connected to github.com' }]}
+        onNavigate={onNavigate}
+        onStopAgent={vi.fn()}
+        onCopy={vi.fn()}
+      />,
+    );
+
+    expect(container.textContent).toContain('Waiting for you');
+    expect(container.textContent).toContain('Agent connected to github.com');
+
+    await click(findButton('Manage'));
+    expect(onNavigate).toHaveBeenCalledWith('browsers');
+    await click(findButton('Open'));
+    expect(onNavigate).toHaveBeenCalledWith('inbox');
+    await click(findButton('History'));
+    expect(onNavigate).toHaveBeenCalledWith('history');
+    await click(findButton('View all'));
+    expect(onNavigate).toHaveBeenLastCalledWith('history');
+
+    // Switch snippet tabs
+    await click(findButton('CLI'));
+    expect(container.textContent).toContain('remote-browser --desktop');
+    await click(findButton('TypeScript / JS'));
+    expect(container.textContent).toContain('remoteBrowser');
+  });
 });

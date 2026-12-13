@@ -12,9 +12,12 @@
   "app": {
     "windows": [
       {
-        "title": "Unstuck",
-        "width": 420,
-        "height": 640,
+        "title": "Unstuck Desktop",
+        "width": 1180,
+        "height": 760,
+        "minWidth": 900,
+        "minHeight": 620,
+        "center": true,
         "resizable": true
       }
     ],

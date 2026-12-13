@@ -30,12 +30,12 @@ export function SignIn({
   }
 
   return (
-    <main className="auth-shell">
-      <div className="card stack">
+    <div className="auth-shell">
+      <section className="card stack">
         <div>
-          <h1 style={{ margin: '0 0 6px' }}>Unstuck Desktop</h1>
+          <h1 style={{ margin: '0 0 6px', fontSize: 20 }}>Unstuck Desktop</h1>
           <p className="muted" style={{ margin: 0 }}>
-            Connect <strong>{computerName}</strong> so your agents can use your browser safely.
+            Connect <strong>{computerName}</strong> so your agents can run in your browser safely and you can manage everything from one place.
           </p>
         </div>
 
@@ -62,9 +62,9 @@ export function SignIn({
         ) : (
           <form className="stack" onSubmit={(e) => void handleCodeSubmit(e)}>
             <label className="stack" style={{ gap: 4 }}>
-              <span>Short sign-in code</span>
+              <span style={{ fontSize: 12.5, fontWeight: 500 }}>Short sign-in code</span>
               <input
-                className="input"
+                className="input mono"
                 aria-label="Short sign-in code"
                 placeholder="ABCD-EFGH"
                 value={shortCode}
@@ -82,12 +82,53 @@ export function SignIn({
           </form>
         )}
 
-        <hr style={{ border: 0, borderTop: '1px solid var(--color-muted)', width: '100%' }} />
+        <hr style={{ border: 0, borderTop: '1px solid var(--color-border)', width: '100%', margin: '2px 0' }} />
 
-        <button type="button" className="btn" onClick={onUseOwnRelay}>
-          Use my own relay
-        </button>
-      </div>
-    </main>
+        <div className="between">
+          <span className="muted" style={{ fontSize: 12 }}>
+            Running your own relay?
+          </span>
+          <button type="button" className="btn btn-sm" onClick={onUseOwnRelay}>
+            Use my own relay
+          </button>
+        </div>
+      </section>
+
+      <aside className="card stack">
+        <div>
+          <h2 className="card-title">Central Command Hub</h2>
+          <p className="card-subtitle">What you can inspect and control once connected</p>
+        </div>
+        <ul className="feature-list">
+          <li className="feature-item">
+            <span className="status-dot status-dot-ready" style={{ marginTop: 6 }} />
+            <div>
+              <strong style={{ fontSize: 13 }}>Isolated Browser Profiles</strong>
+              <div className="muted" style={{ fontSize: 12 }}>
+                Keep agent Chrome profiles separate from your personal browser, inspect signed-in sites, and clear cookies per domain.
+              </div>
+            </div>
+          </li>
+          <li className="feature-item">
+            <span className="status-dot status-dot-needs_you" style={{ marginTop: 6 }} />
+            <div>
+              <strong style={{ fontSize: 13 }}>Live Cross-Agent Inbox</strong>
+              <div className="muted" style={{ fontSize: 12 }}>
+                See waiting approvals and human-in-the-loop prompts across all agents, and open takeovers in an origin-locked viewer.
+              </div>
+            </div>
+          </li>
+          <li className="feature-item">
+            <span className="status-dot status-dot-agent" style={{ marginTop: 6 }} />
+            <div>
+              <strong style={{ fontSize: 13 }}>History, API Keys, Devices &amp; Billing</strong>
+              <div className="muted" style={{ fontSize: 12 }}>
+                Monitor 30-day takeover history, rotate API keys, pair phones, and track monthly relay bandwidth and credits.
+              </div>
+            </div>
+          </li>
+        </ul>
+      </aside>
+    </div>
   );
 }
