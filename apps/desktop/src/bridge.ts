@@ -32,18 +32,15 @@ export interface SidecarProfileSiteInfo {
   cookieCount: number;
 }
 
+/** An "always allow" grant: this key on this profile only. */
+export interface AllowedKeyPair {
+  keyId: string;
+  profileId: string;
+}
+
+/** Messages the webview may send. `start` and `quit` are sent only by Rust, which also
+ * checks the message type against the sending window. */
 export type AppToSidecar =
-  | {
-      t: 'start';
-      relayUrl: string;
-      desktopToken: string;
-      privateKeyJwk: JsonWebKey;
-      profilesDir: string;
-      downloadsDir: string;
-      allowPrivate: boolean;
-      askEveryConnect: boolean;
-      allowedKeys: string[];
-    }
   | { t: 'approve'; sessionId: string; decision: ApproveDecision }
   | { t: 'stop_agent' }
   | { t: 'open_agent_browser'; profileId?: string }
@@ -55,18 +52,25 @@ export type AppToSidecar =
   | { t: 'profile_sites'; id: string }
   | { t: 'profile_clear_site'; id: string; domain: string }
   | { t: 'needs_you_answer'; outcome: NeedsYouOutcome }
-  | { t: 'settings'; allowPrivate: boolean; askEveryConnect: boolean; allowedKeys: string[] }
-  | { t: 'quit' };
+  | { t: 'settings'; allowPrivate: boolean; askEveryConnect: boolean; allowedKeys: AllowedKeyPair[] };
 
 export type SidecarToApp =
   | { t: 'status'; state: SidecarStatusState; agent?: SidecarAgentInfo }
   | { t: 'profiles'; profiles: SidecarProfileInfo[] }
   | { t: 'profile_sites'; id: string; sites: SidecarProfileSiteInfo[] }
-  | { t: 'approve_request'; sessionId: string; keyName: string; keyHint: string; profileName: string }
+  | {
+      t: 'approve_request';
+      sessionId: string;
+      keyId: string;
+      keyName: string;
+      keyHint: string;
+      profileId: string;
+      profileName: string;
+    }
   | { t: 'needs_you'; site: string; kind: CheckKind }
   | { t: 'activity'; at: number; text: string }
   | { t: 'error'; error: SidecarErrorCode; detail?: string }
-  | { t: 'always_allowed'; keyHint: string };
+  | { t: 'always_allowed'; keyId: string; keyHint: string; keyName: string; profileId: string; profileName: string };
 
 export interface ActivityEntry {
   at: number;
@@ -75,8 +79,17 @@ export interface ActivityEntry {
 
 export interface PendingApproval {
   sessionId: string;
+  keyId: string;
   keyName: string;
   keyHint: string;
+  profileId: string;
+  profileName: string;
+}
+
+/** A granted pair plus the names shown in Settings. */
+export interface AlwaysAllowedEntry extends AllowedKeyPair {
+  keyHint: string;
+  keyName: string;
   profileName: string;
 }
 
@@ -99,7 +112,7 @@ export interface DesktopAppState {
   needsYou: NeedsYouPrompt | null;
   activity: ActivityEntry[];
   lastError: SidecarErrorState | null;
-  alwaysAllowedHints: string[];
+  alwaysAllowed: AlwaysAllowedEntry[];
 }
 
 export const MAX_ACTIVITY_ENTRIES = 200;
@@ -110,6 +123,10 @@ const SIDECAR_ERRORS: readonly string[] = [...DESKTOP_ERRORS, 'auth_revoked', 'p
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
+}
+
+function isNonEmptyString(v: unknown): v is string {
+  return typeof v === 'string' && v.length > 0;
 }
 
 function isTabInfo(v: unknown): v is SidecarTabInfo {
@@ -162,8 +179,10 @@ export function isSidecarEvent(v: unknown): v is SidecarToApp {
       return (
         typeof v.sessionId === 'string' &&
         v.sessionId.length > 0 &&
+        isNonEmptyString(v.keyId) &&
         typeof v.keyName === 'string' &&
         typeof v.keyHint === 'string' &&
+        isNonEmptyString(v.profileId) &&
         typeof v.profileName === 'string'
       );
     case 'needs_you':
@@ -177,7 +196,13 @@ export function isSidecarEvent(v: unknown): v is SidecarToApp {
         (v.detail === undefined || typeof v.detail === 'string')
       );
     case 'always_allowed':
-      return typeof v.keyHint === 'string';
+      return (
+        isNonEmptyString(v.keyId) &&
+        isNonEmptyString(v.profileId) &&
+        typeof v.keyHint === 'string' &&
+        typeof v.keyName === 'string' &&
+        typeof v.profileName === 'string'
+      );
     default:
       return false;
   }
@@ -193,7 +218,7 @@ export function createInitialState(): DesktopAppState {
     needsYou: null,
     activity: [],
     lastError: null,
-    alwaysAllowedHints: [],
+    alwaysAllowed: [],
   };
 }
 
@@ -229,8 +254,10 @@ export function reduceSidecarEvent(state: DesktopAppState, event: SidecarToApp):
         ...state,
         pendingApproval: {
           sessionId: event.sessionId,
+          keyId: event.keyId,
           keyName: event.keyName,
           keyHint: event.keyHint,
+          profileId: event.profileId,
           profileName: event.profileName,
         },
       };
@@ -261,11 +288,20 @@ export function reduceSidecarEvent(state: DesktopAppState, event: SidecarToApp):
       };
 
     case 'always_allowed':
-      return state.alwaysAllowedHints.includes(event.keyHint)
+      return state.alwaysAllowed.some((a) => a.keyId === event.keyId && a.profileId === event.profileId)
         ? state
         : {
             ...state,
-            alwaysAllowedHints: [...state.alwaysAllowedHints, event.keyHint],
+            alwaysAllowed: [
+              ...state.alwaysAllowed,
+              {
+                keyId: event.keyId,
+                keyHint: event.keyHint,
+                keyName: event.keyName,
+                profileId: event.profileId,
+                profileName: event.profileName,
+              },
+            ],
           };
   }
 }

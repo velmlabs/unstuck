@@ -3,8 +3,17 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSidecarBridge, type AppToSidecar, type SidecarToApp, type SidecarTransport } from '../src/bridge';
 import { AuthRevokedError, type CloudApi, type CloudBilling, type CloudHistoryPage, type CloudKeyInfo, type CloudTakeoverStats } from '../src/cloud-api';
-import type { SecretStorage } from '../src/auth';
-import { buildConnectSnippet, createBrowserSettingsStore, errorMessage, statusLabel, visibleTabsForMode } from '../src/state';
+import { computePkceChallenge } from '../src/auth';
+import { createFakeAuth } from './fake-auth';
+import {
+  allowedKeyPairs,
+  buildConnectSnippet,
+  createBrowserSettingsStore,
+  errorMessage,
+  migrateAllowedKeys,
+  statusLabel,
+  visibleTabsForMode,
+} from '../src/state';
 import { App } from '../src/App';
 import { Approve } from '../src/screens/Approve';
 import { NeedsYou } from '../src/screens/NeedsYou';
@@ -97,24 +106,6 @@ function createFakeTransport() {
   };
 }
 
-function createMemorySecrets(initial: Record<string, string> = {}): SecretStorage {
-  const map = new Map(Object.entries(initial));
-  return {
-    async get(key) {
-      return map.get(key) ?? null;
-    },
-    async set(key, value) {
-      map.set(key, value);
-    },
-    async delete(key) {
-      map.delete(key);
-    },
-    async clearAll() {
-      map.clear();
-    },
-  };
-}
-
 function createMockCloudApi(overrides: Partial<CloudApi> = {}): CloudApi {
   const stats: CloudTakeoverStats = {
     days: 30,
@@ -195,7 +186,6 @@ function createMockCloudApi(overrides: Partial<CloudApi> = {}): CloudApi {
     startPlanCheckout: vi.fn(async () => 'https://polar.sh/checkout/pro'),
     getPortalUrl: vi.fn(async () => 'https://polar.sh/portal/abc'),
     renameSelf: vi.fn(async (name) => ({ id: 'desk_1', name })),
-    deleteSelf: vi.fn(async () => undefined),
     listDevices: vi.fn(async () => []),
     renameDevice: vi.fn(async () => undefined),
     deleteDevice: vi.fn(async () => undefined),
@@ -215,7 +205,7 @@ describe('Phase 1 individual screens', () => {
     const onDecision = vi.fn();
     await render(
       <Approve
-        approval={{ sessionId: 's42', keyName: 'Claude', keyHint: 'ab12', profileName: 'Work' }}
+        approval={{ sessionId: 's42', keyId: 'key_42', keyName: 'Claude', keyHint: 'ab12', profileId: 'work', profileName: 'Work' }}
         onDecision={onDecision}
       />,
     );
@@ -566,7 +556,7 @@ describe('Phase 1 individual screens', () => {
           startAtLogin: false,
           askEveryConnect: true,
           allowPrivate: false,
-          allowedKeys: ['usk_1234'],
+          allowedKeys: [{ keyId: 'key_1', keyHint: '1234', keyName: 'Claude', profileId: 'work', profileName: 'Work' }],
           firstRunDone: true,
         }}
         onUpdateSettings={onUpdateSettings}
@@ -589,6 +579,7 @@ describe('Phase 1 individual screens', () => {
     await click(checkboxes[2]!);
     expect(onUpdateSettings).toHaveBeenCalledWith(expect.objectContaining({ allowPrivate: true }));
 
+    expect(container.textContent).toContain('Claude (…1234) on Work');
     await click(findButton('Remove'));
     expect(onUpdateSettings).toHaveBeenCalledWith(expect.objectContaining({ allowedKeys: [] }));
 
@@ -646,13 +637,33 @@ describe('State helpers', () => {
     store.save(store.load());
     store.saveActivity([{ at: 1, text: 'hi' }]);
   });
+
+  it('drops old hint-only always-allowed entries so the user re-approves', () => {
+    const entry = { keyId: 'key_1', keyHint: 'ab12', keyName: 'Claude', profileId: 'work', profileName: 'Work' };
+    const map = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => map.get(k) ?? null,
+      setItem: (k: string, v: string) => void map.set(k, v),
+    } as unknown as Storage;
+    map.set(
+      'unstuck.desktop.settings.v1',
+      JSON.stringify({ computerName: 'Mac', askEveryConnect: false, allowedKeys: ['ab12', 'cd34', { ...entry, extra: 1 }, { keyId: 'k' }] }),
+    );
+    const loaded = createBrowserSettingsStore(storage).load();
+    expect(loaded.allowedKeys).toEqual([entry]);
+    expect(loaded.askEveryConnect).toBe(false);
+    expect(migrateAllowedKeys(['ab12'])).toEqual([]);
+    expect(migrateAllowedKeys(undefined)).toEqual([]);
+    expect(migrateAllowedKeys([null, { ...entry, profileId: '' }])).toEqual([]);
+    expect(allowedKeyPairs([entry])).toEqual([{ keyId: 'key_1', profileId: 'work' }]);
+  });
 });
 
 describe('Hub shell integration (App)', () => {
   it('pairs via OwnRelay, hides Cloud-only tabs (API Keys, Billing), and shows Activity tab', async () => {
     const fake = createFakeTransport();
     const bridge = createSidecarBridge(fake.transport);
-    const secrets = createMemorySecrets();
+    const secrets = createFakeAuth();
     const settingsStore = createBrowserSettingsStore();
     settingsStore.save({
       computerName: 'Dev Box',
@@ -663,17 +674,11 @@ describe('Hub shell integration (App)', () => {
       firstRunDone: true,
     });
 
-    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
-      expect(String(input)).toBe('https://relay.self.test/v1/desktop/pair');
-      return new Response(JSON.stringify({ desktopId: 'self_9', token: 'usdt_self_9' }), { status: 200 });
-    });
-
     await render(
       <App
         bridge={bridge}
-        secrets={secrets}
+        auth={secrets}
         settingsStore={settingsStore}
-        fetchFn={fetchFn as unknown as typeof fetch}
         openExternal={vi.fn(async () => undefined)}
       />,
     );
@@ -688,6 +693,8 @@ describe('Hub shell integration (App)', () => {
       await new Promise((r) => setTimeout(r, 30));
     });
 
+    expect(secrets.pairSelfHosted).toHaveBeenCalledWith({ relayUrl: 'wss://relay.self.test', code: 'SELF-9999', name: 'Dev Box' });
+
     // Self-hosted sidebar hides API Keys and Billing, shows Activity
     expect(container.textContent).toContain('Overview');
     expect(container.textContent).toContain('Browsers & Sessions');
@@ -700,13 +707,7 @@ describe('Hub shell integration (App)', () => {
   it('returns to SignIn on sidecar auth_revoked event and on Cloud 401 AuthRevokedError', async () => {
     const fake = createFakeTransport();
     const bridge = createSidecarBridge(fake.transport);
-    const secrets = createMemorySecrets({
-      mode: 'cloud',
-      'relay-url': 'wss://relay.unstuck.sh',
-      'desktop-token': 'usdt_1',
-      'user-session-token': 'uss_1',
-      'private-key-jwk': JSON.stringify({ kty: 'EC', crv: 'P-256', d: 'abc', x: 'x', y: 'y' }),
-    });
+    const secrets = createFakeAuth({ mode: 'cloud', relayUrl: 'wss://relay.unstuck.sh' });
     const settingsStore = createBrowserSettingsStore();
     settingsStore.save({
       computerName: 'Cloud Mac',
@@ -721,7 +722,7 @@ describe('Hub shell integration (App)', () => {
     await render(
       <App
         bridge={bridge}
-        secrets={secrets}
+        auth={secrets}
         settingsStore={settingsStore}
         cloudApiFactory={() => cloudApi}
         openExternal={vi.fn(async () => undefined)}
@@ -738,15 +739,10 @@ describe('Hub shell integration (App)', () => {
     });
     expect(container.textContent).toContain('Sign in with Unstuck');
     expect(container.textContent).toContain('signed out');
+    expect(secrets.signOut).toHaveBeenCalledWith(false);
 
     // Now test 401 AuthRevokedError from Cloud API
-    const secrets2 = createMemorySecrets({
-      mode: 'cloud',
-      'relay-url': 'wss://relay.unstuck.sh',
-      'desktop-token': 'usdt_2',
-      'user-session-token': 'uss_2',
-      'private-key-jwk': JSON.stringify({ kty: 'EC', crv: 'P-256', d: 'abc', x: 'x', y: 'y' }),
-    });
+    const secrets2 = createFakeAuth({ mode: 'cloud', relayUrl: 'wss://relay.unstuck.sh' });
     const revokingApi = createMockCloudApi({
       getHistoryStats: vi.fn(async () => {
         throw new AuthRevokedError();
@@ -759,9 +755,9 @@ describe('Hub shell integration (App)', () => {
     await render(
       <App
         bridge={createSidecarBridge(createFakeTransport().transport)}
-        secrets={secrets2}
+        auth={secrets2}
         settingsStore={settingsStore}
-        cloudApiFactory={(_token, onUnauthorized) => ({
+        cloudApiFactory={(onUnauthorized) => ({
           ...revokingApi,
           getHistoryStats: async () => {
             onUnauthorized();
@@ -778,7 +774,7 @@ describe('Hub shell integration (App)', () => {
   it('completes Cloud PKCE deep-link sign-in, FirstRun, all Hub tabs, overlays, and Settings sign-out', async () => {
     const fake = createFakeTransport();
     const bridge = createSidecarBridge(fake.transport);
-    const secrets = createMemorySecrets();
+    const secrets = createFakeAuth();
     const settingsStore = createBrowserSettingsStore();
     settingsStore.save({
       computerName: 'Kresna Mac',
@@ -798,26 +794,13 @@ describe('Hub shell integration (App)', () => {
     const sendNotification = vi.fn(async () => undefined);
     const onStatusChange = vi.fn();
 
-    const fetchFn = vi.fn(async () => {
-      return new Response(
-        JSON.stringify({
-          desktopId: 'desk_cloud_1',
-          token: 'usdt_cloud_1',
-          userSessionToken: 'uss_cloud_1',
-          relayUrl: 'wss://relay.unstuck.sh',
-        }),
-        { status: 200 },
-      );
-    });
-
     const cloudApi = createMockCloudApi();
 
     await render(
       <App
         bridge={bridge}
-        secrets={secrets}
+        auth={secrets}
         settingsStore={settingsStore}
-        fetchFn={fetchFn as unknown as typeof fetch}
         openExternal={openExternal}
         setAutostart={setAutostart}
         sendNotification={sendNotification}
@@ -851,6 +834,8 @@ describe('Hub shell integration (App)', () => {
       await new Promise((r) => setTimeout(r, 30));
     });
 
+    expect(secrets.cloudSignIn).toHaveBeenCalledWith(expect.objectContaining({ code: 'cb_123', name: 'Kresna Mac' }));
+
     // Should land on FirstRun
     expect(container.textContent).toContain('Set up your Agent browser');
     await click(findButton('Open the Agent browser'));
@@ -859,15 +844,25 @@ describe('Hub shell integration (App)', () => {
 
     // Emit sidecar activity, always_allowed, approve_request, and needs_you
     fake.emit({ t: 'activity', at: 1700000100000, text: 'Connected to example.com' });
-    fake.emit({ t: 'always_allowed', keyHint: 'usk_auto' });
-    fake.emit({ t: 'approve_request', sessionId: 's_modal', keyName: 'Claude', keyHint: 'ab12', profileName: 'Default' });
+    fake.emit({ t: 'always_allowed', keyId: 'key_auto', keyHint: 'auto', keyName: 'Auto Bot', profileId: 'default', profileName: 'Default' });
+    fake.emit({
+      t: 'approve_request',
+      sessionId: 's_modal',
+      keyId: 'key_c',
+      keyName: 'Claude',
+      keyHint: 'ab12',
+      profileId: 'default',
+      profileName: 'Default',
+    });
     fake.emit({ t: 'needs_you', site: 'bank.example', kind: '2fa' });
-    expect(container.textContent).toContain('Approve agent connection');
+    // The main window only points at the prompt windows; it cannot approve or answer.
+    expect(container.textContent).not.toContain('Approve agent connection');
+    expect(container.textContent).toContain('Claude wants to use Default');
     expect(container.textContent).toContain('Your agent needs you: 2fa on bank.example');
-    await click(findButton('Allow once'));
-    await click(findButton('Done'));
-    expect(fake.sent).toContainEqual({ t: 'approve', sessionId: 's_modal', decision: 'once' });
-    expect(fake.sent).toContainEqual({ t: 'needs_you_answer', outcome: 'done' });
+    expect(findButton('Allow once')).toBeNull();
+    expect(findButton('Done')).toBeNull();
+    await click(findButton('Review'));
+    await click(findButton('Show'));
 
     // Visit every Cloud tab
     await click(findButton('Browsers & Sessions'));
@@ -884,7 +879,7 @@ describe('Hub shell integration (App)', () => {
     expect(container.textContent).toContain('Email-alert subscription');
 
     await click(findButton('Settings'));
-    expect(container.textContent).toContain('usk_auto');
+    expect(container.textContent).toContain('Auto Bot (…auto) on Default');
     const nameInput = container.querySelector('input[aria-label="Computer name"]') as HTMLInputElement;
     await setInputValue(nameInput, 'Renamed Mac');
     await click(findButton('Save name'));
@@ -894,21 +889,26 @@ describe('Hub shell integration (App)', () => {
     await click(autostartBox);
     expect(setAutostart).toHaveBeenCalledWith(true);
 
+    // Settings changes go to the engine as key/profile pairs (no names).
+    const askBox = container.querySelectorAll('input[type="checkbox"]')[1] as HTMLInputElement;
+    await click(askBox);
+    expect(fake.sent).toContainEqual({
+      t: 'settings',
+      allowPrivate: false,
+      askEveryConnect: false,
+      allowedKeys: [{ keyId: 'key_auto', profileId: 'default' }],
+    });
+
     await click(findButton('Sign out'));
-    expect(cloudApi.deleteSelf).toHaveBeenCalledWith('usdt_cloud_1');
-    expect(fake.sent).toContainEqual({ t: 'quit' });
+    expect(secrets.signOut).toHaveBeenCalledWith(true);
+    expect(fake.sent.some((c) => (c as { t: string }).t === 'quit')).toBe(false);
     expect(container.textContent).toContain('Sign in with Unstuck');
   });
 
   it('opens and closes auxiliary windows on approve_request/needs_you transitions and syncs initial prompt without touching tray or auth', async () => {
     const fake = createFakeTransport();
     const bridge = createSidecarBridge(fake.transport);
-    const secrets = createMemorySecrets({
-      mode: 'self-hosted',
-      'relay-url': 'wss://relay.self.test',
-      'desktop-token': 'usdt_self',
-      'private-key-jwk': JSON.stringify({ kty: 'EC', crv: 'P-256', d: 'abc', x: 'x', y: 'y' }),
-    });
+    const secrets = createFakeAuth({ mode: 'self-hosted', relayUrl: 'wss://relay.self.test' });
     const settingsStore = createBrowserSettingsStore();
     settingsStore.save({
       computerName: 'Win Box',
@@ -925,43 +925,46 @@ describe('Hub shell integration (App)', () => {
       closeAuxiliary: vi.fn(async () => undefined),
       getInitialPrompt: vi.fn(async (label: 'approve' | 'needs-you') =>
         label === 'approve'
-          ? { sessionId: 's_init', keyName: 'Cursor', keyHint: 'cd34', profileName: 'Finance' }
+          ? { sessionId: 's_init', keyId: 'key_cur', keyName: 'Cursor', keyHint: 'cd34', profileId: 'fin', profileName: 'Finance' }
           : { site: 'chase.com', kind: '2fa' as const },
       ),
     };
 
-    await render(<App bridge={bridge} secrets={secrets} settingsStore={settingsStore} windows={windows} />);
+    await render(<App bridge={bridge} auth={secrets} settingsStore={settingsStore} windows={windows} />);
 
     // Trigger approve_request -> opens approve auxiliary window
-    fake.emit({ t: 'approve_request', sessionId: 's_aux', keyName: 'Claude', keyHint: 'ab12', profileName: 'Work' });
-    expect(windows.openApprove).toHaveBeenCalledWith({
+    fake.emit({
+      t: 'approve_request',
       sessionId: 's_aux',
+      keyId: 'key_c',
       keyName: 'Claude',
       keyHint: 'ab12',
+      profileId: 'work',
       profileName: 'Work',
     });
+    // Rust stores the prompt from the engine; the main window only shows the window.
+    expect(windows.openApprove).toHaveBeenCalledWith();
+    await click(findButton('Review'));
+    expect(windows.openApprove).toHaveBeenCalledTimes(2);
 
-    // Clear approval -> closes approve auxiliary window
-    await click(findButton('Allow once'));
+    // Approval answered elsewhere (engine goes offline clears it) -> closes approve window
+    fake.emit({ t: 'status', state: 'offline' });
     expect(windows.closeAuxiliary).toHaveBeenCalledWith('approve');
 
     // Trigger needs_you -> opens needs-you auxiliary window
     fake.emit({ t: 'needs_you', site: 'bank.example', kind: '2fa' });
-    expect(windows.openNeedsYou).toHaveBeenCalledWith({ site: 'bank.example', kind: '2fa' });
+    expect(windows.openNeedsYou).toHaveBeenCalledWith();
+    await click(findButton('Show'));
+    expect(windows.openNeedsYou).toHaveBeenCalledTimes(2);
 
-    // Answer needs_you -> closes needs-you auxiliary window
-    await click(findButton('Done'));
+    // Prompt cleared -> closes needs-you auxiliary window
+    fake.emit({ t: 'status', state: 'ready' });
     expect(windows.closeAuxiliary).toHaveBeenCalledWith('needs-you');
 
-    // Auxiliary approve window renders initial prompt from Rust state and does NOT call onStatusChange / secrets.get / subscribeDeepLink
+    // Auxiliary approve window renders initial prompt from Rust state and does NOT call onStatusChange / auth.status / subscribeDeepLink
     const auxFake = createFakeTransport();
     const auxBridge = createSidecarBridge(auxFake.transport);
-    const spySecrets: SecretStorage = {
-      get: vi.fn(async () => null),
-      set: vi.fn(async () => undefined),
-      delete: vi.fn(async () => undefined),
-      clearAll: vi.fn(async () => undefined),
-    };
+    const spySecrets = createFakeAuth();
     const onStatusChange = vi.fn();
     const subscribeDeepLink = vi.fn(() => () => undefined);
 
@@ -971,7 +974,7 @@ describe('Hub shell integration (App)', () => {
     await render(
       <App
         bridge={auxBridge}
-        secrets={spySecrets}
+        auth={spySecrets}
         windowKind="approve"
         windows={windows}
         onStatusChange={onStatusChange}
@@ -979,7 +982,7 @@ describe('Hub shell integration (App)', () => {
       />,
     );
     expect(onStatusChange).not.toHaveBeenCalled();
-    expect(spySecrets.get).not.toHaveBeenCalled();
+    expect(spySecrets.status).not.toHaveBeenCalled();
     expect(subscribeDeepLink).not.toHaveBeenCalled();
     expect(container.textContent).toContain('Cursor');
     expect(container.textContent).toContain('Finance');
@@ -995,7 +998,7 @@ describe('Hub shell integration (App)', () => {
     await render(
       <App
         bridge={auxBridge}
-        secrets={spySecrets}
+        auth={spySecrets}
         windowKind="needs-you"
         windows={windows}
         onStatusChange={onStatusChange}
@@ -1013,7 +1016,7 @@ describe('Hub shell integration (App)', () => {
   it('supports short-code sign-in, OwnRelay back button, and standalone approve/needs-you windows', async () => {
     const fake = createFakeTransport();
     const bridge = createSidecarBridge(fake.transport);
-    const secrets = createMemorySecrets();
+    const secrets = createFakeAuth();
     const settingsStore = createBrowserSettingsStore();
     settingsStore.save({
       computerName: 'ShortCode Mac',
@@ -1024,24 +1027,13 @@ describe('Hub shell integration (App)', () => {
       firstRunDone: true,
     });
 
-    const fetchFn = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          desktopId: 'desk_sc',
-          token: 'usdt_sc',
-          userSessionToken: 'uss_sc',
-          relayUrl: 'wss://relay.unstuck.sh',
-        }),
-        { status: 200 },
-      ),
-    );
-
+    const openExternal = vi.fn(async () => undefined);
     await render(
       <App
         bridge={bridge}
-        secrets={secrets}
+        auth={secrets}
         settingsStore={settingsStore}
-        fetchFn={fetchFn as unknown as typeof fetch}
+        openExternal={openExternal}
         cloudApiFactory={() => createMockCloudApi()}
       />,
     );
@@ -1051,23 +1043,46 @@ describe('Hub shell integration (App)', () => {
     await click(findButton('Back'));
     expect(container.textContent).toContain('Sign in with Unstuck');
 
-    // Enter short code instead
+    // A code without a pending browser sign-in starts one instead of guessing a verifier
     await click(findButton('Enter a code instead'));
-    const codeInput = container.querySelector('input[aria-label="Short sign-in code"]') as HTMLInputElement;
+    let codeInput = container.querySelector('input[aria-label="Short sign-in code"]') as HTMLInputElement;
     await setInputValue(codeInput, 'ABCD-EFGH');
     await click(findButton('Verify code'));
     await act(async () => {
       await new Promise((r) => setTimeout(r, 30));
     });
+    expect(secrets.cloudSignIn).not.toHaveBeenCalled();
+    expect(openExternal).toHaveBeenCalledTimes(1);
+    const state = new URL((openExternal.mock.calls[0] as unknown as [string])[0]).searchParams.get('challenge');
+    expect(container.textContent).toContain('Finish signing in in your browser');
+
+    // Now the code is exchanged with that sign-in's verifier
+    codeInput = container.querySelector('input[aria-label="Short sign-in code"]') as HTMLInputElement;
+    await setInputValue(codeInput, 'ABCD-EFGH');
+    await click(findButton('Verify code'));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    const request = secrets.cloudSignIn.mock.calls[0]![0] as { verifier: string; shortCode: string };
+    expect(request.shortCode).toBe('ABCD-EFGH');
+    expect(await computePkceChallenge(request.verifier)).toBe(state);
     expect(container.textContent).toContain('Overview');
 
     // Standalone approve window
     act(() => {
       root?.unmount();
     });
-    await render(<App bridge={bridge} secrets={secrets} windowKind="approve" />);
+    await render(<App bridge={bridge} auth={secrets} windowKind="approve" />);
     expect(container.textContent).toContain('No pending approval');
-    fake.emit({ t: 'approve_request', sessionId: 's_win', keyName: 'Agent', keyHint: '9999', profileName: 'Work' });
+    fake.emit({
+      t: 'approve_request',
+      sessionId: 's_win',
+      keyId: 'key_a',
+      keyName: 'Agent',
+      keyHint: '9999',
+      profileId: 'work',
+      profileName: 'Work',
+    });
     await click(findButton('Deny'));
     expect(fake.sent).toContainEqual({ t: 'approve', sessionId: 's_win', decision: 'deny' });
 
@@ -1075,7 +1090,7 @@ describe('Hub shell integration (App)', () => {
     act(() => {
       root?.unmount();
     });
-    await render(<App bridge={bridge} secrets={secrets} windowKind="needs-you" />);
+    await render(<App bridge={bridge} auth={secrets} windowKind="needs-you" />);
     expect(container.textContent).toContain('All clear');
     fake.emit({ t: 'needs_you', site: 'stripe.com', kind: 'challenge' });
     await click(findButton("Can't solve"));
@@ -1085,9 +1100,9 @@ describe('Hub shell integration (App)', () => {
   it('pre-auth desktop shell exposes Sidebar, Browsers, Settings, and Connect account banner', async () => {
     const fake = createFakeTransport();
     const bridge = createSidecarBridge(fake.transport);
-    const secrets = createMemorySecrets();
+    const secrets = createFakeAuth();
 
-    await render(<App bridge={bridge} secrets={secrets} />);
+    await render(<App bridge={bridge} auth={secrets} />);
     expect(container.querySelector('aside.sidebar')).not.toBeNull();
     expect(container.textContent).toContain('Not connected');
     expect(container.textContent).toContain('Sign in with Unstuck');

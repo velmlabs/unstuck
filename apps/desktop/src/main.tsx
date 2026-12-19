@@ -6,13 +6,17 @@ import { disable as disableAutostart, enable as enableAutostart } from '@tauri-a
 import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { sendNotification } from '@tauri-apps/plugin-notification';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { createTauriSecretStorage } from './auth';
+import { createTauriAuth } from './auth';
+import { createTauriCloudTransport } from './cloud-api';
+import { createTauriInboxFetch } from './inbox';
 import { createSidecarBridge, createTauriTransport, type NeedsYouPrompt, type PendingApproval } from './bridge';
 import { App, type WindowKind } from './App';
 import './styles.css';
 
 const bridge = createSidecarBridge(createTauriTransport({ invoke, listen }));
-const secrets = createTauriSecretStorage(invoke);
+const auth = createTauriAuth(invoke);
+const cloudTransport = createTauriCloudTransport(invoke);
+const fetchInbox = createTauriInboxFetch(invoke);
 
 const params = new URLSearchParams(window.location.search);
 const rawKind = params.get('window');
@@ -24,7 +28,9 @@ if (rootEl) {
     <StrictMode>
       <App
         bridge={bridge}
-        secrets={secrets}
+        auth={auth}
+        cloudTransport={cloudTransport}
+        fetchInbox={fetchInbox}
         windowKind={windowKind}
         openExternal={(url) => openUrl(url)}
         sendNotification={async (title, body) => {
@@ -38,11 +44,11 @@ if (rootEl) {
           void invoke('tray_set_status', { status }).catch(() => undefined);
         }}
         windows={{
-          openApprove: async (prompt) => {
-            await invoke('window_open_approve', { prompt }).catch(() => undefined);
+          openApprove: async () => {
+            await invoke('window_open_approve').catch(() => undefined);
           },
-          openNeedsYou: async (prompt) => {
-            await invoke('window_open_needs_you', { prompt }).catch(() => undefined);
+          openNeedsYou: async () => {
+            await invoke('window_open_needs_you').catch(() => undefined);
           },
           closeAuxiliary: async (label) => {
             await invoke('window_close_auxiliary', { label }).catch(() => undefined);

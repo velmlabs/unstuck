@@ -1,5 +1,5 @@
 // Local desktop settings, persisted local activity, and hub navigation state.
-import type { ActivityEntry, SidecarStatusState } from './bridge';
+import type { ActivityEntry, AllowedKeyPair, AlwaysAllowedEntry, SidecarStatusState } from './bridge';
 import type { AuthMode } from './auth';
 
 export type HubTab =
@@ -18,7 +18,8 @@ export interface LocalSettings {
   startAtLogin: boolean;
   askEveryConnect: boolean;
   allowPrivate: boolean;
-  allowedKeys: string[];
+  /** "Always allow" grants: one key on one profile each. */
+  allowedKeys: AlwaysAllowedEntry[];
   firstRunDone: boolean;
 }
 
@@ -35,6 +36,32 @@ export const MAX_PERSISTED_LOCAL_ACTIVITY = 50;
 
 const SETTINGS_STORAGE_KEY = 'unstuck.desktop.settings.v1';
 const ACTIVITY_STORAGE_KEY = 'unstuck.desktop.activity.v1';
+
+function isAllowedEntry(v: unknown): v is AlwaysAllowedEntry {
+  if (!v || typeof v !== 'object') return false;
+  const e = v as Record<string, unknown>;
+  return (
+    typeof e.keyId === 'string' &&
+    e.keyId.length > 0 &&
+    typeof e.profileId === 'string' &&
+    e.profileId.length > 0 &&
+    typeof e.keyHint === 'string' &&
+    typeof e.keyName === 'string' &&
+    typeof e.profileName === 'string'
+  );
+}
+
+/** Older versions stored key hints (strings) only; those are dropped so the user re-approves. */
+export function migrateAllowedKeys(raw: unknown): AlwaysAllowedEntry[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter(isAllowedEntry)
+    .map(({ keyId, keyHint, keyName, profileId, profileName }) => ({ keyId, keyHint, keyName, profileId, profileName }));
+}
+
+export function allowedKeyPairs(entries: AlwaysAllowedEntry[]): AllowedKeyPair[] {
+  return entries.map(({ keyId, profileId }) => ({ keyId, profileId }));
+}
 
 export interface DesktopSettingsStore {
   load(): LocalSettings;
@@ -57,7 +84,7 @@ export function createBrowserSettingsStore(storage?: Storage): DesktopSettingsSt
           startAtLogin: Boolean(parsed.startAtLogin),
           askEveryConnect: parsed.askEveryConnect !== false,
           allowPrivate: Boolean(parsed.allowPrivate),
-          allowedKeys: Array.isArray(parsed.allowedKeys) ? parsed.allowedKeys.filter((k): k is string => typeof k === 'string') : [],
+          allowedKeys: migrateAllowedKeys(parsed.allowedKeys),
           firstRunDone: Boolean(parsed.firstRunDone),
         };
       } catch {

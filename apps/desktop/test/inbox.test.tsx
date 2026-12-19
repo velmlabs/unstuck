@@ -1,8 +1,7 @@
 import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { sealAlert, type AlertPayload } from '@velmlabs/unstuck-protocol';
-import { generateDeviceKeyPair, type SecretStorage } from '../src/auth';
+import { CLOUD_SESSION, createFakeAuth, SELF_HOSTED_SESSION } from './fake-auth';
 import { createSidecarBridge, type SidecarTransport } from '../src/bridge';
 import type { CloudApi } from '../src/cloud-api';
 import { createBrowserSettingsStore } from '../src/state';
@@ -10,10 +9,11 @@ import { App } from '../src/App';
 import { Sidebar } from '../src/components/Sidebar';
 import {
   createInboxPoller,
+  createTauriInboxFetch,
   DEFAULT_VIEW_ORIGIN,
-  importDevicePrivateKey,
   validateViewerUrl,
   type InboxItem,
+  type InboxPollResult,
 } from '../src/inbox';
 import { Inbox } from '../src/screens/Inbox';
 
@@ -72,24 +72,6 @@ function createFakeTransport(): SidecarTransport {
   };
 }
 
-function createMemorySecrets(initial: Record<string, string> = {}): SecretStorage {
-  const map = new Map(Object.entries(initial));
-  return {
-    async get(key) {
-      return map.get(key) ?? null;
-    },
-    async set(key, value) {
-      map.set(key, value);
-    },
-    async delete(key) {
-      map.delete(key);
-    },
-    async clearAll() {
-      map.clear();
-    },
-  };
-}
-
 function createStubCloudApi(): CloudApi {
   return {
     getHistoryStats: vi.fn(async () => ({
@@ -121,7 +103,6 @@ function createStubCloudApi(): CloudApi {
     startPlanCheckout: vi.fn(async () => 'https://polar.sh/plan'),
     getPortalUrl: vi.fn(async () => null),
     renameSelf: vi.fn(async (name) => ({ id: 'desk_1', name })),
-    deleteSelf: vi.fn(async () => undefined),
     listDevices: vi.fn(async () => []),
     renameDevice: vi.fn(async () => undefined),
     deleteDevice: vi.fn(async () => undefined),
@@ -156,304 +137,114 @@ describe('validateViewerUrl', () => {
   });
 });
 
+function item(sessionId: string, extra: Partial<InboxItem> = {}): InboxItem {
+  return {
+    sessionId,
+    kind: 'takeover',
+    agentName: 'Agent',
+    keyName: 'Agent',
+    createdAt: 1700000000000,
+    expiresAt: Date.now() + 600_000,
+    site: 'example.com',
+    reason: 'Need help',
+    mode: 'control',
+    viewerUrl: `https://view.unstuck.sh/s/${sessionId}`,
+    ...extra,
+  };
+}
+
+function ok(items: InboxItem[], rejectedCount = 0): InboxPollResult {
+  return { status: 200, items, rejectedCount };
+}
+
 describe('createInboxPoller', () => {
-  it('polls /api/v1/devices/self/inbox, unseals alerts with P-256 key, deduplicates notifications, and rejects untrusted URLs/bad blobs', async () => {
-    const keyPair = await generateDeviceKeyPair();
-    const otherKeyPair = await generateDeviceKeyPair();
-    const deviceId = 'dev_mac_1';
-
-    const takeoverPayload: AlertPayload = {
-      t: 'tok_takeover',
-      k: 'key_takeover',
-      reason: 'Solve Cloudflare CAPTCHA',
-      site: 'billing.stripe.com',
-      expiresAt: Date.now() + 600_000,
-      mode: 'control',
-    };
-    const questionPayload: AlertPayload = {
-      t: 'tok_question',
-      k: 'key_question',
-      reason: 'Agent asked a question',
-      site: 'github.com',
-      expiresAt: Date.now() + 600_000,
-      mode: 'question',
-      question: 'Should I merge PR #42 to main?',
-    };
-    const untrustedPayload: AlertPayload = {
-      t: 'tok_evil',
-      k: 'key_evil',
-      reason: 'Phishing attempt',
-      site: 'evil.example',
-      expiresAt: Date.now() + 600_000,
-      mode: 'control',
-    };
-
-    const blob1 = await sealAlert(keyPair.publicKey, deviceId, 'sess_1', takeoverPayload);
-    const blob2 = await sealAlert(keyPair.publicKey, deviceId, 'sess_2', questionPayload);
-    const blobEvil = await sealAlert(keyPair.publicKey, deviceId, 'sess_evil', untrustedPayload);
-    const blobWrongKey = await sealAlert(otherKeyPair.publicKey, deviceId, 'sess_wrong', takeoverPayload);
-
-    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      const headers = new Headers(init?.headers);
-      expect(headers.get('authorization')).toBe('Bearer usdt_inbox_token');
-      if (url.endsWith('/api/v1/devices/self/inbox')) {
-        expect(headers.get('x-unstuck-grant')).toBe('grant_xyz');
-        return new Response(
-          JSON.stringify({
-            account: 'alice@example.com',
-            alerts: [
-              {
-                sessionId: 'sess_1',
-                kind: 'takeover',
-                agentName: 'Remote CI Agent',
-                keyName: 'CI Bot',
-                createdAt: 1700000000000,
-                expiresAt: takeoverPayload.expiresAt,
-                status: 'open',
-                blob: blob1,
-                viewerUrl: `https://view.unstuck.sh/s/sess_1#x=${deviceId}.${blob1}`,
-              },
-              {
-                sessionId: 'sess_2',
-                kind: 'question',
-                agentName: 'Deploy Agent',
-                keyName: 'Deploy Key',
-                createdAt: 1700000005000,
-                expiresAt: questionPayload.expiresAt,
-                status: 'open',
-                blob: blob2,
-                viewerUrl: `https://view.unstuck.sh/s/sess_2#x=${deviceId}.${blob2}`,
-              },
-              {
-                sessionId: 'sess_evil',
-                kind: 'takeover',
-                agentName: 'Attacker',
-                keyName: 'Attacker',
-                createdAt: 1700000006000,
-                expiresAt: untrustedPayload.expiresAt,
-                status: 'open',
-                blob: blobEvil,
-                viewerUrl: 'https://evil.example/s/sess_evil',
-              },
-              {
-                sessionId: 'sess_wrong',
-                kind: 'takeover',
-                agentName: 'WrongKey',
-                keyName: 'WrongKey',
-                createdAt: 1700000007000,
-                expiresAt: takeoverPayload.expiresAt,
-                status: 'open',
-                blob: blobWrongKey,
-                viewerUrl: `https://view.unstuck.sh/s/sess_wrong#x=${deviceId}.${blobWrongKey}`,
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
-      if (url.endsWith('/api/v1/devices/self/alerts/sess_1')) {
-        return new Response(JSON.stringify({ keyName: 'CI Bot' }), { status: 200 });
-      }
-      if (url.endsWith('/api/v1/devices/self/alerts/sess_unknown')) {
-        return new Response(JSON.stringify({ error: 'not_sent_by_unstuck' }), { status: 404 });
-      }
-      return new Response('not found', { status: 404 });
-    });
-
+  it('shows alerts unsealed by Rust, re-checks viewer URLs, and notifies each session once', async () => {
+    const fetchInbox = vi.fn(async () =>
+      ok(
+        [
+          item('sess_1', { agentName: 'Remote CI Agent', site: 'billing.stripe.com' }),
+          item('sess_2', { mode: 'question', question: 'Should I merge PR #42 to main?' }),
+          item('sess_evil', { viewerUrl: 'https://evil.example/s/sess_evil' }),
+        ],
+        1,
+      ),
+    );
     const onNewAlert = vi.fn();
-    const poller = createInboxPoller({
-      desktopToken: 'usdt_inbox_token',
-      privateKeyJwk: keyPair.privateKeyJwk,
-      grant: 'grant_xyz',
-      fetchFn: fetchFn as unknown as typeof fetch,
-      onNewAlert,
-    });
-
-    // Ensure importDevicePrivateKey works directly
-    const imported = await importDevicePrivateKey(keyPair.privateKeyJwk);
-    expect(imported.type).toBe('private');
+    const poller = createInboxPoller({ fetchInbox, onNewAlert });
 
     const items = await poller.pollOnce();
-    expect(items).toHaveLength(2);
+    expect(items.map((i) => i.sessionId)).toEqual(['sess_1', 'sess_2']);
     expect(poller.getState().waitingCount).toBe(2);
     expect(poller.getState().rejectedCount).toBe(2);
-
-    expect(items[0]).toMatchObject({
-      sessionId: 'sess_1',
-      agentName: 'Remote CI Agent',
-      site: 'billing.stripe.com',
-      reason: 'Solve Cloudflare CAPTCHA',
-      mode: 'control',
-    });
-    expect(items[1]).toMatchObject({
-      sessionId: 'sess_2',
-      agentName: 'Deploy Agent',
-      site: 'github.com',
-      mode: 'question',
-      question: 'Should I merge PR #42 to main?',
-    });
-
-    // Newly seen alerts notified once
+    expect(items[1]).toMatchObject({ mode: 'question', question: 'Should I merge PR #42 to main?' });
     expect(onNewAlert).toHaveBeenCalledTimes(2);
 
-    // Second poll with same sessions must NOT re-notify
     await poller.pollOnce();
     expect(onNewAlert).toHaveBeenCalledTimes(2);
-
-    // Verify alert sender endpoint
-    expect(await poller.verifyAlertSender('sess_1')).toEqual({ keyName: 'CI Bot' });
-    expect(await poller.verifyAlertSender('sess_unknown')).toBeNull();
   });
 
-  it('handles 401 unauthorized, non-200 errors, and network failures gracefully', async () => {
-    const keyPair = await generateDeviceKeyPair();
+  it('handles 401, non-200 errors and failures from the Rust command', async () => {
     const onUnauthorized = vi.fn();
-
-    let mode: '401' | '500' | 'throw' = '401';
-    const fetchFn = vi.fn(async () => {
-      if (mode === '401') return new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
-      if (mode === '500') return new Response(JSON.stringify({ error: 'server_down' }), { status: 500 });
-      throw new Error('offline');
-    });
-
-    const poller = createInboxPoller({
-      desktopToken: 'usdt_err',
-      privateKeyJwk: keyPair.privateKeyJwk,
-      deviceId: 'dev_1',
-      fetchFn: fetchFn as unknown as typeof fetch,
-      onUnauthorized,
-    });
+    const results: Array<() => Promise<InboxPollResult>> = [
+      async () => ({ status: 401, error: 'unauthorized', items: [], rejectedCount: 0 }),
+      async () => ({ status: 500, error: 'server_down', items: [], rejectedCount: 0 }),
+      async () => ({ status: 502, items: [], rejectedCount: 0 }),
+      async () => {
+        throw new Error('offline');
+      },
+      async () => {
+        throw 'network request failed';
+      },
+      async () => {
+        throw undefined;
+      },
+    ];
+    const poller = createInboxPoller({ fetchInbox: () => results.shift()!(), onUnauthorized });
 
     await poller.pollOnce();
     expect(onUnauthorized).toHaveBeenCalledTimes(1);
     expect(poller.getState().error).toContain('unauthorized');
-
-    mode = '500';
     await poller.pollOnce();
-    expect(poller.getState().error).toContain('server_down');
-
-    mode = 'throw';
+    expect(poller.getState().error).toBe('server_down');
+    await poller.pollOnce();
+    expect(poller.getState().error).toContain('502');
     await poller.pollOnce();
     expect(poller.getState().error).toBe('offline');
-    expect(await poller.verifyAlertSender('sess_x')).toBeNull();
+    await poller.pollOnce();
+    expect(poller.getState().error).toBe('network request failed');
+    await poller.pollOnce();
+    expect(poller.getState().error).toBe('Failed to poll inbox');
   });
 
-  it('polls on interval via start()/stop() and handles minimal alert metadata, empty responses, and non-Error throws', async () => {
-    const keyPair = await generateDeviceKeyPair();
-    const minimalPayload: AlertPayload = {
-      t: 't_min',
-      k: 'k_min',
-      reason: 'Need help',
-      site: 'example.com',
-      expiresAt: 1700000999000,
-    };
-    const blob = await sealAlert(keyPair.publicKey, '', 'sess_min', minimalPayload);
+  it('polls on an interval via start()/stop()', async () => {
     vi.useFakeTimers();
-
     let call = 0;
-    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input).includes('/self/alerts/')) {
-        return new Response(JSON.stringify({}), { status: 200 });
-      }
+    const fetchInbox = vi.fn(async () => {
       call += 1;
-      if (call === 1) {
-        return new Response(
-          JSON.stringify({
-            alerts: [
-              {
-                sessionId: 'sess_min',
-                createdAt: 1700000000000,
-                expiresAt: 1700000999000,
-                blob,
-                viewerUrl: 'https://view.unstuck.sh/s/sess_min',
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
-      if (call === 2) {
-        return new Response(JSON.stringify({ alerts: [] }), { status: 200 });
-      }
-      if (call === 3) {
-        return new Response('bad gateway', { status: 502 });
-      }
-      throw 'string-failure';
+      return call === 1 ? ok([item('sess_min')]) : ok([]);
     });
-
-    const poller = createInboxPoller({
-      desktopToken: 'usdt_int',
-      privateKeyJwk: keyPair.privateKeyJwk,
-      pollIntervalMs: 1000,
-      fetchFn: fetchFn as unknown as typeof fetch,
-    });
-
+    const poller = createInboxPoller({ fetchInbox, pollIntervalMs: 1000 });
     const states: number[] = [];
-    const off = poller.subscribe((s) => states.push(s.waitingCount));
+    const off = poller.subscribe((st) => states.push(st.waitingCount));
 
     poller.start();
-    // Idempotent second start
     poller.start();
     await vi.waitFor(() => {
       expect(poller.getState().items).toHaveLength(1);
     });
-    expect(poller.getState().items[0]).toMatchObject({
-      sessionId: 'sess_min',
-      agentName: 'Agent',
-      keyName: 'Agent',
-      mode: 'control',
-      kind: 'control',
-    });
-
-    // Interval tick -> empty alerts
     await vi.advanceTimersByTimeAsync(1000);
     await vi.waitFor(() => {
       expect(poller.getState().waitingCount).toBe(0);
     });
-
-    // Interval tick -> 502 non-JSON error
-    await vi.advanceTimersByTimeAsync(1000);
-    await vi.waitFor(() => {
-      expect(poller.getState().error).toContain('502');
-    });
-
-    // Interval tick -> non-Error throw
-    await vi.advanceTimersByTimeAsync(1000);
-    await vi.waitFor(() => {
-      expect(poller.getState().error).toBe('Failed to poll inbox');
-    });
-
-    // verifyAlertSender returns null when keyName is missing
-    expect(await poller.verifyAlertSender('sess_min')).toBeNull();
-
     poller.stop();
     off();
+    const calls = fetchInbox.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(fetchInbox.mock.calls.length).toBe(calls);
     expect(states.length).toBeGreaterThan(0);
   });
 
-  it('guards against emitting or notifying after stop() or when overlapping polls resolve out of order', async () => {
-    const keyPair = await generateDeviceKeyPair();
-    const deviceId = 'dev_guard';
-    const payloadOld: AlertPayload = {
-      t: 't_old',
-      k: 'k_old',
-      reason: 'Old alert',
-      site: 'old.example',
-      expiresAt: Date.now() + 600_000,
-      mode: 'control',
-    };
-    const payloadNew: AlertPayload = {
-      t: 't_new',
-      k: 'k_new',
-      reason: 'New alert',
-      site: 'new.example',
-      expiresAt: Date.now() + 600_000,
-      mode: 'control',
-    };
-    const blobOld = await sealAlert(keyPair.publicKey, deviceId, 'sess_old', payloadOld);
-    const blobNew = await sealAlert(keyPair.publicKey, deviceId, 'sess_new', payloadNew);
-
+  it('ignores polls that resolve out of order or after stop()', async () => {
     type Deferred<T> = { promise: Promise<T>; resolve: (v: T) => void; reject: (e: unknown) => void };
     function defer<T>(): Deferred<T> {
       let resolve!: (v: T) => void;
@@ -464,89 +255,44 @@ describe('createInboxPoller', () => {
       });
       return { promise, resolve, reject };
     }
-
-    const req1 = defer<Response>();
-    const req2 = defer<Response>();
-    const req3 = defer<Response>();
-    const req4 = defer<Response>();
-    const queue = [req1, req2, req3, req4];
-    const fetchFn = vi.fn(() => queue.shift()!.promise);
-
+    const queue = [defer<InboxPollResult>(), defer<InboxPollResult>(), defer<InboxPollResult>(), defer<InboxPollResult>()];
+    const [req1, req2, req3, req4] = queue;
+    const pending = [...queue];
+    const fetchInbox = vi.fn(() => pending.shift()!.promise);
     const onNewAlert = vi.fn();
     const onUnauthorized = vi.fn();
-    const poller = createInboxPoller({
-      desktopToken: 'usdt_guard',
-      privateKeyJwk: keyPair.privateKeyJwk,
-      deviceId,
-      fetchFn: fetchFn as unknown as typeof fetch,
-      onNewAlert,
-      onUnauthorized,
-    });
+    const poller = createInboxPoller({ fetchInbox, onNewAlert, onUnauthorized });
 
-    // Overlapping polls: start poll 1 (slow) then poll 2 (fast)
     const p1 = poller.pollOnce();
     const p2 = poller.pollOnce();
-
-    req2.resolve(
-      new Response(
-        JSON.stringify({
-          alerts: [
-            {
-              sessionId: 'sess_new',
-              createdAt: 2,
-              expiresAt: payloadNew.expiresAt,
-              blob: blobNew,
-              viewerUrl: `https://view.unstuck.sh/s/sess_new#x=${deviceId}.${blobNew}`,
-            },
-          ],
-        }),
-        { status: 200 },
-      ),
-    );
+    req2!.resolve(ok([item('sess_new')]));
     await p2;
-    expect(poller.getState().items.map((i) => i.sessionId)).toEqual(['sess_new']);
-    expect(onNewAlert).toHaveBeenCalledTimes(1);
-
-    // Now poll 1 resolves late — must be ignored
-    req1.resolve(
-      new Response(
-        JSON.stringify({
-          alerts: [
-            {
-              sessionId: 'sess_old',
-              createdAt: 1,
-              expiresAt: payloadOld.expiresAt,
-              blob: blobOld,
-              viewerUrl: `https://view.unstuck.sh/s/sess_old#x=${deviceId}.${blobOld}`,
-            },
-          ],
-        }),
-        { status: 200 },
-      ),
-    );
+    req1!.resolve(ok([item('sess_old')]));
     await p1;
     expect(poller.getState().items.map((i) => i.sessionId)).toEqual(['sess_new']);
     expect(onNewAlert).toHaveBeenCalledTimes(1);
 
-    // Stop while poll 3 (rejects) and poll 4 (resolves) are in flight
     const listener = vi.fn();
     poller.subscribe(listener);
     const p3 = poller.pollOnce();
     const p4 = poller.pollOnce();
     listener.mockClear();
-
     poller.stop();
-    req3.reject(new Error('late network error'));
-    req4.resolve(new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }));
+    req3!.reject(new Error('late network error'));
+    req4!.resolve({ status: 401, items: [], rejectedCount: 0 });
     await Promise.all([p3, p4]);
-
     expect(listener).not.toHaveBeenCalled();
     expect(onUnauthorized).not.toHaveBeenCalled();
 
-    // Calling pollOnce after stop() is a no-op
-    const fetchCountBefore = fetchFn.mock.calls.length;
+    const before = fetchInbox.mock.calls.length;
     await poller.pollOnce();
-    expect(fetchFn.mock.calls.length).toBe(fetchCountBefore);
+    expect(fetchInbox.mock.calls.length).toBe(before);
+  });
+
+  it('wraps the inbox_poll command', async () => {
+    const invoke = vi.fn(async () => ok([]));
+    expect(await createTauriInboxFetch(invoke as never)()).toEqual(ok([]));
+    expect(invoke).toHaveBeenCalledWith('inbox_poll');
   });
 });
 
@@ -700,52 +446,7 @@ describe('Inbox screen and Sidebar badge', () => {
 });
 
 describe('App live Inbox integration', () => {
-  it('polls inbox in Cloud mode, shows Sidebar badge, notifies on new alert, opens viewer URL, and stays hidden in self-hosted mode', async () => {
-    const keyPair = await generateDeviceKeyPair();
-    const deviceId = 'desk_live_1';
-    const payload: AlertPayload = {
-      t: 't_live',
-      k: 'k_live',
-      reason: '2FA challenge on remote server',
-      site: 'console.cloud.google.com',
-      expiresAt: Date.now() + 600_000,
-      mode: 'control',
-    };
-    const blob = await sealAlert(keyPair.publicKey, deviceId, 'sess_live_1', payload);
-    const viewerUrl = `https://view.unstuck.sh/s/sess_live_1#x=${deviceId}.${blob}`;
-
-    const fetchFn = vi.fn(async (input: RequestInfo | URL) => {
-      if (String(input).endsWith('/api/v1/devices/self/inbox')) {
-        return new Response(
-          JSON.stringify({
-            account: 'kresna@example.com',
-            alerts: [
-              {
-                sessionId: 'sess_live_1',
-                kind: 'takeover',
-                agentName: 'Remote Linux Agent',
-                keyName: 'Server Bot',
-                createdAt: Date.now(),
-                expiresAt: payload.expiresAt,
-                status: 'open',
-                blob,
-                viewerUrl,
-              },
-            ],
-          }),
-          { status: 200 },
-        );
-      }
-      return new Response('{}', { status: 200 });
-    });
-
-    const secrets = createMemorySecrets({
-      mode: 'cloud',
-      'relay-url': 'wss://relay.unstuck.sh',
-      'desktop-token': 'usdt_live_1',
-      'user-session-token': 'uss_live_1',
-      'private-key-jwk': JSON.stringify(keyPair.privateKeyJwk),
-    });
+  function savedSettings() {
     const settingsStore = createBrowserSettingsStore();
     settingsStore.save({
       computerName: 'Desktop Mac',
@@ -755,7 +456,23 @@ describe('App live Inbox integration', () => {
       allowedKeys: [],
       firstRunDone: true,
     });
+    return settingsStore;
+  }
 
+  it('polls inbox in Cloud mode, shows Sidebar badge, notifies on new alert, opens viewer URL, and stays hidden in self-hosted mode', async () => {
+    const viewerUrl = 'https://view.unstuck.sh/s/sess_live_1#x=desk_live_1.blob';
+    const fetchInbox = vi.fn(async () =>
+      ok([
+        item('sess_live_1', {
+          agentName: 'Remote Linux Agent',
+          keyName: 'Server Bot',
+          reason: '2FA challenge on remote server',
+          site: 'console.cloud.google.com',
+          viewerUrl,
+        }),
+      ]),
+    );
+    const settingsStore = savedSettings();
     const sendNotification = vi.fn(async () => undefined);
     const openViewer = vi.fn(async () => undefined);
     const openExternal = vi.fn(async () => undefined);
@@ -763,9 +480,9 @@ describe('App live Inbox integration', () => {
     await render(
       <App
         bridge={createSidecarBridge(createFakeTransport())}
-        secrets={secrets}
+        auth={createFakeAuth(CLOUD_SESSION)}
         settingsStore={settingsStore}
-        fetchFn={fetchFn as unknown as typeof fetch}
+        fetchInbox={fetchInbox}
         cloudApiFactory={() => createStubCloudApi()}
         sendNotification={sendNotification}
         openExternal={openExternal}
@@ -783,14 +500,12 @@ describe('App live Inbox integration', () => {
       await new Promise((r) => setTimeout(r, 40));
     });
 
-    // Badge shows (1) and desktop notification fired
     expect(container.querySelector('[data-testid="inbox-badge"]')?.textContent).toBe('(1)');
     expect(sendNotification).toHaveBeenCalledWith(
       expect.stringContaining('Remote Linux Agent'),
       expect.stringContaining('console.cloud.google.com'),
     );
 
-    // Navigate to Inbox tab, refresh, and click Open -> invokes origin-locked openViewer
     await click(findButton(/Inbox/));
     expect(container.textContent).toContain('2FA challenge on remote server');
     await click(findButton('Refresh'));
@@ -800,40 +515,13 @@ describe('App live Inbox integration', () => {
     await click(findButton('Open'));
     expect(openViewer).toHaveBeenCalledWith(viewerUrl);
 
-    // Click Open in browser -> invokes openExternal
     await click(findButton('Open in browser'));
     expect(openExternal).toHaveBeenCalledWith(viewerUrl);
 
     // Fallback: when windows.openViewer is omitted, Open uses openExternal and notifies question alerts
-    const qPayload: AlertPayload = {
-      t: 't_q',
-      k: 'k_q',
-      reason: 'Confirm action',
-      site: 'github.com',
-      expiresAt: Date.now() + 600_000,
-      mode: 'question',
-      question: 'Ship release?',
-    };
-    const qBlob = await sealAlert(keyPair.publicKey, deviceId, 'sess_q_1', qPayload);
-    const qUrl = `https://view.unstuck.sh/s/sess_q_1#x=${deviceId}.${qBlob}`;
+    const qUrl = 'https://view.unstuck.sh/s/sess_q_1';
     const qFetch = vi.fn(async () =>
-      new Response(
-        JSON.stringify({
-          alerts: [
-            {
-              sessionId: 'sess_q_1',
-              kind: 'question',
-              agentName: 'QA Bot',
-              keyName: 'QA Key',
-              createdAt: Date.now(),
-              expiresAt: qPayload.expiresAt,
-              blob: qBlob,
-              viewerUrl: qUrl,
-            },
-          ],
-        }),
-        { status: 200 },
-      ),
+      ok([item('sess_q_1', { agentName: 'QA Bot', mode: 'question', question: 'Ship release?', site: 'github.com', viewerUrl: qUrl })]),
     );
     const fallbackOpen = vi.fn(async () => undefined);
     const qNotify = vi.fn(async () => undefined);
@@ -844,9 +532,9 @@ describe('App live Inbox integration', () => {
     await render(
       <App
         bridge={createSidecarBridge(createFakeTransport())}
-        secrets={secrets}
+        auth={createFakeAuth(CLOUD_SESSION)}
         settingsStore={settingsStore}
-        fetchFn={qFetch as unknown as typeof fetch}
+        fetchInbox={qFetch}
         cloudApiFactory={() => createStubCloudApi()}
         sendNotification={qNotify}
         openExternal={fallbackOpen}
@@ -861,24 +549,17 @@ describe('App live Inbox integration', () => {
     await click(findButton('Open'));
     expect(fallbackOpen).toHaveBeenCalledWith(qUrl);
 
-    // Self-hosted mode: Inbox tab is hidden and inbox endpoint is NOT polled
-    const selfFetch = vi.fn(async () => new Response('{}', { status: 200 }));
-    const selfSecrets = createMemorySecrets({
-      mode: 'self-hosted',
-      'relay-url': 'wss://relay.self.test',
-      'desktop-token': 'usdt_self',
-      'private-key-jwk': JSON.stringify(keyPair.privateKeyJwk),
-    });
-
+    // Self-hosted mode: Inbox tab is hidden and the inbox is NOT polled
+    const selfFetch = vi.fn(async () => ok([]));
     act(() => {
       root?.unmount();
     });
     await render(
       <App
         bridge={createSidecarBridge(createFakeTransport())}
-        secrets={selfSecrets}
+        auth={createFakeAuth(SELF_HOSTED_SESSION)}
         settingsStore={settingsStore}
-        fetchFn={selfFetch as unknown as typeof fetch}
+        fetchInbox={selfFetch}
       />,
     );
     await act(async () => {
@@ -889,32 +570,14 @@ describe('App live Inbox integration', () => {
     expect(selfFetch).not.toHaveBeenCalled();
   });
 
-  it('revokes auth and resets inbox state when inbox poll returns 401', async () => {
-    const keyPair = await generateDeviceKeyPair();
-    const fetch401 = vi.fn(async () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }));
-    const secrets = createMemorySecrets({
-      mode: 'cloud',
-      'relay-url': 'wss://relay.unstuck.sh',
-      'desktop-token': 'usdt_revoked',
-      'user-session-token': 'uss_revoked',
-      'private-key-jwk': JSON.stringify(keyPair.privateKeyJwk),
-    });
-    const settingsStore = createBrowserSettingsStore();
-    settingsStore.save({
-      computerName: 'Desktop Mac',
-      startAtLogin: false,
-      askEveryConnect: true,
-      allowPrivate: false,
-      allowedKeys: [],
-      firstRunDone: true,
-    });
-
+  it('signs out locally (without removing the desktop) when the inbox poll returns 401', async () => {
+    const auth = createFakeAuth(CLOUD_SESSION);
     await render(
       <App
         bridge={createSidecarBridge(createFakeTransport())}
-        secrets={secrets}
-        settingsStore={settingsStore}
-        fetchFn={fetch401 as unknown as typeof fetch}
+        auth={auth}
+        settingsStore={savedSettings()}
+        fetchInbox={async () => ({ status: 401, error: 'unauthorized', items: [], rejectedCount: 0 })}
         cloudApiFactory={() => createStubCloudApi()}
         inboxPollIntervalMs={60_000}
       />,
@@ -925,6 +588,6 @@ describe('App live Inbox integration', () => {
     });
 
     expect(container.textContent).toContain('revoked');
-    expect(await secrets.get('desktop-token')).toBeNull();
+    expect(auth.signOut).toHaveBeenCalledWith(false);
   });
 });

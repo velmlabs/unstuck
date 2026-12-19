@@ -1,14 +1,24 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AuthRevokedError, createCloudApi } from '../src/cloud-api';
+import { AuthRevokedError, createCloudApi, createTauriCloudTransport, type CloudTransport } from '../src/cloud-api';
+
+// Runs the client against fetch-style fakes: Rust returns `{ status, body }`.
+function transportFrom(fetchFn: (input: string, init: RequestInit) => Promise<Response>): CloudTransport {
+  return async (method, path, body) => {
+    const res = await fetchFn(`https://unstuck.sh${path}`, {
+      method,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    return { status: res.status, body: await res.json().catch(() => null) };
+  };
+}
 
 describe('createCloudApi', () => {
-  it('sends Bearer userSessionToken across all Cloud management endpoints', async () => {
-    const calls: Array<{ url: string; method: string; auth: string | null; body: string | null }> = [];
-    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const headers = new Headers(init?.headers);
-      const url = String(input);
-      const method = init?.method ?? 'GET';
-      calls.push({ url, method, auth: headers.get('authorization'), body: init?.body ? String(init.body) : null });
+  it('calls the Cloud management routes through the Rust transport', async () => {
+    const calls: Array<{ url: string; method: string; body: string | null }> = [];
+    const fetchFn = vi.fn(async (input: string, init: RequestInit) => {
+      const url = input;
+      const method = init.method ?? 'GET';
+      calls.push({ url, method, body: init.body ? String(init.body) : null });
 
       if (url.includes('/api/v1/history/stats')) {
         return new Response(
@@ -101,17 +111,10 @@ describe('createCloudApi', () => {
       if (url.endsWith('/api/v1/desktop/self') && method === 'PATCH') {
         return new Response(JSON.stringify({ id: 'd1', name: 'New Name' }), { status: 200 });
       }
-      if (url.endsWith('/api/v1/desktop/self') && method === 'DELETE') {
-        return new Response(null, { status: 204 });
-      }
       return new Response('not found', { status: 404 });
     });
 
-    const api = createCloudApi({
-      token: 'uss_session_123',
-      baseUrl: 'https://unstuck.sh',
-      fetchFn: fetchFn as unknown as typeof fetch,
-    });
+    const api = createCloudApi({ transport: transportFrom(fetchFn) });
 
     const stats = await api.getHistoryStats(-420);
     expect(stats.totals.takeovers).toBe(12);
@@ -138,21 +141,26 @@ describe('createCloudApi', () => {
     const renamed = await api.renameSelf('New Name');
     expect(renamed.name).toBe('New Name');
 
-    await api.deleteSelf('usdt_desktop_tok');
-
-    // Every call except deleteSelf uses Bearer userSessionToken; deleteSelf uses Bearer desktopToken
-    for (const c of calls.slice(0, -1)) {
-      expect(c.auth).toBe('Bearer uss_session_123');
-    }
-    expect(calls[calls.length - 1]?.auth).toBe('Bearer usdt_desktop_tok');
+    expect(calls.map((c) => `${c.method} ${c.url.replace('https://unstuck.sh', '')}`)).toEqual([
+      'GET /api/v1/history/stats?tz=-420',
+      'GET /api/v1/history?before=c1&key=k1&state=opened',
+      'GET /api/v1/keys',
+      'POST /api/v1/keys',
+      'PATCH /api/v1/keys/k1',
+      'DELETE /api/v1/keys/k1',
+      'GET /api/v1/billing',
+      'POST /api/v1/billing/checkout',
+      'POST /api/v1/billing/plan-checkout',
+      'GET /api/v1/billing/portal',
+      'PATCH /api/v1/desktop/self',
+    ]);
+    expect(calls[3]?.body).toBe(JSON.stringify({ name: 'Cursor' }));
   });
 
   it('throws AuthRevokedError and triggers onUnauthorized on 401', async () => {
     const onUnauthorized = vi.fn();
-    const fetchFn = vi.fn(async () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 }));
     const api = createCloudApi({
-      token: 'uss_expired',
-      fetchFn: fetchFn as unknown as typeof fetch,
+      transport: async () => ({ status: 401, body: { error: 'unauthorized' } }),
       onUnauthorized,
     });
 
@@ -161,26 +169,28 @@ describe('createCloudApi', () => {
   });
 
   it('throws descriptive errors on non-OK responses', async () => {
-    const fetchFn = vi.fn(async () => new Response(JSON.stringify({ error: 'key_limit' }), { status: 409 }));
-    const api = createCloudApi({
-      token: 'uss_ok',
-      fetchFn: fetchFn as unknown as typeof fetch,
-    });
+    const api = createCloudApi({ transport: async () => ({ status: 409, body: { error: 'key_limit' } }) });
 
     await expect(api.createKey('Overflow')).rejects.toThrow(/key_limit/);
 
-    const emptyUrlApi = createCloudApi({
-      token: 'uss_ok',
-      fetchFn: vi.fn(async () => new Response(JSON.stringify({}), { status: 200 })) as unknown as typeof fetch,
-    });
+    const emptyUrlApi = createCloudApi({ transport: async () => ({ status: 200, body: {} }) });
     await expect(emptyUrlApi.startCheckout('p500')).rejects.toThrow(/checkout_failed/);
     await expect(emptyUrlApi.startPlanCheckout('basic')).rejects.toThrow(/checkout_failed/);
     expect(await emptyUrlApi.getPortalUrl()).toBeNull();
 
-    const plainErrApi = createCloudApi({
-      token: 'uss_ok',
-      fetchFn: vi.fn(async () => new Response('boom', { status: 500 })) as unknown as typeof fetch,
-    });
+    const plainErrApi = createCloudApi({ transport: async () => ({ status: 500, body: 'boom' }) });
     await expect(plainErrApi.getBilling()).rejects.toThrow(/500/);
+
+    const nullBodyApi = createCloudApi({ transport: async () => ({ status: 200, body: null }) });
+    expect(await nullBodyApi.getPortalUrl()).toBeNull();
+  });
+
+  it('wraps the cloud_request command', async () => {
+    const invoke = vi.fn(async () => ({ status: 200, body: { keys: [] } }));
+    const transport = createTauriCloudTransport(invoke as never);
+    expect(await transport('GET', '/api/v1/keys')).toEqual({ status: 200, body: { keys: [] } });
+    await transport('POST', '/api/v1/keys', { name: 'x' });
+    expect(invoke).toHaveBeenCalledWith('cloud_request', { method: 'GET', path: '/api/v1/keys', body: null });
+    expect(invoke).toHaveBeenCalledWith('cloud_request', { method: 'POST', path: '/api/v1/keys', body: { name: 'x' } });
   });
 });
