@@ -76,6 +76,7 @@ class FakeSocket {
 async function setupHarness(opts?: {
   desktops?: DesktopInfo[];
   refuse?: { error: string; detail?: string };
+  hello?: 'after_ready' | 'before_ready' | 'bad' | 'none';
   onHostCdp?: (msg: Record<string, unknown>, sendPlain: (p: DesktopPlaintext) => Promise<void>) => Promise<void> | void;
 }) {
   const desktopKeys = await newDeviceKeyPair();
@@ -85,6 +86,7 @@ async function setupHarness(opts?: {
   const secret = 'sec_test_123';
   const requests: { url: string; init?: RequestInit; body?: unknown }[] = [];
   let hostChannel: DesktopChannel | null = null;
+  let hostHello: Uint8Array | null = null;
   let activeSocket: FakeSocket | null = null;
 
   const sendPlain = async (p: DesktopPlaintext) => {
@@ -105,7 +107,9 @@ async function setupHarness(opts?: {
       });
     }
     if (url.endsWith('/connect')) {
-      hostChannel = await desktopHandshakeAccept(desktopKeys.privateKey, body.agentPublicKey, sessionId);
+      const accepted = await desktopHandshakeAccept(desktopKeys.privateKey, body.agentPublicKey, sessionId);
+      hostChannel = accepted.channel;
+      hostHello = accepted.hello;
       return new Response(
         JSON.stringify({
           relayUrl: 'wss://relay.example.test',
@@ -137,7 +141,11 @@ async function setupHarness(opts?: {
           this.serverSend(JSON.stringify({ t: 'closed', error: opts.refuse.error, detail: opts.refuse.detail }));
           this.serverClose(1000, opts.refuse.error);
         } else {
+          const mode = opts?.hello ?? 'after_ready';
+          if (mode === 'before_ready') this.serverSend(hostHello!);
           this.serverSend(JSON.stringify({ t: 'ready' }));
+          if (mode === 'after_ready') this.serverSend(hostHello!);
+          if (mode === 'bad') this.serverSend(new Uint8Array(66));
         }
       });
     }
@@ -530,6 +538,55 @@ describe('connectDesktopBridge', () => {
         fetch: failConnectFetch,
       }),
     ).rejects.toThrow(/503/);
+  });
+
+  it('derives the channel only from the desktop hello frame, sent before or after ready', async () => {
+    for (const hello of ['before_ready', 'after_ready'] as const) {
+      const h = await setupHarness({
+        hello,
+        onHostCdp: async (m, send) => send({ k: 'cdp', m: { id: m.id, result: { hello } } }),
+      });
+      const bridge = await connectDesktopBridge({
+        apiBase: 'https://relay.example.test',
+        apiPathPrefix: '/v1/desktops',
+        token: 'k',
+        fetch: h.fakeFetch,
+        WebSocketImpl: h.WebSocketImpl,
+      });
+      const got: string[] = [];
+      bridge.onCdpMessage((m) => got.push(m));
+      bridge.sendCdp(JSON.stringify({ id: 7, method: 'Browser.getVersion' }));
+      await vi.waitFor(() => expect(got).toEqual([JSON.stringify({ id: 7, result: { hello } })]));
+      await bridge.close();
+    }
+  });
+
+  it('fails the connect on a malformed hello and times out without one', async () => {
+    const bad = await setupHarness({ hello: 'bad' });
+    await expect(
+      connectDesktopBridge({
+        apiBase: 'https://relay.example.test',
+        apiPathPrefix: '/v1/desktops',
+        token: 'k',
+        fetch: bad.fakeFetch,
+        WebSocketImpl: bad.WebSocketImpl,
+      }),
+    ).rejects.toSatisfy(
+      (e: unknown) => e instanceof DesktopBridgeError && e.code === 'desktop_offline' && /hello/.test(e.message),
+    );
+    expect(bad.getSocket().closeCalls).toHaveLength(1);
+
+    const none = await setupHarness({ hello: 'none' });
+    await expect(
+      connectDesktopBridge({
+        apiBase: 'https://relay.example.test',
+        apiPathPrefix: '/v1/desktops',
+        token: 'k',
+        fetch: none.fakeFetch,
+        WebSocketImpl: none.WebSocketImpl,
+        connectTimeoutMs: 30,
+      }),
+    ).rejects.toSatisfy((e: unknown) => e instanceof DesktopBridgeError && e.code === 'desktop_not_approved');
   });
 
   it('catches ws.send and binary read failures without unhandled rejections and closes with desktop_offline', async () => {

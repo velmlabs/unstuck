@@ -1,4 +1,5 @@
-// Runtime-agnostic agent side of Unstuck Desktop: desktop discovery/selection, P-256 ECDH handshake,
+// Runtime-agnostic agent side of Unstuck Desktop: desktop discovery/selection, P-256 ECDH handshake (completed by the
+// desktop's hello frame, the first binary frame on the socket),
 // relay agent WebSocket connection, encrypted CDP framing, and human_check event delivery.
 import {
   DESKTOP_ERRORS,
@@ -193,9 +194,6 @@ export async function connectDesktopBridge(opts: DesktopBridgeOptions): Promise<
   if (!connectRes.ok) await throwHttpError(connectRes, 'connect desktop');
   const grant = (await connectRes.json()) as ConnectResponse;
 
-  // 3. Finish ECDH key agreement to derive the bidirectional AES-256-GCM channel.
-  const channel: DesktopChannel = await ephemeral.finish(grant.desktopPublicKey, grant.sessionId);
-
   // 4. Open agent WebSocket to <relayUrl>/v1/desktop/<desktopId>/agent with subprotocols.
   const wsUrl = `${grant.relayUrl.replace(/\/+$/, '')}/v1/desktop/${encodeURIComponent(chosen.id)}/agent`;
   const ws = new WS(wsUrl, [DESKTOP_SUBPROTOCOL, DESKTOP_SECRET_PREFIX + grant.secret]);
@@ -205,9 +203,12 @@ export async function connectDesktopBridge(opts: DesktopBridgeOptions): Promise<
   const humanCheckListeners = new Set<(event: DesktopHumanCheckEvent) => void>();
   const closeListeners = new Set<(error?: DesktopError, detail?: string) => void>();
 
+  // 3. The channel is derived from the desktop's hello frame (its fresh ephemeral key), the first binary frame.
+  let channel: DesktopChannel | null = null;
   let isReady = false;
   let closed = false;
   let sendQueue: Promise<void> = Promise.resolve();
+  let recvQueue: Promise<void> = Promise.resolve();
 
   const notifyClosed = (error?: DesktopError, detail?: string) => {
     if (closed) return;
@@ -226,6 +227,7 @@ export async function connectDesktopBridge(opts: DesktopBridgeOptions): Promise<
 
   const timeoutMs = opts.connectTimeoutMs ?? DESKTOP_LIMITS.approvalMs + 5_000;
 
+  let settledWithError = false;
   await new Promise<void>((resolve, reject) => {
     let settled = false;
     const finishResolve = () => {
@@ -237,6 +239,7 @@ export async function connectDesktopBridge(opts: DesktopBridgeOptions): Promise<
     const finishReject = (err: Error) => {
       if (settled) return;
       settled = true;
+      settledWithError = true;
       clearTimeout(timer);
       try {
         ws.close(1000, 'connect_failed');
@@ -250,6 +253,48 @@ export async function connectDesktopBridge(opts: DesktopBridgeOptions): Promise<
       finishReject(new DesktopBridgeError('desktop_not_approved', formatDesktopError('desktop_not_approved', 'timed out')));
     }, timeoutMs);
 
+    const maybeResolve = () => {
+      if (isReady && channel) finishResolve();
+    };
+
+    const deliver = (opened: Uint8Array) => {
+      const plain = parseDesktopPlaintext(dec.decode(opened));
+      if (!plain) return;
+      if (plain.k === 'cdp') {
+        const text = JSON.stringify(plain.m);
+        for (const h of [...cdpListeners]) h(text);
+      } else if (plain.k === 'event') {
+        const event: DesktopHumanCheckEvent = {
+          check: plain.check,
+          ...(plain.viewerUrl !== undefined ? { viewerUrl: plain.viewerUrl } : {}),
+        };
+        for (const h of [...humanCheckListeners]) h(event);
+      }
+    };
+
+    const onBinary = async (data: unknown): Promise<void> => {
+      const bytes = await toBytes(data);
+      if (!bytes || closed || settledWithError) return;
+      if (!channel) {
+        try {
+          channel = await ephemeral.finish(grant.desktopPublicKey, grant.sessionId, bytes);
+        } catch {
+          finishReject(new DesktopBridgeError('desktop_offline', formatDesktopError('desktop_offline', 'invalid desktop hello')));
+          return;
+        }
+        maybeResolve();
+        return;
+      }
+      if (!isReady) return;
+      const opened = await channel.open(bytes);
+      if (opened === 'pending') return;
+      if (opened === null) {
+        closeWithError('desktop_offline', 'channel decryption failed');
+        return;
+      }
+      deliver(opened);
+    };
+
     ws.onmessage = (ev: { data: unknown }) => {
       const data = ev.data;
       if (typeof data === 'string') {
@@ -257,8 +302,8 @@ export async function connectDesktopBridge(opts: DesktopBridgeOptions): Promise<
         if (!ctrl) return;
         if (ctrl.t === 'ready') {
           isReady = true;
-          finishResolve();
-        } else if (!isReady) {
+          maybeResolve();
+        } else if (!isReady || !channel) {
           finishReject(new DesktopBridgeError(ctrl.error, formatDesktopError(ctrl.error, ctrl.detail), ctrl.detail));
         } else {
           closeWithError(ctrl.error, ctrl.detail);
@@ -266,36 +311,16 @@ export async function connectDesktopBridge(opts: DesktopBridgeOptions): Promise<
         return;
       }
 
-      if (!isReady || closed) return;
-      void toBytes(data)
-        .then(async (bytes) => {
-          if (!bytes || closed) return;
-          const opened = await channel.open(bytes);
-          if (opened === 'pending') return;
-          if (opened === null) {
-            closeWithError('desktop_offline', 'channel decryption failed');
-            return;
-          }
-          const plain = parseDesktopPlaintext(dec.decode(opened));
-          if (!plain) return;
-          if (plain.k === 'cdp') {
-            const text = JSON.stringify(plain.m);
-            for (const h of [...cdpListeners]) h(text);
-          } else if (plain.k === 'event') {
-            const event: DesktopHumanCheckEvent = {
-              check: plain.check,
-              ...(plain.viewerUrl !== undefined ? { viewerUrl: plain.viewerUrl } : {}),
-            };
-            for (const h of [...humanCheckListeners]) h(event);
-          }
-        })
+      if (closed) return;
+      recvQueue = recvQueue
+        .then(() => onBinary(data))
         .catch(() => {
           closeWithError('desktop_offline', 'channel read failed');
         });
     };
 
     ws.onerror = () => {
-      if (!isReady) {
+      if (!isReady || !channel) {
         finishReject(new DesktopBridgeError('desktop_offline', formatDesktopError('desktop_offline', 'connection error')));
       }
     };
@@ -303,7 +328,7 @@ export async function connectDesktopBridge(opts: DesktopBridgeOptions): Promise<
     ws.onclose = (ev: { code?: number; reason?: string }) => {
       const reason = ev?.reason;
       const errCode: DesktopError = isDesktopError(reason) ? reason : 'desktop_offline';
-      if (!isReady) {
+      if (!isReady || !channel) {
         finishReject(new DesktopBridgeError(errCode, formatDesktopError(errCode)));
       } else if (!closed) {
         notifyClosed(errCode);
@@ -328,7 +353,7 @@ export async function connectDesktopBridge(opts: DesktopBridgeOptions): Promise<
       sendQueue = sendQueue.then(async () => {
         if (closed || ws.readyState !== 1) return;
         try {
-          const chunks = await channel.seal(plainBytes);
+          const chunks = await channel!.seal(plainBytes);
           for (const chunk of chunks) {
             if (closed || ws.readyState !== 1) return;
             ws.send(chunk);
