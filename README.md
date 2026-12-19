@@ -5,7 +5,7 @@
 <h3 align="center">Your AI agent hits a CAPTCHA. You tap your phone. It carries on.</h3>
 
 <p align="center">
-  <a href="#-quick-start">Quick start</a> · <a href="#%EF%B8%8F-unstuck-desktop">Desktop app</a> · <a href="https://unstuck.sh/docs/">Docs</a> · <a href="https://unstuck.sh">Try it on your phone</a> · <a href="examples">Examples</a> · <a href="https://unstuck.sh/docs/security/">Security</a>
+  <a href="#-quick-start">Quick start</a> · <a href="#-unstuck-desktop">Desktop app</a> · <a href="https://unstuck.sh/docs/">Docs</a> · <a href="https://unstuck.sh">Try it on your phone</a> · <a href="examples">Examples</a> · <a href="https://unstuck.sh/docs/security/">Security</a>
 </p>
 
 <p align="center">
@@ -83,7 +83,7 @@ Open the printed link, solve the check, tap **Done**. `takeover()` returns `reso
 
 **Shell agents:** `npm install -g @velmlabs/unstuck-engine`, then `unstuck check`, `unstuck rescue` and `unstuck wait "$(… | jq -r .id)"` after each navigation ([agent-browser guide](https://unstuck.sh/docs/agent-browser/)).
 
-## 🖥️ Unstuck Desktop
+## 💻 Unstuck Desktop
 
 **Run your agent's browser where your accounts live.** Your agent runs on a server; your logins, your region and a real Chrome are on your own computer. Unstuck Desktop lends that computer's Chrome to your own agents, from anywhere, with Unstuck built in.
 
