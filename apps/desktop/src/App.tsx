@@ -354,12 +354,15 @@ export function App({
     (next: LocalSettings) => {
       setSettings(next);
       settingsStore.save(next);
-      void bridge.send({
-        t: 'settings',
-        allowPrivate: next.allowPrivate,
-        askEveryConnect: next.askEveryConnect,
-        allowedKeys: allowedKeyPairs(next.allowedKeys),
-      });
+      // Rust saves these for the next engine start even when the engine is not running.
+      void bridge
+        .send({
+          t: 'settings',
+          allowPrivate: next.allowPrivate,
+          askEveryConnect: next.askEveryConnect,
+          allowedKeys: allowedKeyPairs(next.allowedKeys),
+        })
+        .catch(() => undefined);
     },
     [bridge, settingsStore],
   );
