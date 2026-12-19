@@ -1,3 +1,25 @@
+// Every app command is listed so it needs an explicit permission: each window's
+// capability (capabilities/*.json) grants only the commands that window uses.
+const COMMANDS: &[&str] = &[
+    "sidecar_send",
+    "auth_status",
+    "auth_cloud_sign_in",
+    "auth_pair_self_hosted",
+    "auth_sign_out",
+    "cloud_request",
+    "inbox_poll",
+    "tray_set_status",
+    "window_open_approve",
+    "window_open_needs_you",
+    "window_open_viewer",
+    "window_get_prompt",
+    "window_close_auxiliary",
+];
+
 fn main() {
-    tauri_build::build();
+    tauri_build::try_build(
+        tauri_build::Attributes::new()
+            .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),
+    )
+    .expect("failed to run tauri-build");
 }

@@ -1,5 +1,6 @@
+//! OS keychain storage. Nothing here is exposed to the webview: tokens and the private
+//! key are read only by Rust (sidecar `start`, Cloud requests, Inbox unsealing).
 use serde::{Deserialize, Serialize};
-use tauri::State;
 
 pub const SERVICE_NAME: &str = "sh.unstuck.desktop";
 
@@ -8,6 +9,7 @@ pub const KEY_USER_SESSION_TOKEN: &str = "user-session-token";
 pub const KEY_PRIVATE_KEY_JWK: &str = "private-key-jwk";
 pub const KEY_RELAY_URL: &str = "relay-url";
 pub const KEY_MODE: &str = "mode";
+pub const KEY_DESKTOP_ID: &str = "desktop-id";
 
 pub const ALLOWED_KEYS: &[&str] = &[
     KEY_DESKTOP_TOKEN,
@@ -15,6 +17,7 @@ pub const ALLOWED_KEYS: &[&str] = &[
     KEY_PRIVATE_KEY_JWK,
     KEY_RELAY_URL,
     KEY_MODE,
+    KEY_DESKTOP_ID,
 ];
 
 pub const MODE_CLOUD: &str = "cloud";
@@ -153,38 +156,14 @@ impl<B: SecretBackend> SecretsStore<B> {
 
 pub type SecretsState = SecretsStore<KeyringBackend>;
 
-#[tauri::command]
-pub fn secrets_get(state: State<'_, SecretsState>, key: String) -> Result<Option<String>, String> {
-    state.get(&key)
-}
-
-#[tauri::command]
-pub fn secrets_set(
-    state: State<'_, SecretsState>,
-    key: String,
-    value: String,
-) -> Result<(), String> {
-    state.set(&key, &value)
-}
-
-#[tauri::command]
-pub fn secrets_delete(state: State<'_, SecretsState>, key: String) -> Result<(), String> {
-    state.delete(&key)
-}
-
-#[tauri::command]
-pub fn secrets_clear_all(state: State<'_, SecretsState>) -> Result<(), String> {
-    state.clear_all()
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::Mutex;
 
     #[derive(Default)]
-    struct InMemoryBackend {
+    pub struct InMemoryBackend {
         entries: Mutex<HashMap<(String, String), String>>,
     }
 
@@ -251,12 +230,18 @@ mod tests {
         assert_eq!(store.load_start_secrets().unwrap(), None);
 
         store
-            .set(KEY_PRIVATE_KEY_JWK, r#"{"kty":"EC","crv":"P-256","d":"abc"}"#)
+            .set(
+                KEY_PRIVATE_KEY_JWK,
+                r#"{"kty":"EC","crv":"P-256","d":"abc"}"#,
+            )
             .unwrap();
         store.set(KEY_MODE, MODE_CLOUD).unwrap();
         store.set(KEY_USER_SESSION_TOKEN, "user_tok").unwrap();
 
-        let loaded = store.load_start_secrets().unwrap().expect("expected secrets");
+        let loaded = store
+            .load_start_secrets()
+            .unwrap()
+            .expect("expected secrets");
         assert_eq!(loaded.relay_url, "wss://relay.example.com");
         assert_eq!(loaded.desktop_token, "usdt_tok");
         assert_eq!(loaded.mode, MODE_CLOUD);

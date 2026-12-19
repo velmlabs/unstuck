@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "approve",
+  "description": "Approve window: reads its prompt and sends only `approve` (enforced in sidecar_send).",
+  "windows": ["approve"],
+  "permissions": ["core:default", "allow-sidecar-send", "allow-window-get-prompt", "allow-window-close-auxiliary"]
+}

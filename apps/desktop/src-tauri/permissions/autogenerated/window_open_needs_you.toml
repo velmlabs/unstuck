@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-window-open-needs-you"
+description = "Enables the window_open_needs_you command without any pre-configured scope."
+commands.allow = ["window_open_needs_you"]
+
+[[permission]]
+identifier = "deny-window-open-needs-you"
+description = "Denies the window_open_needs_you command without any pre-configured scope."
+commands.deny = ["window_open_needs_you"]
