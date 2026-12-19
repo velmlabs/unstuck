@@ -266,11 +266,36 @@ impl KeepAwakeController {
     }
 }
 
+/// The engine's latest `profiles` and `status` reports. The engine starts with the app and can report before the
+/// webview listens; the window reads these with `sidecar_snapshot` once it does, so nothing it needs is lost.
+#[derive(Default)]
+pub struct LastReports(Mutex<Vec<serde_json::Value>>);
+
+impl LastReports {
+    const KEPT: [&'static str; 2] = ["profiles", "status"];
+
+    pub fn record(&self, ev: &SidecarEvent) {
+        let Some(t) = ev.event_type() else { return };
+        if !Self::KEPT.contains(&t) {
+            return;
+        }
+        if let Ok(mut kept) = self.0.lock() {
+            kept.retain(|e| e.get("t").and_then(|v| v.as_str()) != Some(t));
+            kept.push(ev.0.clone());
+        }
+    }
+
+    pub fn list(&self) -> Vec<serde_json::Value> {
+        self.0.lock().map(|k| k.clone()).unwrap_or_default()
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     child: Mutex<Option<CommandChild>>,
     keepawake: KeepAwakeController,
     stopping: AtomicBool,
+    last: LastReports,
 }
 
 impl Inner {
@@ -330,6 +355,10 @@ impl SidecarManager {
 
     /// (Re)sends `start` and `settings` built from the keychain and the saved settings.
     /// If the engine is not running, the spawn loop sends them when it starts.
+    pub fn snapshot(&self) -> Vec<serde_json::Value> {
+        self.inner.last.list()
+    }
+
     pub fn start_session(&self, app: &AppHandle) {
         for cmd in boot_commands(app) {
             let _ = self.inner.write(&cmd);
@@ -443,6 +472,7 @@ impl SidecarManager {
 /// prevention, prompts for the approve / needs-you windows (so their content comes from
 /// the engine, not from another window) and always-allowed pairs.
 fn handle_event(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
+    inner.last.record(ev);
     if let Some(active) = ev.should_keep_awake() {
         inner.keepawake.set_active(active);
     }
@@ -518,8 +548,32 @@ pub fn agent_downloads_dir(app_data: &std::path::Path) -> std::path::PathBuf {
     app_data.join("downloads")
 }
 
+/// The engine's latest profiles and status, for a window that started listening after they were sent.
+#[tauri::command]
+pub fn sidecar_snapshot(sidecar: tauri::State<'_, SidecarManager>) -> Vec<serde_json::Value> {
+    sidecar.snapshot()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn last_reports_keep_the_latest_profiles_and_status_only() {
+        let last = LastReports::default();
+        let ev = |v: serde_json::Value| SidecarEvent(v);
+        last.record(&ev(
+            serde_json::json!({ "t": "status", "state": "offline" }),
+        ));
+        last.record(&ev(serde_json::json!({ "t": "profiles", "profiles": [] })));
+        last.record(&ev(
+            serde_json::json!({ "t": "activity", "at": 1, "text": "x" }),
+        ));
+        last.record(&ev(serde_json::json!({ "t": "status", "state": "ready" })));
+        let kept = last.list();
+        assert_eq!(kept.len(), 2);
+        assert!(kept.contains(&serde_json::json!({ "t": "status", "state": "ready" })));
+        assert!(kept.contains(&serde_json::json!({ "t": "profiles", "profiles": [] })));
+    }
+
     #[test]
     fn agent_downloads_stay_in_the_app_folder() {
         let app_data = std::path::Path::new("/data/sh.unstuck.desktop");

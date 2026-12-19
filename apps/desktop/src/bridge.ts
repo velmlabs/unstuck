@@ -309,6 +309,8 @@ export function reduceSidecarEvent(state: DesktopAppState, event: SidecarToApp):
 export interface SidecarTransport {
   send(cmd: AppToSidecar): Promise<void>;
   listen(handler: (event: SidecarToApp) => void): Promise<() => void>;
+  /** The engine's latest reports (profiles, status), for a window that started listening after they were sent. */
+  snapshot?(): Promise<SidecarToApp[]>;
 }
 
 export interface TauriIpcDeps {
@@ -327,6 +329,10 @@ export function createTauriTransport(deps: TauriIpcDeps): SidecarTransport {
           handler(raw.payload);
         }
       });
+    },
+    async snapshot(): Promise<SidecarToApp[]> {
+      const events = await deps.invoke<unknown[]>('sidecar_snapshot');
+      return Array.isArray(events) ? events.filter(isSidecarEvent) : [];
     },
   };
 }
@@ -385,6 +391,10 @@ export function createSidecarBridge(transport: SidecarTransport): SidecarBridge 
         return;
       }
       unlisten = off;
+      // The engine may have reported before this window listened (it starts with the app): catch up.
+      const missed = await transport.snapshot?.().catch(() => []);
+      if (gen !== generation) return;
+      for (const event of missed ?? []) setState(reduceSidecarEvent(state, event));
     },
 
     stop(): void {

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-sidecar-snapshot"
+description = "Enables the sidecar_snapshot command without any pre-configured scope."
+commands.allow = ["sidecar_snapshot"]
+
+[[permission]]
+identifier = "deny-sidecar-snapshot"
+description = "Denies the sidecar_snapshot command without any pre-configured scope."
+commands.deny = ["sidecar_snapshot"]

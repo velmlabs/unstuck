@@ -15,6 +15,7 @@ const COMMANDS: &[&str] = &[
     "window_get_prompt",
     "window_close_auxiliary",
     "system_computer_name",
+    "sidecar_snapshot",
 ];
 
 fn main() {

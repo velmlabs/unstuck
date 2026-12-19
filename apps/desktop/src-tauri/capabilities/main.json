@@ -10,6 +10,7 @@
     "autostart:default",
     "deep-link:default",
     "allow-sidecar-send",
+    "allow-sidecar-snapshot",
     "allow-auth-status",
     "allow-system-computer-name",
     "allow-auth-cloud-sign-in",

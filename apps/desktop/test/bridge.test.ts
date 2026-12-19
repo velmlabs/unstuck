@@ -340,3 +340,33 @@ describe('createSidecarBridge', () => {
     expect(activeHandlers.size).toBe(0);
   });
 });
+
+describe('state reported before the window listened', () => {
+  it('applies the snapshot of the latest profiles and status once listening (the engine may report first)', async () => {
+    const fake = createFakeTransport();
+    const transport: SidecarTransport = {
+      ...fake.transport,
+      snapshot: async () => [
+        { t: 'profiles', profiles: [{ id: 'agent', name: 'Agent', isDefault: true, active: false }] },
+        { t: 'status', state: 'ready' },
+      ],
+    };
+    const bridge = createSidecarBridge(transport);
+    await bridge.start();
+    expect(bridge.getState().status).toBe('ready');
+    expect(bridge.getState().profiles.map((p) => p.name)).toEqual(['Agent']);
+  });
+
+  it('a transport without snapshot still starts', async () => {
+    const bridge = createSidecarBridge(createFakeTransport().transport);
+    await bridge.start();
+    expect(bridge.getState().profiles).toEqual([]);
+  });
+
+  it('the Tauri transport reads the snapshot from Rust and drops anything malformed', async () => {
+    const invoke = vi.fn(async (cmd: string) => (cmd === 'sidecar_snapshot' ? [{ t: 'status', state: 'agent' }, { nope: 1 }] : null));
+    const transport = createTauriTransport({ invoke: invoke as never, listen: async () => () => {} });
+    expect(await transport.snapshot!()).toEqual([{ t: 'status', state: 'agent' }]);
+    expect(invoke).toHaveBeenCalledWith('sidecar_snapshot');
+  });
+});

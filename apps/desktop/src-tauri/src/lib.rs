@@ -56,6 +56,7 @@ pub fn run() {
             windows::window_get_prompt,
             windows::window_close_auxiliary,
             system::system_computer_name,
+            sidecar::sidecar_snapshot,
         ])
         .setup(|app| {
             // The updater is only configured when the build had a signing public key
