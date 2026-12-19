@@ -1,29 +1,11 @@
-// Cross-agent live Inbox poller: fetches sealed alerts from Cloud, unseals them
-// locally with the desktop's P-256 private key, validates viewer URL origins,
-// tracks waiting count, and notifies on newly seen sessions.
-import { openAlert, parseAlertFragment, type SessionMode } from '@velmlabs/unstuck-protocol';
-import { CLOUD_ORIGIN } from './auth';
+// Cross-agent live Inbox poller. Rust (`inbox_poll`) fetches the sealed alerts with the
+// desktop token and unseals them with the device private key, so neither reaches the
+// webview; this module re-checks viewer URL origins, tracks the waiting count and
+// notifies on newly seen sessions.
+import type { SessionMode } from '@velmlabs/unstuck-protocol';
 
 export const DEFAULT_VIEW_ORIGIN = 'https://view.unstuck.sh';
 export const DEFAULT_POLL_INTERVAL_MS = 5_000;
-
-export interface RawInboxAlert {
-  sessionId: string;
-  kind?: string;
-  agentName?: string;
-  keyName?: string;
-  deviceId?: string;
-  createdAt: number;
-  expiresAt: number;
-  status?: string;
-  blob: string;
-  viewerUrl: string;
-}
-
-export interface RawInboxResponse {
-  account?: string;
-  alerts?: RawInboxAlert[];
-}
 
 export interface InboxItem {
   sessionId: string;
@@ -47,15 +29,26 @@ export interface InboxState {
   rejectedCount: number;
 }
 
+/** Result of the Rust `inbox_poll` command (alerts already unsealed). */
+export interface InboxPollResult {
+  status: number;
+  error?: string;
+  items: InboxItem[];
+  rejectedCount: number;
+}
+
+export type InboxFetch = () => Promise<InboxPollResult>;
+
+export function createTauriInboxFetch(
+  invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
+): InboxFetch {
+  return () => invoke<InboxPollResult>('inbox_poll');
+}
+
 export interface InboxPollerOptions {
-  desktopToken: string;
-  privateKeyJwk: JsonWebKey;
-  deviceId?: string;
-  grant?: string;
-  cloudOrigin?: string;
+  fetchInbox: InboxFetch;
   viewOrigin?: string;
   pollIntervalMs?: number;
-  fetchFn?: typeof fetch;
   onNewAlert?: (item: InboxItem) => void | Promise<void>;
   onUnauthorized?: () => void;
 }
@@ -66,7 +59,6 @@ export interface InboxPoller {
   pollOnce(): Promise<InboxItem[]>;
   start(): void;
   stop(): void;
-  verifyAlertSender(sessionId: string): Promise<{ keyName: string } | null>;
 }
 
 /**
@@ -89,19 +81,9 @@ export function validateViewerUrl(rawUrl: string, allowedOrigin = DEFAULT_VIEW_O
   return parsed.toString();
 }
 
-export async function importDevicePrivateKey(jwk: JsonWebKey): Promise<CryptoKey> {
-  return crypto.subtle.importKey('jwk', jwk, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
-}
-
-function resolveDeviceId(raw: RawInboxAlert, validatedUrl: string, configuredDeviceId?: string): string {
-  return configuredDeviceId ?? parseAlertFragment(new URL(validatedUrl).hash)?.deviceId ?? raw.deviceId ?? '';
-}
-
 export function createInboxPoller(opts: InboxPollerOptions): InboxPoller {
-  const cloudOrigin = (opts.cloudOrigin ?? CLOUD_ORIGIN).replace(/\/$/, '');
   const viewOrigin = opts.viewOrigin ?? DEFAULT_VIEW_ORIGIN;
   const pollIntervalMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
-  const fetchFn = opts.fetchFn ?? fetch;
 
   let state: InboxState = {
     items: [],
@@ -113,7 +95,6 @@ export function createInboxPoller(opts: InboxPollerOptions): InboxPoller {
 
   const listeners = new Set<(next: InboxState) => void>();
   const seenSessionIds = new Set<string>();
-  let keyPromise: Promise<CryptoKey> | null = null;
   let timer: ReturnType<typeof setInterval> | null = null;
   let stopped = false;
   let seq = 0;
@@ -129,112 +110,55 @@ export function createInboxPoller(opts: InboxPollerOptions): InboxPoller {
     }
   }
 
-  function getPrivateKey(): Promise<CryptoKey> {
-    if (!keyPromise) {
-      keyPromise = importDevicePrivateKey(opts.privateKeyJwk);
-    }
-    return keyPromise;
-  }
-
   async function pollOnce(): Promise<InboxItem[]> {
     if (stopped) return state.items;
     const mySeq = ++seq;
     emit({ loading: true });
     try {
-      const headers = new Headers({ authorization: `Bearer ${opts.desktopToken}` });
-      if (opts.grant) {
-        headers.set('x-unstuck-grant', opts.grant);
-      }
-
-      const res = await fetchFn(`${cloudOrigin}/api/v1/devices/self/inbox`, { headers });
+      const res = await opts.fetchInbox();
       if (isStale(mySeq)) return state.items;
       if (res.status === 401) {
         opts.onUnauthorized?.();
         emit({ loading: false, error: 'Inbox unauthorized (401)' });
         return state.items;
       }
-      const body = (await res.json().catch(() => null)) as (RawInboxResponse & { error?: string }) | null;
-      if (isStale(mySeq)) return state.items;
-      if (!res.ok) {
-        emit({ loading: false, error: body?.error ?? `Inbox request failed (${res.status})` });
+      if (res.status < 200 || res.status >= 300) {
+        emit({ loading: false, error: res.error ?? `Inbox request failed (${res.status})` });
         return state.items;
       }
 
-      const rawAlerts = Array.isArray(body?.alerts) ? body.alerts : [];
-      if (rawAlerts.length === 0) {
-        emit({ items: [], waitingCount: 0, loading: false, error: null, rejectedCount: 0 });
-        return [];
-      }
-
-      const privateKey = await getPrivateKey();
-      const unsealed: InboxItem[] = [];
-      let rejectedCount = 0;
-
-      for (const raw of rawAlerts) {
-        const safeUrl = validateViewerUrl(raw.viewerUrl, viewOrigin);
+      const items: InboxItem[] = [];
+      let rejectedCount = res.rejectedCount;
+      for (const item of res.items) {
+        const safeUrl = validateViewerUrl(item.viewerUrl, viewOrigin);
         if (!safeUrl) {
           rejectedCount += 1;
           continue;
         }
-        const deviceId = resolveDeviceId(raw, safeUrl, opts.deviceId);
-        const payload = await openAlert(privateKey, deviceId, raw.sessionId, raw.blob);
-        if (!payload) {
-          rejectedCount += 1;
-          continue;
-        }
-        const mode: SessionMode = payload.mode ?? 'control';
-        const agentName = raw.agentName ?? raw.keyName ?? 'Agent';
-        unsealed.push({
-          sessionId: raw.sessionId,
-          kind: raw.kind ?? mode,
-          agentName,
-          keyName: raw.keyName ?? agentName,
-          createdAt: raw.createdAt,
-          expiresAt: payload.expiresAt,
-          site: payload.site,
-          reason: payload.reason,
-          mode,
-          question: payload.question,
-          viewerUrl: safeUrl,
-        });
+        items.push({ ...item, viewerUrl: safeUrl });
       }
 
-      if (isStale(mySeq)) return state.items;
-
       emit({
-        items: unsealed,
-        waitingCount: unsealed.length,
+        items,
+        waitingCount: items.length,
         loading: false,
         error: null,
         rejectedCount,
       });
 
-      for (const item of unsealed) {
+      for (const item of items) {
         if (!seenSessionIds.has(item.sessionId)) {
           seenSessionIds.add(item.sessionId);
           void opts.onNewAlert?.(item);
         }
       }
 
-      return unsealed;
+      return items;
     } catch (err) {
       if (isStale(mySeq)) return state.items;
-      const msg = err instanceof Error && err.message ? err.message : 'Failed to poll inbox';
+      const msg = err instanceof Error && err.message ? err.message : typeof err === 'string' && err ? err : 'Failed to poll inbox';
       emit({ loading: false, error: msg });
       return state.items;
-    }
-  }
-
-  async function verifyAlertSender(sessionId: string): Promise<{ keyName: string } | null> {
-    try {
-      const res = await fetchFn(`${cloudOrigin}/api/v1/devices/self/alerts/${encodeURIComponent(sessionId)}`, {
-        headers: { authorization: `Bearer ${opts.desktopToken}` },
-      });
-      if (!res.ok) return null;
-      const body = (await res.json().catch(() => null)) as { keyName?: unknown } | null;
-      return typeof body?.keyName === 'string' ? { keyName: body.keyName } : null;
-    } catch {
-      return null;
     }
   }
 
@@ -263,6 +187,5 @@ export function createInboxPoller(opts: InboxPollerOptions): InboxPoller {
         timer = null;
       }
     },
-    verifyAlertSender,
   };
 }

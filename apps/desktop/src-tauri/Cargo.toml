@@ -1,6 +1,6 @@
 [package]
 name = "unstuck-desktop"
-version = "0.5.0"
+version = "0.1.0"
 description = "Unstuck Desktop: Tauri 2 shell wrapping the unstuck-engine sidecar"
 authors = ["Velm Labs"]
 license = "Apache-2.0"
@@ -27,3 +27,10 @@ keepawake = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "time", "rt"] }
+reqwest = { version = "0.13", features = ["json"] }
+p256 = { version = "0.13", features = ["ecdh"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+hkdf = "0.12"
+sha2 = "0.10"
+aes-gcm = "0.10"
+base64 = "0.22"

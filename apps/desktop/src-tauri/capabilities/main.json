@@ -1,0 +1,25 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main",
+  "description": "Main window: hub UI. Cloud calls, sign-in and the engine go through Rust commands; no shell access and no secrets.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "opener:default",
+    "notification:default",
+    "autostart:default",
+    "deep-link:default",
+    "allow-sidecar-send",
+    "allow-auth-status",
+    "allow-auth-cloud-sign-in",
+    "allow-auth-pair-self-hosted",
+    "allow-auth-sign-out",
+    "allow-cloud-request",
+    "allow-inbox-poll",
+    "allow-tray-set-status",
+    "allow-window-open-approve",
+    "allow-window-open-needs-you",
+    "allow-window-open-viewer",
+    "allow-window-close-auxiliary"
+  ]
+}

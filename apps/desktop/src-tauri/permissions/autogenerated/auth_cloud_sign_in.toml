@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-auth-cloud-sign-in"
+description = "Enables the auth_cloud_sign_in command without any pre-configured scope."
+commands.allow = ["auth_cloud_sign_in"]
+
+[[permission]]
+identifier = "deny-auth-cloud-sign-in"
+description = "Denies the auth_cloud_sign_in command without any pre-configured scope."
+commands.deny = ["auth_cloud_sign_in"]

@@ -104,12 +104,13 @@ pub fn open_auxiliary_window(app: &AppHandle, spec: &AuxiliaryWindowSpec) -> Res
         return Ok(());
     }
 
-    let mut builder = WebviewWindowBuilder::new(app, spec.label, WebviewUrl::App(spec.url_path.into()))
-        .title(spec.title)
-        .inner_size(spec.width, spec.height)
-        .always_on_top(spec.always_on_top)
-        .resizable(spec.resizable)
-        .decorations(spec.decorations);
+    let mut builder =
+        WebviewWindowBuilder::new(app, spec.label, WebviewUrl::App(spec.url_path.into()))
+            .title(spec.title)
+            .inner_size(spec.width, spec.height)
+            .always_on_top(spec.always_on_top)
+            .resizable(spec.resizable)
+            .decorations(spec.decorations);
 
     if spec.label == NEEDS_YOU_WINDOW_LABEL {
         let screen_width = app
@@ -137,36 +138,30 @@ pub fn close_auxiliary_window(app: &AppHandle, label: &str) {
     }
 }
 
+/// Shows the approve window. Its content comes from the engine's `approve_request`
+/// event (stored by Rust), never from another window.
 #[tauri::command]
-pub fn window_open_approve(
-    app: AppHandle,
-    state: State<'_, AuxiliaryPromptState>,
-    prompt: Option<Value>,
-) -> Result<(), String> {
-    if prompt.is_some() {
-        state.set(APPROVE_WINDOW_LABEL, prompt);
-    }
+pub fn window_open_approve(app: AppHandle) -> Result<(), String> {
     open_auxiliary_window(&app, &approve_window_spec())
 }
 
 #[tauri::command]
-pub fn window_open_needs_you(
-    app: AppHandle,
-    state: State<'_, AuxiliaryPromptState>,
-    prompt: Option<Value>,
-) -> Result<(), String> {
-    if prompt.is_some() {
-        state.set(NEEDS_YOU_WINDOW_LABEL, prompt);
-    }
+pub fn window_open_needs_you(app: AppHandle) -> Result<(), String> {
     open_auxiliary_window(&app, &needs_you_window_spec())
+}
+
+/// A window may read only its own prompt.
+pub fn prompt_label_allowed(caller: &str, label: &str) -> bool {
+    (label == APPROVE_WINDOW_LABEL || label == NEEDS_YOU_WINDOW_LABEL) && caller == label
 }
 
 #[tauri::command]
 pub fn window_get_prompt(
+    window: tauri::Window,
     state: State<'_, AuxiliaryPromptState>,
     label: String,
 ) -> Result<Option<Value>, String> {
-    if label != APPROVE_WINDOW_LABEL && label != NEEDS_YOU_WINDOW_LABEL {
+    if !prompt_label_allowed(window.label(), &label) {
         return Err(format!("unsupported auxiliary window label: {label}"));
     }
     Ok(state.get(&label))
@@ -177,7 +172,10 @@ pub fn window_get_prompt(
 pub fn validate_viewer_url(raw_url: &str) -> Result<Url, String> {
     let parsed = Url::parse(raw_url).map_err(|e| format!("invalid viewer URL: {e}"))?;
     if parsed.scheme() != "https" {
-        return Err(format!("viewer URL must use https scheme: {}", parsed.scheme()));
+        return Err(format!(
+            "viewer URL must use https scheme: {}",
+            parsed.scheme()
+        ));
     }
     if parsed.host_str() != Some(VIEWER_ALLOWED_HOST) {
         return Err(format!(
@@ -247,8 +245,21 @@ mod tests {
     }
 
     #[test]
+    fn windows_read_only_their_own_prompt() {
+        assert!(prompt_label_allowed("approve", "approve"));
+        assert!(prompt_label_allowed("needs-you", "needs-you"));
+        assert!(!prompt_label_allowed("main", "approve"));
+        assert!(!prompt_label_allowed("needs-you", "approve"));
+        assert!(!prompt_label_allowed("viewer", "viewer"));
+        assert!(!prompt_label_allowed("main", "main"));
+    }
+
+    #[test]
     fn needs_you_banner_position_places_top_right_and_clamps() {
-        assert_eq!(needs_you_banner_position(1440.0, 420.0, 20.0), (1000.0, 20.0));
+        assert_eq!(
+            needs_you_banner_position(1440.0, 420.0, 20.0),
+            (1000.0, 20.0)
+        );
         assert_eq!(needs_you_banner_position(300.0, 420.0, 20.0), (0.0, 20.0));
     }
 

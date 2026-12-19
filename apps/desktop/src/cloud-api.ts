@@ -1,5 +1,6 @@
-// Typed Bearer client for Unstuck Cloud management endpoints.
-import { CLOUD_ORIGIN } from './auth';
+// Typed client for Unstuck Cloud management endpoints. Requests go through the Rust
+// `cloud_request` command, which pins the origin, allow-lists the routes and adds the
+// user session token; the token never reaches the webview.
 
 export type CloudHistoryState = 'running' | 'opened' | 'not_opened';
 export type CloudPlan = 'basic' | 'pro' | 'scale';
@@ -123,7 +124,6 @@ export interface CloudApi {
   startPlanCheckout(plan: CloudPlan): Promise<string>;
   getPortalUrl(): Promise<string | null>;
   renameSelf(name: string): Promise<{ id: string; name: string }>;
-  deleteSelf(desktopToken: string): Promise<void>;
   listDevices(): Promise<CloudDeviceInfo[]>;
   renameDevice(id: string, label: string): Promise<void>;
   deleteDevice(id: string): Promise<void>;
@@ -131,25 +131,32 @@ export interface CloudApi {
   createPairingCode(): Promise<CloudPairingCode>;
 }
 
+export interface CloudResponse {
+  status: number;
+  body: unknown;
+}
+
+export type CloudTransport = (method: 'GET' | 'POST' | 'PATCH' | 'DELETE', path: string, body?: unknown) => Promise<CloudResponse>;
+
+export function createTauriCloudTransport(
+  invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
+): CloudTransport {
+  return (method, path, body) => invoke<CloudResponse>('cloud_request', { method, path, body: body ?? null });
+}
+
 export interface CloudApiOptions {
-  token: string;
-  baseUrl?: string;
-  fetchFn?: typeof fetch;
+  transport: CloudTransport;
   onUnauthorized?: () => void;
 }
 
+interface RequestInit {
+  method?: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+  body?: unknown;
+}
+
 export function createCloudApi(opts: CloudApiOptions): CloudApi {
-  const baseUrl = (opts.baseUrl ?? CLOUD_ORIGIN).replace(/\/$/, '');
-  const fetchFn = opts.fetchFn ?? fetch;
-
-  async function request<T>(path: string, init: RequestInit = {}, overrideToken?: string): Promise<T> {
-    const headers = new Headers(init.headers);
-    headers.set('authorization', `Bearer ${overrideToken ?? opts.token}`);
-    if (init.body && !headers.has('content-type')) {
-      headers.set('content-type', 'application/json');
-    }
-
-    const res = await fetchFn(`${baseUrl}${path}`, { ...init, headers });
+  async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+    const res = await opts.transport(init.method ?? 'GET', path, init.body);
     if (res.status === 401) {
       opts.onUnauthorized?.();
       throw new AuthRevokedError();
@@ -157,8 +164,8 @@ export function createCloudApi(opts: CloudApiOptions): CloudApi {
     if (res.status === 204) {
       return undefined as T;
     }
-    const body = (await res.json().catch(() => null)) as Record<string, unknown> | null;
-    if (!res.ok) {
+    const body = (res.body && typeof res.body === 'object' ? res.body : null) as Record<string, unknown> | null;
+    if (res.status < 200 || res.status >= 300) {
       const msg = typeof body?.error === 'string' ? body.error : `Request failed (${res.status})`;
       throw new Error(msg);
     }
@@ -187,14 +194,14 @@ export function createCloudApi(opts: CloudApiOptions): CloudApi {
     createKey(name: string) {
       return request<{ id?: string; key: string }>('/api/v1/keys', {
         method: 'POST',
-        body: JSON.stringify({ name }),
+        body: { name },
       });
     },
 
     async updateKey(id: string, patch: { name?: string; canAlert?: boolean }) {
       await request(`/api/v1/keys/${encodeURIComponent(id)}`, {
         method: 'PATCH',
-        body: JSON.stringify(patch),
+        body: patch,
       });
     },
 
@@ -209,7 +216,7 @@ export function createCloudApi(opts: CloudApiOptions): CloudApi {
     async startCheckout(pack: 'p500' | 'p2500') {
       const res = await request<{ url?: string }>('/api/v1/billing/checkout', {
         method: 'POST',
-        body: JSON.stringify({ pack }),
+        body: { pack },
       });
       if (!res.url) throw new Error('checkout_failed');
       return res.url;
@@ -218,7 +225,7 @@ export function createCloudApi(opts: CloudApiOptions): CloudApi {
     async startPlanCheckout(plan: CloudPlan) {
       const res = await request<{ url?: string }>('/api/v1/billing/plan-checkout', {
         method: 'POST',
-        body: JSON.stringify({ plan }),
+        body: { plan },
       });
       if (!res.url) throw new Error('checkout_failed');
       return res.url;
@@ -232,12 +239,8 @@ export function createCloudApi(opts: CloudApiOptions): CloudApi {
     renameSelf(name: string) {
       return request<{ id: string; name: string }>('/api/v1/desktop/self', {
         method: 'PATCH',
-        body: JSON.stringify({ name }),
+        body: { name },
       });
-    },
-
-    async deleteSelf(desktopToken: string) {
-      await request('/api/v1/desktop/self', { method: 'DELETE' }, desktopToken);
     },
 
     async listDevices() {
@@ -248,7 +251,7 @@ export function createCloudApi(opts: CloudApiOptions): CloudApi {
     async renameDevice(id: string, label: string) {
       await request(`/api/v1/devices/${encodeURIComponent(id)}`, {
         method: 'PATCH',
-        body: JSON.stringify({ label }),
+        body: { label },
       });
     },
 

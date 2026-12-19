@@ -56,12 +56,12 @@ describe('isSidecarEvent', () => {
       },
       { t: 'profiles', profiles: [{ id: 'default', name: 'Default', isDefault: true, active: false }] },
       { t: 'profile_sites', id: 'default', sites: [{ domain: 'github.com', cookieCount: 2 }] },
-      { t: 'approve_request', sessionId: 'sess-1', keyName: 'Claude', keyHint: 'usk_ab12', profileName: 'Default' },
+      { t: 'approve_request', sessionId: 'sess-1', keyId: 'key_1', keyName: 'Claude', keyHint: 'usk_ab12', profileId: 'default', profileName: 'Default' },
       { t: 'needs_you', site: 'bank.example', kind: '2fa' },
       { t: 'activity', at: 1700000000000, text: 'Opened example.com' },
       { t: 'error', error: 'auth_revoked', detail: 'token expired' },
       { t: 'error', error: 'profile_error' },
-      { t: 'always_allowed', keyHint: 'usk_ab12' },
+      { t: 'always_allowed', keyId: 'key_1', keyHint: 'usk_ab12', keyName: 'Claude', profileId: 'default', profileName: 'Default' },
     ];
     for (const msg of valid) {
       expect(isSidecarEvent(msg)).toBe(true);
@@ -95,6 +95,10 @@ describe('isSidecarEvent', () => {
     expect(isSidecarEvent({ t: 'error', error: 'not_a_real_error' })).toBe(false);
     expect(isSidecarEvent({ t: 'error', error: 'auth_revoked', detail: 123 })).toBe(false);
     expect(isSidecarEvent({ t: 'always_allowed', keyHint: 123 })).toBe(false);
+    // Old hint-only events are refused: grants are per key id and profile.
+    expect(isSidecarEvent({ t: 'always_allowed', keyHint: 'ab12' })).toBe(false);
+    expect(isSidecarEvent({ t: 'always_allowed', keyId: 'k', keyHint: 'ab12', keyName: 'n', profileId: '', profileName: 'p' })).toBe(false);
+    expect(isSidecarEvent({ t: 'approve_request', sessionId: 's', keyName: 'a', keyHint: 'b', profileName: 'c' })).toBe(false);
   });
 });
 
@@ -105,8 +109,10 @@ describe('reduceSidecarEvent', () => {
     state = reduceSidecarEvent(state, {
       t: 'approve_request',
       sessionId: 's1',
+      keyId: 'key_x',
       keyName: 'Agent',
       keyHint: 'usk_1234',
+      profileId: 'default',
       profileName: 'Default',
     });
 
@@ -163,10 +169,13 @@ describe('reduceSidecarEvent', () => {
     });
     expect(state.profileSitesById.work).toEqual([{ domain: 'github.com', cookieCount: 3 }]);
 
-    state = reduceSidecarEvent(state, { t: 'always_allowed', keyHint: 'usk_1111' });
-    const sameRef = reduceSidecarEvent(state, { t: 'always_allowed', keyHint: 'usk_1111' });
+    const grant = { keyId: 'k1', keyHint: '1111', keyName: 'Claude', profileId: 'work', profileName: 'Work' };
+    state = reduceSidecarEvent(state, { t: 'always_allowed', ...grant });
+    const sameRef = reduceSidecarEvent(state, { t: 'always_allowed', ...grant });
     expect(sameRef).toBe(state);
-    expect(state.alwaysAllowedHints).toEqual(['usk_1111']);
+    // Same key on another profile is a separate grant.
+    state = reduceSidecarEvent(state, { t: 'always_allowed', ...grant, profileId: 'personal', profileName: 'Personal' });
+    expect(state.alwaysAllowed).toEqual([grant, { ...grant, profileId: 'personal', profileName: 'Personal' }]);
 
     for (let i = 0; i < MAX_ACTIVITY_ENTRIES + 5; i++) {
       state = reduceSidecarEvent(state, { t: 'activity', at: i, text: `step-${i}` });
@@ -234,8 +243,10 @@ describe('createSidecarBridge', () => {
     fake.emit({
       t: 'approve_request',
       sessionId: 'sess-9',
+      keyId: 'key_x',
       keyName: 'Cursor',
       keyHint: 'usk_9999',
+      profileId: 'default',
       profileName: 'Default',
     });
     await bridge.approve('sess-9', 'once');

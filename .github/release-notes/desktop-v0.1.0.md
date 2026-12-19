@@ -1,6 +1,6 @@
 ## Unstuck Desktop 0.1.0
 
-First desktop release of Unstuck for macOS (Apple Silicon and Intel) and Windows (x64). Bundles the `unstuck-engine` sidecar, system tray, native takeover and approval prompts, and automatic update checks.
+First desktop release of Unstuck for macOS (Apple Silicon and Intel) and Windows (x64). Bundles the `unstuck-engine` sidecar, system tray, and native takeover and approval prompts.
 
 ### Downloads
 - **macOS (Apple Silicon):** `Unstuck_*_aarch64.dmg`
@@ -30,4 +30,4 @@ Every release includes `SHA256SUMS.txt`. Verify your installer before opening it
 
 ### Updates
 
-In-app updates are verified cryptographically against the signed manifest (`desktop-latest.json`) published alongside each desktop release.
+When this release was built with updater signing enabled, it includes `desktop-latest.json` and `.sig` files, and the app checks for signed updates. Releases built without the signing key have the updater turned off: download new versions from the Releases page.

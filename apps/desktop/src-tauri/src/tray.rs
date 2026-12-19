@@ -129,10 +129,7 @@ impl TrayManager {
     }
 
     pub fn current_state(&self) -> TrayState {
-        self.state
-            .lock()
-            .map(|g| *g)
-            .unwrap_or(TrayState::Offline)
+        self.state.lock().map(|g| *g).unwrap_or(TrayState::Offline)
     }
 
     pub fn set_state(&self, next: TrayState) {
@@ -156,9 +153,13 @@ pub fn dispatch_menu_action(app: &AppHandle, action: TrayMenuAction) {
             let _ = sidecar.send(serde_json::json!({ "t": "open_agent_browser" }));
         }
         TrayMenuAction::Quit => {
-            let sidecar = app.state::<SidecarManager>();
-            sidecar.shutdown();
-            app.exit(0);
+            // Let the engine close Chrome cleanly, then exit (kill after the timeout).
+            let app = app.clone();
+            std::thread::spawn(move || {
+                app.state::<SidecarManager>()
+                    .quit_and_wait(crate::sidecar::QUIT_TIMEOUT);
+                app.exit(0);
+            });
         }
     }
 }
@@ -236,7 +237,12 @@ mod tests {
         let labels: Vec<&str> = ready_items.iter().map(|i| i.label).collect();
         assert_eq!(
             labels,
-            vec!["Open Unstuck", "Stop agent", "Open the Agent browser", "Quit"]
+            vec![
+                "Open Unstuck",
+                "Stop agent",
+                "Open the Agent browser",
+                "Quit"
+            ]
         );
         assert!(!ready_items[1].enabled);
 
@@ -260,8 +266,14 @@ mod tests {
         assert_eq!(mgr.current_state(), TrayState::NeedsYou);
         assert_eq!(TrayState::from_status_str("bogus"), None);
 
-        assert_eq!(menu_action_from_id("open_unstuck"), Some(TrayMenuAction::OpenUnstuck));
-        assert_eq!(menu_action_from_id("stop_agent"), Some(TrayMenuAction::StopAgent));
+        assert_eq!(
+            menu_action_from_id("open_unstuck"),
+            Some(TrayMenuAction::OpenUnstuck)
+        );
+        assert_eq!(
+            menu_action_from_id("stop_agent"),
+            Some(TrayMenuAction::StopAgent)
+        );
         assert_eq!(
             menu_action_from_id("open_agent_browser"),
             Some(TrayMenuAction::OpenAgentBrowser)

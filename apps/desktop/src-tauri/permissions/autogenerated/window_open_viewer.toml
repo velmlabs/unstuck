@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-window-open-viewer"
+description = "Enables the window_open_viewer command without any pre-configured scope."
+commands.allow = ["window_open_viewer"]
+
+[[permission]]
+identifier = "deny-window-open-viewer"
+description = "Denies the window_open_viewer command without any pre-configured scope."
+commands.deny = ["window_open_viewer"]

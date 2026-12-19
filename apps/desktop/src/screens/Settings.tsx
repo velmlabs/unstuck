@@ -36,10 +36,10 @@ export function Settings({
     }
   }
 
-  function removeAllowedKey(hint: string) {
+  function removeAllowedKey(keyId: string, profileId: string) {
     onUpdateSettings({
       ...settings,
-      allowedKeys: settings.allowedKeys.filter((k) => k !== hint),
+      allowedKeys: settings.allowedKeys.filter((k) => k.keyId !== keyId || k.profileId !== profileId),
     });
   }
 
@@ -99,10 +99,17 @@ export function Settings({
           </p>
         ) : (
           <ul style={{ margin: 0, paddingLeft: 18 }}>
-            {settings.allowedKeys.map((hint) => (
-              <li key={hint} className="between" style={{ padding: '4px 0' }}>
-                <code>…{hint}</code>
-                <button type="button" className="btn" onClick={() => removeAllowedKey(hint)}>
+            {settings.allowedKeys.map((entry) => (
+              <li key={`${entry.keyId}:${entry.profileId}`} className="between" style={{ padding: '4px 0' }}>
+                <span>
+                  {entry.keyName} (<code>…{entry.keyHint}</code>) on {entry.profileName}
+                </span>
+                <button
+                  type="button"
+                  className="btn"
+                  aria-label={`Remove ${entry.keyName} on ${entry.profileName}`}
+                  onClick={() => removeAllowedKey(entry.keyId, entry.profileId)}
+                >
                   Remove
                 </button>
               </li>

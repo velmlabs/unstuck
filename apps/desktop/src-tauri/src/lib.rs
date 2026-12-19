@@ -1,19 +1,27 @@
+pub mod auth;
+pub mod cloud;
+pub mod crypto;
 pub mod secrets;
+pub mod settings;
 pub mod sidecar;
 pub mod tray;
 pub mod windows;
 
+use std::time::Duration;
+
 use tauri::Manager;
 use tauri_plugin_autostart::MacosLauncher;
 
+use crate::cloud::HttpClient;
 use crate::secrets::SecretsState;
+use crate::settings::{SettingsStore, SETTINGS_FILE};
 use crate::sidecar::SidecarManager;
 use crate::tray::TrayManager;
 use crate::windows::AuxiliaryPromptState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             windows::show_main_window(app);
         }))
@@ -24,18 +32,22 @@ pub fn run() {
             MacosLauncher::LaunchAgent,
             Some(vec![]),
         ))
-        .plugin(tauri_plugin_updater::Builder::new().build())
+        // Used by Rust only (to run the engine); no window has `shell:*` permissions.
         .plugin(tauri_plugin_shell::init())
         .manage(SecretsState::default())
+        .manage(SettingsStore::default())
+        .manage(HttpClient::default())
         .manage(SidecarManager::new())
         .manage(TrayManager::new())
         .manage(AuxiliaryPromptState::default())
         .invoke_handler(tauri::generate_handler![
             sidecar::sidecar_send,
-            secrets::secrets_get,
-            secrets::secrets_set,
-            secrets::secrets_delete,
-            secrets::secrets_clear_all,
+            auth::auth_status,
+            auth::auth_cloud_sign_in,
+            auth::auth_pair_self_hosted,
+            auth::auth_sign_out,
+            cloud::cloud_request,
+            cloud::inbox_poll,
             tray::tray_set_status,
             windows::window_open_approve,
             windows::window_open_needs_you,
@@ -44,6 +56,16 @@ pub fn run() {
             windows::window_close_auxiliary,
         ])
         .setup(|app| {
+            // The updater is only configured when the build had a signing public key
+            // (`desktop-manifest.mjs updater-config` in CI); otherwise it stays off.
+            if app.config().plugins.0.contains_key("updater") {
+                app.handle()
+                    .plugin(tauri_plugin_updater::Builder::new().build())?;
+            }
+            if let Ok(dir) = app.path().app_config_dir() {
+                app.state::<SettingsStore>()
+                    .load_from(dir.join(SETTINGS_FILE));
+            }
             let sidecar = app.state::<SidecarManager>();
             sidecar.spawn_loop(app.handle().clone());
             let tray = app.state::<TrayManager>();
@@ -51,13 +73,22 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
+            // Closing the main window keeps Unstuck running in the tray.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == windows::MAIN_WINDOW_LABEL {
-                    let sidecar = window.app_handle().state::<SidecarManager>();
-                    sidecar.shutdown();
+                    api.prevent_close();
+                    let _ = window.hide();
                 }
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running Unstuck Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building Unstuck Desktop");
+
+    app.run(|app, event| {
+        if let tauri::RunEvent::Exit = event {
+            // Covers exits that did not go through the tray's Quit (e.g. Cmd+Q).
+            app.state::<SidecarManager>()
+                .quit_and_wait(Duration::from_secs(2));
+        }
+    });
 }

@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -8,6 +8,10 @@ use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
 use crate::secrets::{SecretsState, StoredSidecarSecrets};
+use crate::settings::{AllowedKey, HostSettings, SettingsStore};
+use crate::windows::{
+    AuxiliaryPromptState, APPROVE_WINDOW_LABEL, MAIN_WINDOW_LABEL, NEEDS_YOU_WINDOW_LABEL,
+};
 
 pub const SIDECAR_BIN_NAME: &str = "binaries/unstuck-engine";
 pub const SIDECAR_ARGS: &[&str] = &["desktop-host"];
@@ -15,6 +19,11 @@ pub const SIDECAR_EVENT_NAME: &str = "sidecar";
 
 pub const BACKOFF_INITIAL_SECS: u64 = 1;
 pub const BACKOFF_MAX_SECS: u64 = 30;
+
+/// Longest sidecar stdout line kept; longer lines are dropped with a warning.
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// How long Quit waits for the engine (and its Chrome) to exit before killing it.
+pub const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Exponential restart backoff starting at 1s and capped at 30s:
 /// attempt 0 -> 1s, 1 -> 2s, 2 -> 4s, 3 -> 8s, 4 -> 16s, 5+ -> 30s.
@@ -39,13 +48,12 @@ pub fn build_spawn_spec() -> SpawnSpec {
     }
 }
 
+/// The `start` command, built only in Rust from the keychain and the saved settings.
 pub fn build_start_command(
     secrets: &StoredSidecarSecrets,
     profiles_dir: &str,
     downloads_dir: &str,
-    allow_private: bool,
-    ask_every_connect: bool,
-    allowed_keys: &[String],
+    settings: &HostSettings,
 ) -> serde_json::Value {
     serde_json::json!({
         "t": "start",
@@ -54,10 +62,33 @@ pub fn build_start_command(
         "privateKeyJwk": secrets.private_key_jwk,
         "profilesDir": profiles_dir,
         "downloadsDir": downloads_dir,
-        "allowPrivate": allow_private,
-        "askEveryConnect": ask_every_connect,
-        "allowedKeys": allowed_keys,
+        "allowPrivate": settings.allow_private,
+        "askEveryConnect": settings.ask_every_connect,
+        "allowedKeys": settings.allowed_keys,
     })
+}
+
+/// Which app->sidecar messages each window may send. `start` and `quit` never come
+/// from the webview: Rust owns the engine's credentials and lifecycle.
+pub fn allowed_for_window(label: &str, t: &str) -> bool {
+    match label {
+        MAIN_WINDOW_LABEL => matches!(
+            t,
+            "settings"
+                | "stop_agent"
+                | "open_agent_browser"
+                | "profile_list"
+                | "profile_create"
+                | "profile_rename"
+                | "profile_wipe"
+                | "profile_delete"
+                | "profile_sites"
+                | "profile_clear_site"
+        ),
+        APPROVE_WINDOW_LABEL => t == "approve",
+        NEEDS_YOU_WINDOW_LABEL => t == "needs_you_answer",
+        _ => false,
+    }
 }
 
 pub fn encode_json_line(cmd: &serde_json::Value) -> Result<String, String> {
@@ -100,19 +131,49 @@ impl SidecarEvent {
             _ => None,
         }
     }
+
+    /// The `{ keyId, profileId }` pair of an `always_allowed` event.
+    pub fn always_allowed_pair(&self) -> Option<AllowedKey> {
+        if self.event_type() != Some("always_allowed") {
+            return None;
+        }
+        let key_id = self.0.get("keyId")?.as_str()?;
+        let profile_id = self.0.get("profileId")?.as_str()?;
+        (!key_id.is_empty() && !profile_id.is_empty()).then(|| AllowedKey {
+            key_id: key_id.to_string(),
+            profile_id: profile_id.to_string(),
+        })
+    }
 }
 
 /// Incremental JSON-lines parser that buffers raw bytes so multi-byte UTF-8
 /// characters and partial JSON frames split across arbitrary chunk boundaries
-/// decode cleanly.
-#[derive(Default)]
+/// decode cleanly. Lines longer than `max_line` bytes are dropped (one `Err` each).
 pub struct JsonLineParser {
     buf: Vec<u8>,
+    skipping: bool,
+    max_line: usize,
 }
+
+impl Default for JsonLineParser {
+    fn default() -> Self {
+        Self::with_max_line(MAX_LINE_BYTES)
+    }
+}
+
+const OVERSIZED_LINE: &str = "sidecar output line too long; dropped";
 
 impl JsonLineParser {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_max_line(max_line: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            skipping: false,
+            max_line,
+        }
     }
 
     pub fn push(&mut self, chunk: &str) -> Vec<Result<SidecarEvent, String>> {
@@ -120,24 +181,52 @@ impl JsonLineParser {
     }
 
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<Result<SidecarEvent, String>> {
-        self.buf.extend_from_slice(chunk);
         let mut events = Vec::new();
-
-        while let Some(newline_idx) = self.buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = self.buf.drain(..=newline_idx).collect();
-            let decoded = String::from_utf8_lossy(&line);
-            let trimmed = decoded.trim();
-            if trimmed.is_empty() {
-                continue;
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            match rest.iter().position(|&b| b == b'\n') {
+                Some(idx) => {
+                    let line = &rest[..idx];
+                    rest = &rest[idx + 1..];
+                    if self.skipping {
+                        self.skipping = false;
+                        continue;
+                    }
+                    if self.buf.len() + line.len() > self.max_line {
+                        self.buf.clear();
+                        events.push(Err(OVERSIZED_LINE.to_string()));
+                        continue;
+                    }
+                    self.buf.extend_from_slice(line);
+                    let line = std::mem::take(&mut self.buf);
+                    let decoded = String::from_utf8_lossy(&line);
+                    let trimmed = decoded.trim();
+                    if !trimmed.is_empty() {
+                        events.push(parse_line(trimmed));
+                    }
+                }
+                None => {
+                    if !self.skipping {
+                        if self.buf.len() + rest.len() > self.max_line {
+                            self.buf.clear();
+                            self.skipping = true;
+                            events.push(Err(OVERSIZED_LINE.to_string()));
+                        } else {
+                            self.buf.extend_from_slice(rest);
+                        }
+                    }
+                    rest = &[];
+                }
             }
-            events.push(parse_line(trimmed));
         }
-
         events
     }
 
     pub fn flush(&mut self) -> Option<Result<SidecarEvent, String>> {
         let remaining = std::mem::take(&mut self.buf);
+        if std::mem::take(&mut self.skipping) {
+            return None;
+        }
         let decoded = String::from_utf8_lossy(&remaining);
         let trimmed = decoded.trim();
         if trimmed.is_empty() {
@@ -177,41 +266,20 @@ impl KeepAwakeController {
     }
 }
 
-pub struct SidecarManager {
-    child: Arc<Mutex<Option<CommandChild>>>,
-    keepawake: Arc<KeepAwakeController>,
-    last_start_cmd: Arc<Mutex<Option<serde_json::Value>>>,
-    stopping: Arc<AtomicBool>,
+#[derive(Default)]
+struct Inner {
+    child: Mutex<Option<CommandChild>>,
+    keepawake: KeepAwakeController,
+    stopping: AtomicBool,
 }
 
-impl Default for SidecarManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl SidecarManager {
-    pub fn new() -> Self {
-        Self {
-            child: Arc::new(Mutex::new(None)),
-            keepawake: Arc::new(KeepAwakeController::default()),
-            last_start_cmd: Arc::new(Mutex::new(None)),
-            stopping: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    pub fn send(&self, cmd: serde_json::Value) -> Result<(), String> {
-        let cmd_type = cmd.get("t").and_then(|v| v.as_str()).map(str::to_string);
-        if cmd_type.as_deref() == Some("start") {
-            if let Ok(mut slot) = self.last_start_cmd.lock() {
-                *slot = Some(cmd.clone());
-            }
-        } else if cmd_type.as_deref() == Some("quit") {
-            self.stopping.store(true, Ordering::SeqCst);
-        }
-
-        let line = encode_json_line(&cmd)?;
-        let mut guard = self.child.lock().map_err(|_| "sidecar lock poisoned".to_string())?;
+impl Inner {
+    fn write(&self, cmd: &serde_json::Value) -> Result<(), String> {
+        let line = encode_json_line(cmd)?;
+        let mut guard = self
+            .child
+            .lock()
+            .map_err(|_| "sidecar lock poisoned".to_string())?;
         let child = guard
             .as_mut()
             .ok_or_else(|| "sidecar process is not running".to_string())?;
@@ -220,54 +288,92 @@ impl SidecarManager {
             .map_err(|e| format!("failed to write to sidecar stdin: {e}"))
     }
 
-    pub fn shutdown(&self) {
-        self.stopping.store(true, Ordering::SeqCst);
-        let _ = self.send(serde_json::json!({ "t": "quit" }));
-        self.keepawake.set_active(false);
+    fn is_running(&self) -> bool {
+        self.child.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    /// Sends `quit`, waits up to `timeout` for the engine to exit, then kills it.
+    /// With `stop_loop` the engine is not restarted afterwards.
+    fn stop_child(&self, timeout: Duration, stop_loop: bool) {
+        if stop_loop {
+            self.stopping.store(true, Ordering::SeqCst);
+        }
+        let _ = self.write(&serde_json::json!({ "t": "quit" }));
+        let deadline = Instant::now() + timeout;
+        while self.is_running() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if let Ok(mut slot) = self.child.lock() {
+            if let Some(child) = slot.take() {
+                let _ = child.kill();
+            }
+        }
+        if stop_loop {
+            self.keepawake.set_active(false);
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct SidecarManager {
+    inner: Arc<Inner>,
+}
+
+impl SidecarManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn send(&self, cmd: serde_json::Value) -> Result<(), String> {
+        self.inner.write(&cmd)
+    }
+
+    /// (Re)sends `start` and `settings` built from the keychain and the saved settings.
+    /// If the engine is not running, the spawn loop sends them when it starts.
+    pub fn start_session(&self, app: &AppHandle) {
+        for cmd in boot_commands(app) {
+            let _ = self.inner.write(&cmd);
+        }
+    }
+
+    /// Restarts the engine (e.g. after sign-out) so it drops its credentials.
+    pub fn restart_engine(&self) {
+        let inner = Arc::clone(&self.inner);
+        std::thread::spawn(move || inner.stop_child(QUIT_TIMEOUT, false));
+    }
+
+    /// Asks the engine to quit, waits up to `timeout`, then kills it. Blocks.
+    pub fn quit_and_wait(&self, timeout: Duration) {
+        self.inner.stop_child(timeout, true);
     }
 
     pub fn spawn_loop(&self, app: AppHandle) {
-        let child_slot = Arc::clone(&self.child);
-        let keepawake = Arc::clone(&self.keepawake);
-        let last_start_cmd = Arc::clone(&self.last_start_cmd);
-        let stopping = Arc::clone(&self.stopping);
+        let inner = Arc::clone(&self.inner);
 
         tauri::async_runtime::spawn(async move {
             let mut attempt: u32 = 0;
 
             loop {
-                if stopping.load(Ordering::SeqCst) {
+                if inner.stopping.load(Ordering::SeqCst) {
                     break;
                 }
 
                 let spec = build_spawn_spec();
-                let sidecar_cmd = match app.shell().sidecar(&spec.program) {
-                    Ok(cmd) => cmd.args(&spec.args),
-                    Err(err) => {
-                        let _ = app.emit(
-                            SIDECAR_EVENT_NAME,
-                            serde_json::json!({
-                                "t": "error",
-                                "error": "desktop_offline",
-                                "detail": format!("failed to locate sidecar: {err}"),
-                            }),
-                        );
-                        tokio::time::sleep(restart_backoff(attempt)).await;
-                        attempt = attempt.saturating_add(1);
-                        continue;
-                    }
-                };
-
-                let (mut rx, mut child) = match sidecar_cmd.spawn() {
+                let spawned = app
+                    .shell()
+                    .sidecar(&spec.program)
+                    .map_err(|e| format!("failed to locate sidecar: {e}"))
+                    .and_then(|cmd| {
+                        cmd.args(&spec.args)
+                            .spawn()
+                            .map_err(|e| format!("failed to spawn sidecar: {e}"))
+                    });
+                let (mut rx, mut child) = match spawned {
                     Ok(pair) => pair,
-                    Err(err) => {
+                    Err(detail) => {
                         let _ = app.emit(
                             SIDECAR_EVENT_NAME,
-                            serde_json::json!({
-                                "t": "error",
-                                "error": "desktop_offline",
-                                "detail": format!("failed to spawn sidecar: {err}"),
-                            }),
+                            serde_json::json!({ "t": "error", "error": "desktop_offline", "detail": detail }),
                         );
                         tokio::time::sleep(restart_backoff(attempt)).await;
                         attempt = attempt.saturating_add(1);
@@ -275,18 +381,14 @@ impl SidecarManager {
                     }
                 };
 
-                // Send cached `start` command or bootstrap from keychain if already provisioned.
-                let initial_start = {
-                    let cached = last_start_cmd.lock().ok().and_then(|g| g.clone());
-                    cached.or_else(|| load_initial_start_command(&app))
-                };
-                if let Some(start_cmd) = initial_start {
-                    if let Ok(line) = encode_json_line(&start_cmd) {
+                // Bootstrap from the keychain and the saved settings when signed in.
+                for cmd in boot_commands(&app) {
+                    if let Ok(line) = encode_json_line(&cmd) {
                         let _ = child.write(line.as_bytes());
                     }
                 }
 
-                if let Ok(mut slot) = child_slot.lock() {
+                if let Ok(mut slot) = inner.child.lock() {
                     *slot = Some(child);
                 }
 
@@ -296,23 +398,20 @@ impl SidecarManager {
                     match event {
                         CommandEvent::Stdout(bytes) => {
                             for parsed in parser.push_bytes(&bytes) {
-                                if let Ok(ev) = parsed {
-                                    if ev.should_reset_backoff() {
-                                        attempt = 0;
+                                match parsed {
+                                    Ok(ev) => {
+                                        if ev.should_reset_backoff() {
+                                            attempt = 0;
+                                        }
+                                        handle_event(&app, &inner, &ev);
                                     }
-                                    if let Some(active) = ev.should_keep_awake() {
-                                        keepawake.set_active(active);
-                                    }
-                                    let _ = app.emit(SIDECAR_EVENT_NAME, &ev.0);
+                                    Err(warning) => eprintln!("unstuck-desktop: {warning}"),
                                 }
                             }
                         }
                         CommandEvent::Terminated(_) => {
                             if let Some(Ok(ev)) = parser.flush() {
-                                if let Some(active) = ev.should_keep_awake() {
-                                    keepawake.set_active(active);
-                                }
-                                let _ = app.emit(SIDECAR_EVENT_NAME, &ev.0);
+                                handle_event(&app, &inner, &ev);
                             }
                             break;
                         }
@@ -320,16 +419,16 @@ impl SidecarManager {
                     }
                 }
 
-                if let Ok(mut slot) = child_slot.lock() {
+                if let Ok(mut slot) = inner.child.lock() {
                     *slot = None;
                 }
-                keepawake.set_active(false);
+                inner.keepawake.set_active(false);
                 let _ = app.emit(
                     SIDECAR_EVENT_NAME,
                     serde_json::json!({ "t": "status", "state": "offline" }),
                 );
 
-                if stopping.load(Ordering::SeqCst) {
+                if inner.stopping.load(Ordering::SeqCst) {
                     break;
                 }
 
@@ -340,31 +439,79 @@ impl SidecarManager {
     }
 }
 
-fn load_initial_start_command(app: &AppHandle) -> Option<serde_json::Value> {
-    let secrets_state = app.try_state::<SecretsState>()?;
-    let secrets = secrets_state.load_start_secrets().ok()??;
-    let app_data = app.path().app_data_dir().ok()?;
+/// Side effects Rust applies itself before forwarding an event to the webview: sleep
+/// prevention, prompts for the approve / needs-you windows (so their content comes from
+/// the engine, not from another window) and always-allowed pairs.
+fn handle_event(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
+    if let Some(active) = ev.should_keep_awake() {
+        inner.keepawake.set_active(active);
+    }
+    if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
+        match ev.event_type() {
+            Some("approve_request") => prompts.set(APPROVE_WINDOW_LABEL, Some(ev.0.clone())),
+            Some("needs_you") => prompts.set(NEEDS_YOU_WINDOW_LABEL, Some(ev.0.clone())),
+            _ => {}
+        }
+    }
+    if let (Some(pair), Some(settings)) =
+        (ev.always_allowed_pair(), app.try_state::<SettingsStore>())
+    {
+        settings.allow(pair);
+    }
+    let _ = app.emit(SIDECAR_EVENT_NAME, &ev.0);
+}
+
+/// `start` then `settings`, or nothing when not signed in.
+fn boot_commands(app: &AppHandle) -> Vec<serde_json::Value> {
+    let Some(secrets_state) = app.try_state::<SecretsState>() else {
+        return vec![];
+    };
+    let Ok(Some(secrets)) = secrets_state.load_start_secrets() else {
+        return vec![];
+    };
+    let Ok(app_data) = app.path().app_data_dir() else {
+        return vec![];
+    };
+    let settings = app
+        .try_state::<SettingsStore>()
+        .map(|s| s.get())
+        .unwrap_or_default();
     let profiles_dir = app_data.join("profiles");
     let downloads_dir = app
         .path()
         .download_dir()
         .unwrap_or_else(|_| app_data.join("downloads"));
 
-    Some(build_start_command(
-        &secrets,
-        &profiles_dir.to_string_lossy(),
-        &downloads_dir.to_string_lossy(),
-        false,
-        true,
-        &[],
-    ))
+    vec![
+        build_start_command(
+            &secrets,
+            &profiles_dir.to_string_lossy(),
+            &downloads_dir.to_string_lossy(),
+            &settings,
+        ),
+        settings.to_command(),
+    ]
 }
 
 #[tauri::command]
 pub fn sidecar_send(
+    window: tauri::Window,
     state: State<'_, SidecarManager>,
+    settings: State<'_, SettingsStore>,
     cmd: serde_json::Value,
 ) -> Result<(), String> {
+    let t = cmd
+        .get("t")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "missing message type".to_string())?;
+    if !allowed_for_window(window.label(), t) {
+        return Err(format!("message '{t}' is not allowed from this window"));
+    }
+    if t == "settings" {
+        let next = HostSettings::from_command(&cmd)?;
+        settings.set(next.clone());
+        return state.send(next.to_command());
+    }
     state.send(cmd)
 }
 
@@ -433,13 +580,20 @@ mod tests {
         assert!(!joined_args.contains("session_secret_xyz"));
 
         // Secrets are only serialized into the stdin `start` command.
-        let start_cmd = build_start_command(
-            &secrets,
-            "/tmp/profiles",
-            "/tmp/downloads",
-            false,
-            true,
-            &[],
+        let settings = HostSettings {
+            allow_private: true,
+            ask_every_connect: false,
+            allowed_keys: vec![AllowedKey {
+                key_id: "key_1".into(),
+                profile_id: "prof_1".into(),
+            }],
+        };
+        let start_cmd = build_start_command(&secrets, "/tmp/profiles", "/tmp/downloads", &settings);
+        assert_eq!(start_cmd["allowPrivate"], true);
+        assert_eq!(start_cmd["askEveryConnect"], false);
+        assert_eq!(
+            start_cmd["allowedKeys"],
+            serde_json::json!([{ "keyId": "key_1", "profileId": "prof_1" }])
         );
         assert_eq!(start_cmd["t"], "start");
         assert_eq!(start_cmd["desktopToken"], secrets.desktop_token);
@@ -513,5 +667,79 @@ mod tests {
         assert!(needs_you.should_reset_backoff());
         assert!(!offline.should_reset_backoff());
         assert!(!activity.should_reset_backoff());
+    }
+
+    #[test]
+    fn sidecar_send_whitelists_message_types_per_window() {
+        for t in [
+            "settings",
+            "stop_agent",
+            "open_agent_browser",
+            "profile_list",
+            "profile_create",
+            "profile_rename",
+            "profile_wipe",
+            "profile_delete",
+            "profile_sites",
+            "profile_clear_site",
+        ] {
+            assert!(allowed_for_window("main", t), "{t}");
+            assert!(!allowed_for_window("approve", t), "{t}");
+            assert!(!allowed_for_window("needs-you", t), "{t}");
+        }
+        assert!(allowed_for_window("approve", "approve"));
+        assert!(!allowed_for_window("main", "approve"));
+        assert!(allowed_for_window("needs-you", "needs_you_answer"));
+        assert!(!allowed_for_window("main", "needs_you_answer"));
+        for label in ["main", "approve", "needs-you", "viewer", "other"] {
+            assert!(!allowed_for_window(label, "start"));
+            assert!(!allowed_for_window(label, "quit"));
+        }
+        assert!(!allowed_for_window("viewer", "approve"));
+    }
+
+    #[test]
+    fn json_line_parser_drops_oversized_lines() {
+        let mut parser = JsonLineParser::with_max_line(32);
+        let long = format!("{{\"t\":\"activity\",\"text\":\"{}\"}}", "x".repeat(64));
+        // Oversized line split over several chunks: one warning, then recovery.
+        let mut out = parser.push(&long[..20]);
+        out.extend(parser.push(&long[20..]));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_err());
+        assert!(parser.push(&long[..5]).is_empty());
+        let out = parser.push("\n{\"t\":\"status\",\"state\":\"ready\"}\n");
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].as_ref().unwrap().status_state(), Some("ready"));
+
+        // Oversized line that arrives with its newline in one chunk.
+        let out = parser.push(&format!("{long}\n{{\"t\":\"x\"}}\n"));
+        assert_eq!(out.len(), 2);
+        assert!(out[0].is_err());
+        assert_eq!(out[1].as_ref().unwrap().event_type(), Some("x"));
+
+        // A partial oversized line at exit is not flushed.
+        let _ = parser.push(&long);
+        assert!(parser.flush().is_none());
+        assert_eq!(MAX_LINE_BYTES, 1024 * 1024);
+    }
+
+    #[test]
+    fn always_allowed_pair_reads_key_and_profile_ids() {
+        let ev = SidecarEvent(
+            serde_json::json!({ "t": "always_allowed", "keyId": "k", "keyHint": "ab12", "keyName": "Claude", "profileId": "p", "profileName": "Work" }),
+        );
+        assert_eq!(
+            ev.always_allowed_pair(),
+            Some(AllowedKey {
+                key_id: "k".into(),
+                profile_id: "p".into()
+            })
+        );
+        let old = SidecarEvent(serde_json::json!({ "t": "always_allowed", "keyHint": "ab12" }));
+        assert_eq!(old.always_allowed_pair(), None);
+        let other =
+            SidecarEvent(serde_json::json!({ "t": "status", "keyId": "k", "profileId": "p" }));
+        assert_eq!(other.always_allowed_pair(), None);
     }
 }

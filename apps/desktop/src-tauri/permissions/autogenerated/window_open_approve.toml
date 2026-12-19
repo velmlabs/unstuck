@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-window-open-approve"
+description = "Enables the window_open_approve command without any pre-configured scope."
+commands.allow = ["window_open_approve"]
+
+[[permission]]
+identifier = "deny-window-open-approve"
+description = "Denies the window_open_approve command without any pre-configured scope."
+commands.deny = ["window_open_approve"]

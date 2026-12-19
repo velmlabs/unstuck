@@ -1,14 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  clearStoredSession,
-  createPkceSession,
-  exchangeCloudAuth,
-  loadStoredSession,
-  pairSelfHostedRelay,
-  type PkceSession,
-  type SecretStorage,
-  type StoredAuthSession,
-} from './auth';
+import { createPkceSession, exchangeCloudAuth, type NativeAuth, type PkceSession, type StoredAuthSession } from './auth';
 import type {
   ActivityEntry,
   DesktopAppState,
@@ -17,9 +8,9 @@ import type {
   SidecarBridge,
   SidecarStatusState,
 } from './bridge';
-import { createCloudApi, type CloudApi } from './cloud-api';
+import { createCloudApi, type CloudApi, type CloudTransport } from './cloud-api';
 import { Sidebar } from './components/Sidebar';
-import { createInboxPoller, validateViewerUrl, type InboxPoller, type InboxState } from './inbox';
+import { createInboxPoller, validateViewerUrl, type InboxFetch, type InboxPoller, type InboxState } from './inbox';
 import { Approve } from './screens/Approve';
 import { Billing } from './screens/Billing';
 import { Browsers } from './screens/Browsers';
@@ -34,6 +25,7 @@ import { OwnRelay } from './screens/OwnRelay';
 import { Settings } from './screens/Settings';
 import { SignIn } from './screens/SignIn';
 import {
+  allowedKeyPairs,
   createBrowserSettingsStore,
   errorMessage,
   MAX_PERSISTED_LOCAL_ACTIVITY,
@@ -59,8 +51,8 @@ const TAB_TITLES: Record<HubTab, string> = {
 export type WindowKind = 'main' | 'approve' | 'needs-you';
 
 export interface AuxiliaryWindows {
-  openApprove: (approval: PendingApproval) => Promise<void>;
-  openNeedsYou: (prompt: NeedsYouPrompt) => Promise<void>;
+  openApprove: () => Promise<void>;
+  openNeedsYou: () => Promise<void>;
   closeAuxiliary: (label: 'approve' | 'needs-you') => Promise<void>;
   openViewer?: (url: string) => Promise<void>;
   getInitialPrompt?: (label: 'approve' | 'needs-you') => Promise<PendingApproval | NeedsYouPrompt | null>;
@@ -68,21 +60,23 @@ export interface AuxiliaryWindows {
 
 export interface AppProps {
   bridge: SidecarBridge;
-  secrets: SecretStorage;
+  /** Sign-in, pairing and sign-out, done in Rust. */
+  auth: NativeAuth;
   settingsStore?: DesktopSettingsStore;
-  fetchFn?: typeof fetch;
+  /** Cloud requests through Rust (`cloud_request`). */
+  cloudTransport?: CloudTransport;
+  /** Inbox fetch + unseal through Rust (`inbox_poll`). */
+  fetchInbox?: InboxFetch;
   openExternal?: (url: string) => Promise<void>;
   copyText?: (text: string) => Promise<void>;
   sendNotification?: (title: string, body: string) => Promise<void>;
   setAutostart?: (enabled: boolean) => Promise<void>;
   onStatusChange?: (status: SidecarStatusState) => void;
   subscribeDeepLink?: (handler: (url: string) => void) => Promise<() => void> | (() => void);
-  cloudApiFactory?: (token: string, onUnauthorized: () => void) => CloudApi;
+  cloudApiFactory?: (onUnauthorized: () => void) => CloudApi;
   windows?: AuxiliaryWindows;
   windowKind?: WindowKind;
   inboxPollIntervalMs?: number;
-  profilesDir?: string;
-  downloadsDir?: string;
 }
 
 const defaultCopyText = async (text: string) => {
@@ -99,9 +93,10 @@ const EMPTY_INBOX_STATE: InboxState = {
 
 export function App({
   bridge,
-  secrets,
+  auth,
   settingsStore: providedStore,
-  fetchFn,
+  cloudTransport,
+  fetchInbox,
   openExternal,
   copyText = defaultCopyText,
   sendNotification,
@@ -112,8 +107,6 @@ export function App({
   windows,
   windowKind = 'main',
   inboxPollIntervalMs,
-  profilesDir = 'profiles',
-  downloadsDir = 'downloads',
 }: AppProps) {
   const settingsStore = useMemo(() => providedStore ?? createBrowserSettingsStore(), [providedStore]);
   const [settings, setSettings] = useState<LocalSettings>(() => settingsStore.load());
@@ -136,12 +129,12 @@ export function App({
   pendingPkceRef.current = pendingPkce;
 
   const handleAuthRevoked = useCallback(async () => {
-    await clearStoredSession(secrets);
+    await auth.signOut(false).catch(() => undefined);
     setSession(null);
     setPendingPkce(null);
     setAuthView('signin');
     setAuthError('You were signed out because this desktop session was revoked.');
-  }, [secrets]);
+  }, [auth]);
 
   // Subscribe to sidecar bridge
   useEffect(() => {
@@ -172,20 +165,24 @@ export function App({
     };
   }, [windowKind, windows]);
 
-  // Load stored secrets on boot (main window only)
+  // Load the stored session on boot (main window only). Rust has already started the
+  // engine with it and the saved settings.
   useEffect(() => {
     if (windowKind !== 'main') return;
     let cancelled = false;
-    void loadStoredSession(secrets).then((stored) => {
-      if (!cancelled) {
-        setSession(stored);
-        setAuthLoaded(true);
-      }
-    });
+    void auth
+      .status()
+      .catch(() => null)
+      .then((stored) => {
+        if (!cancelled) {
+          setSession(stored);
+          setAuthLoaded(true);
+        }
+      });
     return () => {
       cancelled = true;
     };
-  }, [secrets, windowKind]);
+  }, [auth, windowKind]);
 
   // React to sidecar status, activity, always_allowed, and auth_revoked (main window only)
   useEffect(() => {
@@ -200,7 +197,7 @@ export function App({
     if (approval) {
       if (openApprovalIdRef.current !== approval.sessionId) {
         openApprovalIdRef.current = approval.sessionId;
-        void windows.openApprove(approval);
+        void windows.openApprove();
       }
     } else if (openApprovalIdRef.current !== null) {
       openApprovalIdRef.current = null;
@@ -215,7 +212,7 @@ export function App({
     if (prompt && key) {
       if (openNeedsYouKeyRef.current !== key) {
         openNeedsYouKeyRef.current = key;
-        void windows.openNeedsYou(prompt);
+        void windows.openNeedsYou();
       }
     } else if (openNeedsYouKeyRef.current !== null) {
       openNeedsYouKeyRef.current = null;
@@ -241,34 +238,31 @@ export function App({
     });
   }, [sidecarState.activity, settingsStore]);
 
+  // Rust saves the granted pair for the engine; keep the names for the Settings list.
   useEffect(() => {
-    if (sidecarState.alwaysAllowedHints.length === 0) return;
+    if (sidecarState.alwaysAllowed.length === 0) return;
     setSettings((prev) => {
-      const missing = sidecarState.alwaysAllowedHints.filter((h) => !prev.allowedKeys.includes(h));
+      const missing = sidecarState.alwaysAllowed.filter(
+        (a) => !prev.allowedKeys.some((k) => k.keyId === a.keyId && k.profileId === a.profileId),
+      );
       if (missing.length === 0) return prev;
       const next = { ...prev, allowedKeys: [...prev.allowedKeys, ...missing] };
       settingsStore.save(next);
       return next;
     });
-  }, [sidecarState.alwaysAllowedHints, settingsStore]);
+  }, [sidecarState.alwaysAllowed, settingsStore]);
 
-  const startSidecar = useCallback(
-    async (auth: StoredAuthSession, currentSettings: LocalSettings) => {
-      await bridge.start();
-      await bridge.send({
-        t: 'start',
-        relayUrl: auth.relayUrl,
-        desktopToken: auth.desktopToken,
-        privateKeyJwk: auth.privateKeyJwk,
-        profilesDir,
-        downloadsDir,
-        allowPrivate: currentSettings.allowPrivate,
-        askEveryConnect: currentSettings.askEveryConnect,
-        allowedKeys: currentSettings.allowedKeys,
-      });
-    },
-    [bridge, profilesDir, downloadsDir],
-  );
+  const signedIn = useCallback((stored: StoredAuthSession) => {
+    setSession(stored);
+    setPendingPkce(null);
+    setActiveTab('overview');
+  }, []);
+
+  const startCloudSignIn = useCallback(async () => {
+    const pkce = await createPkceSession(settings.computerName);
+    setPendingPkce(pkce);
+    await openExternal?.(pkce.loginUrl);
+  }, [settings.computerName, openExternal]);
 
   // Deep link callback listener for Cloud PKCE sign-in (main window only)
   useEffect(() => {
@@ -285,14 +279,9 @@ export function App({
           pending,
           callbackUrl: url,
           computerName: settings.computerName,
-          secrets,
-          fetchFn,
+          native: auth,
         })
-          .then(async (stored) => {
-            setSession(stored);
-            setPendingPkce(null);
-            await startSidecar(stored, settings);
-          })
+          .then(signedIn)
           .catch((err) => {
             setAuthError(errorMessage(err, 'Sign-in failed'));
           })
@@ -308,27 +297,21 @@ export function App({
       cancelled = true;
       cleanup?.();
     };
-  }, [windowKind, subscribeDeepLink, secrets, fetchFn, settings, startSidecar]);
+  }, [windowKind, subscribeDeepLink, auth, settings.computerName, signedIn]);
 
   const cloudApi = useMemo(() => {
-    if (!session || session.mode !== 'cloud' || !session.userSessionToken) return null;
-    if (cloudApiFactory) {
-      return cloudApiFactory(session.userSessionToken, () => {
-        void handleAuthRevoked();
-      });
-    }
-    return createCloudApi({
-      token: session.userSessionToken,
-      fetchFn,
-      onUnauthorized: () => {
-        void handleAuthRevoked();
-      },
-    });
-  }, [session, cloudApiFactory, fetchFn, handleAuthRevoked]);
+    if (!session || session.mode !== 'cloud') return null;
+    const onUnauthorized = () => {
+      void handleAuthRevoked();
+    };
+    if (cloudApiFactory) return cloudApiFactory(onUnauthorized);
+    if (!cloudTransport) return null;
+    return createCloudApi({ transport: cloudTransport, onUnauthorized });
+  }, [session, cloudApiFactory, cloudTransport, handleAuthRevoked]);
 
   // Poll cross-agent live Inbox in Cloud mode only (main window, after first run)
   useEffect(() => {
-    if (windowKind !== 'main' || !session || session.mode !== 'cloud' || !settings.firstRunDone) {
+    if (windowKind !== 'main' || !session || session.mode !== 'cloud' || !settings.firstRunDone || !fetchInbox) {
       inboxPollerRef.current = null;
       if (!session || session.mode !== 'cloud') {
         setInboxState(EMPTY_INBOX_STATE);
@@ -336,11 +319,8 @@ export function App({
       return;
     }
     const poller = createInboxPoller({
-      desktopToken: session.desktopToken,
-      privateKeyJwk: session.privateKeyJwk,
-      deviceId: session.desktopId,
+      fetchInbox,
       pollIntervalMs: inboxPollIntervalMs,
-      fetchFn,
       onNewAlert: (item) => {
         const body = item.question ? `${item.site}: ${item.question}` : `${item.site} — ${item.reason}`;
         void sendNotification?.(`${item.agentName} needs you`, body);
@@ -359,7 +339,7 @@ export function App({
       poller.stop();
       inboxPollerRef.current = null;
     };
-  }, [windowKind, session, settings.firstRunDone, inboxPollIntervalMs, fetchFn, sendNotification, handleAuthRevoked]);
+  }, [windowKind, session, settings.firstRunDone, inboxPollIntervalMs, fetchInbox, sendNotification, handleAuthRevoked]);
 
   // Ensure activeTab is valid when switching mode
   useEffect(() => {
@@ -374,12 +354,15 @@ export function App({
     (next: LocalSettings) => {
       setSettings(next);
       settingsStore.save(next);
-      void bridge.send({
-        t: 'settings',
-        allowPrivate: next.allowPrivate,
-        askEveryConnect: next.askEveryConnect,
-        allowedKeys: next.allowedKeys,
-      });
+      // Rust saves these for the next engine start even when the engine is not running.
+      void bridge
+        .send({
+          t: 'settings',
+          allowPrivate: next.allowPrivate,
+          askEveryConnect: next.askEveryConnect,
+          allowedKeys: allowedKeyPairs(next.allowedKeys),
+        })
+        .catch(() => undefined);
     },
     [bridge, settingsStore],
   );
@@ -449,13 +432,11 @@ export function App({
             setAuthBusy(true);
             setAuthError(null);
             try {
-              const stored = await pairSelfHostedRelay({ relayUrl, code, computerName, secrets, fetchFn });
+              const stored = await auth.pairSelfHosted({ relayUrl, code, name: computerName });
               const nextSettings = { ...settings, computerName };
               setSettings(nextSettings);
               settingsStore.save(nextSettings);
-              setSession(stored);
-              setActiveTab('overview');
-              await startSidecar(stored, nextSettings);
+              signedIn(stored);
             } catch (err) {
               setAuthError(errorMessage(err, 'Relay pairing failed'));
             } finally {
@@ -475,9 +456,7 @@ export function App({
             setAuthBusy(true);
             setAuthError(null);
             try {
-              const pkce = await createPkceSession(settings.computerName);
-              setPendingPkce(pkce);
-              await openExternal?.(pkce.loginUrl);
+              await startCloudSignIn();
             } catch (err) {
               setAuthError(errorMessage(err, 'Could not open browser'));
             } finally {
@@ -488,18 +467,20 @@ export function App({
             setAuthBusy(true);
             setAuthError(null);
             try {
-              const pkce = pendingPkce ?? (await createPkceSession(settings.computerName));
+              // Cloud binds the short code to this sign-in's PKCE challenge: without a
+              // pending sign-in there is nothing to match, so start one in the browser.
+              if (!pendingPkce) {
+                await startCloudSignIn();
+                setAuthError('Finish signing in in your browser, then enter the code it shows.');
+                return;
+              }
               const stored = await exchangeCloudAuth({
-                pending: pkce,
+                pending: pendingPkce,
                 shortCode,
                 computerName: settings.computerName,
-                secrets,
-                fetchFn,
+                native: auth,
               });
-              setSession(stored);
-              setPendingPkce(null);
-              setActiveTab('overview');
-              await startSidecar(stored, settings);
+              signedIn(stored);
             } catch (err) {
               setAuthError(errorMessage(err, 'Invalid code'));
             } finally {
@@ -664,12 +645,27 @@ export function App({
         </header>
         <main className="hub-main">
           <div className="hub-content">
+            {sidecarState.pendingApproval ? (
+              <div className="connect-banner" role="status">
+                <span>
+                  <strong>{sidecarState.pendingApproval.keyName}</strong> wants to use{' '}
+                  {sidecarState.pendingApproval.profileName}.
+                </span>
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => void windows?.openApprove()}>
+                  Review
+                </button>
+              </div>
+            ) : null}
+
             {sidecarState.needsYou ? (
-              <NeedsYou
-                prompt={sidecarState.needsYou}
-                onAnswer={(outcome) => bridge.answerNeedsYou(outcome)}
-                onNotify={sendNotification}
-              />
+              <div className="needs-you-banner" role="status">
+                <span>
+                  Your agent needs you: {sidecarState.needsYou.kind} on {sidecarState.needsYou.site}
+                </span>
+                <button type="button" className="btn btn-sm" onClick={() => void windows?.openNeedsYou()}>
+                  Show
+                </button>
+              </div>
             ) : null}
 
             {activeTab === 'overview' ? (
@@ -766,12 +762,7 @@ export function App({
               settingsStore.save(next);
             }}
             onSignOut={async () => {
-              if (session.mode === 'cloud' && cloudApi) {
-                await cloudApi.deleteSelf(session.desktopToken).catch(() => undefined);
-              }
-              await bridge.send({ t: 'quit' }).catch(() => undefined);
-              bridge.stop();
-              await clearStoredSession(secrets);
+              await auth.signOut(true);
               setSession(null);
               setAuthView('signin');
               setAuthError(null);
@@ -781,12 +772,6 @@ export function App({
           </div>
         </main>
       </div>
-
-      {sidecarState.pendingApproval ? (
-        <div className="modal-backdrop">
-          <Approve approval={sidecarState.pendingApproval} onDecision={(id, d) => bridge.approve(id, d)} />
-        </div>
-      ) : null}
     </div>
   );
 }

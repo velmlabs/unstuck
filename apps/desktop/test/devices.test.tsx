@@ -8,7 +8,7 @@ import {
   type CloudDeviceInfo,
   type CloudPairingCode,
 } from '../src/cloud-api';
-import type { SecretStorage } from '../src/auth';
+import { createFakeAuth } from './fake-auth';
 import { createBrowserSettingsStore, visibleTabsForMode } from '../src/state';
 import { App } from '../src/App';
 import { Devices } from '../src/screens/Devices';
@@ -72,24 +72,6 @@ function createFakeTransport(): SidecarTransport {
     async send(_cmd: AppToSidecar) {},
     async listen(_h: (ev: SidecarToApp) => void) {
       return () => {};
-    },
-  };
-}
-
-function createMemorySecrets(initial: Record<string, string> = {}): SecretStorage {
-  const map = new Map(Object.entries(initial));
-  return {
-    async get(key) {
-      return map.get(key) ?? null;
-    },
-    async set(key, value) {
-      map.set(key, value);
-    },
-    async delete(key) {
-      map.delete(key);
-    },
-    async clearAll() {
-      map.clear();
     },
   };
 }
@@ -199,7 +181,6 @@ function createMockCloudApi(overrides: Partial<CloudApi> = {}): CloudApi {
     startPlanCheckout: vi.fn(async () => 'https://polar.sh/checkout/pro'),
     getPortalUrl: vi.fn(async () => null),
     renameSelf: vi.fn(async (name) => ({ id: 'dev_desk_1', name })),
-    deleteSelf: vi.fn(async () => undefined),
     listDevices: vi.fn(async () => SAMPLE_DEVICES),
     renameDevice: vi.fn(async () => undefined),
     deleteDevice: vi.fn(async () => undefined),
@@ -210,13 +191,11 @@ function createMockCloudApi(overrides: Partial<CloudApi> = {}): CloudApi {
 }
 
 describe('CloudApi devices and pairing methods', () => {
-  it('calls Cloud device and pairing endpoints with Bearer userSessionToken and exact JSON shapes', async () => {
-    const calls: Array<{ url: string; method: string; auth: string | null; body: string | null }> = [];
-    const fetchFn = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      const headers = new Headers(init?.headers);
-      const url = String(input);
-      const method = init?.method ?? 'GET';
-      calls.push({ url, method, auth: headers.get('authorization'), body: init?.body ? String(init.body) : null });
+  it('calls Cloud device and pairing endpoints through the Rust transport with exact JSON shapes', async () => {
+    const calls: Array<{ url: string; method: string; body: string | null }> = [];
+    const fetchFn = vi.fn(async (url: string, init: RequestInit) => {
+      const method = init.method ?? 'GET';
+      calls.push({ url, method, body: init.body ? String(init.body) : null });
 
       if (url.endsWith('/api/v1/devices') && method === 'GET') {
         return new Response(JSON.stringify({ devices: SAMPLE_DEVICES, phonePage: 'https://view.unstuck.sh/pair' }), {
@@ -239,9 +218,10 @@ describe('CloudApi devices and pairing methods', () => {
     });
 
     const api = createCloudApi({
-      token: 'uss_dev_tok',
-      baseUrl: 'https://unstuck.sh',
-      fetchFn: fetchFn as unknown as typeof fetch,
+      transport: async (method, path, body) => {
+        const res = await fetchFn(`https://unstuck.sh${path}`, { method, body: body === undefined ? undefined : JSON.stringify(body) });
+        return { status: res.status, body: await res.json().catch(() => null) };
+      },
     });
 
     const devices = await api.listDevices();
@@ -264,9 +244,6 @@ describe('CloudApi devices and pairing methods', () => {
       'POST /api/v1/devices/pairing-codes',
     ]);
     expect(calls[1]?.body).toBe(JSON.stringify({ label: 'Work iPhone' }));
-    for (const c of calls) {
-      expect(c.auth).toBe('Bearer uss_dev_tok');
-    }
   });
 });
 
@@ -472,14 +449,7 @@ describe('Devices screen', () => {
 describe('Devices tab mode gating in App', () => {
   it('shows Devices tab in Cloud mode and opens the Devices screen', async () => {
     const bridge = createSidecarBridge(createFakeTransport());
-    const secrets = createMemorySecrets({
-      mode: 'cloud',
-      'relay-url': 'wss://relay.unstuck.sh',
-      'desktop-token': 'usdt_cloud_1',
-      'desktop-id': 'dev_desk_1',
-      'user-session-token': 'uss_cloud_1',
-      'private-key-jwk': JSON.stringify({ kty: 'EC', crv: 'P-256', d: 'abc', x: 'x', y: 'y' }),
-    });
+    const secrets = createFakeAuth({ mode: 'cloud', relayUrl: 'wss://relay.unstuck.sh', desktopId: 'dev_desk_1' });
     const settingsStore = createBrowserSettingsStore();
     settingsStore.save({
       computerName: 'Work Mac',
@@ -494,10 +464,10 @@ describe('Devices tab mode gating in App', () => {
     await render(
       <App
         bridge={bridge}
-        secrets={secrets}
+        auth={secrets}
         settingsStore={settingsStore}
         cloudApiFactory={() => cloudApi}
-        fetchFn={vi.fn(async () => new Response(JSON.stringify({ alerts: [], doneToday: [] }), { status: 200 })) as unknown as typeof fetch}
+        fetchInbox={vi.fn(async () => ({ status: 200, items: [], rejectedCount: 0 }))}
       />,
     );
 
@@ -514,12 +484,7 @@ describe('Devices tab mode gating in App', () => {
     expect(visibleTabsForMode('cloud').map((t) => t.id)).toContain('devices');
 
     const bridge = createSidecarBridge(createFakeTransport());
-    const secrets = createMemorySecrets({
-      mode: 'self-hosted',
-      'relay-url': 'wss://relay.self.example',
-      'desktop-token': 'usdt_self_1',
-      'private-key-jwk': JSON.stringify({ kty: 'EC', crv: 'P-256', d: 'abc', x: 'x', y: 'y' }),
-    });
+    const secrets = createFakeAuth({ mode: 'self-hosted', relayUrl: 'wss://relay.self.example' });
     const settingsStore = createBrowserSettingsStore();
     settingsStore.save({
       computerName: 'Self Mac',
@@ -530,7 +495,7 @@ describe('Devices tab mode gating in App', () => {
       firstRunDone: true,
     });
 
-    await render(<App bridge={bridge} secrets={secrets} settingsStore={settingsStore} />);
+    await render(<App bridge={bridge} auth={secrets} settingsStore={settingsStore} />);
 
     expect(findButton('Devices')).toBeNull();
     expect(container.textContent).not.toContain('Pair a phone');

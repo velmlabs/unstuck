@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-auth-pair-self-hosted"
+description = "Enables the auth_pair_self_hosted command without any pre-configured scope."
+commands.allow = ["auth_pair_self_hosted"]
+
+[[permission]]
+identifier = "deny-auth-pair-self-hosted"
+description = "Denies the auth_pair_self_hosted command without any pre-configured scope."
+commands.deny = ["auth_pair_self_hosted"]
