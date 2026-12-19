@@ -13,7 +13,6 @@ import {
   type TakeoverResult,
 } from '@velmlabs/unstuck-protocol';
 import { createFileSessionStore, onceRenderCheck, profileFile, type RenderCheck } from '@velmlabs/unstuck-core';
-import { startLocalDesktopServer } from '@velmlabs/unstuck-engine/desktop-server';
 import { attachPage, PageClosedError, type AttachedPage } from './attach';
 import { adapterFor, createWrap } from './browser/wrap';
 import { nodeStoreFs, unstuckHome } from './browser/node-store-fs';
@@ -219,6 +218,9 @@ export class Unstuck {
         throw new UnstuckEngineError(ENGINE_TOO_OLD_FOR_DESKTOP, undefined, 'engine_too_old');
       }
     }
+    // Loaded on first use, so a plain import of the SDK never pulls in node:http or ws. The published build bundles this
+    // module into its own chunk (tsup.config.ts): the published engine package is only the binary launcher.
+    const { startLocalDesktopServer } = await import('@velmlabs/unstuck-engine/desktop-server');
     return openRemoteBrowser(this.opts, process.env, o, startLocalDesktopServer);
   }
 

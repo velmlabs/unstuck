@@ -183,7 +183,8 @@ describe('Unstuck#remoteBrowser()', () => {
     expect(relay.getLastAuthHeader()).toBe('Bearer ak_self');
     expect(relay.getLastConnectBody()).toMatchObject({ profile: 'research' });
 
-    const httpBase = rb.wsEndpoint.replace(/^ws:/, 'http:').replace(/\/devtools\/browser\/.*$/, '');
+    // Discovery sits under the secret path (the HTTP form of wsEndpoint); the root /json/version doesn't hand it out.
+    const httpBase = rb.wsEndpoint.replace(/^ws:/, 'http:');
     const ver = (await (await fetch(`${httpBase}/json/version`)).json()) as { webSocketDebuggerUrl: string };
     expect(ver.webSocketDebuggerUrl).toBe(rb.wsEndpoint);
 

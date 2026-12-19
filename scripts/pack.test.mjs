@@ -72,5 +72,11 @@ describe('packed packages', () => {
     execFileSync('npm', ['install', '--no-audit', '--no-fund', '--ignore-scripts', '--omit=optional', tarballs.protocol, tarballs.core, tarballs['sdk-ts'], path.join(out, launcher)], { cwd: app, stdio: 'ignore' });
     const r = execFileSync('node', ['-e', "import('@velmlabs/unstuck').then((m) => console.log(typeof m.Unstuck, typeof m.UnstuckEngineError))"], { cwd: app, encoding: 'utf8' });
     expect(r.trim()).toBe('function function');
+    // remoteBrowser() loads its local CDP server lazily, before it connects: the bundled chunk and its `ws` dependency must
+    // resolve from the clean install. The stub fetch is the connect; reaching it means the import worked.
+    const probe = "const fetch = async () => { throw new Error('reached connect'); };"
+      + "import('@velmlabs/unstuck').then((m) => new m.Unstuck({ relay: 'ws://127.0.0.1:1', agentKey: 'ak', fetch }).remoteBrowser())"
+      + ".then(() => console.log('connected'), (e) => console.log(e.message))";
+    expect(execFileSync('node', ['-e', probe], { cwd: app, encoding: 'utf8' }).trim()).toBe('reached connect');
   }, 300_000);
 });
