@@ -15,7 +15,13 @@ import {
   type HostToRelay,
   type RelayToHost,
 } from '@velmlabs/unstuck-protocol';
-import { parseAppToSidecar, serializeSidecarMessage, type AppToSidecar, type SidecarToApp } from './app-protocol';
+import {
+  parseAppToSidecar,
+  serializeSidecarMessage,
+  type AllowedKey,
+  type AppToSidecar,
+  type SidecarToApp,
+} from './app-protocol';
 import {
   findDesktopBrowser,
   launchDesktopChrome,
@@ -29,6 +35,8 @@ import { createProfileRegistry, type ProfileEntry, type ProfileRegistry } from '
 import { createDesktopProxy, type DesktopProxy, type DesktopProxyOptions } from './proxy';
 
 const BACKOFF_INITIAL_MS = 1_000;
+/** How many agent public keys the host remembers to refuse a replayed `agent` frame (oldest forgotten first). */
+export const SEEN_AGENT_KEYS_MAX = 4096;
 const BACKOFF_MAX_MS = 30_000;
 const AUTH_REVOKED_CODES = new Set([4401, 4403]);
 
@@ -68,6 +76,9 @@ export function hostSocketUrl(relayUrl: string): string {
 function viewerBaseFromRelay(relayUrl: string): string {
   return relayUrl.replace(/\/+$/, '').replace(/^ws(s?):\/\//, 'http$1://');
 }
+
+const allowedKeyOf = (keyId: string, profileId: string): string => `${keyId}\u0000${profileId}`;
+const allowedKeySet = (keys: AllowedKey[]): Set<string> => new Set(keys.map((k) => allowedKeyOf(k.keyId, k.profileId)));
 
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -182,6 +193,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
   let allowPrivate = false;
   let askEveryConnect = false;
   let allowedKeys = new Set<string>();
+  const seenAgentKeys = new Set<string>();
   let registry: ProfileRegistry | null = null;
 
   let socket: HostSocket | null = null;
@@ -311,8 +323,9 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       }
 
       let channel: DesktopChannel;
+      let hello: Uint8Array;
       try {
-        channel = await desktopHandshakeAccept(privateKey!, req.agentPublicKey, req.sessionId);
+        ({ channel, hello } = await desktopHandshakeAccept(privateKey!, req.agentPublicKey, req.sessionId));
       } catch {
         if (!aborted()) {
           sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: 'handshake failed' });
@@ -325,8 +338,22 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       const proxy = createProxy({
         chrome: browser.cdp,
         downloadsDir,
-        allowPrivate,
+        allowPrivate: () => allowPrivate,
       });
+      try {
+        // Downloads folder and the network guard on every target, before the agent can send anything.
+        await proxy.prepare();
+      } catch (err) {
+        proxy.close('desktop_stopped');
+        if (!aborted()) {
+          sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: `browser setup failed: ${errorText(err)}` });
+        }
+        return;
+      }
+      if (aborted()) {
+        proxy.close('desktop_stopped');
+        return;
+      }
 
       const session: ActiveSession = {
         sessionId: req.sessionId,
@@ -387,6 +414,8 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
 
       activeSession = session;
       sendRelay({ t: 'accept', sessionId: req.sessionId });
+      // The hello (our fresh key for this session) is the first binary frame, before any encrypted chunk.
+      socket!.send(hello);
       emitAgentStatus(session);
       emit({ t: 'activity', at: now(), text: `${req.keyName} connected (${profile.name})` });
       emitProfiles();
@@ -396,6 +425,16 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
   };
 
   const handleAgentRequest = (req: AgentRequest): void => {
+    // An agent key is single-use: the same one again is a recorded `agent` frame replayed by the relay.
+    if (seenAgentKeys.has(req.agentPublicKey)) {
+      sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: 'agent key already used' });
+      return;
+    }
+    seenAgentKeys.add(req.agentPublicKey);
+    if (seenAgentKeys.size > SEEN_AGENT_KEYS_MAX) {
+      seenAgentKeys.delete(seenAgentKeys.values().next().value!);
+    }
+
     if (activeSession || pendingApproval || startingSession) {
       sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_busy' });
       return;
@@ -412,7 +451,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       return;
     }
 
-    if (allowedKeys.has(req.keyHint) && !askEveryConnect) {
+    if (allowedKeys.has(allowedKeyOf(req.keyId, profile.id)) && !askEveryConnect) {
       void startSession(req, profile);
       return;
     }
@@ -428,8 +467,10 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     emit({
       t: 'approve_request',
       sessionId: req.sessionId,
+      keyId: req.keyId,
       keyName: req.keyName,
       keyHint: req.keyHint,
+      profileId: profile.id,
       profileName: profile.name,
     });
   };
@@ -569,7 +610,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       downloadsDir = msg.downloadsDir;
       allowPrivate = msg.allowPrivate;
       askEveryConnect = msg.askEveryConnect;
-      allowedKeys = new Set(msg.allowedKeys);
+      allowedKeys = allowedKeySet(msg.allowedKeys);
       registry = createProfileRegistry(msg.profilesDir, {
         isActive: (id) => activeSession?.profileId === id || browsers.has(id),
       });
@@ -590,8 +631,15 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
           return;
         }
         if (msg.decision === 'always') {
-          allowedKeys.add(req.keyHint);
-          emit({ t: 'always_allowed', keyHint: req.keyHint });
+          allowedKeys.add(allowedKeyOf(req.keyId, profile.id));
+          emit({
+            t: 'always_allowed',
+            keyId: req.keyId,
+            keyHint: req.keyHint,
+            keyName: req.keyName,
+            profileId: profile.id,
+            profileName: profile.name,
+          });
         }
         void startSession(req, profile);
         return;
@@ -742,7 +790,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       case 'settings': {
         allowPrivate = msg.allowPrivate;
         askEveryConnect = msg.askEveryConnect;
-        allowedKeys = new Set(msg.allowedKeys);
+        allowedKeys = allowedKeySet(msg.allowedKeys);
         return;
       }
     }
