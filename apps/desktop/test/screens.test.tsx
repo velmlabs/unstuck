@@ -16,7 +16,7 @@ import {
 } from '../src/state';
 import { App } from '../src/App';
 import { Approve } from '../src/screens/Approve';
-import { NeedsYou } from '../src/screens/NeedsYou';
+import { NeedsYou, needsYouAsk } from '../src/screens/NeedsYou';
 import { FirstRun } from '../src/screens/FirstRun';
 import { Overview } from '../src/screens/Overview';
 import { Browsers } from '../src/screens/Browsers';
@@ -229,8 +229,11 @@ describe('Phase 1 individual screens', () => {
       <NeedsYou prompt={{ site: 'bank.example', kind: '2fa' }} onAnswer={onAnswer} onNotify={onNotify} />,
     );
 
-    expect(container.textContent).toContain('Your agent needs you: 2fa on bank.example');
-    expect(onNotify).toHaveBeenCalledWith('Your agent needs you', '2fa on bank.example');
+    expect(container.textContent).toContain('Your agent needs you: Enter a code on bank.example');
+    expect(onNotify).toHaveBeenCalledWith('Your agent needs you', 'Enter a code on bank.example');
+    for (const [kind, words] of [['challenge', "Verify you're human"], ['login', 'Log in'], ['approval', 'Approve a sign-in']] as const) {
+      expect(needsYouAsk(kind)).toBe(words);
+    }
 
     await click(findButton('Done'));
     await click(findButton("Can't solve"));
@@ -622,6 +625,8 @@ describe('State helpers', () => {
     expect(statusLabel('needs_you')).toBe('Needs you');
     expect(statusLabel('offline')).toBe('Offline');
     expect(buildConnectSnippet("Kresna's Mac").js).toContain("desktop: 'Kresnas Mac'");
+    // The real CLI: `unstuck desktop connect` from the published engine package (there is no unstuck-cli package).
+    expect(buildConnectSnippet("Kresna's Mac").cli).toBe('npx -y @velmlabs/unstuck-engine desktop connect --desktop "Kresnas Mac"');
     expect(errorMessage(new Error('boom'), 'fallback')).toBe('boom');
     expect(errorMessage('non-error', 'fallback')).toBe('fallback');
 
@@ -858,7 +863,7 @@ describe('Hub shell integration (App)', () => {
     // The main window only points at the prompt windows; it cannot approve or answer.
     expect(container.textContent).not.toContain('Approve agent connection');
     expect(container.textContent).toContain('Claude wants to use Default');
-    expect(container.textContent).toContain('Your agent needs you: 2fa on bank.example');
+    expect(container.textContent).toContain('Your agent needs you: Enter a code on bank.example');
     expect(findButton('Allow once')).toBeNull();
     expect(findButton('Done')).toBeNull();
     await click(findButton('Review'));
@@ -1006,7 +1011,7 @@ describe('Hub shell integration (App)', () => {
       />,
     );
     expect(onStatusChange).not.toHaveBeenCalled();
-    expect(container.textContent).toContain('Your agent needs you: 2fa on chase.com');
+    expect(container.textContent).toContain('Your agent needs you: Enter a code on chase.com');
 
     await click(findButton('Done'));
     expect(auxFake.sent).toContainEqual({ t: 'needs_you_answer', outcome: 'done' });
@@ -1160,7 +1165,7 @@ describe('Hub shell integration (App)', () => {
 
     // Switch snippet tabs
     await click(findButton('CLI'));
-    expect(container.textContent).toContain('remote-browser --desktop');
+    expect(container.textContent).toContain('desktop connect --desktop');
     await click(findButton('TypeScript / JS'));
     expect(container.textContent).toContain('remoteBrowser');
   });

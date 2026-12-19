@@ -169,7 +169,7 @@ export function buildConnectSnippet(computerName: string): { js: string; cli: st
   const safeName = computerName.replace(/['"\\]/g, '') || 'My Computer';
   return {
     js: `const rb = await unstuck.remoteBrowser({ desktop: '${safeName}' });\nconst browser = await chromium.connectOverCDP(rb.wsEndpoint);`,
-    cli: `npx @velmlabs/unstuck-cli remote-browser --desktop "${safeName}"`,
+    cli: `npx -y @velmlabs/unstuck-engine desktop connect --desktop "${safeName}"`,
   };
 }
 

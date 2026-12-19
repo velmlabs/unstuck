@@ -87,6 +87,11 @@ Open the printed link, solve the check, tap **Done**. `takeover()` returns `reso
 
 **Run your agent's browser where your accounts live.** Your agent runs on a server; your logins, your region and a real Chrome are on your own computer. Unstuck Desktop lends that computer's Chrome to your own agents, from anywhere, with Unstuck built in.
 
+<p align="center">
+  <img src="docs/assets/desktop-how-it-works.svg" alt="How Unstuck Desktop works: 1. your agent, anywhere, calls remoteBrowser(); 2. the Unstuck relay carries its browser commands end-to-end encrypted; 3. Unstuck Desktop drives an isolated Chrome profile on your computer, with your logins and region; 4. when a check appears you solve it on the desktop or your phone" width="900">
+  <img src="docs/assets/desktop-overview.png" alt="Unstuck Desktop's Overview: the agent tiktok-bot is connected to the Agent profile on seller.tiktokshop.com, with a Stop agent button, 3 browser profiles, 131 takeovers in the last 30 days, recent activity and a quick-connect snippet" width="900">
+</p>
+
 ```ts
 const rb = await unstuck.remoteBrowser({ desktop: 'My MacBook', profile: 'Agent' });
 const browser = await chromium.connectOverCDP(rb.wsEndpoint); // Playwright, Puppeteer, browser-use…
@@ -99,6 +104,11 @@ const browser = await chromium.connectOverCDP(rb.wsEndpoint); // Playwright, Pup
 - **Locked down:** agents see only their profile. No local files, no `localhost` or home network (unless you allow it), downloads kept in the app's own folder, and the connection is end-to-end encrypted through the relay.
 - **Your Unstuck in one window:** takeover history, API keys, devices and billing, without the web dashboard.
 - **Cloud or self-hosted:** sign in with your Unstuck account, or pair with your own relay (`unstuck-relay desktop add`).
+
+<p align="center">
+  <img src="docs/assets/desktop-approve.png" alt="The approval window: Allow agent research-agent (key …R9wz) to use Research? Allow once, Always allow, Deny" width="440">
+  <img src="docs/assets/desktop-needs-you.png" alt="The Needs you window: Your agent needs you: Verify you're human on partner.tiktokshop.com, with Done and Can't solve" width="420">
+</p>
 
 **Download** for macOS (Apple Silicon, Intel) and Windows from the [Desktop releases](https://github.com/velmlabs/unstuck/releases?q=desktop-v), built from this repository by GitHub Actions ([`apps/desktop`](apps/desktop)). Guide: [Unstuck Desktop](https://unstuck.sh/docs/desktop/).
 

@@ -19,7 +19,7 @@ import { FirstRun } from './screens/FirstRun';
 import { History } from './screens/History';
 import { Inbox } from './screens/Inbox';
 import { Keys } from './screens/Keys';
-import { NeedsYou } from './screens/NeedsYou';
+import { NeedsYou, needsYouAsk } from './screens/NeedsYou';
 import { Overview } from './screens/Overview';
 import { OwnRelay } from './screens/OwnRelay';
 import { Settings } from './screens/Settings';
@@ -660,7 +660,7 @@ export function App({
             {sidecarState.needsYou ? (
               <div className="needs-you-banner" role="status">
                 <span>
-                  Your agent needs you: {sidecarState.needsYou.kind} on {sidecarState.needsYou.site}
+                  Your agent needs you: {needsYouAsk(sidecarState.needsYou.kind)} on {sidecarState.needsYou.site}
                 </span>
                 <button type="button" className="btn btn-sm" onClick={() => void windows?.openNeedsYou()}>
                   Show

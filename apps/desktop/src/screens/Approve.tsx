@@ -10,7 +10,7 @@ export function Approve({ approval, onDecision }: ApproveProps) {
     <div className="card stack" role="dialog" aria-modal="true" aria-label="Approve agent connection" style={{ maxWidth: 420 }}>
       <h2 style={{ margin: 0, fontSize: 16 }}>Approve agent connection</h2>
       <p style={{ margin: 0 }}>
-        Allow agent <strong>{approval.keyName}</strong> (key …{approval.keyHint}) to use{' '}
+        Allow agent <strong>{approval.keyName}</strong> (key …{approval.keyHint.replace(/^…/, '')}) to use{' '}
         <strong>{approval.profileName}</strong>?
       </p>
       <div className="row">

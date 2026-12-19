@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 300" width="980" height="300" role="img" aria-labelledby="t d">
+  <title id="t">How Unstuck Desktop works</title>
+  <desc id="d">1. Your agent runs anywhere and calls remoteBrowser(). 2. The Unstuck relay carries its browser commands, end-to-end encrypted. 3. Unstuck Desktop drives an isolated Chrome profile on your own computer, with your logins and your home connection. 4. When a CAPTCHA, login or 2FA appears, the agent waits and you solve it on the desktop or your phone.</desc>
+  <style>
+    .card { fill: #ffffff; stroke: #d0d7de; }
+    .surface { fill: #f6f8fa; }
+    .ink { fill: #1f2328; }
+    .muted { fill: #59636e; }
+    .bar { fill: #d0d7de; }
+    .arrow { stroke: #8c959f; fill: none; }
+    .arrowhead { fill: #8c959f; }
+    .phone { fill: #1f2328; }
+    .term { fill: #0f172a; }
+    .side { fill: #eef1f4; }
+    .chip { fill: #f6f8fa; stroke: #d0d7de; }
+    @media (prefers-color-scheme: dark) {
+      .card { fill: #161b22; stroke: #30363d; }
+      .surface { fill: #0d1117; }
+      .ink { fill: #e6edf3; }
+      .muted { fill: #9198a1; }
+      .bar { fill: #30363d; }
+      .arrow { stroke: #6e7681; }
+      .arrowhead { fill: #6e7681; }
+      .phone { fill: #484f58; }
+      .side { fill: #0d1117; }
+      .chip { fill: #0d1117; stroke: #30363d; }
+    }
+    text { font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
+    .mono { font-family: ui-monospace, 'SFMono-Regular', Menlo, Consolas, monospace; }
+    .step { font-size: 15px; font-weight: 600; }
+    .sub { font-size: 13px; }
+    .small { font-size: 11px; }
+    .tiny { font-size: 9.5px; }
+    .code { fill: #e2e8f0; }
+    .kw { fill: #22c55e; }
+  </style>
+
+  <defs>
+    <marker id="head" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path class="arrowhead" d="M0 0 L10 5 L0 10 z"/>
+    </marker>
+  </defs>
+
+  <!-- 1. The agent, anywhere: a terminal with the one line it needs -->
+  <g transform="translate(10 30)">
+    <rect class="card" x="0" y="0" width="200" height="170" rx="10" stroke-width="1.5"/>
+    <rect class="term" x="8" y="8" width="184" height="154" rx="7"/>
+    <circle cx="20" cy="20" r="3.5" fill="#ef4444"/>
+    <circle cx="31" cy="20" r="3.5" fill="#f59e0b"/>
+    <circle cx="42" cy="20" r="3.5" fill="#22c55e"/>
+    <text class="code tiny mono" x="18" y="44"><tspan class="kw">const</tspan> rb = <tspan class="kw">await</tspan></text>
+    <text class="code tiny mono" x="18" y="58">  unstuck.remoteBrowser()</text>
+    <text class="code tiny mono" x="18" y="78"><tspan class="kw">const</tspan> browser = <tspan class="kw">await</tspan></text>
+    <text class="code tiny mono" x="18" y="92">  chromium</text>
+    <text class="code tiny mono" x="18" y="106">  .connectOverCDP(</text>
+    <text class="code tiny mono" x="18" y="120">    rb.wsEndpoint)</text>
+    <text class="tiny mono" x="18" y="146" fill="#94a3b8">server · Worker · CI</text>
+  </g>
+
+  <!-- arrow 1 → 2 -->
+  <path class="arrow" d="M218 115 H262" stroke-width="2" marker-end="url(#head)"/>
+
+  <!-- 2. The relay: forwards ciphertext only -->
+  <g transform="translate(272 62)">
+    <rect class="card" x="0" y="0" width="172" height="106" rx="53" stroke-width="1.5"/>
+    <!-- padlock -->
+    <rect x="72" y="30" width="28" height="22" rx="4" fill="#22c55e"/>
+    <path d="M78 30 V24 a8 8 0 0 1 16 0 V30" fill="none" stroke="#22c55e" stroke-width="3.5"/>
+    <circle cx="86" cy="41" r="3" fill="#ffffff"/>
+    <text class="ink small" x="86" y="70" text-anchor="middle" font-weight="600">Unstuck relay</text>
+    <text class="muted tiny" x="86" y="85" text-anchor="middle">end-to-end encrypted</text>
+  </g>
+
+  <!-- arrow 2 → 3 -->
+  <path class="arrow" d="M452 115 H496" stroke-width="2" marker-end="url(#head)"/>
+
+  <!-- 3. Your computer: Unstuck Desktop and its isolated Chrome profiles -->
+  <g transform="translate(506 18)">
+    <rect class="card" x="0" y="0" width="236" height="194" rx="10" stroke-width="1.5"/>
+    <rect class="surface" x="1" y="1" width="234" height="24" rx="9"/>
+    <circle cx="14" cy="13" r="3.5" fill="#ef4444"/>
+    <circle cx="25" cy="13" r="3.5" fill="#f59e0b"/>
+    <circle cx="36" cy="13" r="3.5" fill="#22c55e"/>
+    <text class="muted tiny" x="118" y="16.5" text-anchor="middle">Unstuck Desktop</text>
+    <!-- sidebar -->
+    <rect class="side" x="1" y="25" width="62" height="168" rx="0"/>
+    <rect x="10" y="36" width="16" height="16" rx="4" fill="#22c55e"/>
+    <rect class="bar" x="10" y="64" width="42" height="6" rx="3"/>
+    <rect class="bar" x="10" y="78" width="36" height="6" rx="3"/>
+    <rect class="bar" x="10" y="92" width="44" height="6" rx="3"/>
+    <rect class="bar" x="10" y="106" width="30" height="6" rx="3"/>
+    <!-- status -->
+    <circle cx="80" cy="44" r="4" fill="#38bdf8"/>
+    <text class="ink small" x="90" y="48" font-weight="600">Agent connected</text>
+    <text class="muted tiny" x="76" y="64">profile</text>
+    <!-- profile chips -->
+    <rect x="76" y="72" width="44" height="20" rx="10" fill="#22c55e"/>
+    <text class="tiny" x="98" y="85.5" text-anchor="middle" fill="#0f172a" font-weight="600">Agent</text>
+    <rect class="chip" x="126" y="72" width="62" height="20" rx="10" stroke-width="1"/>
+    <text class="muted tiny" x="157" y="85.5" text-anchor="middle">TikTok Shop</text>
+    <rect class="chip" x="76" y="98" width="56" height="20" rx="10" stroke-width="1"/>
+    <text class="muted tiny" x="104" y="111.5" text-anchor="middle">Research</text>
+    <!-- the live Chrome tab -->
+    <rect class="chip" x="76" y="128" width="148" height="54" rx="6" stroke-width="1"/>
+    <text class="muted tiny mono" x="84" y="142">seller.example</text>
+    <rect class="bar" x="84" y="150" width="96" height="6" rx="3"/>
+    <rect class="bar" x="84" y="162" width="124" height="6" rx="3"/>
+  </g>
+
+  <!-- arrow 3 → 4 -->
+  <path class="arrow" d="M750 115 H800" stroke-width="2" marker-end="url(#head)"/>
+
+  <!-- 4. A check appears: you solve it on the desktop or your phone -->
+  <g transform="translate(770 24)">
+    <rect class="phone" x="40" y="0" width="96" height="182" rx="16"/>
+    <rect x="46" y="14" width="84" height="156" rx="8" fill="#0f172a"/>
+    <rect x="52" y="24" width="72" height="34" rx="6" fill="#1e293b"/>
+    <text class="tiny" x="58" y="38" fill="#e2e8f0" font-weight="600">Needs you</text>
+    <text class="tiny" x="58" y="51" fill="#94a3b8">Solve the check</text>
+    <rect x="56" y="70" width="64" height="44" rx="4" fill="#e2e8f0"/>
+    <rect x="60" y="74" width="16" height="16" rx="2" fill="#94a3b8"/>
+    <rect x="80" y="74" width="16" height="16" rx="2" fill="#22c55e"/>
+    <rect x="100" y="74" width="16" height="16" rx="2" fill="#94a3b8"/>
+    <rect x="60" y="94" width="16" height="16" rx="2" fill="#22c55e"/>
+    <rect x="80" y="94" width="16" height="16" rx="2" fill="#94a3b8"/>
+    <rect x="100" y="94" width="16" height="16" rx="2" fill="#94a3b8"/>
+    <rect x="56" y="140" width="64" height="20" rx="10" fill="#22c55e"/>
+    <text class="tiny" x="88" y="153.5" text-anchor="middle" fill="#0f172a" font-weight="600">Done</text>
+  </g>
+
+  <!-- step labels -->
+  <g>
+    <text class="ink step" x="110" y="250" text-anchor="middle">1. Your agent, anywhere</text>
+    <text class="muted sub" x="110" y="270" text-anchor="middle">one call: remoteBrowser()</text>
+
+    <text class="ink step" x="358" y="250" text-anchor="middle">2. Encrypted relay</text>
+    <text class="muted sub" x="358" y="270" text-anchor="middle">it can't read the traffic</text>
+
+    <text class="ink step" x="624" y="250" text-anchor="middle">3. Chrome on your computer</text>
+    <text class="muted sub" x="624" y="270" text-anchor="middle">your logins, your region</text>
+
+    <text class="ink step" x="858" y="250" text-anchor="middle">4. Stuck? You step in</text>
+    <text class="muted sub" x="858" y="270" text-anchor="middle">on the desktop or phone</text>
+  </g>
+</svg>
