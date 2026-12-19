@@ -62,11 +62,15 @@ docker exec unstuck-relay node relay.mjs desktop list
 docker exec unstuck-relay node relay.mjs desktop remove "Work Mac"
 ```
 
-Pairing codes and desktop tokens are stored as SHA-256 hashes in `$UNSTUCK_DATA_DIR/desktops.json`. Agents authenticate with `Authorization: Bearer <key>` against `GET /v1/desktops` and `POST /v1/desktops/:id/connect`.
+Pairing codes are stored as HMAC-SHA-256 hashes with a random per-store salt, and desktop tokens as SHA-256 hashes, in `$UNSTUCK_DATA_DIR/desktops.json`. The CLI and the running relay share that file safely (every change is made under `desktops.json.lock`). `desktop remove` also disconnects the desktop and its agent from a running relay within about 5 seconds.
+
+Agents authenticate with `Authorization: Bearer <key>` against `GET /v1/desktops` and `POST /v1/desktops/:id/connect`; these routes and `POST /v1/desktop/pair` share the per-IP limit on failed authentications (10 a minute) with takeover agent keys. The connect secret works for one session: an agent that drops can re-attach with it within the 30-second grace period. The session's takeover credential is sent to the desktop only, and is valid from the moment the desktop accepts until the session closes.
+
+Embedders can end a desktop's connections with `relay.closeDesktop(desktopId, 'agent' | 'all', error)`. Each forwarded direction is limited to 64 MiB per 10 seconds; `desktop_usage` events report forwarded bytes every 64 MiB and at close (sum those; `desktop_session_closed` carries the same bytes as totals).
 
 ## What it keeps
 
-Takeovers keep nothing on disk: each takeover lives in memory for at most its expiry (capped at 1 hour) plus a 60-second grace, and a sweep every 60 seconds removes anything older. When `UNSTUCK_DATA_DIR` is set, only paired desktop metadata and SHA-256 hashes of tokens/codes are written to `desktops.json`. Usage events (`session_opened`, `takeover_opened`, `session_closed`, `desktop_online`, `desktop_session_opened`, `desktop_session_closed`, …) are printed as JSON lines on stderr.
+Takeovers keep nothing on disk: each takeover lives in memory for at most its expiry (capped at 1 hour) plus a 60-second grace, and a sweep every 60 seconds removes anything older. When `UNSTUCK_DATA_DIR` is set, only paired desktop metadata and hashes of tokens/codes are written to `desktops.json`. Usage events (`session_opened`, `takeover_opened`, `session_closed`, `desktop_online`, `desktop_session_opened`, `desktop_usage`, `desktop_session_closed`, …) are printed as JSON lines on stderr.
 
 ## Embedding
 

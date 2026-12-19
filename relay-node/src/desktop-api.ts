@@ -22,12 +22,28 @@ export interface DesktopApiOptions {
   now?: () => number;
 }
 
+/** The relay's per-IP auth-failure budget (shared with takeover agent keys). */
+export interface AuthFailureLimit {
+  allowed(): boolean;
+  fail(): void;
+}
+
 export interface DesktopApi {
   readonly enabled: boolean;
   readonly authorizer: DesktopAuthorizer;
-  handleHttp(req: http.IncomingMessage, res: http.ServerResponse, url: URL, fallbackRelayUrl: string): Promise<boolean>;
+  handleHttp(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    url: URL,
+    fallbackRelayUrl: string,
+    limit?: AuthFailureLimit,
+  ): Promise<boolean>;
+  /** Activates a session's credential when the desktop accepts; revokes it and the connect secret at close. */
   onEvent(ev: RelayEvent): void;
-  activateSession(sessionId: string, credential: string): void;
+  /** Revokes a session's connect secret whose agent the hub refused (offline or busy). */
+  forgetSession(sessionId: string): void;
+  /** Whether the desktop is still paired (false once `unstuck-relay desktop remove` took it out of the store). */
+  exists(desktopId: string): boolean;
   isCredentialActive(key: string): boolean;
   setOnlineCheck(fn: (desktopId: string) => boolean): void;
   prune(): void;
@@ -40,10 +56,13 @@ interface PendingGrant {
   account: string;
   keyName: string;
   keyHint: string;
+  keyId: string;
   agentPublicKey: string;
   credential: string;
   profile?: string;
   expiresAt: number;
+  /** Set on first use. The secret then stays valid for the same session (grace reconnect) until the session closes. */
+  attached: boolean;
 }
 
 function sha256Hex(value: string): string {
@@ -106,12 +125,19 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
 export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
   const now = opts.now ?? Date.now;
   const open = opts.open === true;
-  const keys = (opts.agentKeys ?? []).map((k) => ({ ...k, hash: sha256Hex(k.key) }));
+  // keyId: a stable, non-secret identity of the key for the desktop's "always allow" (never the key itself).
+  const keys = (opts.agentKeys ?? []).map((k) => {
+    const hash = sha256Hex(k.key);
+    return { ...k, hash, keyId: hash.slice(0, 16) };
+  });
   const grants = new Map<string, PendingGrant>();
   const activeCredentials = new Map<string, string>(); // sessionId -> sha256(credential)
   let isOnline = (_desktopId: string) => false;
+  const grantFor = (sessionId: string) => [...grants].find(([, g]) => g.sessionId === sessionId);
 
-  function authenticateAgent(req: http.IncomingMessage): { ok: true; key: NamedAgentKey } | { ok: false; status: 401 | 403; error: string } {
+  function authenticateAgent(
+    req: http.IncomingMessage,
+  ): { ok: true; key: (typeof keys)[number] } | { ok: false; status: 401 | 403; error: string } {
     if (open || keys.length === 0) {
       return { ok: false, status: 403, error: OPEN_MODE_ERROR };
     }
@@ -119,7 +145,7 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
     const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
     if (!token) return { ok: false, status: 401, error: 'unauthorized' };
     const hash = sha256Hex(token);
-    let matched: NamedAgentKey | null = null;
+    let matched: (typeof keys)[number] | null = null;
     for (const k of keys) {
       if (sameHash(k.hash, hash)) matched = k;
     }
@@ -140,19 +166,21 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
       const hash = sha256Hex(secret);
       const grant = grants.get(hash);
       if (!grant) return { ok: false, status: 401, error: 'unauthorized' };
-      grants.delete(hash);
-      if (now() > grant.expiresAt) {
-        return { ok: false, status: 401, error: 'unauthorized' };
+      if (!grant.attached) {
+        if (now() > grant.expiresAt || grant.desktopId !== desktopId) grants.delete(hash);
+        if (now() > grant.expiresAt) return { ok: false, status: 401, error: 'unauthorized' };
       }
       if (grant.desktopId !== desktopId) {
         return { ok: false, status: 403, error: 'forbidden' };
       }
+      grant.attached = true;
       return {
         ok: true,
         sessionId: grant.sessionId,
         account: grant.account,
         keyName: grant.keyName,
         keyHint: grant.keyHint,
+        keyId: grant.keyId,
         agentPublicKey: grant.agentPublicKey,
         credential: grant.credential,
         ...(grant.profile !== undefined ? { profile: grant.profile } : {}),
@@ -168,8 +196,23 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
       isOnline = fn;
     },
 
-    async handleHttp(req, res, url, fallbackRelayUrl): Promise<boolean> {
+    async handleHttp(req, res, url, fallbackRelayUrl, limit): Promise<boolean> {
       const p = url.pathname;
+      const connectMatch = /^\/v1\/desktops\/([^/]+)\/connect$/.exec(p);
+      const keyRoute =
+        (p === '/v1/desktop/pair' && req.method === 'POST') ||
+        (p === '/v1/desktops' && req.method === 'GET') ||
+        (connectMatch !== null && req.method === 'POST');
+      // An IP over its auth-failure budget is refused before any check, so it learns nothing about keys or codes.
+      if (keyRoute && opts.store && limit && !limit.allowed()) {
+        sendJson(res, 429, { error: 'rate_limited' });
+        return true;
+      }
+      const authenticate = () => {
+        const auth = authenticateAgent(req);
+        if (!auth.ok && auth.status === 401) limit?.fail();
+        return auth;
+      };
 
       if (p === '/v1/desktop/pair' && req.method === 'POST') {
         if (!opts.store) return false;
@@ -181,6 +224,7 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
         const name = typeof body.name === 'string' ? body.name : undefined;
         const paired = opts.store.pair(body.code, body.publicKey, name);
         if (!paired) {
+          limit?.fail();
           sendJson(res, 401, { error: 'invalid_or_expired_code' });
           return true;
         }
@@ -189,7 +233,7 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
       }
 
       if (p === '/v1/desktops' && req.method === 'GET') {
-        const auth = authenticateAgent(req);
+        const auth = authenticate();
         if (!auth.ok) {
           sendJson(res, auth.status, { error: auth.error });
           return true;
@@ -200,9 +244,8 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
         return true;
       }
 
-      const connectMatch = /^\/v1\/desktops\/([^/]+)\/connect$/.exec(p);
       if (connectMatch && req.method === 'POST') {
-        const auth = authenticateAgent(req);
+        const auth = authenticate();
         if (!auth.ok) {
           sendJson(res, auth.status, { error: auth.error });
           return true;
@@ -233,10 +276,12 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
           account: 'default',
           keyName: auth.key.name,
           keyHint: auth.key.hint,
+          keyId: auth.key.keyId,
           agentPublicKey: body.agentPublicKey,
           credential,
           ...(body.profile !== undefined ? { profile: body.profile } : {}),
           expiresAt: now() + CONNECT_GRANT_TTL_MS,
+          attached: false,
         };
         grants.set(sha256Hex(secret), grant);
 
@@ -246,13 +291,8 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
             ? `ws://${req.headers.host}`
             : fallbackRelayUrl;
 
-        sendJson(res, 200, {
-          relayUrl,
-          sessionId,
-          secret,
-          desktopPublicKey: desktop.publicKey,
-          credential,
-        });
+        // The session credential is for the desktop (it arrives in the relay's `agent` message), not the agent.
+        sendJson(res, 200, { relayUrl, sessionId, secret, desktopPublicKey: desktop.publicKey });
         return true;
       }
 
@@ -260,13 +300,22 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
     },
 
     onEvent(ev: RelayEvent): void {
-      if (ev.name === 'desktop_session_closed') {
+      if (ev.name === 'desktop_session_opened') {
+        const g = grantFor(ev.sessionId);
+        if (g) activeCredentials.set(ev.sessionId, sha256Hex(g[1].credential));
+      } else if (ev.name === 'desktop_session_closed') {
         activeCredentials.delete(ev.sessionId);
+        this.forgetSession(ev.sessionId);
       }
     },
 
-    activateSession(sessionId: string, credential: string): void {
-      activeCredentials.set(sessionId, sha256Hex(credential));
+    forgetSession(sessionId: string): void {
+      const g = grantFor(sessionId);
+      if (g) grants.delete(g[0]);
+    },
+
+    exists(desktopId: string): boolean {
+      return opts.store?.byId(desktopId) != null;
     },
 
     isCredentialActive(key: string): boolean {
@@ -282,7 +331,7 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
     prune(): void {
       const t = now();
       for (const [k, g] of grants) {
-        if (t > g.expiresAt) {
+        if (!g.attached && t > g.expiresAt) {
           grants.delete(k);
         }
       }

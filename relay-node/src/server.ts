@@ -14,6 +14,7 @@ import {
   RELAY_LIMITS,
   RELAY_SUBPROTOCOL,
   SESSION_ID_RE,
+  type DesktopError,
 } from '@velmlabs/unstuck-protocol';
 import {
   createRateLimiter,
@@ -51,12 +52,16 @@ export interface NodeRelayOptions {
   onAgent?: () => void;
   /** Optional Unstuck Desktop API and authorizer (paired hosts + agent connect API). */
   desktops?: DesktopApi;
+  /** How often live desktops are checked against the store, so `unstuck-relay desktop remove` drops them. Default 5000. */
+  desktopCheckMs?: number;
 }
 
 export interface NodeRelay {
   port: number;
   close(): Promise<void>;
   stats(): { sessions: number; limiterBuckets: number };
+  /** Kill switch: 'agent' ends the desktop's current session, 'all' also closes the desktop's socket (4403). */
+  closeDesktop(desktopId: string, target: 'all' | 'agent', error: DesktopError): void;
 }
 
 const CSP = "default-src 'self'; img-src 'self' blob: data:; connect-src 'self'; style-src 'self'; script-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
@@ -171,7 +176,9 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
     }
     if (opts.desktops && p.startsWith('/v1/desktop')) {
       const fallbackRelayUrl = `ws://${opts.host ?? '0.0.0.0'}:${(server.address() as AddressInfo).port}`;
-      if (await opts.desktops.handleHttp(req, res, url, fallbackRelayUrl)) return;
+      const ip = ipOf(req);
+      const limit = { allowed: () => agentFailLimit.allowed(ip), fail: () => void agentFailLimit.take(ip) };
+      if (await opts.desktops.handleHttp(req, res, url, fallbackRelayUrl, limit)) return;
     }
     const sess = /^\/s\/([^/]+)$/.exec(p);
     if (sess) {
@@ -271,7 +278,8 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
         const hub = getOrCreateHub(desktopId);
         const rs = toSocket(ws);
         const attached = hub.attachAgent(rs, grant, now());
-        if (attached === 'ok') opts.desktops?.activateSession(grant.sessionId, grant.credential);
+        // The credential becomes valid when the desktop accepts (desktop_session_opened); a refused attach revokes the secret.
+        if (attached !== 'ok') opts.desktops?.forgetSession(grant.sessionId);
         scheduleDesktop(desktopId);
         ws.on('message', (data: Buffer, isBinary: boolean) => {
           hub.onMessage('agent', payload(data, isBinary), now(), rs);
@@ -355,6 +363,20 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
   }, opts.sweepMs ?? 60_000);
   sweep.unref();
 
+  const closeDesktop = (desktopId: string, target: 'all' | 'agent', error: DesktopError) => {
+    const hub = desktopHubs.get(desktopId);
+    if (!hub) return;
+    hub.close(target, error, now());
+    scheduleDesktop(desktopId);
+  };
+  // The CLI edits desktops.json from another process: drop live desktops it removed.
+  const desktopCheck = setInterval(() => {
+    for (const id of [...desktopHubs.keys()]) {
+      if (!opts.desktops?.exists(id)) closeDesktop(id, 'all', 'desktop_denied');
+    }
+  }, opts.desktopCheckMs ?? 5_000);
+  desktopCheck.unref();
+
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(opts.port ?? 8787, opts.host ?? '0.0.0.0', () => resolve());
@@ -362,9 +384,11 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
 
   return {
     port: (server.address() as AddressInfo).port,
+    closeDesktop,
     stats: () => ({ sessions: sessions.size, limiterBuckets: viewerLimit.size() + agentLimit.size() + agentFailLimit.size() }),
     async close() {
       clearInterval(sweep);
+      clearInterval(desktopCheck);
       for (const t of timers.values()) clearTimeout(t);
       timers.clear();
       for (const t of desktopTimers.values()) clearTimeout(t);

@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -37,6 +38,7 @@ async function setup(opts: {
   withStore?: boolean;
   publicUrl?: string;
   now?: () => number;
+  desktopCheckMs?: number;
 } = {}) {
   const now = opts.now ?? Date.now;
   const dir = opts.withStore === false ? undefined : tmpDir();
@@ -59,11 +61,13 @@ async function setup(opts: {
     onEvent: (e) => void events.push(e),
     now,
     sweepMs: 50,
+    desktopCheckMs: opts.desktopCheckMs,
   });
   stops.push(() => relay.close());
   return {
     relay,
     store,
+    storeFile: dir ? path.join(dir, 'desktops.json') : undefined,
     desktops,
     events,
     http: `http://127.0.0.1:${relay.port}`,
@@ -233,41 +237,24 @@ describe('desktop pairing and agent HTTP API', () => {
       sessionId: string;
       secret: string;
       desktopPublicKey: string;
-      credential: string;
     };
     expect(conn.relayUrl).toBe('wss://relay.example.com');
     expect(conn.desktopPublicKey).toBe(desktopPub);
-    expect(conn.credential).toMatch(/^uds_[A-Za-z0-9_-]{43}$/);
+    // The session credential goes to the desktop only (in the `agent` message), never to the agent
+    expect(Object.keys(conn).sort()).toEqual(['desktopPublicKey', 'relayUrl', 'secret', 'sessionId']);
 
-    // (a) Before desktop session is attached, takeover authorizer rejects the credential
-    const takeoverBefore = connectWs(`${s.ws}/agent/TAKEOVER_PRE_000000001`, [RELAY_SUBPROTOCOL, `key.${conn.credential}`]);
-    expect((await takeoverBefore.closePromise).code).toBe(4401);
-
-    // (d) Aborted WS upgrade (missing unstuck-desktop.1) is refused, does NOT activate/leak credential, and does NOT consume the grant
+    // (d) Aborted WS upgrade (missing unstuck-desktop.1) is refused and does NOT consume the grant
     const badProtoHost = connectWs(`${s.ws}/v1/desktop/host`, [`dtok.${token}`]);
     await expect(badProtoHost.opened).rejects.toThrow();
     const badProtoAgent = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [`dsec.${conn.secret}`]);
     await expect(badProtoAgent.opened).rejects.toThrow();
-    expect(s.desktops.isCredentialActive(conn.credential)).toBe(false);
 
     // Agent connects via /v1/desktop/:id/agent (never echoes dsec)
     const agent = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${conn.secret}`]);
     await agent.opened;
     expect(agent.negotiatedProtocol()).toBe(DESKTOP_SUBPROTOCOL);
 
-    // Secret is single-use
-    const reuse = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${conn.secret}`]);
-    expect((await reuse.closePromise).code).toBe(4401);
-
-    // (b) Takeover authorizer accepts the session credential while desktop session is live
-    const takeoverLive = connectWs(`${s.ws}/agent/TAKEOVER_LIVE_00000001`, [RELAY_SUBPROTOCOL, `key.${conn.credential}`]);
-    await takeoverLive.opened;
-    await new Promise((r) => setTimeout(r, 30));
-    expect(takeoverLive.closed()).toBeNull();
-    takeoverLive.ws.close(1000);
-    await takeoverLive.closePromise;
-
-    // Host receives agent grant with keyName, keyHint, agentPublicKey, credential, profile
+    // Host receives agent grant with keyName, keyHint, keyId, agentPublicKey, credential, profile
     await waitFor(() => host.messages.length >= 1);
     const grantMsg = JSON.parse(host.messages[0] as string);
     expect(grantMsg).toEqual({
@@ -275,15 +262,30 @@ describe('desktop pairing and agent HTTP API', () => {
       sessionId: conn.sessionId,
       keyName: 'ci-bot',
       keyHint: '…1234',
+      keyId: crypto.createHash('sha256').update('secret-key-1234').digest('hex').slice(0, 16),
       agentPublicKey: agentPub,
-      credential: conn.credential,
+      credential: expect.stringMatching(/^uds_[A-Za-z0-9_-]{43}$/),
       profile: 'work',
     });
+    const credential = grantMsg.credential as string;
+
+    // (a) Before the desktop accepts, takeover authorizer rejects the credential
+    const takeoverBefore = connectWs(`${s.ws}/agent/TAKEOVER_PRE_000000001`, [RELAY_SUBPROTOCOL, `key.${credential}`]);
+    expect((await takeoverBefore.closePromise).code).toBe(4401);
+    expect(s.desktops.isCredentialActive(credential)).toBe(false);
 
     // Host accepts -> agent gets ready -> binary forwards both ways
     host.ws.send(JSON.stringify({ t: 'accept', sessionId: conn.sessionId }));
     await waitFor(() => agent.messages.length >= 1);
     expect(JSON.parse(agent.messages[0] as string)).toEqual({ t: 'ready' });
+
+    // (b) Takeover authorizer accepts the session credential while the accepted desktop session is live
+    const takeoverLive = connectWs(`${s.ws}/agent/TAKEOVER_LIVE_00000001`, [RELAY_SUBPROTOCOL, `key.${credential}`]);
+    await takeoverLive.opened;
+    await new Promise((r) => setTimeout(r, 30));
+    expect(takeoverLive.closed()).toBeNull();
+    takeoverLive.ws.close(1000);
+    await takeoverLive.closePromise;
 
     agent.ws.send(Buffer.from([1, 2, 3, 4]));
     await waitFor(() => host.messages.length >= 2);
@@ -294,8 +296,11 @@ describe('desktop pairing and agent HTTP API', () => {
     await agent.closePromise;
     await waitFor(() => s.events.some((e) => e.name === 'desktop_session_closed'));
 
-    const takeoverAfter = connectWs(`${s.ws}/agent/TAKEOVER_DEAD_00000001`, [RELAY_SUBPROTOCOL, `key.${conn.credential}`]);
+    const takeoverAfter = connectWs(`${s.ws}/agent/TAKEOVER_DEAD_00000001`, [RELAY_SUBPROTOCOL, `key.${credential}`]);
     expect((await takeoverAfter.closePromise).code).toBe(4401);
+    // The connect secret dies with the session
+    const reuse = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${conn.secret}`]);
+    expect((await reuse.closePromise).code).toBe(4401);
   });
 
   it('refuses desktops in open mode with 403 desktops need UNSTUCK_AGENT_KEYS', async () => {
@@ -313,7 +318,7 @@ describe('desktop pairing and agent HTTP API', () => {
     expect(await connRes.text()).toContain('desktops need UNSTUCK_AGENT_KEYS');
   });
 
-  it('refuses bad WS host/agent auth and revokes credential on desktop_offline', async () => {
+  it('refuses bad WS host/agent auth and revokes the connect secret on desktop_offline', async () => {
     const s = await setup();
     const { desktopId, code } = s.store!.add('OfflineDesk');
     const desktopPub = await validPubKey();
@@ -335,7 +340,7 @@ describe('desktop pairing and agent HTTP API', () => {
       headers: { authorization: 'Bearer plain-key-9876' },
       body: JSON.stringify({ agentPublicKey: await validPubKey() }),
     });
-    const conn = (await connRes.json()) as { secret: string; credential: string };
+    const conn = (await connRes.json()) as { secret: string };
 
     // Wrong desktopId returns 4403 and revokes
     const wrongIdConn = await fetch(`${s.http}/v1/desktops/${desktopId}/connect`, {
@@ -343,7 +348,7 @@ describe('desktop pairing and agent HTTP API', () => {
       headers: { authorization: 'Bearer plain-key-9876' },
       body: JSON.stringify({ agentPublicKey: await validPubKey() }),
     });
-    const wrongIdBody = (await wrongIdConn.json()) as { secret: string; credential: string };
+    const wrongIdBody = (await wrongIdConn.json()) as { secret: string };
     const wrongAgent = connectWs(`${s.ws}/v1/desktop/dsk_other/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${wrongIdBody.secret}`]);
     expect((await wrongAgent.closePromise).code).toBe(4403);
 
@@ -351,8 +356,8 @@ describe('desktop pairing and agent HTTP API', () => {
     await agent.closePromise;
     expect(JSON.parse(agent.messages[0] as string)).toEqual({ t: 'closed', error: 'desktop_offline' });
 
-    const takeover = connectWs(`${s.ws}/agent/TAKEOVER_OFFL_00000001`, [RELAY_SUBPROTOCOL, `key.${conn.credential}`]);
-    expect((await takeover.closePromise).code).toBe(4401);
+    const again = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${conn.secret}`]);
+    expect((await again.closePromise).code).toBe(4401);
   });
 
   it('handles expired connect secrets, pruning, invalid profiles, oversize bodies, and disabled store', async () => {
@@ -406,7 +411,7 @@ describe('desktop pairing and agent HTTP API', () => {
         headers: { authorization: 'Bearer secret-key-1234' },
         body: JSON.stringify({ agentPublicKey: await validPubKey() }),
       })
-    ).json()) as { secret: string; credential: string; relayUrl: string };
+    ).json()) as { secret: string; relayUrl: string };
     expect(c1.relayUrl).toBe(`ws://127.0.0.1:${s.relay.port}`);
 
     const c2 = (await (
@@ -415,15 +420,17 @@ describe('desktop pairing and agent HTTP API', () => {
         headers: { authorization: 'Bearer secret-key-1234' },
         body: JSON.stringify({ agentPublicKey: await validPubKey() }),
       })
-    ).json()) as { secret: string; credential: string };
+    ).json()) as { secret: string };
 
     clock += 61_000;
     const expiredAgent = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${c1.secret}`]);
     expect((await expiredAgent.closePromise).code).toBe(4401);
-    expect(s.desktops.isCredentialActive(c1.credential)).toBe(false);
 
     s.desktops.prune();
-    expect(s.desktops.isCredentialActive(c2.credential)).toBe(false);
+    clock -= 61_000; // pruned grants stay gone even if the clock went back
+    const prunedAgent = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${c2.secret}`]);
+    expect((await prunedAgent.closePromise).code).toBe(4401);
+    clock += 61_000;
 
     // Host + agent connect and agent closes cleanly
     const host = connectWs(`${s.ws}/v1/desktop/host`, [DESKTOP_SUBPROTOCOL, `dtok.${token}`]);
@@ -457,3 +464,126 @@ describe('desktop pairing and agent HTTP API', () => {
     await expect(connectWs(`${noStore.ws}/v1/desktop/dsk_1/agent`, [DESKTOP_SUBPROTOCOL, 'dsec.x']).opened).rejects.toThrow();
   });
 });
+
+async function liveSession(s: Awaited<ReturnType<typeof setup>>, name = 'Live') {
+  const { desktopId, code } = s.store!.add(name);
+  const { token } = s.store!.pair(code, await validPubKey())!;
+  const host = connectWs(`${s.ws}/v1/desktop/host`, [DESKTOP_SUBPROTOCOL, `dtok.${token}`]);
+  await host.opened;
+  const conn = (await (
+    await fetch(`${s.http}/v1/desktops/${desktopId}/connect`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer secret-key-1234' },
+      body: JSON.stringify({ agentPublicKey: await validPubKey() }),
+    })
+  ).json()) as { secret: string; sessionId: string };
+  const agent = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${conn.secret}`]);
+  await agent.opened;
+  await waitFor(() => host.messages.length >= 1);
+  const credential = JSON.parse(host.messages[0] as string).credential as string;
+  host.ws.send(JSON.stringify({ t: 'accept', sessionId: conn.sessionId }));
+  await waitFor(() => agent.messages.length >= 1);
+  return { desktopId, token, host, agent, conn, credential };
+}
+
+const texts = (m: (string | Uint8Array)[]) => m.filter((x): x is string => typeof x === 'string').map((x) => JSON.parse(x));
+
+describe('desktop fixes', () => {
+  it('an agent can re-attach with the same connect secret within the grace period', async () => {
+    const s = await setup();
+    const { desktopId, host, agent, conn, credential } = await liveSession(s);
+    agent.ws.close(1000);
+    await agent.closePromise;
+
+    const again = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${conn.secret}`]);
+    await again.opened;
+    await waitFor(() => again.messages.length >= 1);
+    expect(texts(again.messages)).toEqual([{ t: 'ready' }]);
+    again.ws.send(Buffer.from([7, 7]));
+    await waitFor(() => host.messages.some((m) => m instanceof Uint8Array));
+    expect(texts(host.messages).filter((m) => m.t === 'agent_gone')).toEqual([]);
+    expect(s.desktops.isCredentialActive(credential)).toBe(true);
+
+    // A secret for another desktop is still refused
+    const wrong = connectWs(`${s.ws}/v1/desktop/dsk_other/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${conn.secret}`]);
+    expect((await wrong.closePromise).code).toBe(4403);
+    again.ws.close(1000);
+  });
+
+  it('a connect secret refused as desktop_busy is revoked', async () => {
+    const s = await setup();
+    const { desktopId } = await liveSession(s);
+    const conn2 = (await (
+      await fetch(`${s.http}/v1/desktops/${desktopId}/connect`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer plain-key-9876' },
+        body: JSON.stringify({ agentPublicKey: await validPubKey() }),
+      })
+    ).json()) as { secret: string };
+    const busy = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${conn2.secret}`]);
+    await busy.closePromise;
+    expect(texts(busy.messages)).toEqual([{ t: 'closed', error: 'desktop_busy' }]);
+    const retry = connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [DESKTOP_SUBPROTOCOL, `dsec.${conn2.secret}`]);
+    expect((await retry.closePromise).code).toBe(4401);
+  });
+
+  it('relay.closeDesktop ends the session or every connection of a desktop', async () => {
+    const s = await setup();
+    const { desktopId, host, agent, conn, credential } = await liveSession(s);
+    s.relay.closeDesktop(desktopId, 'agent', 'desktop_denied');
+    await agent.closePromise;
+    expect(texts(agent.messages).at(-1)).toEqual({ t: 'closed', error: 'desktop_denied' });
+    await waitFor(() => texts(host.messages).some((m) => m.t === 'agent_gone'));
+    expect(texts(host.messages).at(-1)).toEqual({ t: 'agent_gone', sessionId: conn.sessionId, reason: 'desktop_denied' });
+    expect(s.desktops.isCredentialActive(credential)).toBe(false);
+    expect(host.closed()).toBeNull();
+
+    s.relay.closeDesktop(desktopId, 'all', 'desktop_denied');
+    expect((await host.closePromise).code).toBe(4403);
+    s.relay.closeDesktop('dsk_unknown', 'all', 'desktop_denied'); // no-op
+    const list = await fetch(`${s.http}/v1/desktops`, { headers: { authorization: 'Bearer secret-key-1234' } });
+    expect(await list.json()).toEqual([{ id: desktopId, name: 'Live', online: false }]);
+  });
+
+  it('removing a desktop from the store (e.g. by the CLI) drops its live sockets', async () => {
+    const s = await setup({ desktopCheckMs: 20 });
+    const { host, agent } = await liveSession(s, 'Doomed');
+    const other = await liveSession(s, 'Kept');
+    // Another process (the CLI) removes it
+    expect(openDesktopStore(path.dirname(s.storeFile!)).remove('Doomed')).toBe(true);
+    expect((await host.closePromise).code).toBe(4403);
+    await agent.closePromise;
+    expect(texts(agent.messages).at(-1)).toEqual({ t: 'closed', error: 'desktop_denied' });
+    expect(other.host.closed()).toBeNull();
+    expect(other.agent.closed()).toBeNull();
+  });
+
+  it('desktop key endpoints share the per-IP auth-failure limit', async () => {
+    const s = await setup();
+    const { code } = s.store!.add('Limited');
+    const pub = await validPubKey();
+    for (let i = 0; i < 4; i++) {
+      expect((await fetch(`${s.http}/v1/desktops`, { headers: { authorization: 'Bearer wrong' } })).status).toBe(401);
+    }
+    for (let i = 0; i < 3; i++) {
+      expect(
+        (await fetch(`${s.http}/v1/desktops/dsk_x/connect`, { method: 'POST', headers: { authorization: 'Bearer wrong' }, body: '{}' })).status,
+      ).toBe(401);
+    }
+    for (let i = 0; i < 3; i++) {
+      expect((await fetch(`${s.http}/v1/desktop/pair`, { method: 'POST', body: JSON.stringify({ code: 'ZZZZZZZZ', publicKey: pub }) })).status).toBe(401);
+    }
+    // 10 failures: even valid requests from this IP are refused for the rest of the minute
+    const ok = await fetch(`${s.http}/v1/desktops`, { headers: { authorization: 'Bearer secret-key-1234' } });
+    expect(ok.status).toBe(429);
+    expect(await ok.json()).toEqual({ error: 'rate_limited' });
+    expect((await fetch(`${s.http}/v1/desktop/pair`, { method: 'POST', body: JSON.stringify({ code, publicKey: pub }) })).status).toBe(429);
+    expect(
+      (await fetch(`${s.http}/v1/desktops/dsk_x/connect`, { method: 'POST', headers: { authorization: 'Bearer secret-key-1234' }, body: '{}' })).status,
+    ).toBe(429);
+    // Takeover agent keys share the same budget
+    const t = connectWs(`${s.ws}/agent/TAKEOVER_LIMIT_0000001`, [RELAY_SUBPROTOCOL, 'key.secret-key-1234']);
+    expect((await t.closePromise).code).toBe(4429);
+  });
+});
+
