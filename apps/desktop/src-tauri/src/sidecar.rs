@@ -523,7 +523,10 @@ mod tests {
     #[test]
     fn agent_downloads_stay_in_the_app_folder() {
         let app_data = std::path::Path::new("/data/sh.unstuck.desktop");
-        assert_eq!(super::agent_downloads_dir(app_data), app_data.join("downloads"));
+        assert_eq!(
+            super::agent_downloads_dir(app_data),
+            app_data.join("downloads")
+        );
     }
 
     use super::*;
