@@ -156,25 +156,53 @@ jobs:
       - name: Build desktop installer
         shell: bash
         env:
-          APPLE_SIGNING_IDENTITY: '-'
+          # macOS: Developer ID signing and notarization when the APPLE_* secrets exist, otherwise ad-hoc ('-').
+          # Tauri imports APPLE_CERTIFICATE (base64 .p12) into a temporary keychain and notarizes with the API key.
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_SIGNING_IDENTITY || '-' }}
+          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_API_ISSUER: ${{ runner.os == 'macOS' && secrets.APPLE_API_ISSUER || '' }}
+          APPLE_API_KEY: ${{ runner.os == 'macOS' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_PRIVATE_KEY: ${{ runner.os == 'macOS' && secrets.APPLE_API_PRIVATE_KEY || '' }}
           UPDATER_CONFIG: ${{ steps.updater.outputs.config }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ steps.updater.outputs.config != '' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.updater.outputs.config != '' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
         run: |
           set -euo pipefail
+          if [[ -n "$APPLE_API_PRIVATE_KEY" ]]; then
+            # Notarization reads the App Store Connect API key from a file.
+            export APPLE_API_KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+            printf '%s\n' "$APPLE_API_PRIVATE_KEY" > "$APPLE_API_KEY_PATH"
+          fi
+          unset APPLE_API_PRIVATE_KEY
+          if [[ "$APPLE_SIGNING_IDENTITY" == "-" ]]; then
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_PATH
+            [[ "$RUNNER_OS" == "macOS" ]] && echo "::notice::APPLE_* secrets not set: macOS build is ad-hoc signed (users must Open Anyway)."
+          fi
           args=(--target "$TRIPLE" --bundles "$TAURI_BUNDLES")
           if [[ -n "$UPDATER_CONFIG" ]]; then
             args+=(--config "$UPDATER_CONFIG")
           fi
           pnpm --filter @velmlabs/unstuck-desktop exec tauri build "${args[@]}"
-      - name: Verify ad-hoc macOS code signature
+      - name: Verify macOS code signature (and notarization when Developer ID signed)
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          DEVELOPER_ID: ${{ secrets.APPLE_CERTIFICATE != '' }}
+          NOTARIZED: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_API_PRIVATE_KEY != '' }}
         run: |
           set -euo pipefail
           bundle_dir="apps/desktop/src-tauri/target/${TRIPLE}/release/bundle/macos"
           for app in "$bundle_dir"/*.app; do
             codesign --verify --deep --strict "$app"
+            if [[ "$DEVELOPER_ID" == "true" ]]; then
+              codesign -dv "$app" 2>&1 | grep -q "Authority=Developer ID Application" || { echo "::error::$app is not signed with a Developer ID"; exit 1; }
+              codesign -d --entitlements - "$app/Contents/MacOS/unstuck-engine" 2>/dev/null | grep -q allow-jit || { echo "::error::engine sidecar lacks the JIT entitlement"; exit 1; }
+            fi
+            if [[ "$NOTARIZED" == "true" ]]; then
+              xcrun stapler validate "$app"
+              spctl --assess --type execute -vv "$app"
+            fi
           done
       - name: Collect release artifacts
         shell: bash

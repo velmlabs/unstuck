@@ -51,6 +51,23 @@ the engine built from the same commit, and creates a **draft** GitHub release wi
 To try a build without releasing: Actions → *Desktop release* → *Run workflow* (`dry_run` on): the installers are
 uploaded as workflow artifacts.
 
+### macOS signing and notarization (one-time owner setup)
+
+Without these secrets the macOS build is ad-hoc signed and users must choose **Open Anyway** once. With them, the
+release workflow signs with your Developer ID, notarizes with Apple and staples the ticket, so the app opens normally:
+
+| Secret | Value |
+|---|---|
+| `APPLE_CERTIFICATE` | base64 of the exported **Developer ID Application** certificate and key (`.p12`): `base64 -i cert.p12` |
+| `APPLE_CERTIFICATE_PASSWORD` | the password you set when exporting the `.p12` |
+| `APPLE_SIGNING_IDENTITY` | the certificate's name, e.g. `Developer ID Application: Velm Labs (TEAMID1234)` |
+| `APPLE_API_ISSUER` | App Store Connect → Users and Access → Integrations → Issuer ID |
+| `APPLE_API_KEY` | that API key's Key ID |
+| `APPLE_API_PRIVATE_KEY` | contents of the downloaded `AuthKey_<KeyID>.p8` |
+
+The engine sidecar needs JIT under the hardened runtime; `src-tauri/Entitlements.plist` grants it, and the workflow
+checks the signature, the entitlement, the stapled ticket and Gatekeeper (`spctl`) before releasing.
+
 ### Updater (one-time owner setup)
 
 The committed config has no updater key, so builds without one ship with the updater off. To turn it on:
