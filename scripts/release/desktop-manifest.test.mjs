@@ -321,8 +321,12 @@ describe('discoverArtifacts & writeDesktopReleaseManifests', () => {
     fs.writeFileSync(path.join(dir, 'orphan.app.tar.gz.sig'), 'ORPHAN');
     fs.writeFileSync(path.join(dir, 'notes.txt'), 'hello');
     fs.writeFileSync(path.join(dir, 'notes.txt.sig'), 'UNKNOWN');
+    // The engine sidecar inside a build is not a release download: SHA256SUMS lists only what the release attaches.
+    fs.mkdirSync(path.join(dir, 'win32-x64'));
+    fs.writeFileSync(path.join(dir, 'win32-x64', 'unstuck-engine.exe'), 'engine');
 
     const { platforms, checksumFiles } = discoverArtifacts(dir);
+    assert.ok(!checksumFiles.some((f) => f.endsWith('unstuck-engine.exe')));
     assert.deepEqual(Object.keys(platforms).sort(), [...DESKTOP_PLATFORMS].sort());
     assert.equal(checksumFiles.length, 3);
 

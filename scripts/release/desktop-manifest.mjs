@@ -34,7 +34,7 @@ export function buildUpdaterConfig(pubkey, endpoint = DESKTOP_UPDATER_ENDPOINT) 
 
 const PLATFORM_SET = new Set(DESKTOP_PLATFORMS);
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-const CHECKSUM_EXTS = ['.dmg', '.app.tar.gz', '.exe', '.msi'];
+const CHECKSUM_EXTS = ['.dmg', '.app.tar.gz', '-setup.exe', '.msi']; // what the release attaches (not the engine sidecar)
 
 /** Strips leading `desktop-v` or `v` from a tag/version and validates semver shape. */
 export function normalizeVersion(tagOrVersion) {
