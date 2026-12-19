@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 300" width="980" height="300" role="img" aria-labelledby="t d">
   <title id="t">How Unstuck Desktop works</title>
-  <desc id="d">1. Your agent runs anywhere and calls remoteBrowser(). 2. The Unstuck relay carries its browser commands, end-to-end encrypted. 3. Unstuck Desktop drives an isolated Chrome profile on your own computer, with your logins and your home connection. 4. When a CAPTCHA, login or 2FA appears, the agent waits and you solve it on the desktop or your phone.</desc>
+  <desc id="d">1. Your agent runs anywhere and calls remoteBrowser(). 2. The Unstuck relay carries its browser commands, end-to-end encrypted. 3. Unstuck Desktop drives an isolated Chrome profile on your own computer, with your logins and your home connection. 4. When a CAPTCHA or a sign-in approval appears, the agent waits and you solve it on the desktop or your phone.</desc>
   <style>
     .card { fill: #ffffff; stroke: #d0d7de; }
     .surface { fill: #f6f8fa; }

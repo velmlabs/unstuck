@@ -98,7 +98,7 @@ const browser = await chromium.connectOverCDP(rb.wsEndpoint); // Playwright, Pup
 ```
 
 - **One line for the agent:** `remoteBrowser()` in TypeScript, `remote_browser()` in Python, or `unstuck desktop connect` for any CDP tool (agent-browser, Stagehand). Cloudflare Workers get a Puppeteer transport.
-- **Unstuck built in:** every tab is guarded. When a CAPTCHA, login or 2FA appears, the agent waits, the Desktop window pops up and your phone gets the alert; solve it on whichever is closer.
+- **Unstuck built in:** every tab is guarded. When a CAPTCHA or a sign-in approval appears, the agent waits, the Desktop window pops up and your phone gets the alert; solve it on whichever is closer.
 - **Browser profiles:** separate Chrome profiles for separate jobs. Log in once in the app, and agents pick a profile by name.
 - **You stay in charge:** approve each agent the first time it connects (per key and profile), watch it work, stop it from the tray.
 - **Locked down:** agents see only their profile. No local files, no `localhost` or home network (unless you allow it), downloads kept in the app's own folder, and the connection is end-to-end encrypted through the relay.

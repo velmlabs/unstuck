@@ -477,10 +477,7 @@ fn boot_commands(app: &AppHandle) -> Vec<serde_json::Value> {
         .map(|s| s.get())
         .unwrap_or_default();
     let profiles_dir = app_data.join("profiles");
-    let downloads_dir = app
-        .path()
-        .download_dir()
-        .unwrap_or_else(|_| app_data.join("downloads"));
+    let downloads_dir = agent_downloads_dir(&app_data);
 
     vec![
         build_start_command(
@@ -515,8 +512,20 @@ pub fn sidecar_send(
     state.send(cmd)
 }
 
+/// Where pages an agent downloads are saved: the app's own folder, never the user's Downloads, so a remote agent
+/// can't drop files where the person opens them.
+pub fn agent_downloads_dir(app_data: &std::path::Path) -> std::path::PathBuf {
+    app_data.join("downloads")
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn agent_downloads_stay_in_the_app_folder() {
+        let app_data = std::path::Path::new("/data/sh.unstuck.desktop");
+        assert_eq!(super::agent_downloads_dir(app_data), app_data.join("downloads"));
+    }
+
     use super::*;
 
     #[test]
