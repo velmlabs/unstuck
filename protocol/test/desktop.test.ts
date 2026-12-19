@@ -243,7 +243,7 @@ describe('desktop channel', () => {
       ['encrypt'],
     );
     const sealAt = async (counter: bigint, inner: Uint8Array) =>
-      new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: counterNonce(counter) }, a2dKey, inner));
+      new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: counterNonce(counter) }, a2dKey, new Uint8Array(inner)));
     expect(b64urlEncode(await sealAt(0n, new Uint8Array([0x01, 0, 0, 0, 0, ...enc.encode(v.plaintext)])))).toBe(v.a2dChunk);
 
     // Invalid flags byte (0x02) at counter 0.
