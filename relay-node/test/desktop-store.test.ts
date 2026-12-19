@@ -2,7 +2,14 @@ import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import { openDesktopStore } from '../src/desktop-store';
+
+const run = promisify(execFile);
+const TSX = path.resolve(__dirname, '../../node_modules/.bin/tsx');
+const STORE_SRC = path.resolve(__dirname, '../src/desktop-store.ts');
 
 const dirs: string[] = [];
 function tmpDir(): string {
@@ -16,7 +23,7 @@ afterEach(() => {
 });
 
 describe('openDesktopStore', () => {
-  it('add -> pair -> byToken works, and stores only SHA-256 hashes on disk', () => {
+  it('add -> pair -> byToken works, and stores only salted hashes on disk', () => {
     const dir = tmpDir();
     const store = openDesktopStore(dir);
     const added = store.add('Work Mac');
@@ -79,11 +86,17 @@ describe('openDesktopStore', () => {
     expect(store1.touch(a.desktopId, now)).toBe(true);
     expect(store1.touch(b.desktopId)).toBe(true);
     expect(store1.touch('dsk_missing', now)).toBe(false);
-
-    const store2 = openDesktopStore(dir, { now: () => now });
-    expect(store2.list().map((d) => ({ id: d.id, name: d.name, lastSeenAt: d.lastSeenAt }))).toEqual([
+    expect(store1.list().map((d) => ({ id: d.id, name: d.name, lastSeenAt: d.lastSeenAt }))).toEqual([
       { id: a.desktopId, name: 'Alpha', lastSeenAt: 5_001_234 },
       { id: b.desktopId, name: 'Beta', lastSeenAt: 5_001_234 },
+    ]);
+    expect(store1.byToken(pa.token)?.lastSeenAt).toBe(5_001_234);
+
+    // touch is in memory only: it never rewrites desktops.json
+    const store2 = openDesktopStore(dir, { now: () => now });
+    expect(store2.list().map((d) => ({ id: d.id, name: d.name, lastSeenAt: d.lastSeenAt }))).toEqual([
+      { id: a.desktopId, name: 'Alpha', lastSeenAt: null },
+      { id: b.desktopId, name: 'Beta', lastSeenAt: null },
     ]);
     expect(store2.byId(a.desktopId)?.name).toBe('Alpha');
     expect(store2.byId('dsk_missing')).toBeNull();
@@ -105,4 +118,65 @@ describe('openDesktopStore', () => {
     expect(store.pair('', 'PUB')).toBeNull();
     expect(store.byToken('')).toBeNull();
   });
+
+  it('hashes pairing codes with a per-store salt (HMAC), not bare SHA-256', () => {
+    const dir1 = tmpDir();
+    const dir2 = tmpDir();
+    const s1 = openDesktopStore(dir1);
+    const s2 = openDesktopStore(dir2);
+    const { code } = s1.add('A');
+    s2.add('B');
+    const d1 = JSON.parse(fs.readFileSync(path.join(dir1, 'desktops.json'), 'utf8'));
+    const d2 = JSON.parse(fs.readFileSync(path.join(dir2, 'desktops.json'), 'utf8'));
+    expect(d1.salt).toMatch(/^[0-9a-f]{64}$/);
+    expect(d1.salt).not.toBe(d2.salt);
+    const bare = crypto.createHash('sha256').update(code).digest('hex');
+    expect(d1.pending[0].codeHash).not.toBe(bare);
+    expect(d1.pending[0].codeHash).toBe(crypto.createHmac('sha256', Buffer.from(d1.salt, 'hex')).update(code).digest('hex'));
+    // The salt stays the same across writes
+    s1.add('C');
+    expect(JSON.parse(fs.readFileSync(path.join(dir1, 'desktops.json'), 'utf8')).salt).toBe(d1.salt);
+    // A store file without a salt has no codes to match
+    fs.writeFileSync(path.join(dir2, 'desktops.json'), JSON.stringify({ desktops: [], pending: [] }));
+    expect(s2.pair('ABCDEFGH', 'PUB')).toBeNull();
+  });
+
+  it('uses the name the app sends when pairing, else the name given at add', () => {
+    const store = openDesktopStore(tmpDir());
+    const a = store.add('From CLI');
+    expect(store.pair(a.code, 'PUB_A', '  Maya’s MacBook  ')).not.toBeNull();
+    const b = store.add('Kept');
+    expect(store.pair(b.code, 'PUB_B', '   ')).not.toBeNull();
+    const c = store.add('Long');
+    expect(store.pair(c.code, 'PUB_C', 'x'.repeat(500))).not.toBeNull();
+    expect(store.list().map((d) => d.name)).toEqual(['Maya’s MacBook', 'Kept', 'x'.repeat(128)]);
+  });
+
+  it('waits for a held lock, takes over a stale one, and gives up after lockWaitMs', () => {
+    const dir = tmpDir();
+    const lock = path.join(dir, 'desktops.json.lock');
+    const store = openDesktopStore(dir, { lockWaitMs: 50 });
+    fs.writeFileSync(lock, '');
+    expect(() => store.add('Blocked')).toThrow(/locked/);
+    expect(store.list()).toEqual([]);
+    // A lock older than the stale timeout is taken over
+    const old = new Date(Date.now() - 60_000);
+    fs.utimesSync(lock, old, old);
+    expect(store.add('After stale').code).toMatch(/^[A-Z]{8}$/);
+    expect(fs.existsSync(lock)).toBe(false);
+  });
+
+  it('loses no updates when several processes write at once', async () => {
+    const dir = tmpDir();
+    const script = `import { openDesktopStore } from ${JSON.stringify(STORE_SRC)};
+const s = openDesktopStore(process.argv[2]);
+for (let i = 0; i < 150; i++) s.add('p' + process.pid + '-' + i);`;
+    const file = path.join(dir, 'writer.mts');
+    fs.writeFileSync(file, script);
+    await Promise.all([1, 2, 3, 4].map(() => run(TSX, [file, dir])));
+    const store = openDesktopStore(dir);
+    const data = JSON.parse(fs.readFileSync(path.join(dir, 'desktops.json'), 'utf8'));
+    expect(data.pending).toHaveLength(600);
+    expect(store.list()).toEqual([]);
+  }, 30_000);
 });
