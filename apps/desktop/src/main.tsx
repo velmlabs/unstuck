@@ -59,6 +59,7 @@ if (rootEl) {
           getInitialPrompt: async (label) =>
             invoke<PendingApproval | NeedsYouPrompt | null>('window_get_prompt', { label }).catch(() => null),
         }}
+        getComputerName={() => invoke<string | null>('system_computer_name').catch(() => null)}
         subscribeDeepLink={(handler) =>
           onOpenUrl((urls) => {
             for (const u of urls) handler(u);

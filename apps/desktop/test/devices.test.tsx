@@ -501,3 +501,66 @@ describe('Devices tab mode gating in App', () => {
     expect(container.textContent).not.toContain('Pair a phone');
   });
 });
+
+describe('computer name', () => {
+  const fresh = (computerName: string) => {
+    const store = createBrowserSettingsStore();
+    store.save({ computerName, startAtLogin: false, askEveryConnect: true, allowPrivate: false, allowedKeys: [], firstRunDone: true });
+    return store;
+  };
+
+  it('replaces the default "My Computer" with the OS name and renames this desktop in Cloud', async () => {
+    const settingsStore = fresh('My Computer');
+    const cloudApi = createMockCloudApi();
+    await render(
+      <App
+        bridge={createSidecarBridge(createFakeTransport())}
+        auth={createFakeAuth({ mode: 'cloud', relayUrl: 'wss://relay.unstuck.sh', desktopId: 'dev_desk_1' })}
+        settingsStore={settingsStore}
+        cloudApiFactory={() => cloudApi}
+        getComputerName={async () => "Kresna's MacBook Pro"}
+        fetchInbox={vi.fn(async () => ({ status: 200, items: [], rejectedCount: 0 }))}
+      />,
+    );
+    await act(async () => {});
+    expect(settingsStore.load().computerName).toBe("Kresna's MacBook Pro");
+    expect(cloudApi.renameSelf).toHaveBeenCalledWith("Kresna's MacBook Pro");
+  });
+
+  it('keeps a name the user chose', async () => {
+    const settingsStore = fresh('Work Mac');
+    const cloudApi = createMockCloudApi();
+    const getComputerName = vi.fn(async () => 'Something Else');
+    await render(
+      <App
+        bridge={createSidecarBridge(createFakeTransport())}
+        auth={createFakeAuth({ mode: 'cloud', relayUrl: 'wss://relay.unstuck.sh', desktopId: 'dev_desk_1' })}
+        settingsStore={settingsStore}
+        cloudApiFactory={() => cloudApi}
+        getComputerName={getComputerName}
+        fetchInbox={vi.fn(async () => ({ status: 200, items: [], rejectedCount: 0 }))}
+      />,
+    );
+    await act(async () => {});
+    expect(settingsStore.load().computerName).toBe('Work Mac');
+    expect(getComputerName).not.toHaveBeenCalled();
+    expect(cloudApi.renameSelf).not.toHaveBeenCalled();
+  });
+
+  it('before sign-in, only the local name changes (sign-in sends it to Cloud)', async () => {
+    const settingsStore = fresh('My Computer');
+    const cloudApi = createMockCloudApi();
+    await render(
+      <App
+        bridge={createSidecarBridge(createFakeTransport())}
+        auth={createFakeAuth(null)}
+        settingsStore={settingsStore}
+        cloudApiFactory={() => cloudApi}
+        getComputerName={async () => 'Studio Mac'}
+      />,
+    );
+    await act(async () => {});
+    expect(settingsStore.load().computerName).toBe('Studio Mac');
+    expect(cloudApi.renameSelf).not.toHaveBeenCalled();
+  });
+});

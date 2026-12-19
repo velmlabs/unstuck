@@ -478,6 +478,20 @@ body {
   margin: 0;
 }
 
+/* Full-window onboarding (first run): the card centered with room around it, scrolling when the window is short. */
+.onboarding-page {
+  min-height: 100%;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 32px 24px;
+}
+
+.onboarding-card {
+  max-width: 640px;
+}
+
 .connect-banner {
   background: linear-gradient(90deg, rgba(34, 197, 94, 0.11) 0%, rgba(56, 189, 248, 0.08) 100%);
   border: 1px solid rgba(34, 197, 94, 0.28);

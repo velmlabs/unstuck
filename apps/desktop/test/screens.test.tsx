@@ -255,14 +255,14 @@ describe('Phase 1 individual screens', () => {
     );
 
     expect(container.textContent).toContain('Open the Agent browser');
-    expect(container.textContent).toContain("unstuck.remoteBrowser({ desktop: 'Work Mac' })");
+    expect(container.textContent).toContain('unstuck.remoteBrowser({ desktop: "Work Mac" })');
     expect(container.textContent).toContain('chromium.connectOverCDP(rb.wsEndpoint)');
 
     await click(findButton(/Open the Agent browser/i));
     expect(onOpenAgentBrowser).toHaveBeenCalledTimes(1);
 
     await click(findButton('Copy'));
-    expect(onCopy).toHaveBeenCalledWith(expect.stringContaining("unstuck.remoteBrowser({ desktop: 'Work Mac' })"));
+    expect(onCopy).toHaveBeenCalledWith(expect.stringContaining('unstuck.remoteBrowser({ desktop: "Work Mac" })'));
 
     await click(findButton(/Continue/i));
     expect(onContinue).toHaveBeenCalledTimes(1);
@@ -624,9 +624,11 @@ describe('State helpers', () => {
     expect(statusLabel('agent')).toBe('Agent connected');
     expect(statusLabel('needs_you')).toBe('Needs you');
     expect(statusLabel('offline')).toBe('Offline');
-    expect(buildConnectSnippet("Kresna's Mac").js).toContain("desktop: 'Kresnas Mac'");
+    // The name is quoted, not stripped: Cloud matches the desktop by its exact name.
+    expect(buildConnectSnippet("Kresna's Mac").js).toContain(`desktop: "Kresna's Mac"`);
+    expect(buildConnectSnippet('a $b `c`').cli).toBe('npx -y @velmlabs/unstuck-engine desktop connect --desktop "a \\$b \\`c\\`"');
     // The real CLI: `unstuck desktop connect` from the published engine package (there is no unstuck-cli package).
-    expect(buildConnectSnippet("Kresna's Mac").cli).toBe('npx -y @velmlabs/unstuck-engine desktop connect --desktop "Kresnas Mac"');
+    expect(buildConnectSnippet("Kresna's Mac").cli).toBe(`npx -y @velmlabs/unstuck-engine desktop connect --desktop "Kresna's Mac"`);
     expect(errorMessage(new Error('boom'), 'fallback')).toBe('boom');
     expect(errorMessage('non-error', 'fallback')).toBe('fallback');
 

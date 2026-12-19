@@ -14,6 +14,7 @@ const COMMANDS: &[&str] = &[
     "window_open_viewer",
     "window_get_prompt",
     "window_close_auxiliary",
+    "system_computer_name",
 ];
 
 fn main() {

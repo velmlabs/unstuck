@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-system-computer-name"
+description = "Enables the system_computer_name command without any pre-configured scope."
+commands.allow = ["system_computer_name"]
+
+[[permission]]
+identifier = "deny-system-computer-name"
+description = "Denies the system_computer_name command without any pre-configured scope."
+commands.deny = ["system_computer_name"]

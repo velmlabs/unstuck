@@ -166,10 +166,12 @@ export function statusLabel(status: SidecarStatusState): string {
 }
 
 export function buildConnectSnippet(computerName: string): { js: string; cli: string } {
-  const safeName = computerName.replace(/['"\\]/g, '') || 'My Computer';
+  // Quoted, never stripped: Cloud finds the desktop by its exact name.
+  const name = computerName.trim() || DEFAULT_LOCAL_SETTINGS.computerName;
+  const shell = name.replace(/[\\"$`]/g, '\\$&');
   return {
-    js: `const rb = await unstuck.remoteBrowser({ desktop: '${safeName}' });\nconst browser = await chromium.connectOverCDP(rb.wsEndpoint);`,
-    cli: `npx -y @velmlabs/unstuck-engine desktop connect --desktop "${safeName}"`,
+    js: `const rb = await unstuck.remoteBrowser({ desktop: ${JSON.stringify(name)} });\nconst browser = await chromium.connectOverCDP(rb.wsEndpoint);`,
+    cli: `npx -y @velmlabs/unstuck-engine desktop connect --desktop "${shell}"`,
   };
 }
 

@@ -27,6 +27,7 @@ import { SignIn } from './screens/SignIn';
 import {
   allowedKeyPairs,
   createBrowserSettingsStore,
+  DEFAULT_LOCAL_SETTINGS,
   errorMessage,
   MAX_PERSISTED_LOCAL_ACTIVITY,
   statusLabel,
@@ -77,6 +78,8 @@ export interface AppProps {
   windows?: AuxiliaryWindows;
   windowKind?: WindowKind;
   inboxPollIntervalMs?: number;
+  /** This computer's name from the OS (Rust `system_computer_name`); replaces the default "My Computer". */
+  getComputerName?: () => Promise<string | null>;
 }
 
 const defaultCopyText = async (text: string) => {
@@ -107,6 +110,7 @@ export function App({
   windows,
   windowKind = 'main',
   inboxPollIntervalMs,
+  getComputerName,
 }: AppProps) {
   const settingsStore = useMemo(() => providedStore ?? createBrowserSettingsStore(), [providedStore]);
   const [settings, setSettings] = useState<LocalSettings>(() => settingsStore.load());
@@ -308,6 +312,23 @@ export function App({
     if (!cloudTransport) return null;
     return createCloudApi({ transport: cloudTransport, onUnauthorized });
   }, [session, cloudApiFactory, cloudTransport, handleAuthRevoked]);
+
+  // Name this desktop after the computer instead of "My Computer". Agents pick a desktop by this exact name
+  // (remoteBrowser({ desktop })), so a desktop already signed in to Cloud is renamed there too.
+  const nameAdoptedRef = useRef(false);
+  useEffect(() => {
+    if (windowKind !== 'main' || !getComputerName || !authLoaded || nameAdoptedRef.current) return;
+    if (settings.computerName !== DEFAULT_LOCAL_SETTINGS.computerName) return;
+    nameAdoptedRef.current = true;
+    void (async () => {
+      const name = (await getComputerName().catch(() => null))?.trim();
+      if (!name || name === DEFAULT_LOCAL_SETTINGS.computerName) return;
+      const next = { ...settings, computerName: name };
+      setSettings(next);
+      settingsStore.save(next);
+      if (cloudApi) await cloudApi.renameSelf(name).catch(() => undefined);
+    })();
+  }, [windowKind, getComputerName, authLoaded, settings, settingsStore, cloudApi]);
 
   // Poll cross-agent live Inbox in Cloud mode only (main window, after first run)
   useEffect(() => {

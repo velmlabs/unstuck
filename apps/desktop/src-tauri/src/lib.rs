@@ -4,6 +4,7 @@ pub mod crypto;
 pub mod secrets;
 pub mod settings;
 pub mod sidecar;
+pub mod system;
 pub mod tray;
 pub mod windows;
 
@@ -54,6 +55,7 @@ pub fn run() {
             windows::window_open_viewer,
             windows::window_get_prompt,
             windows::window_close_auxiliary,
+            system::system_computer_name,
         ])
         .setup(|app| {
             // The updater is only configured when the build had a signing public key
