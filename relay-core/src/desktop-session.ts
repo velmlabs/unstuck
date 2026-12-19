@@ -6,8 +6,15 @@ import {
   type RelayToDesktopAgent,
   type RelayToHost,
 } from '@velmlabs/unstuck-protocol';
+import { refusalReason } from './close-reason';
 import type { DesktopAgentGrant, OnEvent, RelayEvent } from './hooks';
 import type { RelaySocket } from './session';
+
+/** A `desktop_usage` event is emitted each time a session forwards this many bytes (both directions), and once at close. */
+export const DESKTOP_USAGE_STEP_BYTES = 64 * 1024 * 1024;
+
+/** The relay→host `agent` message. `keyId` is being added to the protocol type; until then it is declared here. */
+type AgentToHostMessage = Extract<RelayToHost, { t: 'agent' }> & { keyId: string };
 
 /** Per-session state persisted across Durable Object hibernation. Never holds ciphertext, payloads, or bearer credentials. */
 export interface DesktopSessionRecord {
@@ -20,6 +27,12 @@ export interface DesktopSessionRecord {
   agentDownSince: number | null;
   bytesToHost: number;
   bytesToAgent: number;
+  /** Forwarded bytes (both directions) not yet reported in a `desktop_usage` event. */
+  bytesUnreported: number;
+  /** Byte-rate window (DESKTOP_LIMITS.byteWindowMs), one budget per direction. Persisted so hibernation can't reset it. */
+  winStart: number;
+  winToHost: number;
+  winToAgent: number;
 }
 
 /** Everything a DesktopHub must remember across hibernation. */
@@ -79,8 +92,6 @@ export class DesktopHub {
   private host: RelaySocket | null = null;
   private agent: RelaySocket | null = null;
   private readonly onEvent?: OnEvent;
-  private winStart = 0;
-  private winBytes = 0;
 
   constructor(onEventOrOpts?: OnEvent | DesktopHubOptions) {
     if (typeof onEventOrOpts === 'function') {
@@ -88,9 +99,13 @@ export class DesktopHub {
     } else if (onEventOrOpts) {
       this.onEvent = onEventOrOpts.onEvent;
       if (onEventOrOpts.record) {
+        const s = onEventOrOpts.record.session;
         this.rec = {
           ...onEventOrOpts.record,
-          session: onEventOrOpts.record.session ? { ...onEventOrOpts.record.session } : null,
+          // Records written by older versions lack the window and usage fields.
+          session: s
+            ? { ...s, bytesUnreported: s.bytesUnreported ?? 0, winStart: s.winStart ?? 0, winToHost: s.winToHost ?? 0, winToAgent: s.winToAgent ?? 0 }
+            : null,
         };
       }
     }
@@ -160,14 +175,13 @@ export class DesktopHub {
       if (cur.agentDownSince !== null && now >= cur.agentDownSince + DESKTOP_LIMITS.graceMs) {
         this.endSessionNotifyHost('agent_disconnected', now);
       } else if (cur.sessionId !== grant.sessionId) {
-        sendClosed(socket, 'desktop_busy', cur.keyName);
+        // The other key's name stays in host-side views only.
+        sendClosed(socket, 'desktop_busy');
         return 'desktop_busy';
       } else {
         const oldAgent = this.agent;
         this.agent = socket;
         cur.agentDownSince = null;
-        this.winStart = now;
-        this.winBytes = 0;
         if (oldAgent && oldAgent !== socket) {
           safeClose(oldAgent, RELAY_CLOSE.replaced, 'replaced by reconnect');
         }
@@ -188,16 +202,19 @@ export class DesktopHub {
       agentDownSince: null,
       bytesToHost: 0,
       bytesToAgent: 0,
+      bytesUnreported: 0,
+      winStart: now,
+      winToHost: 0,
+      winToAgent: 0,
     };
     this.agent = socket;
-    this.winStart = now;
-    this.winBytes = 0;
 
-    const msg: RelayToHost = {
+    const msg: AgentToHostMessage = {
       t: 'agent',
       sessionId: grant.sessionId,
       keyName: grant.keyName,
       keyHint: grant.keyHint,
+      keyId: grant.keyId,
       agentPublicKey: grant.agentPublicKey,
       credential: grant.credential,
       ...(grant.profile !== undefined ? { profile: grant.profile } : {}),
@@ -227,19 +244,52 @@ export class DesktopHub {
       this.dropAgent(RELAY_CLOSE.tooBig, 'too big', 'too_big', now);
       return;
     }
-    if (now - this.winStart >= DESKTOP_LIMITS.byteWindowMs) {
-      this.winStart = now;
-      this.winBytes = 0;
-    }
-    this.winBytes += data.length;
-    if (this.winBytes > DESKTOP_LIMITS.bytesPerWindow) {
-      this.dropAgent(RELAY_CLOSE.policy, 'rate limited', 'rate_limited', now);
-      return;
-    }
-    if (!this.rec.session.accepted || !this.host) return;
-    this.rec.session.lastFrameAt = now;
-    this.rec.session.bytesToHost += data.length;
+    const s = this.rec.session;
+    if (!this.withinRate(s, 'winToHost', data.length, now)) return;
+    if (!s.accepted || !this.host) return;
+    s.lastFrameAt = now;
+    s.bytesToHost += data.length;
+    this.countUsage(s, data.length, now);
     safeSend(this.host, data);
+  }
+
+  /**
+   * Kill switch (Cloud remove / suspend / key revoke). 'agent' ends the current session: the agent gets
+   * `{t:'closed', error}` and the host `{t:'agent_gone', reason: error}`. 'all' also closes the host socket with
+   * 4403 (the app treats it as revoked access) and reports the desktop offline.
+   */
+  close(target: 'all' | 'agent', error: DesktopError, now: number = Date.now()): void {
+    this.closeSessionWithError(error, undefined, now, true, error);
+    if (target === 'all' && this.host) {
+      const h = this.host;
+      this.hostOffline(now);
+      safeClose(h, RELAY_CLOSE.refused(403), refusalReason(error));
+    }
+  }
+
+  /** Counts `n` bytes into one direction's window; over budget ends the session (policy) and returns false. */
+  private withinRate(s: DesktopSessionRecord, dir: 'winToHost' | 'winToAgent', n: number, now: number): boolean {
+    if (now - s.winStart >= DESKTOP_LIMITS.byteWindowMs) {
+      s.winStart = now;
+      s.winToHost = 0;
+      s.winToAgent = 0;
+    }
+    s[dir] += n;
+    if (s[dir] <= DESKTOP_LIMITS.bytesPerWindow) return true;
+    this.dropAgent(RELAY_CLOSE.policy, 'rate limited', 'rate_limited', now);
+    return false;
+  }
+
+  private countUsage(s: DesktopSessionRecord, n: number, now: number): void {
+    s.bytesUnreported += n;
+    if (s.bytesUnreported >= DESKTOP_USAGE_STEP_BYTES) this.flushUsage(s, now);
+  }
+
+  private flushUsage(s: DesktopSessionRecord, now: number): void {
+    if (s.bytesUnreported === 0) return;
+    const bytes = s.bytesUnreported;
+    s.bytesUnreported = 0;
+    this.emit({ name: 'desktop_usage', desktopId: this.rec.desktopId!, sessionId: s.sessionId, account: s.account, at: now, bytes });
   }
 
   onClose(from: 'host' | 'agent', now: number, socket?: RelaySocket): void {
@@ -336,8 +386,10 @@ export class DesktopHub {
     }
     const s = this.rec.session;
     if (!s || !s.accepted || !this.agent) return;
+    if (!this.withinRate(s, 'winToAgent', data.length, now)) return;
     s.lastFrameAt = now;
     s.bytesToAgent += data.length;
+    this.countUsage(s, data.length, now);
     safeSend(this.agent, data);
   }
 
@@ -393,6 +445,7 @@ export class DesktopHub {
   }
 
   private emitClosed(s: DesktopSessionRecord, now: number, error: DesktopError | null): void {
+    this.flushUsage(s, now);
     this.emit({
       name: 'desktop_session_closed',
       desktopId: this.rec.desktopId!,

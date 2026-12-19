@@ -12,6 +12,8 @@ export interface DesktopAgentGrant {
   account: string;
   keyName: string;
   keyHint: string;
+  /** Stable, non-secret identity of the agent's key (e.g. a key ID or a short hash), sent to the desktop for "always allow". */
+  keyId: string;
   agentPublicKey: string;
   credential: string;
   profile?: string;
@@ -45,6 +47,12 @@ export type RelayEvent =
     }
   | { name: 'desktop_online' | 'desktop_offline'; desktopId: string; account: string; at: number }
   | { name: 'desktop_session_opened'; desktopId: string; sessionId: string; account: string; at: number }
+  /**
+   * Bytes forwarded (both directions) since the previous desktop_usage event of the same session: emitted every
+   * DESKTOP_USAGE_STEP_BYTES (64 MiB) and once just before desktop_session_closed. Sum these for metering; the totals
+   * in desktop_session_closed cover the same bytes, so never add both.
+   */
+  | { name: 'desktop_usage'; desktopId: string; sessionId: string; account: string; at: number; bytes: number }
   | {
       name: 'desktop_session_closed';
       desktopId: string;
@@ -52,6 +60,7 @@ export type RelayEvent =
       account: string;
       at: number;
       durationMs: number;
+      /** Session totals (already reported through desktop_usage deltas: don't add them to the deltas). */
       bytesToHost: number;
       bytesToAgent: number;
       error: DesktopError | null;

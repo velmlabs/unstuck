@@ -3,7 +3,6 @@ import {
   DESKTOP_LIMITS,
   RELAY_CLOSE,
   parseRelayToDesktopAgent,
-  parseRelayToHost,
 } from '@velmlabs/unstuck-protocol';
 import {
   DesktopHub,
@@ -21,6 +20,7 @@ const makeGrant = (overrides: Partial<DesktopAgentGrant> = {}): DesktopAgentGran
   account: 'acct_1',
   keyName: 'tiktok-bot',
   keyHint: 'a1b2',
+  keyId: 'kid_a1b2',
   agentPublicKey: 'BPubKeyBase64Url_0123456789abcdef',
   credential: 'uds_0123456789abcdef',
   ...overrides,
@@ -51,12 +51,13 @@ describe('DesktopHub', () => {
   it('forwards binary chunks host↔agent unchanged and counts bytes', () => {
     const { hub, host, agent, grant } = acceptedSession({ profile: 'Work' });
 
-    const hostFrame0 = parseRelayToHost(host.sent[0] as string);
+    const hostFrame0 = JSON.parse(host.sent[0] as string);
     expect(hostFrame0).toEqual({
       t: 'agent',
       sessionId: grant.sessionId,
       keyName: 'tiktok-bot',
       keyHint: 'a1b2',
+      keyId: 'kid_a1b2',
       agentPublicKey: grant.agentPublicKey,
       credential: grant.credential,
       profile: 'Work',
@@ -119,7 +120,7 @@ describe('DesktopHub', () => {
     expect(agent2.closed?.code).toBe(1000);
   });
 
-  it('second agent with a different session gets desktop_busy naming the first key', () => {
+  it('second agent with a different session gets desktop_busy without the first key name', () => {
     const { hub, agent: firstAgent } = acceptedSession({ keyName: 'primary-agent-key' });
 
     const secondAgent = new FakeSocket();
@@ -131,7 +132,7 @@ describe('DesktopHub', () => {
 
     expect(res).toBe('desktop_busy');
     expect(secondAgent.json()).toEqual([
-      { t: 'closed', error: 'desktop_busy', detail: 'primary-agent-key' },
+      { t: 'closed', error: 'desktop_busy' },
     ]);
     expect(secondAgent.closed).toEqual({ code: 1000, reason: 'desktop_busy' });
     expect(firstAgent.closed).toBeNull();
@@ -151,7 +152,7 @@ describe('DesktopHub', () => {
       hub.attachAgent(otherAgent, makeGrant({ sessionId: 'dsess_different_12345' }), now + 5_000),
     ).toBe('desktop_busy');
     expect(otherAgent.json()).toEqual([
-      { t: 'closed', error: 'desktop_busy', detail: grant.keyName },
+      { t: 'closed', error: 'desktop_busy' },
     ]);
 
     now += DESKTOP_LIMITS.graceMs - 1;
@@ -497,6 +498,7 @@ describe('DesktopHub', () => {
 
     revived.onMessage('host', JSON.stringify({ t: 'end', sessionId: grant.sessionId, error: 'desktop_stopped' }), now + 500);
     expect(revivedEvents).toEqual([
+      { name: 'desktop_usage', desktopId: 'desk_1', sessionId: grant.sessionId, account: 'acct_1', at: now + 500, bytes: 10 },
       {
         name: 'desktop_session_closed',
         desktopId: 'desk_1',
