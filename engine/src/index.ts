@@ -12,3 +12,4 @@ export { BrowserSession, type BrowseConfig } from './browser/session';
 export { findChrome, launchChrome, launchObscura, CHROME_NOT_FOUND, OBSCURA_NOT_FOUND, type LaunchedBrowser } from './browser/launcher';
 export { extractPage, NotHtmlError, type ContentFormat, type Extracted } from './browser/extract';
 export { runDoctor, formatReport, type DoctorReport } from './doctor';
+export { startLocalDesktopServer, type LocalDesktopServer } from './desktop/server';

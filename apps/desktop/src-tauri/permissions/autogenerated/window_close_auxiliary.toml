@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-window-close-auxiliary"
+description = "Enables the window_close_auxiliary command without any pre-configured scope."
+commands.allow = ["window_close_auxiliary"]
+
+[[permission]]
+identifier = "deny-window-close-auxiliary"
+description = "Denies the window_close_auxiliary command without any pre-configured scope."
+commands.deny = ["window_close_auxiliary"]

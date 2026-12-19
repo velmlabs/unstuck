@@ -38,3 +38,11 @@ class UnstuckRescueError(Exception):
         self.detail = event.detail
         self.check: HumanCheck = event.check
         self.event = event
+
+
+class UnstuckDesktopError(Exception):
+    """Connecting to or using an Unstuck Desktop failed (see ``code``)."""
+
+    def __init__(self, code: str, message: str | None = None) -> None:
+        super().__init__(message or code)
+        self.code = code

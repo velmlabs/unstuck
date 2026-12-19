@@ -21,8 +21,8 @@ import type { AlertKind, CheckKind } from './guard';
 
 export const PROTOCOL_VERSION = 1;
 /** Additions within major 1. An engine that sends no minor is minor 0 and has no capabilities. */
-export const PROTOCOL_MINOR = 3;
-export type EngineCapability = 'guard' | 'paintCheck' | 'ask' | 'detect';
+export const PROTOCOL_MINOR = 4;
+export type EngineCapability = 'guard' | 'paintCheck' | 'ask' | 'detect' | 'desktop';
 
 /** Method names on the SDK <-> engine JSON-lines channel. */
 export const Methods = {
@@ -37,6 +37,8 @@ export const Methods = {
   guardCheck: 'guard.check',
   /** Minor 3 (capability 'detect'): the check on the page now, or null; never brings anyone in. */
   guardDetect: 'guard.detect',
+  /** Minor 4 (capability 'desktop'): open a tunnelled CDP connection to Unstuck Desktop. */
+  desktopConnect: 'desktop.connect',
   guardAskHuman: 'guard.askHuman',
   guardSession: 'guard.getSession',
   guardRemember: 'guard.rememberSite',

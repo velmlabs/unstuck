@@ -13,6 +13,8 @@
     "check:runtime": "node scripts/check-runtime-agnostic.mjs protocol/src core/src viewer/src relay-core/src && node scripts/check-edge-graph.mjs sdk-ts/src/edge.ts",
     "test:py": "cd sdk-py && uv run pytest --cov=unstuck -q",
     "e2e:examples": "vitest run --config e2e/vitest.examples.config.ts",
+    "desktop:dev": "pnpm --filter @velmlabs/unstuck-desktop dev",
+    "desktop:build": "pnpm --filter @velmlabs/unstuck-desktop build:app",
     "release": "node scripts/release.mjs",
     "release:publish": "node scripts/publish.mjs"
   },

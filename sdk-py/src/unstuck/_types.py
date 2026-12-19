@@ -141,3 +141,20 @@ class SiteSession:
     @classmethod
     def from_wire(cls, d: Mapping[str, Any]) -> "SiteSession":
         return cls(site=d["site"], user_agent=d["userAgent"], cookies=[StoredCookie.from_wire(c) for c in d["cookies"]], cookie_header=d["cookieHeader"])
+
+
+@dataclass(frozen=True)
+class DesktopRef:
+    """Identifies the connected Unstuck Desktop instance."""
+
+    id: str
+    name: str
+
+
+@dataclass(frozen=True)
+class DesktopHumanCheckEvent:
+    """A human check detected on a remote Unstuck Desktop browser."""
+
+    kind: str
+    site: str
+    viewer_url: str | None = None

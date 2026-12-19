@@ -44,7 +44,7 @@ async def test_goto_returns_past_a_resolved_rescue(wrapped):
     assert opened["rescue"] == ["challenge", "approval"] and opened["profile"] == "default"
     assert engine.calls("guard.before")[0] == {"guardId": "g1", "url": "https://shop.example/shop"}
     assert engine.calls("guard.after")[0] == {"guardId": "g1", "requestedUrl": "https://shop.example/shop"}
-    assert engine.calls("engine.hello")[0]["protocolMinor"] == 3
+    assert engine.calls("engine.hello")[0]["protocolMinor"] == 4
 
 
 async def test_failed_rescue_raises_with_status_and_detail(wrapped):

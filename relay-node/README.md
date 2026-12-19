@@ -35,15 +35,42 @@ Full guide: [unstuck.sh/docs/self-host](https://unstuck.sh/docs/self-host/).
 
 | Variable | Meaning |
 |---|---|
-| `UNSTUCK_AGENT_KEYS` | Comma-separated keys allowed to register takeovers. Required unless open mode. |
-| `UNSTUCK_RELAY_OPEN=1` | Accept any agent. **Local testing only**; it warns at start and on every agent connection. |
+| `UNSTUCK_AGENT_KEYS` | Comma-separated keys allowed to register takeovers and connect to desktops. Supports optional `name:key` entries (plain keys display as `key …<last4>`). Required unless open mode. |
+| `UNSTUCK_RELAY_OPEN=1` | Accept any agent for takeovers. **Local testing only**; it warns at start and on every agent connection, and **never** opens desktops (`403 desktops need UNSTUCK_AGENT_KEYS`). |
+| `UNSTUCK_DATA_DIR` | Directory where paired desktop state (`desktops.json`) is stored. Defaults to `/data` in the Docker image. |
+| `UNSTUCK_PUBLIC_URL` | Public URL of this relay (e.g. `https://relay.example.com`) shown in pairing instructions and returned by desktop connect. |
 | `PORT` | Port (default 8787), or `--port`. `--host` sets the bind address (default `0.0.0.0`). |
 | `UNSTUCK_TRUST_PROXY=1` | Take client IPs from `X-Forwarded-For`. Only behind a proxy you control. The value is how many proxies you trust (usually `1`): the client is that many entries from the right, so entries a client adds on the left are ignored. |
 | `UNSTUCK_HSTS=1` | Send `Strict-Transport-Security: max-age=31536000`. Only when clients reach the relay over https (e.g. behind a TLS proxy). |
 
+## Desktops
+
+Mount `/data` (or set `UNSTUCK_DATA_DIR`) and configure `UNSTUCK_AGENT_KEYS` to pair [Unstuck Desktop](https://unstuck.sh/docs/desktop/) hosts with your self-hosted relay:
+
+```bash
+docker run -d --name unstuck-relay -p 8787:8787 \
+  -v unstuck-relay-data:/data \
+  -e UNSTUCK_AGENT_KEYS="ci:change-me" \
+  -e UNSTUCK_PUBLIC_URL="https://relay.example.com" \
+  ghcr.io/velmlabs/unstuck-relay:latest
+
+# Generate a 10-minute single-use pairing code:
+docker exec unstuck-relay node relay.mjs desktop add "Work Mac"
+
+# List or remove paired desktops:
+docker exec unstuck-relay node relay.mjs desktop list
+docker exec unstuck-relay node relay.mjs desktop remove "Work Mac"
+```
+
+Pairing codes are stored as HMAC-SHA-256 hashes with a random per-store salt, and desktop tokens as SHA-256 hashes, in `$UNSTUCK_DATA_DIR/desktops.json`. The CLI and the running relay share that file safely (every change is made under `desktops.json.lock`). `desktop remove` also disconnects the desktop and its agent from a running relay within about 5 seconds.
+
+Agents authenticate with `Authorization: Bearer <key>` against `GET /v1/desktops` and `POST /v1/desktops/:id/connect`; these routes and `POST /v1/desktop/pair` share the per-IP limit on failed authentications (10 a minute) with takeover agent keys. The connect secret works for one session: an agent that drops can re-attach with it within the 30-second grace period. The session's takeover credential is sent to the desktop only, and is valid from the moment the desktop accepts until the session closes.
+
+Embedders can end a desktop's connections with `relay.closeDesktop(desktopId, 'agent' | 'all', error)`. Each forwarded direction is limited to 64 MiB per 10 seconds; `desktop_usage` events report forwarded bytes every 64 MiB and at close (sum those; `desktop_session_closed` carries the same bytes as totals).
+
 ## What it keeps
 
-Nothing on disk. Each takeover lives in memory for at most its expiry (capped at 1 hour) plus a 60-second grace; a sweep every 60 seconds removes anything older. Usage events (`session_opened`, `takeover_opened`, `session_closed`, …) are printed as JSON lines on stderr.
+Takeovers keep nothing on disk: each takeover lives in memory for at most its expiry (capped at 1 hour) plus a 60-second grace, and a sweep every 60 seconds removes anything older. When `UNSTUCK_DATA_DIR` is set, only paired desktop metadata and hashes of tokens/codes are written to `desktops.json`. Usage events (`session_opened`, `takeover_opened`, `session_closed`, `desktop_online`, `desktop_session_opened`, `desktop_usage`, `desktop_session_closed`, …) are printed as JSON lines on stderr.
 
 ## Embedding
 

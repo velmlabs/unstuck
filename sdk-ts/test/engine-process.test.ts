@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { resolveEnginePath, resolveViaEngine, spawnEngine } from '../src/engine-process';
 import { UnstuckEngineError } from '../src/errors';
+import { Unstuck } from '../src/unstuck';
 import { optionEnv } from '../src/options';
 import { ENGINE, fakeEngine } from './helpers';
 
@@ -148,5 +149,45 @@ describe('resolveViaEngine', () => {
       },
     });
     expect(resolveViaEngine('x/bin', base, make)).toBe('/sdk-sees/x/bin');
+  });
+});
+
+describe('desktop capability check', () => {
+  it('rejects remoteBrowser() with engine_too_old when the engine lacks capability desktop', async () => {
+    for (const caps of [null, ['guard', 'paintCheck', 'ask', 'detect']]) {
+      const engine = fakeEngine(`
+import readline from 'node:readline';
+readline.createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.method === 'engine.hello') process.stdout.write(JSON.stringify({ id: m.id, result: { engineVersion: '0.6.0', protocolVersion: 1${caps ? `, protocolMinor: 3, capabilities: ${JSON.stringify(caps)}` : ''} } }) + '\\n');
+  else if (m.method === 'shutdown') { process.stdout.write(JSON.stringify({ id: m.id, result: {} }) + '\\n'); process.exit(0); }
+});`);
+      const u = new Unstuck({ enginePath: engine, relay: 'ws://127.0.0.1:9999', agentKey: 'ak_test' });
+      try {
+        const err = await u.remoteBrowser().catch((e: unknown) => e);
+        expect(err).toBeInstanceOf(UnstuckEngineError);
+        expect((err as Error).message).toBe("this engine can't connect to Unstuck Desktop (needs @velmlabs/unstuck-engine 0.7.0 or later)");
+        expect(err).toMatchObject({ code: 'engine_too_old' });
+      } finally {
+        await u.close();
+      }
+    }
+  });
+
+  it('allows remoteBrowser() to proceed when the engine advertises capability desktop', async () => {
+    const engine = fakeEngine(`
+import readline from 'node:readline';
+readline.createInterface({ input: process.stdin }).on('line', (l) => {
+  const m = JSON.parse(l);
+  if (m.method === 'engine.hello') process.stdout.write(JSON.stringify({ id: m.id, result: { engineVersion: '0.7.0', protocolVersion: 1, protocolMinor: 4, capabilities: ['guard', 'paintCheck', 'ask', 'detect', 'desktop'] } }) + '\\n');
+  else if (m.method === 'shutdown') { process.stdout.write(JSON.stringify({ id: m.id, result: {} }) + '\\n'); process.exit(0); }
+});`);
+    const failingFetch: typeof fetch = async () => new Response(JSON.stringify({ error: 'unauthorized' }), { status: 401 });
+    const u = new Unstuck({ enginePath: engine, apiKey: 'uk_test', fetch: failingFetch });
+    try {
+      await expect(u.remoteBrowser()).rejects.toThrow(/401/);
+    } finally {
+      await u.close();
+    }
   });
 });

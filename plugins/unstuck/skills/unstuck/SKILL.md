@@ -158,6 +158,23 @@ Questions are private by default; `private: false` (Python `private=False`) make
 
 Without an API key the link works on the agent's own machine only. With `UNSTUCK_API_KEY` set (from https://unstuck.sh/dashboard/keys) the link works on any phone, and the user's paired phones get an alert. Teams that run their own relay set `UNSTUCK_RELAY_URL` and `UNSTUCK_AGENT_KEY` instead (https://unstuck.sh/docs/self-host/).
 
+## Unstuck Desktop
+
+When the user has Unstuck Desktop running on their own computer, connect to it with `remoteBrowser()` instead of launching a fresh headless browser:
+
+```ts
+const rb = await unstuck.remoteBrowser({ desktop: 'Work Mac', profile: 'work' });
+const browser = await chromium.connectOverCDP(rb.wsEndpoint);
+const page = browser.contexts()[0]?.pages()[0] ?? (await browser.newPage());
+page.setDefaultTimeout(10 * 60_000);
+```
+
+- **Python:** `async with unstuck.remote_browser(desktop="Work Mac", profile="work") as rb:` then `await p.chromium.connect_over_cdp(rb.ws_endpoint)`.
+- **Cloudflare Workers:** use `unstuck.remoteBrowserTransport({ desktop, profile })` and pass `{ transport }` to `puppeteer.connect({ transport })`.
+- **Shell / agent-browser:** run `unstuck desktop connect --json` and pass its `wsEndpoint` to `agent-browser --cdp <ws>`.
+- Always raise the page timeout (`page.setDefaultTimeout(10 * 60_000)`) so human checks have time to finish, and listen to `rb.on('human_check', ...)` if you want notifications when a check appears.
+- Guide: https://unstuck.sh/docs/desktop/
+
 ## Cloudflare Workers
 
 When the agent itself runs in a Worker (Browser Rendering with `@cloudflare/puppeteer`, a Durable Object, the Agents SDK), the TypeScript SDK runs in-process and there is no local server, so a relay is required:

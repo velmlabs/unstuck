@@ -1,0 +1,266 @@
+# Builds Unstuck Desktop installers (.dmg for macOS arm64 and x64, ad-hoc signed; NSIS .exe for Windows x64) with the
+# engine sidecar built from the same commit, and publishes them as a DRAFT GitHub release with SHA256SUMS.txt (and the
+# Tauri updater manifest desktop-latest.json when updater signing is configured).
+#
+# Cut a release:   git tag desktop-v0.1.0 && git push origin desktop-v0.1.0
+#                  (needs .github/release-notes/desktop-v0.1.0.md and the same version in apps/desktop/src-tauri/tauri.conf.json)
+# Try a build:     Actions -> Desktop release -> Run workflow (dry_run: true builds and uploads workflow artifacts only).
+# Publish:         review the draft release and publish it; the `promote-updater-manifest` job then copies its
+#                  desktop-latest.json to the rolling `desktop-latest` release that installed apps poll.
+#
+# Updater (optional, one-time owner setup): `pnpm --filter @velmlabs/unstuck-desktop tauri signer generate -w ~/.tauri/unstuck.key`,
+# then add repository secrets TAURI_SIGNING_PRIVATE_KEY (key file contents), TAURI_SIGNING_PRIVATE_KEY_PASSWORD and
+# TAURI_UPDATER_PUBKEY (the .pub file contents). Without them the installers are built and released with the updater off.
+name: Desktop release
+on:
+  push:
+    tags:
+      - 'desktop-v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build and upload workflow artifacts only (no GitHub release)'
+        type: boolean
+        default: true
+  release:
+    types: [published]
+permissions:
+  contents: read
+concurrency:
+  group: desktop-release-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  build:
+    if: github.event_name != 'release'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            triple: aarch64-apple-darwin
+            engine_platform: darwin-arm64
+            updater_target: darwin-aarch64
+            ext: ''
+            tauri_bundles: 'app,dmg'
+          # Intel build cross-compiled on Apple Silicon (the Intel macOS runners are retired).
+          - os: macos-14
+            triple: x86_64-apple-darwin
+            engine_platform: darwin-x64
+            updater_target: darwin-x86_64
+            ext: ''
+            tauri_bundles: 'app,dmg'
+          - os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            engine_platform: win32-x64
+            updater_target: windows-x86_64
+            ext: '.exe'
+            tauri_bundles: 'nsis'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      TRIPLE: ${{ matrix.triple }}
+      ENGINE_PLATFORM: ${{ matrix.engine_platform }}
+      UPDATER_TARGET: ${{ matrix.updater_target }}
+      EXT: ${{ matrix.ext }}
+      TAURI_BUNDLES: ${{ matrix.tauri_bundles }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@7088e561eb65bb68695d245aa206f005ef30921d # v4.1.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: oven-sh/setup-bun@735343b667d3e6f658f44d0eca948eb6282f2b76 # v2.0.2
+        with:
+          bun-version: 1.4.4
+      - name: Add Rust target
+        shell: bash
+        run: rustup target add "$TRIPLE"
+      - name: Install dependencies
+        shell: bash
+        run: pnpm install --frozen-lockfile
+      - name: Build workspace packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --filter @velmlabs/unstuck-protocol build
+          pnpm --filter @velmlabs/unstuck-core build
+      - name: Build engine sidecar (this commit)
+        shell: bash
+        run: node scripts/release/build-engines.mjs --only "$ENGINE_PLATFORM"
+      - name: Stage engine sidecar
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/src-tauri/binaries
+          src="release/engines/${ENGINE_PLATFORM}/unstuck-engine${EXT}"
+          dest="apps/desktop/src-tauri/binaries/unstuck-engine-${TRIPLE}${EXT}"
+          cp "$src" "$dest"
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            chmod +x "$dest"
+            codesign --force -s - "$dest"
+          fi
+      - name: Configure updater (only when signing secrets exist)
+        id: updater
+        shell: bash
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          HAS_SIGNING_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$TAURI_UPDATER_PUBKEY" && "$HAS_SIGNING_KEY" == "true" ]]; then
+            config="$GITHUB_WORKSPACE/apps/desktop/src-tauri/tauri.updater.json"
+            node scripts/release/desktop-manifest.mjs updater-config --out "$config"
+            echo "config=$config" >> "$GITHUB_OUTPUT"
+            echo "Updater enabled: building signed updater bundles."
+          else
+            echo "::notice::TAURI_SIGNING_PRIVATE_KEY / TAURI_UPDATER_PUBKEY not set: building installers with the updater disabled."
+          fi
+      - name: Build desktop installer
+        shell: bash
+        env:
+          APPLE_SIGNING_IDENTITY: '-'
+          UPDATER_CONFIG: ${{ steps.updater.outputs.config }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ steps.updater.outputs.config != '' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.updater.outputs.config != '' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+        run: |
+          set -euo pipefail
+          args=(--target "$TRIPLE" --bundles "$TAURI_BUNDLES")
+          if [[ -n "$UPDATER_CONFIG" ]]; then
+            args+=(--config "$UPDATER_CONFIG")
+          fi
+          pnpm --filter @velmlabs/unstuck-desktop exec tauri build "${args[@]}"
+      - name: Verify ad-hoc macOS code signature
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle_dir="apps/desktop/src-tauri/target/${TRIPLE}/release/bundle/macos"
+          for app in "$bundle_dir"/*.app; do
+            codesign --verify --deep --strict "$app"
+          done
+      - name: Collect release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle_dir="apps/desktop/src-tauri/target/${TRIPLE}/release/bundle"
+          mkdir -p dist-desktop
+          find "$bundle_dir" -type f \( \
+            -name '*.dmg' -o \
+            -name '*-setup.exe' -o \
+            -name '*-setup.exe.sig' \
+          \) -exec cp {} dist-desktop/ \;
+          # Both macOS builds produce Unstuck.app.tar.gz: give each a per-platform name.
+          while IFS= read -r -d '' file; do
+            base="$(basename "$file")"
+            if [[ "$base" == *.app.tar.gz.sig ]]; then
+              cp "$file" "dist-desktop/${base%.app.tar.gz.sig}_${UPDATER_TARGET}.app.tar.gz.sig"
+            elif [[ "$base" == *.app.tar.gz ]]; then
+              cp "$file" "dist-desktop/${base%.app.tar.gz}_${UPDATER_TARGET}.app.tar.gz"
+            fi
+          done < <(find "$bundle_dir" -type f \( -name '*.app.tar.gz' -o -name '*.app.tar.gz.sig' \) -print0)
+          ls -la dist-desktop/
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: desktop-${{ matrix.updater_target }}
+          path: dist-desktop/
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    needs: build
+    # Tag pushes, or a manual run on a desktop-v* tag with dry_run turned off.
+    if: >-
+      startsWith(github.ref, 'refs/tags/desktop-v') &&
+      (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: desktop-*
+          path: release-artifacts
+          merge-multiple: false
+      - name: Check tag, version and installers
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          [[ -s ".github/release-notes/${TAG}.md" ]] || { echo "::error::missing release notes .github/release-notes/${TAG}.md"; exit 1; }
+          app_version="$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+          [[ "desktop-v${app_version}" == "$TAG" ]] || { echo "::error::tag $TAG does not match tauri.conf.json version $app_version"; exit 1; }
+          dmgs="$(find release-artifacts -name '*.dmg' | wc -l)"
+          exes="$(find release-artifacts -name '*-setup.exe' | wc -l)"
+          [[ "$dmgs" -eq 2 && "$exes" -eq 1 ]] || { echo "::error::expected 2 .dmg and 1 -setup.exe, found $dmgs and $exes"; exit 1; }
+      - name: Generate SHA256SUMS.txt (and desktop-latest.json when signed)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          args=(--artifacts release-artifacts --out release-out --tag "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file ".github/release-notes/${TAG}.md")
+          if find release-artifacts -name '*.sig' | grep -q .; then
+            args+=(--require-all)
+          fi
+          node scripts/release/desktop-manifest.mjs "${args[@]}"
+          ls -la release-out/
+      - name: Create draft GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="$GITHUB_REF_NAME"
+          mkdir -p release-upload
+          find release-artifacts -type f \( \
+            -name '*.dmg' -o \
+            -name '*.app.tar.gz' -o \
+            -name '*.app.tar.gz.sig' -o \
+            -name '*-setup.exe' -o \
+            -name '*-setup.exe.sig' \
+          \) -exec cp {} release-upload/ \;
+          cp release-out/* release-upload/
+          gh release create "$TAG" release-upload/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft \
+            --latest=false \
+            --verify-tag \
+            --title "Unstuck Desktop ${TAG#desktop-v}" \
+            --notes-file ".github/release-notes/${TAG}.md"
+
+  # When a desktop-v* draft is published, copy its updater manifest to the rolling `desktop-latest` release that
+  # installed apps poll (see DESKTOP_UPDATER_ENDPOINT in scripts/release/desktop-manifest.mjs).
+  promote-updater-manifest:
+    if: github.event_name == 'release' && startsWith(github.event.release.tag_name, 'desktop-v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Update the desktop-latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p manifest
+          if ! gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern desktop-latest.json --dir manifest; then
+            echo "::notice::$TAG has no desktop-latest.json (built without updater signing); nothing to promote."
+            exit 0
+          fi
+          if ! gh release view desktop-latest --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create desktop-latest --repo "$GITHUB_REPOSITORY" --target "$SHA" --prerelease --latest=false \
+              --title "Unstuck Desktop updater manifest" \
+              --notes "Updater manifest for Unstuck Desktop. Installers are on the desktop-v* releases."
+          fi
+          gh release upload desktop-latest manifest/desktop-latest.json --repo "$GITHUB_REPOSITORY" --clobber

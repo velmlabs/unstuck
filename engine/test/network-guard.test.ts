@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { blockedHost, guardNetwork, isPrivateAddress } from '../src/browser/network-guard';
+import { blockedHost, blockedUrl, guardNetwork, isPrivateAddress } from '../src/browser/network-guard';
 
 describe('isPrivateAddress', () => {
   it.each(['127.0.0.1', '127.9.9.9', '10.1.2.3', '172.16.0.1', '172.31.255.255', '192.168.1.1', '169.254.169.254', '0.0.0.0', '100.64.0.1', '::1', '::', 'fe80::1', 'fd00::1', 'fc00::5', '::ffff:127.0.0.1', '::ffff:10.0.0.1'])(
@@ -101,5 +101,94 @@ describe('guardNetwork', () => {
     };
     await guardNetwork(cdp, { isBlocked: async () => true, onBlock: () => {} });
     await expect(pause('1', 'https://a.example/')).resolves.toBeUndefined();
+  });
+
+  it('refuses non-web schemes and allows about:blank and data:', async () => {
+    const { cdp, sent, pause } = fakeCdp();
+    const blocked: string[] = [];
+    await guardNetwork(cdp, { onBlock: (h) => blocked.push(h) });
+    await pause('1', 'file:///etc/passwd');
+    await pause('2', 'chrome://settings');
+    await pause('3', 'chrome-extension://abcdefghijklmnop/popup.html');
+    await pause('4', 'devtools://devtools/bundled/inspector.html');
+    await pause('5', 'view-source:https://example.com');
+    await pause('6', 'chrome-untrusted://print');
+    await pause('7', 'about:blank');
+    await pause('8', 'data:text/plain,hi');
+    expect(blocked).toEqual(['file:', 'settings', 'abcdefghijklmnop', 'devtools', 'view-source:', 'print']);
+    expect(sent.slice(1)).toEqual([
+      ['Fetch.failRequest', { requestId: '1', errorReason: 'BlockedByClient' }],
+      ['Fetch.failRequest', { requestId: '2', errorReason: 'BlockedByClient' }],
+      ['Fetch.failRequest', { requestId: '3', errorReason: 'BlockedByClient' }],
+      ['Fetch.failRequest', { requestId: '4', errorReason: 'BlockedByClient' }],
+      ['Fetch.failRequest', { requestId: '5', errorReason: 'BlockedByClient' }],
+      ['Fetch.failRequest', { requestId: '6', errorReason: 'BlockedByClient' }],
+      ['Fetch.continueRequest', { requestId: '7' }],
+      ['Fetch.continueRequest', { requestId: '8' }],
+    ]);
+  });
+
+  it('still refuses non-web schemes when a custom isBlocked predicate is supplied', async () => {
+    const { cdp, sent, pause } = fakeCdp();
+    const blocked: string[] = [];
+    await guardNetwork(cdp, { isBlocked: async () => false, onBlock: (h) => blocked.push(h) });
+    await pause('1', 'file:///etc/passwd');
+    await pause('2', 'about:blank');
+    expect(blocked).toEqual(['file:']);
+    expect(sent.slice(1)).toEqual([
+      ['Fetch.failRequest', { requestId: '1', errorReason: 'BlockedByClient' }],
+      ['Fetch.continueRequest', { requestId: '2' }],
+    ]);
+  });
+});
+
+describe('blockedUrl', () => {
+  const lookup = (map: Record<string, string[]>) => async (host: string) => (map[host] ?? []).map((address) => ({ address }));
+
+  it.each([
+    'file:///etc/passwd',
+    'chrome://settings',
+    'chrome-extension://abcdefghijklmnop/popup.html',
+    'devtools://devtools/bundled/inspector.html',
+    'view-source:https://example.com',
+    'chrome-untrusted://print',
+    'about:config',
+    'ftp://example.com/file',
+  ])('blocks non-web scheme %s regardless of allowPrivate', async (url) => {
+    expect(await blockedUrl(url, { allowPrivate: false })).toBe(true);
+    expect(await blockedUrl(url, { allowPrivate: true })).toBe(true);
+  });
+
+  it.each(['about:blank', 'data:text/plain,hello', 'data:text/html,<h1>hi</h1>'])(
+    'allows %s regardless of allowPrivate',
+    async (url) => {
+      expect(await blockedUrl(url, { allowPrivate: false })).toBe(false);
+      expect(await blockedUrl(url, { allowPrivate: true })).toBe(false);
+    },
+  );
+
+  it('fails closed on malformed URLs', async () => {
+    expect(await blockedUrl('not a url', { allowPrivate: false })).toBe(true);
+    expect(await blockedUrl('', { allowPrivate: true })).toBe(true);
+  });
+
+  it('blocks private/loopback/link-local hosts unless allowPrivate is true', async () => {
+    for (const url of [
+      'http://192.168.1.1',
+      'http://localhost:8080/',
+      'http://169.254.169.254/latest/meta-data/',
+      'ws://127.0.0.1:9222/devtools',
+    ]) {
+      expect(await blockedUrl(url, { allowPrivate: false }), url).toBe(true);
+      expect(await blockedUrl(url, { allowPrivate: true }), url).toBe(false);
+    }
+  });
+
+  it('uses lookup for web schemes and respects allowPrivate', async () => {
+    const l = lookup({ 'intranet.corp': ['10.0.0.5'], 'shop.example': ['93.184.216.34'] });
+    expect(await blockedUrl('https://intranet.corp/', { allowPrivate: false, lookup: l })).toBe(true);
+    expect(await blockedUrl('https://intranet.corp/', { allowPrivate: true, lookup: l })).toBe(false);
+    expect(await blockedUrl('https://shop.example/', { allowPrivate: false, lookup: l })).toBe(false);
+    expect(await blockedUrl('wss://shop.example/ws', { allowPrivate: false, lookup: l })).toBe(false);
   });
 });

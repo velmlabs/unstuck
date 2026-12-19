@@ -14,9 +14,17 @@ run_worker_first = true
 name = "RELAY_SESSION"
 class_name = "RelaySessionDO"
 
+[[durable_objects.bindings]]
+name = "DESKTOP_HUB"
+class_name = "DesktopHubDO"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["RelaySessionDO"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["DesktopHubDO"]
 
 # Optional abuse limits (Workers Rate Limiting); comment out to disable.
 [[ratelimits]]

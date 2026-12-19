@@ -7,6 +7,7 @@ packages:
   - relay-node
   - relay-cloudflare
   - sdk-ts
+  - apps/desktop
   - e2e
   - examples/*
   # Standalone, deployable examples: they install the published @velmlabs/unstuck, exactly as a user would.

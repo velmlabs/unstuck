@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-inbox-poll"
+description = "Enables the inbox_poll command without any pre-configured scope."
+commands.allow = ["inbox_poll"]
+
+[[permission]]
+identifier = "deny-inbox-poll"
+description = "Denies the inbox_poll command without any pre-configured scope."
+commands.deny = ["inbox_poll"]

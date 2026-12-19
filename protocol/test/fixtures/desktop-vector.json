@@ -1,0 +1,43 @@
+{
+  "sessionId": "sess_desktop_vec_0001",
+  "desktopPrivateJwk": {
+    "key_ops": [
+      "deriveBits"
+    ],
+    "ext": true,
+    "kty": "EC",
+    "x": "eh89ZGe01ovXGy07GyrUtYp8VXOYm2A_vXXbBHYe8Ys",
+    "y": "70-pS5qoXcl4vUE_XUkDscYir-diy3wUy8BixY309GI",
+    "crv": "P-256",
+    "d": "21ah6mHR_2Kwy-sRRdYi8qj8KFaAmchSjTU5aD7Dy-E"
+  },
+  "desktopPublicKey": "BHofPWRntNaL1xstOxsq1LWKfFVzmJtgP7112wR2HvGL70-pS5qoXcl4vUE_XUkDscYir-diy3wUy8BixY309GI",
+  "desktopEphemeralPrivateJwk": {
+    "key_ops": [
+      "deriveBits"
+    ],
+    "ext": true,
+    "kty": "EC",
+    "x": "ktYBa6uT7-hWMREoHVlt-gKCHdOfqek4TohrsnFUvuY",
+    "y": "j8OvEsuIlNxa7OBYXytL2KX3S0tCdUuSO0NEUZDVc18",
+    "crv": "P-256",
+    "d": "MD9mxLdU6-BpghJAxe2MccEJDspr-CVvN-cp49YKVuE"
+  },
+  "desktopEphemeralPublicKey": "BJLWAWurk-_oVjERKB1ZbfoCgh3Tn6npOE6Ia7JxVL7mj8OvEsuIlNxa7OBYXytL2KX3S0tCdUuSO0NEUZDVc18",
+  "agentPrivateJwk": {
+    "key_ops": [
+      "deriveBits"
+    ],
+    "ext": true,
+    "kty": "EC",
+    "x": "bePITVuI1qmrCHY2TkcmN23dWWQOqULGGEqpTVAdot8",
+    "y": "EUXhhnq22ED2B2Ds7-LRMMK_l0bAD-_eNI9EMcfNlWA",
+    "crv": "P-256",
+    "d": "j144MMAUC4tNEq4cvXb3qXo3hxb5u9yp6jKh9VON2x4"
+  },
+  "agentPublicKey": "BG3jyE1biNapqwh2Nk5HJjdt3VlkDqlCxhhKqU1QHaLfEUXhhnq22ED2B2Ds7-LRMMK_l0bAD-_eNI9EMcfNlWA",
+  "plaintext": "hello desktop",
+  "desktopHello": "AQSS1gFrq5Pv6FYxESgdWW36AoId05-p6ThOiGuycVS-5o_DrxLLiJTcWuzgWF8rS9il90tLQnVLkjtDRFGQ1XNf",
+  "a2dChunk": "Cukj3GAZ0FTRv7dbyGRQcUNaq0Ap7u6yJfC2efFCkSZzcA",
+  "d2aChunk": "364siZe4PTVbKG_m3SEVXDX_6TUnKdZPXejjdJd3-cRrJw"
+}

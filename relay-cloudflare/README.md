@@ -35,4 +35,11 @@ export default { fetch: relay.fetch };
 export const RelaySessionDO = relay.RelaySessionDO;
 ```
 
+### Unstuck Desktop
+
+Pass `desktops` (a `DesktopAuthorizer`) and bind `DESKTOP_HUB` to enable `/v1/desktop/host` and `/v1/desktop/<id>/agent`, one `DesktopHubDO` per paired desktop. The agent grant must carry `keyId`, a stable non-secret identity of the agent's key (it reaches the desktop for "always allow").
+
+- **Kill switch:** `await closeDesktopHub(env.DESKTOP_HUB, desktopId, target, error)` ends live connections when a desktop is removed, an account is suspended, a key is revoked or a traffic cap is reached. `target: 'agent'` ends the current session (the agent gets `{t:'closed', error}`, the desktop `{t:'agent_gone', reason: error}`); `'all'` also closes the desktop's socket with 4403. It calls the Durable Object's internal `POST https://desktop-hub/close`, which the public Worker never routes to.
+- **Usage:** `desktop_usage` events (`{ desktopId, sessionId, account, at, bytes }`) report forwarded bytes in both directions every 64 MiB and once at close. Meter by summing them; the totals in `desktop_session_closed` are the same bytes, so don't add both. Each direction is limited to `DESKTOP_LIMITS.bytesPerWindow` per `byteWindowMs`.
+
 A refused agent is accepted and then closed with `4000 + status` (4401, 4402, 4403, 4429), which the engine turns into a `failed` result (`relay_unauthorized`, `relay_quota_exceeded`, …).
