@@ -13,8 +13,8 @@ import type { RelaySocket } from './session';
 /** A `desktop_usage` event is emitted each time a session forwards this many bytes (both directions), and once at close. */
 export const DESKTOP_USAGE_STEP_BYTES = 64 * 1024 * 1024;
 
-/** The relay→host `agent` message. `keyId` is being added to the protocol type; until then it is declared here. */
-type AgentToHostMessage = Extract<RelayToHost, { t: 'agent' }> & { keyId: string };
+/** The relay→host `agent` message. */
+type AgentToHostMessage = Extract<RelayToHost, { t: 'agent' }>;
 
 /** Per-session state persisted across Durable Object hibernation. Never holds ciphertext, payloads, or bearer credentials. */
 export interface DesktopSessionRecord {

@@ -5,7 +5,7 @@
 <h3 align="center">Your AI agent hits a CAPTCHA. You tap your phone. It carries on.</h3>
 
 <p align="center">
-  <a href="#-quick-start">Quick start</a> · <a href="https://unstuck.sh/docs/">Docs</a> · <a href="https://unstuck.sh">Try it on your phone</a> · <a href="examples">Examples</a> · <a href="https://unstuck.sh/docs/security/">Security</a>
+  <a href="#-quick-start">Quick start</a> · <a href="#%EF%B8%8F-unstuck-desktop">Desktop app</a> · <a href="https://unstuck.sh/docs/">Docs</a> · <a href="https://unstuck.sh">Try it on your phone</a> · <a href="examples">Examples</a> · <a href="https://unstuck.sh/docs/security/">Security</a>
 </p>
 
 <p align="center">
@@ -83,7 +83,24 @@ Open the printed link, solve the check, tap **Done**. `takeover()` returns `reso
 
 **Shell agents:** `npm install -g @velmlabs/unstuck-engine`, then `unstuck check`, `unstuck rescue` and `unstuck wait "$(… | jq -r .id)"` after each navigation ([agent-browser guide](https://unstuck.sh/docs/agent-browser/)).
 
-**Unstuck Desktop:** want remote agents to run the browser where your accounts live? Install [Unstuck Desktop](https://unstuck.sh/docs/desktop/) on macOS or Windows and connect Playwright, Puppeteer, Python, `agent-browser`, or Cloudflare Workers to an isolated Agent Chrome profile on your own computer over an end-to-end encrypted tunnel.
+## 🖥️ Unstuck Desktop
+
+**Run your agent's browser where your accounts live.** Your agent runs on a server; your logins, your region and a real Chrome are on your own computer. Unstuck Desktop lends that computer's Chrome to your own agents, from anywhere, with Unstuck built in.
+
+```ts
+const rb = await unstuck.remoteBrowser({ desktop: 'My MacBook', profile: 'Agent' });
+const browser = await chromium.connectOverCDP(rb.wsEndpoint); // Playwright, Puppeteer, browser-use…
+```
+
+- **One line for the agent:** `remoteBrowser()` in TypeScript, `remote_browser()` in Python, or `unstuck desktop connect` for any CDP tool (agent-browser, Stagehand). Cloudflare Workers get a Puppeteer transport.
+- **Unstuck built in:** every tab is guarded. When a CAPTCHA, login or 2FA appears, the agent waits, the Desktop window pops up and your phone gets the alert; solve it on whichever is closer.
+- **Browser profiles:** separate Chrome profiles for separate jobs. Log in once in the app, and agents pick a profile by name.
+- **You stay in charge:** approve each agent the first time it connects (per key and profile), watch it work, stop it from the tray.
+- **Locked down:** agents see only their profile. No local files, no `localhost` or home network (unless you allow it), downloads kept in the app's own folder, and the connection is end-to-end encrypted through the relay.
+- **Your Unstuck in one window:** takeover history, API keys, devices and billing, without the web dashboard.
+- **Cloud or self-hosted:** sign in with your Unstuck account, or pair with your own relay (`unstuck-relay desktop add`).
+
+**Download** for macOS (Apple Silicon, Intel) and Windows from the [Desktop releases](https://github.com/velmlabs/unstuck/releases?q=desktop-v), built from this repository by GitHub Actions ([`apps/desktop`](apps/desktop)). Guide: [Unstuck Desktop](https://unstuck.sh/docs/desktop/).
 
 ## 📱 How the person gets the link
 
@@ -111,6 +128,7 @@ The details (encryption, the viewer's integrity hashes, the 6-digit code, allowe
 | Bring a person in only when a check appears | [Unstuck Browser](https://unstuck.sh/docs/browser/) |
 | Give Claude Code or another AI agent a "get a human" tool | [Your AI agent](https://unstuck.sh/docs/agents/) and the [agent skill](https://unstuck.sh/docs/skill/) |
 | Drive the browser from the shell | [agent-browser](https://unstuck.sh/docs/agent-browser/) |
+| Let remote agents use a browser on your own computer | [Unstuck Desktop](https://unstuck.sh/docs/desktop/) |
 | Get alerts on your phone | [Phone alerts](https://unstuck.sh/docs/alerts/) |
 | Ask the person a question | [Questions](https://unstuck.sh/docs/questions/) |
 | Run inside a Cloudflare Worker | [Cloudflare Workers](https://unstuck.sh/docs/cloudflare-workers/) |

@@ -54,6 +54,7 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
   let lastConnectBody: Record<string, unknown> | null = null;
   let lastAuthHeader: string | null = null;
   let hostChannel: DesktopChannel | null = null;
+  let hostHello: Uint8Array | null = null;
   let agentWs: WsSocket | null = null;
 
   const server = http.createServer(async (req, res) => {
@@ -73,11 +74,12 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
       lastConnectBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const sessionId = 'ds_fake_1';
       const secret = 'secret_fake_1';
-      hostChannel = await desktopHandshakeAccept(
+      // The desktop answers with its one-time key (the hello frame), sent right after `ready`.
+      ({ channel: hostChannel, hello: hostHello } = await desktopHandshakeAccept(
         desktopKeys.privateKey,
         String(lastConnectBody!.agentPublicKey),
         sessionId,
-      );
+      ));
       const addr = server.address() as { port: number };
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -118,6 +120,7 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
         return;
       }
       ws.send(JSON.stringify({ t: 'ready' }));
+      if (hostHello) ws.send(hostHello);
       ws.on('message', async (raw, isBinary) => {
         if (!isBinary || !hostChannel) return;
         const buf = Buffer.isBuffer(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : new Uint8Array(raw as ArrayBuffer);
