@@ -121,7 +121,8 @@ describe('Unstuck Desktop proxy on real Chrome', () => {
     try {
       const { targetId, sessionId } = await newTab(agent);
       await agent.send('Page.navigate', { url: 'data:text/html,<input type=file id=f>' }, sessionId);
-      await sleep(300);
+      // Wait for the input itself, not a fixed time: a loaded CI machine can take longer than 300 ms to load the page.
+      for (let i = 0; i < 100 && !(await evaluate(agent, sessionId, '!!document.getElementById("f")')); i++) await sleep(50);
       const doc = await agent.send('DOM.getDocument', {}, sessionId);
       const q = await agent.send('DOM.querySelector', { nodeId: doc.result.root.nodeId, selector: '#f' }, sessionId);
       const set = await agent.send('DOM.setFileInputFiles', { nodeId: q.result.nodeId, files: ['/etc/passwd'] }, sessionId);
