@@ -34,6 +34,7 @@ const relay = createRelayWorker({
         account: `acct:${desktopId}`,
         keyName: 'CI Agent',
         keyHint: 'uk_1234',
+        keyId: 'kid_ci_agent',
         agentPublicKey: 'pk_test',
         credential: 'cred_test',
         profile: 'Default',

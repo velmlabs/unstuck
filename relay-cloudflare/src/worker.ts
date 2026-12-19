@@ -15,6 +15,7 @@ import {
   type RelayEvent,
 } from '@velmlabs/unstuck-relay-core';
 import {
+  closeDesktopHub,
   desktopUpgradeResponse,
   H_DESKTOP_ACCOUNT,
   H_DESKTOP_GRANT,
@@ -181,5 +182,8 @@ export function createRelayWorker<E extends RelayEnv = RelayEnv>(opts: RelayWork
 
   return { fetch, RelaySessionDO, DesktopHubDO };
 }
+
+export { closeDesktopHub };
+export type { DesktopCloseTarget } from './desktop-object';
 
 const stubFor = (env: RelayEnv, id: string) => env.RELAY_SESSION.get(env.RELAY_SESSION.idFromName(id));

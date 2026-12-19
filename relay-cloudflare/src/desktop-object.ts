@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import { DESKTOP_LIMITS, DESKTOP_SUBPROTOCOL } from '@velmlabs/unstuck-protocol';
+import { DESKTOP_ERRORS, DESKTOP_LIMITS, DESKTOP_SUBPROTOCOL, type DesktopError } from '@velmlabs/unstuck-protocol';
 import {
   DesktopHub,
   type DesktopAgentGrant,
@@ -16,6 +16,42 @@ export const H_DESKTOP_ID = 'x-unstuck-desktop-id';
 export const H_DESKTOP_ACCOUNT = 'x-unstuck-desktop-account';
 export const H_DESKTOP_GRANT = 'x-unstuck-desktop-grant';
 const OPEN = 1; // WebSocket.OPEN
+/** Persist forwarded-byte progress (usage, rate window) about once per MiB rather than on every frame. */
+const BYTES_BUCKET = 1024 * 1024;
+
+/** Internal kill-switch URL. Only reachable through a Durable Object stub: the public Worker never forwards to it. */
+export const DESKTOP_CLOSE_URL = 'https://desktop-hub/close';
+export type DesktopCloseTarget = 'all' | 'agent';
+
+/**
+ * Ends a desktop's live connections (Cloud: on remove, suspend or key revoke; or at a traffic cap).
+ * 'agent' ends the current session; 'all' also closes the desktop's own socket with 4403.
+ */
+export async function closeDesktopHub(
+  ns: DurableObjectNamespace,
+  desktopId: string,
+  target: DesktopCloseTarget,
+  error: DesktopError,
+): Promise<void> {
+  const res = await ns.get(ns.idFromName(desktopId)).fetch(DESKTOP_CLOSE_URL, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ target, error }),
+  });
+  if (!res.ok) throw new Error(`closeDesktopHub failed: ${res.status}`);
+}
+
+function parseClose(raw: string): { target: DesktopCloseTarget; error: DesktopError } | null {
+  try {
+    const v = JSON.parse(raw) as { target?: unknown; error?: unknown };
+    if ((v.target === 'all' || v.target === 'agent') && DESKTOP_ERRORS.includes(v.error as DesktopError)) {
+      return { target: v.target, error: v.error as DesktopError };
+    }
+  } catch {
+    // not JSON
+  }
+  return null;
+}
 
 export interface DesktopDoOptions<E> {
   onEvent?: (e: Parameters<OnEvent>[0], env: E) => void | Promise<void>;
@@ -114,7 +150,21 @@ export function makeDesktopHubDO<E>(opts: DesktopDoOptions<E>) {
         r.account,
         r.hostOnline,
         Math.floor(r.hostLastSeen / bucket),
-        s ? [s.sessionId, s.account, s.keyName, s.accepted, s.createdAt, s.agentDownSince, Math.floor(s.lastFrameAt / bucket)] : null,
+        s
+          ? [
+              s.sessionId,
+              s.account,
+              s.keyName,
+              s.accepted,
+              s.createdAt,
+              s.agentDownSince,
+              Math.floor(s.lastFrameAt / bucket),
+              // Byte totals, unreported usage and the rate window are saved at least every MiB forwarded: an eviction
+              // loses at most that much counting.
+              Math.floor((s.bytesToHost + s.bytesToAgent) / BYTES_BUCKET),
+              s.winStart,
+            ]
+          : null,
       ]);
       if (flush || key !== this.savedKey) {
         this.savedKey = key;
@@ -128,8 +178,23 @@ export function makeDesktopHubDO<E>(opts: DesktopDoOptions<E>) {
 
     override async fetch(req: Request): Promise<Response> {
       const path = new URL(req.url).pathname;
-      const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
       let hub = await this.load();
+
+      if (path === '/close') {
+        if (req.method !== 'POST') return new Response('not found', { status: 404 });
+        const cmd = parseClose(await req.text());
+        if (!cmd) return new Response('bad request', { status: 400 });
+        if (!hub) return new Response(null, { status: 204 });
+        hub.close(cmd.target, cmd.error, opts.now());
+        for (const ws of this.ctx.getWebSockets()) {
+          const a = ws.deserializeAttachment() as DesktopAttachment | null;
+          if (a?.active && (cmd.target === 'all' || a.role === 'agent')) ws.serializeAttachment({ ...a, active: false } satisfies DesktopAttachment);
+        }
+        await this.settle(hub, true);
+        return new Response(null, { status: 204 });
+      }
+      if (path !== '/host' && path !== '/agent') return new Response('not found', { status: 404 });
+      const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
 
       if (path === '/host') {
         const desktopId = req.headers.get(H_DESKTOP_ID) ?? '';

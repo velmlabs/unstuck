@@ -8,7 +8,7 @@ import {
   DESKTOP_TOKEN_PREFIX,
 } from '@velmlabs/unstuck-protocol';
 import type { DesktopAgentGrant, DesktopAuthorizer, DesktopHubRecord } from '@velmlabs/unstuck-relay-core';
-import { createRelayWorker } from '../src/worker';
+import { closeDesktopHub, createRelayWorker } from '../src/worker';
 import { probe } from './fixtures/worker';
 import { FetchWs, waitFor } from './helpers';
 
@@ -189,6 +189,7 @@ describe('DesktopHubDO end-to-end and hibernation', () => {
       sessionId: 'sess-e2e',
       keyName: 'CI Agent',
       keyHint: 'uk_1234',
+      keyId: 'kid_ci_agent',
       profile: 'Default',
     });
 
@@ -242,7 +243,6 @@ describe('DesktopHubDO end-to-end and hibernation', () => {
     expect(agent2.texts.map((t) => JSON.parse(t))).toContainEqual({
       t: 'closed',
       error: 'desktop_busy',
-      detail: 'CI Agent',
     });
 
     agent1.ws.close();
@@ -416,3 +416,79 @@ describe('DesktopHubDO end-to-end and hibernation', () => {
 
 // Type-check helper import usage
 export type _GrantCheck = DesktopAgentGrant;
+
+describe('DesktopHubDO kill switch (closeDesktopHub)', () => {
+  async function liveSession(id: string) {
+    const host = await openDesktopWs('/v1/desktop/host', [DESKTOP_SUBPROTOCOL, `${DESKTOP_TOKEN_PREFIX}${id}`]);
+    await waitFor(() => probe.events.some((e) => e.name === 'desktop_online' && e.desktopId === id));
+    const agent = await openDesktopWs(`/v1/desktop/${id}/agent`, [DESKTOP_SUBPROTOCOL, `${DESKTOP_SECRET_PREFIX}sess-${id}`]);
+    await waitFor(() => host.texts.some((t) => JSON.parse(t).t === 'agent'));
+    host.ws.send(JSON.stringify({ t: 'accept', sessionId: `sess-${id}` }));
+    await waitFor(() => agent.texts.some((t) => JSON.parse(t).t === 'ready'));
+    return { host, agent };
+  }
+
+  it("'agent' closes the live agent with the error and keeps the host", async () => {
+    const { host, agent } = await liveSession('desk-kill-a');
+    agent.ws.send(new Uint8Array([1, 2, 3]));
+    await waitFor(() => host.binaries.length === 1);
+    await closeDesktopHub(env.DESKTOP_HUB!, 'desk-kill-a', 'agent', 'relay_quota_exceeded');
+    await waitFor(() => agent.closeInfo() !== null);
+    expect(agent.texts.map((t) => JSON.parse(t))).toContainEqual({ t: 'closed', error: 'relay_quota_exceeded' });
+    await waitFor(() => host.texts.some((t) => JSON.parse(t).t === 'agent_gone'));
+    expect(JSON.parse(host.texts.at(-1)!)).toEqual({ t: 'agent_gone', sessionId: 'sess-desk-kill-a', reason: 'relay_quota_exceeded' });
+    expect(host.closeInfo()).toBeNull();
+    expect(probe.events.filter((e) => e.name === 'desktop_usage' && e.desktopId === 'desk-kill-a')).toMatchObject([{ bytes: 3 }]);
+    expect(probe.events.find((e) => e.name === 'desktop_session_closed' && e.desktopId === 'desk-kill-a')).toMatchObject({
+      error: 'relay_quota_exceeded',
+      bytesToHost: 3,
+    });
+    host.ws.close();
+  });
+
+  it("'all' closes the agent and the host (4403) and clears storage", async () => {
+    const { host, agent } = await liveSession('desk-kill-all');
+    await evictDurableObject(desktopStub('desk-kill-all'));
+    await closeDesktopHub(env.DESKTOP_HUB!, 'desk-kill-all', 'all', 'desktop_denied');
+    await waitFor(() => agent.closeInfo() !== null && host.closeInfo() !== null);
+    expect(agent.texts.map((t) => JSON.parse(t))).toContainEqual({ t: 'closed', error: 'desktop_denied' });
+    expect(host.closeInfo()!.code).toBe(4403);
+    await waitFor(() => probe.events.some((e) => e.name === 'desktop_offline' && e.desktopId === 'desk-kill-all'));
+    const left = await runInDurableObject(desktopStub('desk-kill-all'), async (_i, state) => ({
+      keys: (await state.storage.list()).size,
+      alarm: await state.storage.getAlarm(),
+    }));
+    expect(left).toEqual({ keys: 0, alarm: null });
+    // A later agent finds the desktop offline
+    const late = await openDesktopWs('/v1/desktop/desk-kill-all/agent', [DESKTOP_SUBPROTOCOL, `${DESKTOP_SECRET_PREFIX}sess-late`]);
+    await waitFor(() => late.closeInfo() !== null);
+    expect(late.texts.map((t) => JSON.parse(t))).toContainEqual({ t: 'closed', error: 'desktop_offline' });
+  });
+
+  it('is a no-op for an unknown desktop and validates its input', async () => {
+    await closeDesktopHub(env.DESKTOP_HUB!, 'desk-kill-none', 'all', 'desktop_denied');
+    const stub = desktopStub('desk-kill-none');
+    expect((await stub.fetch('https://desktop-hub/close', { method: 'POST', body: '{"target":"x","error":"desktop_denied"}' })).status).toBe(400);
+    expect((await stub.fetch('https://desktop-hub/close', { method: 'POST', body: '{"target":"all","error":"nope"}' })).status).toBe(400);
+    expect((await stub.fetch('https://desktop-hub/close', { method: 'POST', body: 'not json' })).status).toBe(400);
+    expect((await stub.fetch('https://desktop-hub/close')).status).toBe(404);
+    expect((await stub.fetch('https://desktop-hub/other', { method: 'POST' })).status).toBe(404);
+    await expect(closeDesktopHub(env.DESKTOP_HUB!, 'desk-kill-none', 'x' as 'all', 'desktop_denied')).rejects.toThrow(/400/);
+  });
+
+  it('the public Worker never routes to the close endpoint', async () => {
+    const { host, agent } = await liveSession('desk-kill-pub');
+    for (const path of ['/close', '/v1/desktop/close', '/v1/desktop/desk-kill-pub/close', '/v1/desktop/desk-kill-pub/agent/close']) {
+      const res = await exports.default.fetch(new Request(`${BASE}${path}`, { method: 'POST', body: '{"target":"all","error":"desktop_denied"}' }));
+      expect(res.status).toBe(404);
+    }
+    // The agent route with a POST body is still only an upgrade route
+    const res = await exports.default.fetch(
+      new Request(`${BASE}/v1/desktop/desk-kill-pub/agent`, { method: 'POST', body: '{"target":"all","error":"desktop_denied"}' }),
+    );
+    expect(res.status).toBe(426);
+    expect(host.closeInfo()).toBeNull();
+    expect(agent.closeInfo()).toBeNull();
+    host.ws.close();
+  });
+});
