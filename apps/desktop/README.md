@@ -4,23 +4,61 @@ Tauri 2 desktop app (`sh.unstuck.desktop`) that hosts the `unstuck-engine deskto
 
 ## Architecture
 
-- **Frontend (`src/`)**: React + Vite UI communicating with the Rust backend via `sidecar_send` (commands) and `sidecar` (JSON-lines events).
-- **Sidecar (`src-tauri/src/sidecar.rs`)**: Spawns `unstuck-engine desktop-host` with zero secrets in `argv`, streams `start` credentials over `stdin`, parses newline-delimited JSON events across partial reads, restarts with exponential backoff (`1s -> 30s`), and holds a `keepawake` lock while `status.state` is `agent` or `needs_you`.
-- **Secrets (`src-tauri/src/secrets.rs`)**: OS keychain storage (`keyring`, service `sh.unstuck.desktop`) for `desktop-token`, `user-session-token`, `private-key-jwk`, `relay-url`, and `mode` (`cloud` | `self-hosted`).
-- **External binary**: Place the platform-suffixed engine binary from `release/engines/<platform>` at `src-tauri/binaries/unstuck-engine-<target-triple>` before running `pnpm desktop:build`.
+- **Frontend (`src/`)**: React + Vite UI. It never holds a token or the device private key: it talks to Rust through
+  a few commands, each allowed only for the window that needs it (`src-tauri/capabilities/*.json`).
+- **Auth (`src-tauri/src/auth.rs`, `crypto.rs`)**: Cloud PKCE sign-in, self-hosted relay pairing and sign-out. The
+  P-256 device key is generated in Rust; the private JWK goes straight to the keychain and only the public key is
+  sent. The UI makes the PKCE verifier (single-use, bound to the challenge) and gets back only the mode, relay URL and
+  desktop id.
+- **Cloud (`src-tauri/src/cloud.rs`)**: `cloud_request(method, path, body)` calls an allow-listed route on
+  `https://unstuck.sh` (the staging origin only in debug builds, via `UNSTUCK_CLOUD_ORIGIN`) with the user session
+  token, no redirects. `inbox_poll` fetches the Inbox with the desktop token and unseals alerts in Rust.
+- **Sidecar (`src-tauri/src/sidecar.rs`)**: spawns `unstuck-engine desktop-host` with no secrets in `argv`, sends
+  `start` (built from the keychain) and `settings` (saved in `host-settings.json`) itself at every start, parses
+  JSON lines (lines over 1 MiB are dropped), restarts with backoff (`1s -> 30s`) and keeps the computer awake while an
+  agent is connected. `sidecar_send` accepts only: settings/profile/open/stop messages from the main window, `approve`
+  from the approve window, `needs_you_answer` from the needs-you window. "Always allow" grants are key id + profile id
+  pairs.
+- **Lifecycle**: closing the main window hides it to the tray; Quit asks the engine to quit, waits up to 5 s, then
+  kills it.
+- **Secrets (`src-tauri/src/secrets.rs`)**: OS keychain (service `sh.unstuck.desktop`), read by Rust only.
+- **External binary**: place the engine from `release/engines/<platform>` at
+  `src-tauri/binaries/unstuck-engine-<target-triple>` (`pnpm --filter @velmlabs/unstuck-desktop stage:sidecar`).
 
 ## Development
 
 ```bash
-# Run frontend unit tests with coverage
-pnpm --filter @velmlabs/unstuck-desktop test
-
-# Run Rust unit tests
-cd apps/desktop/src-tauri && cargo test
-
-# Start desktop dev shell
-pnpm desktop:dev
-
-# Build local bundle
-pnpm desktop:build
+pnpm --filter @velmlabs/unstuck-desktop test        # UI unit tests with coverage
+cd apps/desktop/src-tauri && cargo test             # Rust unit tests
+pnpm desktop:dev                                    # dev shell
+pnpm desktop:build                                  # local bundle (updater off)
 ```
+
+To use the staging Cloud in a debug build, set both `VITE_CLOUD_ORIGIN` (browser sign-in page) and
+`UNSTUCK_CLOUD_ORIGIN` (Rust API calls) to `https://unstuck-cloud-staging.zeandcode.workers.dev`.
+
+## Releases
+
+`.github/workflows/desktop.yml` builds macOS arm64 and x64 `.dmg` (ad-hoc signed) and a Windows x64 NSIS `.exe`, with
+the engine built from the same commit, and creates a **draft** GitHub release with the installers and
+`SHA256SUMS.txt`.
+
+1. Set the version in `src-tauri/tauri.conf.json` (and `Cargo.toml`, `package.json`) and add
+   `.github/release-notes/desktop-v<version>.md`.
+2. `git tag desktop-v0.1.0 && git push origin desktop-v0.1.0`
+3. Review the draft release and publish it.
+
+To try a build without releasing: Actions → *Desktop release* → *Run workflow* (`dry_run` on): the installers are
+uploaded as workflow artifacts.
+
+### Updater (one-time owner setup)
+
+The committed config has no updater key, so builds without one ship with the updater off. To turn it on:
+
+1. `pnpm --filter @velmlabs/unstuck-desktop tauri signer generate -w ~/.tauri/unstuck.key` (keep the private key and
+   its password safe; never commit them).
+2. Add repository secrets `TAURI_SIGNING_PRIVATE_KEY` (contents of the key file),
+   `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` and `TAURI_UPDATER_PUBKEY` (contents of the `.pub` file).
+
+Releases then also carry signed updater bundles and `desktop-latest.json`; publishing a draft copies that manifest to
+the rolling `desktop-latest` release, which installed apps poll.

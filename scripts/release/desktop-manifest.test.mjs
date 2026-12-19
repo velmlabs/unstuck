@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   DESKTOP_PLATFORMS,
+  DESKTOP_UPDATER_ENDPOINT,
   buildLatestJson,
+  buildUpdaterConfig,
+  writeUpdaterConfig,
   buildSha256Sums,
   discoverArtifacts,
   normalizeVersion,
@@ -33,6 +36,8 @@ afterAll(() => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+const repoRoot = path.join(path.dirname(new URL(import.meta.url).pathname), '../..');
 
 const sha256Of = (content) => crypto.createHash('sha256').update(content).digest('hex');
 
@@ -408,5 +413,56 @@ describe('selectPlatforms', () => {
     assert.equal(selectPlatforms('darwin-arm64').map((p) => p.id).join(','), 'darwin-arm64');
     assert.ok(selectPlatforms().length >= 5);
     assert.throws(() => selectPlatforms('nonexistent-arch'), /unknown platform/i);
+  });
+});
+
+describe('updater configuration', () => {
+  const PUBKEY = Buffer.from('untrusted comment: minisign public key ABCDEF\nRWQ' + 'A'.repeat(53)).toString('base64');
+
+  it('builds a Tauri config overlay that enables the updater', () => {
+    assert.deepEqual(buildUpdaterConfig(`  ${PUBKEY}\n`), {
+      bundle: { createUpdaterArtifacts: true },
+      plugins: { updater: { pubkey: PUBKEY, endpoints: [DESKTOP_UPDATER_ENDPOINT] } },
+    });
+    assert.match(DESKTOP_UPDATER_ENDPOINT, /^https:\/\/github\.com\/velmlabs\/unstuck\/releases\/download\/desktop-latest\//);
+  });
+
+  it('refuses a missing, short or placeholder key', () => {
+    for (const bad of [undefined, '', 'abc', 'REPLACE_WITH_TAURI_SIGNING_PUBLIC_KEY', `${PUBKEY}!`]) {
+      assert.throws(() => buildUpdaterConfig(bad), /TAURI_UPDATER_PUBKEY/);
+    }
+  });
+
+  it('writes the overlay from the environment', () => {
+    const out = path.join(tmpDir(), 'updater.json');
+    writeUpdaterConfig(['--out', out], { TAURI_UPDATER_PUBKEY: PUBKEY });
+    assert.equal(JSON.parse(fs.readFileSync(out, 'utf8')).plugins.updater.pubkey, PUBKEY);
+    assert.throws(() => writeUpdaterConfig([], { TAURI_UPDATER_PUBKEY: PUBKEY }), /Usage/);
+    assert.throws(() => writeUpdaterConfig(['--out', out], {}), /TAURI_UPDATER_PUBKEY/);
+  });
+
+  it('ships tauri.conf.json without an updater key, so builds without one have the updater off', () => {
+    const raw = fs.readFileSync(path.join(repoRoot, 'apps/desktop/src-tauri/tauri.conf.json'), 'utf8');
+    const conf = JSON.parse(raw);
+    assert.doesNotMatch(raw, /REPLACE_WITH/);
+    assert.equal(conf.plugins?.updater, undefined);
+    assert.equal(conf.bundle.createUpdaterArtifacts, false);
+  });
+
+  it('writes only SHA256SUMS.txt when no updater signatures were built', () => {
+    const dir = tmpDir();
+    fs.writeFileSync(path.join(dir, 'Unstuck_0.1.0_aarch64.dmg'), 'arm');
+    fs.writeFileSync(path.join(dir, 'Unstuck_0.1.0_x64-setup.exe'), 'win');
+    const outDir = tmpDir();
+    const res = writeDesktopReleaseManifests({ artifactsDir: dir, outDir, tag: 'desktop-v0.1.0' });
+    assert.equal(res.latest, null);
+    assert.equal(res.latestPath, null);
+    assert.equal(fs.existsSync(path.join(outDir, 'desktop-latest.json')), false);
+    assert.equal(res.sha256sums.split('\n').filter(Boolean).length, 2);
+
+    // --require-all still demands every signed platform
+    assert.throws(() => writeDesktopReleaseManifests({ artifactsDir: dir, outDir, tag: 'desktop-v0.1.0', requireAll: true }), /least one platform/);
+    // and an empty artifacts directory is an error
+    assert.throws(() => writeDesktopReleaseManifests({ artifactsDir: tmpDir(), outDir, tag: 'desktop-v0.1.0' }), /No installers/);
   });
 });

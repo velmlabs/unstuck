@@ -57,7 +57,7 @@ pub fn run() {
         ])
         .setup(|app| {
             // The updater is only configured when the build had a signing public key
-            // (see scripts/release/desktop-updater-config.mjs); otherwise it stays off.
+            // (`desktop-manifest.mjs updater-config` in CI); otherwise it stays off.
             if app.config().plugins.0.contains_key("updater") {
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
