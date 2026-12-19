@@ -860,3 +860,269 @@ describe('createDesktopProxy', () => {
     await expect(proxy.engine().attach('T1')).rejects.toThrow('desktop_stopped');
   });
 });
+
+describe('createDesktopProxy security fixes', () => {
+  const setup = (opts: { allowPrivate?: boolean | (() => boolean); lookup?: (h: string) => Promise<{ address: string }[]> } = {}) => {
+    const chrome = makeFakeChrome();
+    const proxy = createDesktopProxy({
+      chrome: chrome.pipe,
+      downloadsDir: '/safe/dl',
+      allowPrivate: opts.allowPrivate ?? false,
+      lookup: opts.lookup ?? publicLookup,
+    });
+    const toAgent: any[] = [];
+    proxy.onToAgent((m) => toAgent.push(m));
+    const reply = (method: string, result: object, sessionId?: string) => {
+      const sent = [...chrome.sent].reverse().find((m) => m.method === method && m.sessionId === sessionId);
+      chrome.sendFromChrome({ id: sent.id, result, ...(sessionId ? { sessionId } : {}) });
+    };
+    return { chrome, proxy, toAgent, reply };
+  };
+  const tick = () => new Promise((r) => setImmediate(r));
+
+  it('holds every non-read-only command on a held tab and its iframe sessions, including ones attached directly', async () => {
+    const { chrome, proxy, toAgent, reply } = setup();
+    await proxy.fromAgent({ id: 1, method: 'Target.attachToTarget', params: { targetId: 'PAGE' } });
+    reply('Target.attachToTarget', { sessionId: 'S_PAGE' });
+    // Playwright-style auto-attach of an out-of-process iframe under the page session.
+    chrome.sendFromChrome({
+      sessionId: 'S_PAGE',
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'S_IFRAME', targetInfo: { targetId: 'IFRAME', type: 'iframe' }, waitingForDebugger: true },
+    });
+    // A nested worker in that iframe, and a second session attached straight to the iframe target from the root.
+    chrome.sendFromChrome({
+      sessionId: 'S_IFRAME',
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'S_WORKER', targetInfo: { targetId: 'WORKER', type: 'worker' } },
+    });
+    await proxy.fromAgent({ id: 2, method: 'Target.attachToTarget', params: { targetId: 'IFRAME' } });
+    reply('Target.attachToTarget', { sessionId: 'S_IFRAME2' });
+    const before: any[] = [];
+    proxy.onBeforeAgentCommand!((i) => before.push(i));
+    chrome.sent.length = 0;
+    toAgent.length = 0;
+
+    proxy.hold('PAGE');
+    const held = [
+      { sessionId: 'S_PAGE', method: 'Runtime.callFunctionOn', params: { functionDeclaration: 'function(){}' } },
+      { sessionId: 'S_PAGE', method: 'Page.reload' },
+      { sessionId: 'S_PAGE', method: 'DOM.setAttributeValue', params: { nodeId: 1, name: 'a', value: 'b' } },
+      { sessionId: 'S_IFRAME', method: 'Input.dispatchMouseEvent', params: { type: 'mousePressed', x: 1, y: 1 } },
+      { sessionId: 'S_IFRAME2', method: 'Runtime.evaluate', params: { expression: 'document.forms[0].submit()' } },
+      { sessionId: 'S_WORKER', method: 'Runtime.evaluate', params: { expression: 'postMessage(1)' } },
+      { sessionId: 'S_PAGE', method: 'Fetch.fulfillRequest', params: { requestId: 'r1', responseCode: 200 } },
+      { sessionId: 'S_PAGE', method: 'Fetch.continueRequest', params: { requestId: 'r2', postData: 'eA==' } },
+    ];
+    let id = 10;
+    for (const cmd of held) await proxy.fromAgent({ id: id++, ...cmd });
+    expect(chrome.sent).toEqual([]);
+    expect(before.map((b) => b.targetId)).toEqual(held.map(() => 'PAGE'));
+
+    const readOnly = [
+      { sessionId: 'S_PAGE', method: 'Page.captureScreenshot' },
+      { sessionId: 'S_IFRAME', method: 'Runtime.runIfWaitingForDebugger' },
+      { sessionId: 'S_IFRAME', method: 'Runtime.enable' },
+      { sessionId: 'S_PAGE', method: 'DOM.getDocument' },
+      { sessionId: 'S_PAGE', method: 'Fetch.continueRequest', params: { requestId: 'r3' } },
+    ];
+    for (const cmd of readOnly) await proxy.fromAgent({ id: id++, ...cmd });
+    expect(chrome.sent.map((m) => m.method)).toEqual(readOnly.map((c) => c.method));
+
+    proxy.release('PAGE');
+    expect(chrome.sent.slice(readOnly.length).map((m) => m.method)).toEqual(held.map((c) => c.method));
+  });
+
+  it('drops a destroyed target from the iframe tree', async () => {
+    const { chrome, proxy, reply } = setup();
+    await proxy.fromAgent({ id: 1, method: 'Target.attachToTarget', params: { targetId: 'PAGE' } });
+    reply('Target.attachToTarget', { sessionId: 'S_PAGE' });
+    chrome.sendFromChrome({
+      sessionId: 'S_PAGE',
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'S_IFRAME', targetInfo: { targetId: 'IFRAME', type: 'iframe' } },
+    });
+    chrome.sendFromChrome({ method: 'Target.targetDestroyed', params: { targetId: 'IFRAME' } });
+    chrome.sent.length = 0;
+    proxy.hold('PAGE');
+    await proxy.fromAgent({ id: 2, sessionId: 'S_IFRAME', method: 'Input.insertText', params: { text: 'x' } });
+    expect(chrome.sent.map((m) => m.method)).toEqual(['Input.insertText']);
+  });
+
+  it('checks private hosts on Fetch.continueRequest and Network.loadNetworkResource, reading allowPrivate live', async () => {
+    let allow = false;
+    const lookup = async (h: string) => (h === 'nas.home' ? [{ address: '192.168.1.10' }] : [{ address: '93.184.216.34' }]);
+    const { chrome, proxy, toAgent } = setup({ allowPrivate: () => allow, lookup });
+    const cmds = [
+      { method: 'Fetch.continueRequest', params: { requestId: 'r1', url: 'http://nas.home/admin' } },
+      { method: 'Fetch.continueRequest', params: { requestId: 'r1', url: 'http://127.0.0.1:8080/' } },
+      { method: 'Network.loadNetworkResource', params: { url: 'http://169.254.169.254/latest', options: {} } },
+      { method: 'Page.navigate', params: { url: 'http://nas.home/' } },
+    ];
+    let id = 1;
+    for (const c of cmds) await proxy.fromAgent({ id: id++, sessionId: 'S', ...c });
+    expect(chrome.sent).toEqual([]);
+    expect(toAgent.map((m) => m.error.message)).toEqual(cmds.map((c) => `not allowed by Unstuck Desktop: ${c.method}`));
+
+    await proxy.fromAgent({ id: 9, sessionId: 'S', method: 'Fetch.continueRequest', params: { requestId: 'r2' } });
+    await proxy.fromAgent({ id: 10, sessionId: 'S', method: 'Fetch.continueRequest', params: { requestId: 'r3', url: 'https://example.com/' } });
+    expect(chrome.sent).toHaveLength(2);
+
+    allow = true;
+    for (const c of cmds) await proxy.fromAgent({ id: id++, sessionId: 'S', ...c });
+    expect(chrome.sent).toHaveLength(2 + cmds.length);
+  });
+
+  it('handles agent commands in order even when an earlier one waits on DNS', async () => {
+    let resolveLookup!: (v: { address: string }[]) => void;
+    const { chrome, proxy } = setup({ lookup: () => new Promise((r) => (resolveLookup = r)) });
+    const nav = proxy.fromAgent({ id: 1, sessionId: 'S', method: 'Page.navigate', params: { url: 'https://slow.example/' } });
+    const evalP = proxy.fromAgent({ id: 2, sessionId: 'S', method: 'Runtime.evaluate', params: { expression: '1' } });
+    await tick();
+    expect(chrome.sent).toEqual([]);
+    resolveLookup([{ address: '93.184.216.34' }]);
+    await Promise.all([nav, evalP]);
+    expect(chrome.sent.map((m) => m.method)).toEqual(['Page.navigate', 'Runtime.evaluate']);
+  });
+
+  it('sets the downloads folder on each browser context the agent creates before answering', async () => {
+    const { chrome, proxy, toAgent, reply } = setup();
+    await proxy.fromAgent({ id: 1, method: 'Target.createBrowserContext', params: { disposeOnDetach: true } });
+    reply('Target.createBrowserContext', { browserContextId: 'CTX1' });
+    expect(toAgent).toEqual([]);
+    const dl = chrome.sent.find((m) => m.method === 'Browser.setDownloadBehavior');
+    expect(dl.params).toEqual({ behavior: 'allow', downloadPath: '/safe/dl', browserContextId: 'CTX1', eventsEnabled: true });
+    chrome.sendFromChrome({ id: dl.id, error: { message: 'whatever' } });
+    await vi.waitFor(() => expect(toAgent).toEqual([{ id: 1, result: { browserContextId: 'CTX1' } }]));
+
+    // A failed createBrowserContext is answered at once.
+    await proxy.fromAgent({ id: 2, method: 'Target.createBrowserContext' });
+    chrome.sendFromChrome({ id: chrome.sent.at(-1).id, error: { code: -32000, message: 'nope' } });
+    expect(toAgent[1]).toEqual({ id: 2, error: { code: -32000, message: 'nope' } });
+  });
+
+  it('prepare() sets downloads and attaches the network guard to every target through an engine browser session', async () => {
+    const { chrome, proxy, toAgent, reply } = setup();
+    const prepared = proxy.prepare();
+    await tick();
+    expect(chrome.sent[0]).toMatchObject({ method: 'Browser.setDownloadBehavior', params: { behavior: 'allow', downloadPath: '/safe/dl', eventsEnabled: true } });
+    expect(chrome.sent[0].params.browserContextId).toBeUndefined();
+    reply('Browser.setDownloadBehavior', {});
+    await tick();
+    reply('Target.getTargetInfo', { targetInfo: { targetId: 'BROWSER', type: 'browser' } });
+    await tick();
+    expect(chrome.sent.at(-1)).toMatchObject({ method: 'Target.attachToTarget', params: { targetId: 'BROWSER', flatten: true } });
+    // Chrome announces the engine's attach at the root: it must not reach the agent.
+    chrome.sendFromChrome({ method: 'Target.attachedToTarget', params: { sessionId: 'S_ENG_B', targetInfo: { targetId: 'BROWSER', type: 'browser' } } });
+    reply('Target.attachToTarget', { sessionId: 'S_ENG_B' });
+    await tick();
+    reply('Target.setAutoAttach', {}, 'S_ENG_B');
+    await prepared;
+    expect(chrome.sent.find((m) => m.sessionId === 'S_ENG_B' && m.method === 'Target.setAutoAttach').params).toEqual({
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    });
+
+    // A new page is auto-attached under the engine browser session: Fetch, Network, nested auto-attach, then resume.
+    chrome.sendFromChrome({
+      sessionId: 'S_ENG_B',
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'S_ENG_P', targetInfo: { targetId: 'PAGE', type: 'page' }, waitingForDebugger: true },
+    });
+    await tick();
+    reply('Fetch.enable', {}, 'S_ENG_P');
+    await tick();
+    reply('Network.enable', {}, 'S_ENG_P');
+    await tick();
+    reply('Target.setAutoAttach', {}, 'S_ENG_P');
+    await tick();
+    expect(chrome.sent.filter((m) => m.sessionId === 'S_ENG_P').map((m) => m.method)).toEqual([
+      'Fetch.enable',
+      'Network.enable',
+      'Target.setAutoAttach',
+      'Runtime.runIfWaitingForDebugger',
+    ]);
+
+    // The guard's sessions are the engine's: the agent can neither see their events, use them nor detach them.
+    chrome.sendFromChrome({ sessionId: 'S_ENG_P', method: 'Fetch.requestPaused', params: { requestId: 'q1', request: { url: 'http://127.0.0.1/' } } });
+    await vi.waitFor(() => expect(chrome.sent.at(-1)).toMatchObject({ sessionId: 'S_ENG_P', method: 'Fetch.failRequest' }));
+    await proxy.fromAgent({ id: 5, sessionId: 'S_ENG_P', method: 'Runtime.evaluate', params: { expression: '1' } });
+    await proxy.fromAgent({ id: 6, method: 'Target.detachFromTarget', params: { sessionId: 'S_ENG_P' } });
+    expect(toAgent).toEqual([
+      { id: 5, sessionId: 'S_ENG_P', error: { code: -32000, message: 'not allowed by Unstuck Desktop: Runtime.evaluate' } },
+      { id: 6, error: { code: -32000, message: 'not allowed by Unstuck Desktop: Target.detachFromTarget' } },
+    ]);
+
+    // An engine child session goes away when Chrome detaches it.
+    expect(proxy.engine().session('S_ENG_P')).toBeDefined();
+    const pending = proxy.engine().session('S_ENG_P')!.send('Runtime.evaluate', { expression: '1' });
+    chrome.sendFromChrome({ sessionId: 'S_ENG_B', method: 'Target.detachedFromTarget', params: { sessionId: 'S_ENG_P' } });
+    await expect(pending).rejects.toThrow('detached');
+    expect(proxy.engine().session('S_ENG_P')).toBeUndefined();
+    expect(proxy.engine().session('NOPE')).toBeUndefined();
+    proxy.close('desktop_stopped');
+  });
+
+  it('prepare() after close disposes the guard it attached', async () => {
+    const { chrome, proxy, reply } = setup();
+    const prepared = proxy.prepare();
+    await tick();
+    reply('Browser.setDownloadBehavior', {});
+    await tick();
+    reply('Target.getTargetInfo', { targetInfo: { targetId: 'BROWSER' } });
+    await tick();
+    reply('Target.attachToTarget', { sessionId: 'S_ENG_B' });
+    await tick();
+    const autoAttach = chrome.sent.at(-1);
+    proxy.close('desktop_stopped');
+    expect(autoAttach.method).toBe('Target.setAutoAttach');
+    await expect(prepared).rejects.toThrow('desktop_stopped');
+  });
+
+  it('close() detaches every agent and engine session and resets the shared root session', async () => {
+    const { chrome, proxy, reply } = setup();
+    await proxy.fromAgent({ id: 1, method: 'Target.attachToTarget', params: { targetId: 'PAGE' } });
+    reply('Target.attachToTarget', { sessionId: 'S_A' });
+    chrome.sendFromChrome({
+      sessionId: 'S_A',
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'S_A_CHILD', targetInfo: { targetId: 'IFRAME', type: 'iframe' } },
+    });
+    // A child whose parent detached is detached from the root.
+    await proxy.fromAgent({ id: 2, sessionId: 'S_A', method: 'Target.attachToTarget', params: { targetId: 'OTHER' } });
+    reply('Target.attachToTarget', { sessionId: 'S_A_ORPHAN' }, 'S_A');
+    const engAttach = proxy.engine().attach('PAGE');
+    reply('Target.attachToTarget', { sessionId: 'S_E' });
+    await engAttach;
+    chrome.sendFromChrome({
+      sessionId: 'S_E',
+      method: 'Target.attachedToTarget',
+      params: { sessionId: 'S_E_CHILD', targetInfo: { targetId: 'IFRAME', type: 'iframe' } },
+    });
+    await proxy.fromAgent({ id: 3, method: 'Target.detachFromTarget', params: { sessionId: 'S_A' } });
+    chrome.sendFromChrome({ id: chrome.sent.at(-1).id, result: {} });
+    chrome.sent.length = 0;
+
+    proxy.close('desktop_stopped');
+    await tick();
+    expect(chrome.sent.map(({ id: _id, ...rest }) => rest)).toEqual([
+      { method: 'Target.detachFromTarget', params: { sessionId: 'S_A_CHILD' } },
+      { method: 'Target.detachFromTarget', params: { sessionId: 'S_A_ORPHAN' } },
+      { method: 'Target.detachFromTarget', params: { sessionId: 'S_E' } },
+      { method: 'Target.setAutoAttach', params: { autoAttach: false, waitForDebuggerOnStart: false, flatten: true } },
+      { method: 'Target.setDiscoverTargets', params: { discover: false } },
+      { method: 'Fetch.disable', params: {} },
+    ]);
+  });
+
+  it('close() with a broken pipe still answers the agent', async () => {
+    const { chrome, proxy, toAgent } = setup();
+    await proxy.fromAgent({ id: 1, method: 'Browser.getVersion' });
+    vi.spyOn(chrome.pipe, 'send').mockImplementation(() => {
+      throw new Error('pipe broken');
+    });
+    proxy.close('desktop_stopped');
+    expect(toAgent).toEqual([{ id: 1, error: { code: -32000, message: 'desktop_stopped' } }]);
+  });
+});

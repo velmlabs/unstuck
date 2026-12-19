@@ -139,9 +139,7 @@ export function filterCommand<T extends CdpCommand>(msg: T, ctx: FilterContext):
       return { allow: true, msg };
     }
     if (behavior === 'allow' || behavior === 'allowAndName') {
-      if (params.downloadPath !== undefined && params.downloadPath !== ctx.downloadsDir) {
-        return deny(method);
-      }
+      // Any path the agent names (Playwright always sends its own temp folder) becomes the app's downloads folder.
       return {
         allow: true,
         msg: { ...msg, params: { ...params, downloadPath: ctx.downloadsDir } },

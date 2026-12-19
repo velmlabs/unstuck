@@ -176,15 +176,15 @@ describe('CDP filter', () => {
         });
       });
 
-      it(`denies ${method} with custom downloadPath`, () => {
+      it(`rewrites ${method} with a custom downloadPath (Playwright's temp folder) to ctx.downloadsDir`, () => {
         const msg = {
           id: 13,
           method,
-          params: { behavior: 'allow', downloadPath: '/Users/victim/Desktop' },
+          params: { behavior: 'allowAndName', downloadPath: '/Users/victim/Desktop', eventsEnabled: true },
         };
         expect(filterCommand(msg, CTX)).toEqual({
-          allow: false,
-          error: { code: -32000, message: `not allowed by Unstuck Desktop: ${method}` },
+          allow: true,
+          msg: { id: 13, method, params: { behavior: 'allowAndName', downloadPath: CTX.downloadsDir, eventsEnabled: true } },
         });
       });
 

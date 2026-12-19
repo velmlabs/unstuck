@@ -154,9 +154,11 @@ function makeFakeProxy(): FakeProxyHarness {
       if (!t) throw new Error(`unknown target ${targetId}`);
       return t.cdp;
     },
+    session: () => undefined,
   };
 
   const proxy: DesktopProxy = {
+    async prepare() {},
     async fromAgent() {},
     onToAgent: () => () => {},
     engine: () => engine,
