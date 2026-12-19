@@ -38,6 +38,7 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
   let lastAuthHeader: string | null = null;
   let hostChannel: DesktopChannel | null = null;
   let agentWs: WebSocket | null = null;
+  let hostHello: Uint8Array | null = null;
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -56,11 +57,11 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
       lastConnectBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const sessionId = 'ds_cli_1';
       const secret = 'secret_cli_1';
-      hostChannel = await desktopHandshakeAccept(
+      ({ channel: hostChannel, hello: hostHello } = await desktopHandshakeAccept(
         desktopKeys.privateKey,
         String(lastConnectBody!.agentPublicKey),
         sessionId,
-      );
+      ));
       const addr = server.address() as { port: number };
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -101,6 +102,7 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
         return;
       }
       ws.send(JSON.stringify({ t: 'ready' }));
+      ws.send(hostHello!);
       ws.on('message', async (raw, isBinary) => {
         if (!isBinary || !hostChannel) return;
         const bytes = raw instanceof Buffer ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : new Uint8Array(raw as ArrayBuffer);

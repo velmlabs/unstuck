@@ -55,6 +55,7 @@ describe('parseRelayToHost', () => {
     {
       t: 'agent',
       sessionId: 'sess_1234567890abcdef',
+      keyId: 'key_01HZX',
       keyName: 'tiktok-bot',
       keyHint: 'a1b2',
       agentPublicKey: 'BFakeAgentPubKeyBase64Url',
@@ -63,6 +64,7 @@ describe('parseRelayToHost', () => {
     {
       t: 'agent',
       sessionId: 'sess_1234567890abcdef',
+      keyId: 'key_01HZX',
       keyName: 'tiktok-bot',
       keyHint: 'a1b2',
       agentPublicKey: 'BFakeAgentPubKeyBase64Url',
@@ -83,6 +85,8 @@ describe('parseRelayToHost', () => {
     '{"t":"unknown"}',
     '{"t":"ping","extra":1}',
     '{"t":"agent","sessionId":"s1","keyName":"k","keyHint":"h","agentPublicKey":"pk"}',
+    '{"t":"agent","sessionId":"s1","keyName":"k","keyHint":"h","agentPublicKey":"pk","credential":"c"}',
+    '{"t":"agent","sessionId":"s1","keyId":"","keyName":"k","keyHint":"h","agentPublicKey":"pk","credential":"c"}',
     '{"t":"agent","sessionId":"","keyName":"k","keyHint":"h","agentPublicKey":"pk","credential":"c"}',
     '{"t":"agent","sessionId":123,"keyName":"k","keyHint":"h","agentPublicKey":"pk","credential":"c"}',
     '{"t":"agent","sessionId":"s1","keyName":"k","keyHint":"h","agentPublicKey":"pk","credential":"c","profile":42}',

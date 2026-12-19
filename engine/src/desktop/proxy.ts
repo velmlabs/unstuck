@@ -1,33 +1,40 @@
 // CDP proxy between a remote agent and local Chrome over PipeCdp:
-// filters commands, checks navigation/target URLs, remaps command ids so engine and agent
-// traffic never collide, isolates engine sessions, and supports per-target command holds.
+// filters commands, checks URL-bearing commands for private hosts, remaps command ids so engine and agent
+// traffic never collide, isolates engine sessions (and the sessions Chrome auto-attaches under them), holds every
+// non-read-only agent command to a tab (and its iframes) while a human check is pending, and on close detaches
+// every session it opened so nothing the agent left behind (paused requests, auto-attach) outlives it.
 //
 // Two-session Fetch.enable chaining note:
-// The live-Chrome spike in engine/test/desktop/fetch-chain.spike.test.ts (runnable with
-// UNSTUCK_SPIKE=1) attaches two separate sessions (engine + agent) to the same target,
-// enables Fetch on both, and verifies that both interceptors see Fetch.requestPaused along
-// with the exact observed order. If a target Chrome build does not chain Fetch across
-// sessions, the fallback is Network.requestWillBeSent + Page.stopLoading.
+// The engine's network guard (./net-guard) and the agent's own Fetch.enable (Playwright route(), Puppeteer request
+// interception) run on separate sessions of the same target; Chrome chains both interceptors. The live-Chrome tests in
+// engine/test/desktop/fetch-chain.spike.test.ts (UNSTUCK_SPIKE=1) and engine/test/desktop/live.test.ts prove it.
 import type { CdpClient } from '@velmlabs/unstuck-core';
 import type { DesktopError } from '@velmlabs/unstuck-protocol';
 import { blockedUrl, type Lookup } from '../browser/network-guard';
 import { filterCommand, type CdpCommand } from './filter';
+import { attachNetworkGuard, type NetworkGuard } from './net-guard';
 import type { PipeCdp } from './pipe-cdp';
 
 const CDP_DENIED_CODE = -32000;
+const MAX_TARGET_DEPTH = 32;
 
 export interface EngineCdp extends CdpClient {
   attach(targetId: string): Promise<CdpClient>;
+  /** The client of an engine session Chrome auto-attached under another engine session (from Target.attachedToTarget). */
+  session(sessionId: string): CdpClient | undefined;
 }
 
 export interface DesktopProxyOptions {
   chrome: PipeCdp;
   downloadsDir: string;
-  allowPrivate: boolean;
+  /** Whether the agent may reach private addresses; a getter so a settings change applies to the running session. */
+  allowPrivate: boolean | (() => boolean);
   lookup?: Lookup;
 }
 
 export interface DesktopProxy {
+  /** Sends the agent's downloads to downloadsDir and starts the network guard on every target. Call before the agent connects. */
+  prepare(): Promise<void>;
   fromAgent(msg: object): Promise<void>;
   onToAgent(h: (msg: object) => void): () => void;
   onBeforeAgentCommand?(h: (info: { targetId: string; method: string; sessionId: string }) => void): () => void;
@@ -55,6 +62,16 @@ interface PendingEngineEntry {
   reject: (err: Error) => void;
   sessionId?: string;
   attach?: PendingEngineAttach;
+}
+
+interface SessionInfo {
+  targetId: string;
+  /** Session the target was auto-attached under (flat child session); undefined for root-level sessions. */
+  parent?: string;
+}
+
+interface EngineSessionInfo extends SessionInfo {
+  hub: CdpEventHub;
 }
 
 interface CdpEventHub {
@@ -125,9 +142,65 @@ function createEventHub(bufferEarly = false): CdpEventHub {
   };
 }
 
-function isHoldableMethod(method: string): boolean {
-  return method.startsWith('Input.') || method === 'Page.navigate' || method === 'Runtime.evaluate';
+// While a human check holds a tab, only these agent commands still reach it: they read the page, or keep the page and
+// its frames loading (a challenge iframe that waits for the agent's debugger must still start), and cannot act on it.
+const READ_ONLY_METHODS: ReadonlySet<string> = new Set([
+  'Accessibility.getFullAXTree',
+  'Accessibility.getPartialAXTree',
+  'Accessibility.queryAXTree',
+  'CSS.getComputedStyleForNode',
+  'CSS.getMatchedStylesForNode',
+  'DOM.describeNode',
+  'DOM.getAttributes',
+  'DOM.getBoxModel',
+  'DOM.getContentQuads',
+  'DOM.getDocument',
+  'DOM.getFlattenedDocument',
+  'DOM.getFrameOwner',
+  'DOM.getNodeForLocation',
+  'DOM.getOuterHTML',
+  'DOM.querySelector',
+  'DOM.querySelectorAll',
+  'DOMSnapshot.captureSnapshot',
+  'Fetch.continueWithAuth',
+  'Network.getCookies',
+  'Network.getResponseBody',
+  'Page.captureScreenshot',
+  'Page.getFrameTree',
+  'Page.getLayoutMetrics',
+  'Page.getNavigationHistory',
+  'Page.getResourceTree',
+  'Performance.getMetrics',
+  'Runtime.releaseObject',
+  'Runtime.releaseObjectGroup',
+  'Runtime.runIfWaitingForDebugger',
+  'Storage.getCookies',
+  'Target.getTargetInfo',
+  'Target.setAutoAttach',
+]);
+
+function isReadOnly(cmd: CdpCommand): boolean {
+  const { method, params } = cmd;
+  if (READ_ONLY_METHODS.has(method)) return true;
+  if (method.endsWith('.enable') || method.endsWith('.disable')) return true;
+  // A paused request may continue unchanged (else the page the person is solving hangs), never rewritten or fulfilled.
+  if (method === 'Fetch.continueRequest' || method === 'Fetch.continueResponse') {
+    return Object.keys(params ?? {}).every((k) => k === 'requestId' || k === 'interceptResponse');
+  }
+  return false;
 }
+
+/** Child target types whose root is the target of the session they were auto-attached under. */
+function isChildType(type: unknown): boolean {
+  return type === 'iframe' || type === 'worker';
+}
+
+const URL_CHECKED_METHODS: ReadonlySet<string> = new Set([
+  'Page.navigate',
+  'Target.createTarget',
+  'Fetch.continueRequest',
+  'Network.loadNetworkResource',
+]);
 
 function errorReply(id: number, message: string, sessionId?: string): object {
   const error = { code: CDP_DENIED_CODE, message };
@@ -135,18 +208,23 @@ function errorReply(id: number, message: string, sessionId?: string): object {
 }
 
 export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
-  const { chrome, downloadsDir, allowPrivate, lookup } = o;
+  const { chrome, downloadsDir, lookup } = o;
+  const allowPrivateOpt = o.allowPrivate;
+  const allowPrivate = typeof allowPrivateOpt === 'function' ? allowPrivateOpt : () => allowPrivateOpt;
 
   let nextProxyId = 1;
   let closed = false;
   let closeReason: DesktopError = 'desktop_stopped';
+  let agentQueue: Promise<void> = Promise.resolve();
+  let netGuard: NetworkGuard | null = null;
 
   const toAgentHandlers = new Set<(msg: object) => void>();
   const beforeAgentCommandHandlers = new Set<(info: { targetId: string; method: string; sessionId: string }) => void>();
   const pendingAgent = new Map<number, PendingAgentEntry>();
   const pendingEngine = new Map<number, PendingEngineEntry>();
-  const agentSessions = new Map<string, string>(); // sessionId -> targetId
-  const engineSessions = new Map<string, CdpEventHub>();
+  const agentSessions = new Map<string, SessionInfo>();
+  const engineSessions = new Map<string, EngineSessionInfo>();
+  const targetParent = new Map<string, string>(); // iframe/worker targetId -> targetId it lives in
   const pendingEngineAttaches = new Map<string, number>(); // targetId -> count
   const bufferedAttachedEvents = new Map<string, any[]>(); // targetId -> buffered Target.attachedToTarget events
   const heldTargets = new Set<string>();
@@ -158,11 +236,29 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
     for (const h of [...toAgentHandlers]) h(msg);
   };
 
+  const rootOf = (targetId: string): string => {
+    let t = targetId;
+    for (let i = 0; i < MAX_TARGET_DEPTH; i++) {
+      const parent = targetParent.get(t);
+      if (parent === undefined) break;
+      t = parent;
+    }
+    return t;
+  };
+
+  /** Records a flat child session's parent target (from a session-scoped Target.attachedToTarget). */
+  const noteChildTarget = (parentTargetId: string | undefined, params: any): void => {
+    const childTid = params?.targetInfo?.targetId;
+    if (parentTargetId !== undefined && typeof childTid === 'string' && isChildType(params?.targetInfo?.type)) {
+      targetParent.set(childTid, parentTargetId);
+    }
+  };
+
   const deliverBrowserAttached = (ev: any) => {
     const childSid = ev.params?.sessionId;
     const childTid = ev.params?.targetInfo?.targetId;
     if (typeof childSid === 'string' && typeof childTid === 'string') {
-      agentSessions.set(childSid, childTid);
+      agentSessions.set(childSid, { targetId: childTid });
     }
     browserHub.emit(ev.method, ev.params);
     emitToAgent(ev);
@@ -231,6 +327,45 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
     });
   };
 
+  const dropEngineSession = (sid: string, reason: string): void => {
+    const info = engineSessions.get(sid);
+    if (!info) return;
+    engineSessions.delete(sid);
+    for (const [id, entry] of [...pendingEngine]) {
+      if (entry.sessionId === sid) {
+        pendingEngine.delete(id);
+        entry.reject(new Error('detached'));
+      }
+    }
+    info.hub.fireClose(reason);
+  };
+
+  /** Fire-and-forget command whose answer nobody waits for (cleanup on close). */
+  const sendRaw = (method: string, params: object, sessionId?: string): void => {
+    try {
+      chrome.send({ id: nextProxyId++, method, params, ...(sessionId !== undefined ? { sessionId } : {}) });
+    } catch {
+      // pipe already gone
+    }
+  };
+
+  const replyToAgent = (agent: PendingAgentEntry, msg: any): void => {
+    const reply = { ...msg, id: agent.agentId };
+    // Every browser context the agent creates downloads into the app's folder too, before the agent can use it.
+    if (agent.method === 'Target.createBrowserContext' && !msg.error && typeof msg.result?.browserContextId === 'string') {
+      void sendEngineCommand('Browser.setDownloadBehavior', {
+        behavior: 'allow',
+        downloadPath: downloadsDir,
+        browserContextId: msg.result.browserContextId,
+        eventsEnabled: true,
+      })
+        .catch(() => {})
+        .then(() => emitToAgent(reply));
+      return;
+    }
+    emitToAgent(reply);
+  };
+
   const handleChromeMessage = (msg: any) => {
     if (!msg || typeof msg !== 'object') return;
 
@@ -241,7 +376,7 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
         pendingEngine.delete(msg.id);
         if (eng.attach) {
           if (!msg.error && typeof msg.result?.sessionId === 'string') {
-            engineSessions.set(msg.result.sessionId, eng.attach.hub);
+            engineSessions.set(msg.result.sessionId, { hub: eng.attach.hub, targetId: eng.attach.targetId });
             finishEngineAttach(eng.attach.targetId, msg.result.sessionId);
           } else {
             finishEngineAttach(eng.attach.targetId);
@@ -264,7 +399,10 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
           typeof msg.result?.sessionId === 'string' &&
           typeof agent.params?.targetId === 'string'
         ) {
-          agentSessions.set(msg.result.sessionId, agent.params.targetId);
+          agentSessions.set(msg.result.sessionId, {
+            targetId: agent.params.targetId,
+            ...(agent.sessionId !== undefined ? { parent: agent.sessionId } : {}),
+          });
         } else if (
           agent.method === 'Target.detachFromTarget' &&
           !msg.error &&
@@ -272,7 +410,7 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
         ) {
           agentSessions.delete(agent.params.sessionId);
         }
-        emitToAgent({ ...msg, id: agent.agentId });
+        replyToAgent(agent, msg);
       }
       return;
     }
@@ -280,20 +418,37 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
     // Event
     if (typeof msg.method !== 'string') return;
 
+    if (msg.method === 'Target.targetDestroyed' && typeof msg.params?.targetId === 'string') {
+      targetParent.delete(msg.params.targetId);
+    }
+
     // Session-scoped event
     if (typeof msg.sessionId === 'string') {
-      const engHub = engineSessions.get(msg.sessionId);
-      if (engHub) {
-        engHub.emit(msg.method, msg.params);
+      const eng = engineSessions.get(msg.sessionId);
+      if (eng) {
+        if (msg.method === 'Target.attachedToTarget' && typeof msg.params?.sessionId === 'string') {
+          const childTid = msg.params.targetInfo?.targetId;
+          noteChildTarget(eng.targetId, msg.params);
+          engineSessions.set(msg.params.sessionId, {
+            hub: createEventHub(),
+            targetId: typeof childTid === 'string' ? childTid : '',
+            parent: msg.sessionId,
+          });
+        } else if (msg.method === 'Target.detachedFromTarget' && typeof msg.params?.sessionId === 'string') {
+          dropEngineSession(msg.params.sessionId, 'detached');
+        }
+        eng.hub.emit(msg.method, msg.params);
         return;
       }
-      if (agentSessions.has(msg.sessionId)) {
+      const agentInfo = agentSessions.get(msg.sessionId);
+      if (agentInfo) {
         if (
           msg.method === 'Target.attachedToTarget' &&
           typeof msg.params?.sessionId === 'string' &&
           typeof msg.params?.targetInfo?.targetId === 'string'
         ) {
-          agentSessions.set(msg.params.sessionId, msg.params.targetInfo.targetId);
+          noteChildTarget(agentInfo.targetId, msg.params);
+          agentSessions.set(msg.params.sessionId, { targetId: msg.params.targetInfo.targetId, parent: msg.sessionId });
         } else if (msg.method === 'Target.detachedFromTarget' && typeof msg.params?.sessionId === 'string') {
           agentSessions.delete(msg.params.sessionId);
         }
@@ -320,22 +475,14 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
           return;
         }
         if (typeof childTid === 'string') {
-          agentSessions.set(childSid, childTid);
+          agentSessions.set(childSid, { targetId: childTid });
         }
       }
     } else if (msg.method === 'Target.detachedFromTarget') {
       const sid = msg.params?.sessionId;
       if (typeof sid === 'string') {
-        const engHub = engineSessions.get(sid);
-        if (engHub) {
-          engineSessions.delete(sid);
-          for (const [id, entry] of [...pendingEngine]) {
-            if (entry.sessionId === sid) {
-              pendingEngine.delete(id);
-              entry.reject(new Error('detached'));
-            }
-          }
-          engHub.fireClose('detached');
+        if (engineSessions.has(sid)) {
+          dropEngineSession(sid, 'detached');
           return;
         }
         agentSessions.delete(sid);
@@ -347,12 +494,31 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
   };
 
   const unsubChromeMessage = chrome.onMessage(handleChromeMessage);
-  const unsubChromeClose = chrome.onClose(() => close('desktop_stopped'));
+  const unsubChromeClose = chrome.onClose(() => shutdown('desktop_stopped', false));
 
-  const close = (reason: DesktopError): void => {
+  /** Detaches every session this proxy opened and resets the root session state the agent may have changed. */
+  const cleanUpChrome = (): void => {
+    for (const [sid, info] of agentSessions) {
+      const parent = info.parent !== undefined && agentSessions.has(info.parent) ? info.parent : undefined;
+      sendRaw('Target.detachFromTarget', { sessionId: sid }, parent);
+    }
+    for (const [sid, info] of engineSessions) {
+      if (info.parent === undefined) sendRaw('Target.detachFromTarget', { sessionId: sid });
+    }
+    // The pipe's root session is shared with the next agent and the user's own browsing: an auto-attach left waiting
+    // for a debugger would freeze every new tab, and a browser-level Fetch.enable would hang every request.
+    sendRaw('Target.setAutoAttach', { autoAttach: false, waitForDebuggerOnStart: false, flatten: true });
+    sendRaw('Target.setDiscoverTargets', { discover: false });
+    sendRaw('Fetch.disable', {});
+  };
+
+  const shutdown = (reason: DesktopError, chromeAlive: boolean): void => {
     if (closed) return;
+    if (chromeAlive) cleanUpChrome();
     closed = true;
     closeReason = reason;
+    netGuard?.dispose();
+    netGuard = null;
 
     unsubChromeMessage();
     unsubChromeClose();
@@ -378,13 +544,20 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
     pendingEngineAttaches.clear();
     bufferedAttachedEvents.clear();
 
-    for (const hub of engineSessions.values()) {
-      hub.fireClose(reason);
+    for (const info of engineSessions.values()) {
+      info.hub.fireClose(reason);
     }
     engineSessions.clear();
+    agentSessions.clear();
 
     browserHub.fireClose(reason);
   };
+
+  const clientFor = (sessionId: string, hub: CdpEventHub): CdpClient => ({
+    send: <T = unknown>(method: string, params?: object) => sendEngineCommand<T>(method, params, sessionId),
+    on: (event, handler) => hub.on(event, handler),
+    onClose: (handler) => hub.onClose(handler),
+  });
 
   const engineClient: EngineCdp = {
     send: <T = unknown>(method: string, params?: object) => sendEngineCommand<T>(method, params),
@@ -401,15 +574,15 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
         { targetId, hub },
       );
       setImmediate(() => hub.arm());
-      return {
-        send: <T = unknown>(method: string, params?: object) => sendEngineCommand<T>(method, params, sessionId),
-        on: (event, handler) => hub.on(event, handler),
-        onClose: (handler) => hub.onClose(handler),
-      };
+      return clientFor(sessionId, hub);
+    },
+    session: (sessionId: string): CdpClient | undefined => {
+      const info = engineSessions.get(sessionId);
+      return info ? clientFor(sessionId, info.hub) : undefined;
     },
   };
 
-  const fromAgent = async (raw: object): Promise<void> => {
+  const handleAgent = async (raw: object): Promise<void> => {
     if (!raw || typeof raw !== 'object') return;
     const msg = raw as Partial<CdpCommand>;
     if (typeof msg.id !== 'number') return;
@@ -432,8 +605,15 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
       ...(sessionId !== undefined ? { sessionId } : {}),
     };
 
+    const denied = () => emitToAgent(errorReply(cmd.id, `not allowed by Unstuck Desktop: ${cmd.method}`, sessionId));
+
     if (sessionId !== undefined && engineSessions.has(sessionId)) {
-      emitToAgent(errorReply(cmd.id, `not allowed by Unstuck Desktop: ${cmd.method}`, sessionId));
+      denied();
+      return;
+    }
+    // The agent may not detach the engine's guard sessions.
+    if (cmd.method === 'Target.detachFromTarget' && engineSessions.has((cmd.params as any)?.sessionId)) {
+      denied();
       return;
     }
 
@@ -444,22 +624,26 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
     }
 
     const out = filtered.msg;
-    if (out.method === 'Page.navigate' || out.method === 'Target.createTarget') {
+    if (URL_CHECKED_METHODS.has(out.method)) {
       const url = out.params?.url;
-      const blocked = typeof url !== 'string' || (await blockedUrl(url, { allowPrivate, lookup }));
-      if (closed) {
-        emitToAgent(errorReply(out.id, closeReason, sessionId));
-        return;
-      }
-      if (blocked) {
-        emitToAgent(errorReply(out.id, `not allowed by Unstuck Desktop: ${out.method}`, sessionId));
-        return;
+      const optional = out.method === 'Fetch.continueRequest';
+      if (!(optional && url === undefined)) {
+        const blocked = typeof url !== 'string' || (await blockedUrl(url, { allowPrivate: allowPrivate(), lookup }));
+        if (closed) {
+          emitToAgent(errorReply(out.id, closeReason, sessionId));
+          return;
+        }
+        if (blocked) {
+          denied();
+          return;
+        }
       }
     }
 
-    if (sessionId !== undefined && isHoldableMethod(out.method)) {
-      const targetId = agentSessions.get(sessionId);
-      if (targetId !== undefined) {
+    if (sessionId !== undefined && !isReadOnly(out)) {
+      const info = agentSessions.get(sessionId);
+      if (info !== undefined) {
+        const targetId = rootOf(info.targetId);
         for (const h of [...beforeAgentCommandHandlers]) {
           h({ targetId, method: out.method, sessionId });
         }
@@ -473,7 +657,30 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
     forwardAgentCommand(out);
   };
 
+  // Agent commands are handled one at a time, so an async URL check never lets a later command overtake it.
+  const fromAgent = (raw: object): Promise<void> => {
+    const next = agentQueue.then(() => handleAgent(raw));
+    agentQueue = next.catch(() => {});
+    return next;
+  };
+
+  const prepare = async (): Promise<void> => {
+    // Downloads never land in the user's own Downloads folder.
+    await sendEngineCommand('Browser.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath: downloadsDir,
+      eventsEnabled: true,
+    });
+    const guard = await attachNetworkGuard({ engine: engineClient, allowPrivate, lookup });
+    if (closed) {
+      guard.dispose();
+      return;
+    }
+    netGuard = guard;
+  };
+
   return {
+    prepare,
     fromAgent,
     onToAgent(h: (msg: object) => void): () => void {
       toAgentHandlers.add(h);
@@ -512,6 +719,6 @@ export function createDesktopProxy(o: DesktopProxyOptions): DesktopProxy {
         emitToAgent(errorReply(cmd.id, error, cmd.sessionId));
       }
     },
-    close,
+    close: (reason: DesktopError) => shutdown(reason, true),
   };
 }

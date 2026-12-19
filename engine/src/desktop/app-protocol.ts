@@ -32,6 +32,12 @@ export interface SidecarProfileSiteInfo {
   cookieCount: number;
 }
 
+/** An "Always allow" grant: this key may connect to this profile without a prompt (when askEveryConnect is off). */
+export interface AllowedKey {
+  keyId: string;
+  profileId: string;
+}
+
 export type AppToSidecar =
   | {
       t: 'start';
@@ -42,7 +48,7 @@ export type AppToSidecar =
       downloadsDir: string;
       allowPrivate: boolean;
       askEveryConnect: boolean;
-      allowedKeys: string[];
+      allowedKeys: AllowedKey[];
     }
   | { t: 'approve'; sessionId: string; decision: ApproveDecision }
   | { t: 'stop_agent' }
@@ -55,18 +61,26 @@ export type AppToSidecar =
   | { t: 'profile_sites'; id: string }
   | { t: 'profile_clear_site'; id: string; domain: string }
   | { t: 'needs_you_answer'; outcome: NeedsYouOutcome }
-  | { t: 'settings'; allowPrivate: boolean; askEveryConnect: boolean; allowedKeys: string[] }
+  | { t: 'settings'; allowPrivate: boolean; askEveryConnect: boolean; allowedKeys: AllowedKey[] }
   | { t: 'quit' };
 
 export type SidecarToApp =
   | { t: 'status'; state: SidecarStatusState; agent?: SidecarAgentInfo }
   | { t: 'profiles'; profiles: SidecarProfileInfo[] }
   | { t: 'profile_sites'; id: string; sites: SidecarProfileSiteInfo[] }
-  | { t: 'approve_request'; sessionId: string; keyName: string; keyHint: string; profileName: string }
+  | {
+      t: 'approve_request';
+      sessionId: string;
+      keyId: string;
+      keyName: string;
+      keyHint: string;
+      profileId: string;
+      profileName: string;
+    }
   | { t: 'needs_you'; site: string; kind: CheckKind }
   | { t: 'activity'; at: number; text: string }
   | { t: 'error'; error: SidecarErrorCode; detail?: string }
-  | { t: 'always_allowed'; keyHint: string };
+  | { t: 'always_allowed'; keyId: string; keyHint: string; keyName: string; profileId: string; profileName: string };
 
 const CHECK_KINDS: readonly string[] = ['challenge', 'approval', 'login', '2fa'];
 const STATUS_STATES: readonly string[] = ['ready', 'agent', 'needs_you', 'offline'];
@@ -80,8 +94,8 @@ function isNonEmptyString(v: unknown): v is string {
   return typeof v === 'string' && v.length > 0;
 }
 
-function isStringArray(v: unknown): v is string[] {
-  return Array.isArray(v) && v.every((x) => typeof x === 'string');
+function isAllowedKeys(v: unknown): v is AllowedKey[] {
+  return Array.isArray(v) && v.every((x) => isObj(x) && isNonEmptyString(x.keyId) && isNonEmptyString(x.profileId));
 }
 
 function isTabInfo(v: unknown): v is SidecarTabInfo {
@@ -129,7 +143,7 @@ export function parseAppToSidecar(raw: string): AppToSidecar | null {
         !isNonEmptyString(v.downloadsDir) ||
         typeof v.allowPrivate !== 'boolean' ||
         typeof v.askEveryConnect !== 'boolean' ||
-        !isStringArray(v.allowedKeys)
+        !isAllowedKeys(v.allowedKeys)
       ) {
         return null;
       }
@@ -172,10 +186,15 @@ export function parseAppToSidecar(raw: string): AppToSidecar | null {
       return { t: 'needs_you_answer', outcome: v.outcome };
 
     case 'settings':
-      if (typeof v.allowPrivate !== 'boolean' || typeof v.askEveryConnect !== 'boolean' || !isStringArray(v.allowedKeys)) {
+      if (typeof v.allowPrivate !== 'boolean' || typeof v.askEveryConnect !== 'boolean' || !isAllowedKeys(v.allowedKeys)) {
         return null;
       }
-      return { t: 'settings', allowPrivate: v.allowPrivate, askEveryConnect: v.askEveryConnect, allowedKeys: v.allowedKeys };
+      return {
+        t: 'settings',
+        allowPrivate: v.allowPrivate,
+        askEveryConnect: v.askEveryConnect,
+        allowedKeys: v.allowedKeys.map(({ keyId, profileId }) => ({ keyId, profileId })),
+      };
 
     default:
       return null;
@@ -208,8 +227,10 @@ export function parseSidecarToApp(raw: string): SidecarToApp | null {
     case 'approve_request':
       if (
         !isNonEmptyString(v.sessionId) ||
+        !isNonEmptyString(v.keyId) ||
         typeof v.keyName !== 'string' ||
         typeof v.keyHint !== 'string' ||
+        !isNonEmptyString(v.profileId) ||
         typeof v.profileName !== 'string'
       ) {
         return null;
@@ -230,7 +251,15 @@ export function parseSidecarToApp(raw: string): SidecarToApp | null {
       return v as SidecarToApp;
 
     case 'always_allowed':
-      if (typeof v.keyHint !== 'string') return null;
+      if (
+        !isNonEmptyString(v.keyId) ||
+        typeof v.keyHint !== 'string' ||
+        typeof v.keyName !== 'string' ||
+        !isNonEmptyString(v.profileId) ||
+        typeof v.profileName !== 'string'
+      ) {
+        return null;
+      }
       return v as SidecarToApp;
 
     default:

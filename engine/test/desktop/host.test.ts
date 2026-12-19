@@ -16,10 +16,11 @@ import {
   type DesktopChannel,
 } from '@velmlabs/unstuck-protocol';
 import { PipeCdp } from '../../src/desktop/pipe-cdp';
-import { hostSocketUrl, runDesktopHost, wrapWebSocket, type DesktopHostDeps, type HostSocket } from '../../src/desktop/host';
+import { SEEN_AGENT_KEYS_MAX, hostSocketUrl, runDesktopHost, wrapWebSocket, type DesktopHostDeps, type HostSocket } from '../../src/desktop/host';
 import type { SidecarToApp } from '../../src/desktop/app-protocol';
 import type { LaunchedDesktopChrome } from '../../src/desktop/chrome';
 import type { AttachDesktopGuardOptions, DesktopGuard } from '../../src/desktop/guard';
+import { createDesktopProxy, type DesktopProxyOptions } from '../../src/desktop/proxy';
 
 class FakeHostSocket implements HostSocket {
   readonly sentText: any[] = [];
@@ -161,6 +162,7 @@ describe('runDesktopHost', () => {
     const sockets: Array<{ url: string; protocols: string[]; sock: FakeHostSocket }> = [];
     const chromeInstances: Array<ReturnType<typeof makeFakeChrome>> = [];
     let lastGuardOpts: AttachDesktopGuardOptions | null = null;
+    const proxyOpts: DesktopProxyOptions[] = [];
     const guardDone = vi.fn();
     const guardCantSolve = vi.fn();
     const guardDispose = vi.fn();
@@ -176,6 +178,14 @@ describe('runDesktopHost', () => {
         const c = makeFakeChrome();
         chromeInstances.push(c);
         return c.launched;
+      },
+      // The fake Chrome never answers, so the proxy's prepare() (downloads + network guard) is recorded instead.
+      createProxy: (opts) => {
+        const proxy = createDesktopProxy(opts);
+        proxy.prepare = async () => {
+          proxyOpts.push(opts);
+        };
+        return proxy;
       },
       attachGuard: (opts): DesktopGuard => {
         lastGuardOpts = opts;
@@ -211,6 +221,7 @@ describe('runDesktopHost', () => {
       stderrText: () => stderrText,
       sockets,
       chromeInstances,
+      proxyOpts,
       guard: { opts: () => lastGuardOpts, done: guardDone, cantSolve: guardCantSolve, dispose: guardDispose },
       done,
       sendApp,
@@ -256,6 +267,7 @@ describe('runDesktopHost', () => {
     h.sockets[0]!.sock.emitText({
       t: 'agent',
       sessionId: 's-bad-prof',
+      keyId: 'key_1111',
       keyName: 'Claude',
       keyHint: 'uk_1111',
       agentPublicKey,
@@ -288,6 +300,7 @@ describe('runDesktopHost', () => {
     h.sockets[0]!.sock.emitText({
       t: 'agent',
       sessionId: 's-timeout',
+      keyId: 'key_unknown',
       keyName: 'Claude',
       keyHint: 'uk_unknown',
       agentPublicKey,
@@ -298,8 +311,10 @@ describe('runDesktopHost', () => {
     expect(h.out).toContainEqual({
       t: 'approve_request',
       sessionId: 's-timeout',
+      keyId: 'key_unknown',
       keyName: 'Claude',
       keyHint: 'uk_unknown',
+      profileId: 'agent',
       profileName: 'Agent',
     });
 
@@ -307,9 +322,10 @@ describe('runDesktopHost', () => {
     h.sockets[0]!.sock.emitText({
       t: 'agent',
       sessionId: 's-second',
+      keyId: 'key_2',
       keyName: 'Other',
       keyHint: 'uk_2',
-      agentPublicKey,
+      agentPublicKey: (await desktopHandshakeInit(desktopKeys.publicKey, 's-second')).agentPublicKey,
       credential: 'uk_cred2',
     });
     expect(h.sockets[0]!.sock.sentText).toContainEqual({
@@ -342,6 +358,7 @@ describe('runDesktopHost', () => {
     h.sockets[0]!.sock.emitText({
       t: 'agent',
       sessionId: 's-deny',
+      keyId: 'key_deny',
       keyName: 'Claude',
       keyHint: 'uk_deny',
       agentPublicKey,
@@ -373,6 +390,7 @@ describe('runDesktopHost', () => {
     h.sockets[0]!.sock.emitText({
       t: 'agent',
       sessionId: 's-always-1',
+      keyId: 'key_trust',
       keyName: 'Claude',
       keyHint: 'uk_trust',
       agentPublicKey,
@@ -385,7 +403,14 @@ describe('runDesktopHost', () => {
     await vi.waitFor(() =>
       expect(h.sockets[0]!.sock.sentText).toContainEqual({ t: 'accept', sessionId: 's-always-1' }),
     );
-    expect(h.out).toContainEqual({ t: 'always_allowed', keyHint: 'uk_trust' });
+    expect(h.out).toContainEqual({
+      t: 'always_allowed',
+      keyId: 'key_trust',
+      keyHint: 'uk_trust',
+      keyName: 'Claude',
+      profileId: 'agent',
+      profileName: 'Agent',
+    });
     expect(h.out.some((m) => m.t === 'status' && m.state === 'agent')).toBe(true);
 
     // Agent disconnects -> back to ready
@@ -400,6 +425,7 @@ describe('runDesktopHost', () => {
     h.sockets[0]!.sock.emitText({
       t: 'agent',
       sessionId: 's-always-2',
+      keyId: 'key_trust',
       keyName: 'Claude',
       keyHint: 'uk_trust',
       agentPublicKey: pk2,
@@ -419,7 +445,7 @@ describe('runDesktopHost', () => {
 
   it('refuses chrome_missing when no Chrome is installed', async () => {
     const h = setup({ findBrowser: () => null });
-    h.startHost({ allowedKeys: ['uk_ok'] });
+    h.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
     await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
     h.sockets[0]!.sock.emitOpen();
 
@@ -427,6 +453,7 @@ describe('runDesktopHost', () => {
     h.sockets[0]!.sock.emitText({
       t: 'agent',
       sessionId: 's-nochrome',
+      keyId: 'key_ok',
       keyName: 'Claude',
       keyHint: 'uk_ok',
       agentPublicKey,
@@ -448,15 +475,17 @@ describe('runDesktopHost', () => {
 
   it('stop_agent mid-session answers pending agent command with desktop_stopped and sends end (Review Focus 5)', async () => {
     const h = setup();
-    h.startHost({ allowedKeys: ['uk_ok'] });
+    h.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
     await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
     const sock = h.sockets[0]!.sock;
     sock.emitOpen();
 
-    const { agentPublicKey, channel } = await desktopHandshakeInit(desktopKeys.publicKey, 's-stop');
+    const init = await desktopHandshakeInit(desktopKeys.publicKey, 's-stop');
+    const { agentPublicKey } = init;
     sock.emitText({
       t: 'agent',
       sessionId: 's-stop',
+      keyId: 'key_ok',
       keyName: 'Claude',
       keyHint: 'uk_ok',
       agentPublicKey,
@@ -464,6 +493,9 @@ describe('runDesktopHost', () => {
     });
 
     await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'accept', sessionId: 's-stop' }));
+    // The desktop's hello is the first binary frame; the agent derives the channel from it.
+    expect(sock.sentBinary).toHaveLength(1);
+    const channel = await init.finish(sock.sentBinary[0]!);
 
     // Agent sends an encrypted CDP command that stays pending (Chrome does not reply yet)
     const enc = new TextEncoder();
@@ -483,7 +515,7 @@ describe('runDesktopHost', () => {
     // Decrypt binary frames sent back to agent -> must contain error reply for id 77 with desktop_stopped
     const dec = new TextDecoder();
     const decoded: any[] = [];
-    for (const bin of sock.sentBinary) {
+    for (const bin of sock.sentBinary.slice(1)) {
       const pt = await (channel as DesktopChannel).open(bin);
       if (pt && pt !== 'pending') {
         decoded.push(parseDesktopPlaintext(dec.decode(pt)));
@@ -564,7 +596,7 @@ describe('runDesktopHost', () => {
 
   it('handles profile CRUD, open_agent_browser, settings, and needs_you_answer commands', async () => {
     const h = setup();
-    h.startHost({ allowedKeys: ['uk_ok'] });
+    h.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
     await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
     const sock = h.sockets[0]!.sock;
     sock.emitOpen();
@@ -589,11 +621,12 @@ describe('runDesktopHost', () => {
     await vi.waitFor(() => expect(h.chromeInstances).toHaveLength(1));
 
     // settings updates askEveryConnect so allowedKeys still prompts
-    h.sendApp({ t: 'settings', allowPrivate: true, askEveryConnect: true, allowedKeys: ['uk_ok'] });
+    h.sendApp({ t: 'settings', allowPrivate: true, askEveryConnect: true, allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
     const { agentPublicKey } = await desktopHandshakeInit(desktopKeys.publicKey, 's-ny');
     sock.emitText({
       t: 'agent',
       sessionId: 's-ny',
+      keyId: 'key_ok',
       keyName: 'Claude',
       keyHint: 'uk_ok',
       agentPublicKey,
@@ -642,7 +675,7 @@ describe('runDesktopHost', () => {
         throw new Error('spawn ENOENT');
       },
     });
-    launchFail.startHost({ allowedKeys: ['uk_ok'], relayUrl: 'ws://127.0.0.1:9999' });
+    launchFail.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }], relayUrl: 'ws://127.0.0.1:9999' });
     await vi.waitFor(() => expect(launchFail.sockets).toHaveLength(1));
     launchFail.sockets[0]!.sock.emitOpen();
     launchFail.sockets[0]!.sock.emitError(new Error('transient'));
@@ -652,6 +685,7 @@ describe('runDesktopHost', () => {
     launchFail.sockets[0]!.sock.emitText({
       t: 'agent',
       sessionId: 's-launch-err',
+      keyId: 'key_ok',
       keyName: 'Claude',
       keyHint: 'uk_ok',
       agentPublicKey: pk1,
@@ -680,8 +714,8 @@ describe('runDesktopHost', () => {
 
     // 3. Handshake failure, corrupt binary frame, chrome pipe close, guard emitToAgent, pending stop_agent & agent_gone, profile errors
     const h = setup();
-    h.startHost({ allowedKeys: ['uk_ok'] });
-    h.startHost({ allowedKeys: ['uk_ok'] }); // duplicate start ignored
+    h.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
+    h.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] }); // duplicate start ignored
     await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
     const sock = h.sockets[0]!.sock;
     sock.emitOpen();
@@ -696,6 +730,7 @@ describe('runDesktopHost', () => {
     sock.emitText({
       t: 'agent',
       sessionId: 's-bad-hs',
+      keyId: 'key_ok',
       keyName: 'Claude',
       keyHint: 'uk_ok',
       agentPublicKey: 'not-a-valid-key',
@@ -715,6 +750,7 @@ describe('runDesktopHost', () => {
     sock.emitText({
       t: 'agent',
       sessionId: 's-pend-gone',
+      keyId: 'key_new',
       keyName: 'Claude',
       keyHint: 'uk_new',
       agentPublicKey: pk2,
@@ -728,6 +764,7 @@ describe('runDesktopHost', () => {
     sock.emitText({
       t: 'agent',
       sessionId: 's-pend-stop',
+      keyId: 'key_new',
       keyName: 'Claude',
       keyHint: 'uk_new',
       agentPublicKey: pk3,
@@ -740,10 +777,13 @@ describe('runDesktopHost', () => {
     );
 
     // Active session: guard emitToAgent + corrupt binary frame -> ends session
-    const { agentPublicKey: pk4, channel: ch4 } = await desktopHandshakeInit(desktopKeys.publicKey, 's-corrupt');
+    const init4 = await desktopHandshakeInit(desktopKeys.publicKey, 's-corrupt');
+    const pk4 = init4.agentPublicKey;
+    const binBefore = sock.sentBinary.length;
     sock.emitText({
       t: 'agent',
       sessionId: 's-corrupt',
+      keyId: 'key_ok',
       keyName: 'Claude',
       keyHint: 'uk_ok',
       agentPublicKey: pk4,
@@ -756,8 +796,9 @@ describe('runDesktopHost', () => {
       check: { kind: 'challenge', ruleId: 'r1', evidence: [], url: 'https://x.test', site: 'x.test' },
       viewerUrl: 'https://relay.unstuck.sh/v/1',
     });
-    await vi.waitFor(() => expect(sock.sentBinary.length).toBeGreaterThan(0));
-    const pt = await ch4.open(sock.sentBinary[0]!);
+    await vi.waitFor(() => expect(sock.sentBinary.length).toBeGreaterThan(binBefore + 1));
+    const ch4 = await init4.finish(sock.sentBinary[binBefore]!);
+    const pt = await ch4.open(sock.sentBinary[binBefore + 1]!);
     expect(pt).not.toBeNull();
     expect(pt).not.toBe('pending');
     expect(parseDesktopPlaintext(new TextDecoder().decode(pt as Uint8Array))).toMatchObject({
@@ -777,6 +818,7 @@ describe('runDesktopHost', () => {
     sock.emitText({
       t: 'agent',
       sessionId: 's-pipe',
+      keyId: 'key_ok',
       keyName: 'Claude',
       keyHint: 'uk_ok',
       agentPublicKey: pk5,
@@ -853,7 +895,7 @@ describe('runDesktopHost', () => {
           resolveLaunch = r;
         }),
     });
-    h.startHost({ allowedKeys: ['uk_ok'] });
+    h.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
     await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
     const sock = h.sockets[0]!.sock;
     sock.emitOpen();
@@ -865,6 +907,7 @@ describe('runDesktopHost', () => {
     sock.emitText({
       t: 'agent',
       sessionId: 's-start-1',
+      keyId: 'key_ok',
       keyName: 'Claude',
       keyHint: 'uk_ok',
       agentPublicKey: pk1,
@@ -876,6 +919,7 @@ describe('runDesktopHost', () => {
     sock.emitText({
       t: 'agent',
       sessionId: 's-start-2',
+      keyId: 'key_ok',
       keyName: 'Other',
       keyHint: 'uk_ok',
       agentPublicKey: pk2,
@@ -902,6 +946,7 @@ describe('runDesktopHost', () => {
     sock.emitText({
       t: 'agent',
       sessionId: 's-start-3',
+      keyId: 'key_ok',
       keyName: 'Claude',
       keyHint: 'uk_ok',
       agentPublicKey: pk3,
@@ -921,7 +966,7 @@ describe('runDesktopHost', () => {
 
   it('ignores stale binary decrypt failure after activeSession has been replaced', async () => {
     const h = setup();
-    h.startHost({ allowedKeys: ['uk_ok'] });
+    h.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
     await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
     const sock = h.sockets[0]!.sock;
     sock.emitOpen();
@@ -930,6 +975,7 @@ describe('runDesktopHost', () => {
     sock.emitText({
       t: 'agent',
       sessionId: 's-old',
+      keyId: 'key_ok',
       keyName: 'Claude',
       keyHint: 'uk_ok',
       agentPublicKey: pk1,
@@ -945,6 +991,7 @@ describe('runDesktopHost', () => {
     sock.emitText({
       t: 'agent',
       sessionId: 's-new',
+      keyId: 'key_ok',
       keyName: 'Claude',
       keyHint: 'uk_ok',
       agentPublicKey: pk2,
@@ -1078,11 +1125,12 @@ describe('runDesktopHost', () => {
     browserMissing = false;
     const sock = h.sockets[0]!.sock;
     sock.emitOpen();
-    h.sendApp({ t: 'settings', allowPrivate: false, askEveryConnect: false, allowedKeys: ['uk_ok'] });
+    h.sendApp({ t: 'settings', allowPrivate: false, askEveryConnect: false, allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
     const { agentPublicKey } = await desktopHandshakeInit(desktopKeys.publicKey, 's-cookie');
     sock.emitText({
       t: 'agent',
       sessionId: 's-cookie',
+      keyId: 'key_ok',
       keyName: 'Claude',
       keyHint: 'uk_ok',
       agentPublicKey,
@@ -1107,6 +1155,190 @@ describe('runDesktopHost', () => {
       }),
     );
 
+    h.sendApp({ t: 'quit' });
+    await expect(h.done).resolves.toBe(0);
+  });
+
+  async function connectAgent(
+    h: ReturnType<typeof setup>,
+    sock: FakeHostSocket,
+    sessionId: string,
+    extra: Record<string, unknown> = {},
+  ) {
+    const init = await desktopHandshakeInit(desktopKeys.publicKey, sessionId);
+    sock.emitText({
+      t: 'agent',
+      sessionId,
+      keyId: 'key_ok',
+      keyName: 'Claude',
+      keyHint: 'uk_ok',
+      agentPublicKey: init.agentPublicKey,
+      credential: 'uk_cred',
+      ...extra,
+    });
+    return init;
+  }
+
+  it('refuses a replayed agent frame (an agent public key it has already seen), even after the session ended', async () => {
+    const h = setup();
+    h.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
+    await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
+    const sock = h.sockets[0]!.sock;
+    sock.emitOpen();
+    const init = await connectAgent(h, sock, 's-orig');
+    await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'accept', sessionId: 's-orig' }));
+    sock.emitText({ t: 'agent_gone', sessionId: 's-orig', reason: 'closed' });
+    await vi.waitFor(() => expect(h.out.filter((m) => m.t === 'status').at(-1)).toMatchObject({ state: 'ready' }));
+
+    sock.emitText({
+      t: 'agent',
+      sessionId: 's-replay',
+      keyId: 'key_ok',
+      keyName: 'Claude',
+      keyHint: 'uk_ok',
+      agentPublicKey: init.agentPublicKey,
+      credential: 'uk_cred',
+    });
+    expect(sock.sentText).toContainEqual({
+      t: 'refuse',
+      sessionId: 's-replay',
+      error: 'desktop_denied',
+      detail: 'agent key already used',
+    });
+    h.sendApp({ t: 'quit' });
+    await expect(h.done).resolves.toBe(0);
+  });
+
+  it('forgets the oldest seen agent keys past SEEN_AGENT_KEYS_MAX', async () => {
+    const h = setup();
+    h.startHost();
+    await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
+    const sock = h.sockets[0]!.sock;
+    sock.emitOpen();
+    const agent = (i: number) => ({
+      t: 'agent',
+      sessionId: `s-${i}`,
+      keyId: 'key_x',
+      keyName: 'X',
+      keyHint: 'uk_x',
+      agentPublicKey: `pk-${i}`,
+      credential: 'c',
+      profile: 'NoSuchProfile',
+    });
+    for (let i = 0; i <= SEEN_AGENT_KEYS_MAX; i++) sock.emitText(agent(i));
+    sock.emitText(agent(0));
+    expect(sock.sentText.at(-1)).toMatchObject({ sessionId: 's-0', detail: 'unknown profile: NoSuchProfile' });
+    // Re-adding key 0 pushed out key 1; key 2 is still remembered.
+    sock.emitText(agent(2));
+    expect(sock.sentText.at(-1)).toMatchObject({ sessionId: 's-2', detail: 'agent key already used' });
+    h.sendApp({ t: 'quit' });
+    await expect(h.done).resolves.toBe(0);
+  });
+
+  it('auto-accepts only an allowed { keyId, profileId } pair, never by key hint alone', async () => {
+    const h = setup();
+    h.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'work' }] });
+    await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
+    const sock = h.sockets[0]!.sock;
+    sock.emitOpen();
+    h.sendApp({ t: 'profile_create', name: 'Work' });
+    await vi.waitFor(() => expect(h.out.some((m) => m.t === 'profiles' && m.profiles.some((p) => p.id === 'work'))).toBe(true));
+
+    // Same key, other profile: prompts.
+    await connectAgent(h, sock, 's-agent-profile');
+    await vi.waitFor(() =>
+      expect(h.out).toContainEqual(expect.objectContaining({ t: 'approve_request', sessionId: 's-agent-profile', profileId: 'agent' })),
+    );
+    h.sendApp({ t: 'approve', sessionId: 's-agent-profile', decision: 'deny' });
+    await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'refuse', sessionId: 's-agent-profile', error: 'desktop_denied' }));
+
+    // Another key with the same hint, allowed profile: prompts.
+    await connectAgent(h, sock, 's-same-hint', { keyId: 'key_other', profile: 'Work' });
+    await vi.waitFor(() => expect(h.out).toContainEqual(expect.objectContaining({ t: 'approve_request', sessionId: 's-same-hint' })));
+    h.sendApp({ t: 'approve', sessionId: 's-same-hint', decision: 'deny' });
+    await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'refuse', sessionId: 's-same-hint', error: 'desktop_denied' }));
+
+    // The allowed pair connects without a prompt.
+    await connectAgent(h, sock, 's-pair', { profile: 'Work' });
+    await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'accept', sessionId: 's-pair' }));
+    expect(h.out.some((m) => m.t === 'approve_request' && m.sessionId === 's-pair')).toBe(false);
+    h.sendApp({ t: 'quit' });
+    await expect(h.done).resolves.toBe(0);
+  });
+
+  it('prepares the proxy (downloads, network guard) before accepting, sends the hello first, and reads allowPrivate live', async () => {
+    const h = setup();
+    h.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
+    await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
+    const sock = h.sockets[0]!.sock;
+    sock.emitOpen();
+    const init = await connectAgent(h, sock, 's-prep');
+    await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'accept', sessionId: 's-prep' }));
+    expect(h.proxyOpts).toHaveLength(1);
+    expect(h.proxyOpts[0]!.downloadsDir).toBe(downloadsDir);
+    const allow = h.proxyOpts[0]!.allowPrivate as () => boolean;
+    expect(allow()).toBe(false);
+    h.sendApp({ t: 'settings', allowPrivate: true, askEveryConnect: false, allowedKeys: [] });
+    await vi.waitFor(() => expect(allow()).toBe(true));
+
+    // First binary frame is the hello; the agent's channel works with it.
+    const channel = await init.finish(sock.sentBinary[0]!);
+    h.guard.opts()!.emitToAgent({
+      name: 'human_check',
+      check: { kind: 'challenge', ruleId: 'r1', evidence: [], url: 'https://x.test', site: 'x.test' },
+    });
+    await vi.waitFor(() => expect(sock.sentBinary.length).toBe(2));
+    expect(await channel.open(sock.sentBinary[1]!)).toBeInstanceOf(Uint8Array);
+    h.sendApp({ t: 'quit' });
+    await expect(h.done).resolves.toBe(0);
+  });
+
+  it('refuses the agent when preparing the browser fails, and drops a session stopped while preparing', async () => {
+    let fail = true;
+    let release!: () => void;
+    const closed: string[] = [];
+    const h = setup({
+      createProxy: (opts) => {
+        const proxy = createDesktopProxy(opts);
+        const close = proxy.close;
+        proxy.close = (r) => {
+          closed.push(r);
+          close(r);
+        };
+        proxy.prepare = () => (fail ? Promise.reject(new Error('no browser target')) : new Promise<void>((r) => (release = r)));
+        return proxy;
+      },
+    });
+    h.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
+    await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
+    const sock = h.sockets[0]!.sock;
+    sock.emitOpen();
+    await connectAgent(h, sock, 's-fail');
+    await vi.waitFor(() =>
+      expect(sock.sentText).toContainEqual({
+        t: 'refuse',
+        sessionId: 's-fail',
+        error: 'desktop_denied',
+        detail: 'browser setup failed: no browser target',
+      }),
+    );
+    expect(closed).toEqual(['desktop_stopped']);
+
+    fail = false;
+    await connectAgent(h, sock, 's-slow');
+    await vi.waitFor(() => expect(release).toBeTypeOf('function'));
+    h.sendApp({ t: 'stop_agent' });
+    await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'end', sessionId: 's-slow', error: 'desktop_stopped' }));
+    release();
+    await vi.waitFor(() => expect(closed).toEqual(['desktop_stopped', 'desktop_stopped']));
+    expect(sock.sentText).not.toContainEqual({ t: 'accept', sessionId: 's-slow' });
+
+    // A failure after the session was stopped refuses nothing more.
+    fail = true;
+    const before = sock.sentText.length;
+    sock.emitClose(1006);
+    await flushMicrotasks(20);
+    expect(sock.sentText.length).toBe(before);
     h.sendApp({ t: 'quit' });
     await expect(h.done).resolves.toBe(0);
   });

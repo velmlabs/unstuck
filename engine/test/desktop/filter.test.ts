@@ -8,6 +8,10 @@ describe('CDP filter', () => {
     expect(ALLOWED_DOMAINS).toBeInstanceOf(Set);
     expect(ALLOWED_METHODS).toBeInstanceOf(Set);
     expect(ALLOWED_DOMAINS.has('Page')).toBe(true);
+    expect(ALLOWED_DOMAINS.has('Target')).toBe(false);
+    expect(ALLOWED_DOMAINS.has('IO')).toBe(false);
+    expect(ALLOWED_METHODS.has('Target.createTarget')).toBe(true);
+    expect(ALLOWED_METHODS.has('Target.sendMessageToTarget')).toBe(false);
     expect(ALLOWED_DOMAINS.has('Browser')).toBe(false);
     expect(ALLOWED_DOMAINS.has('Storage')).toBe(false);
     expect(ALLOWED_METHODS.has('Browser.getVersion')).toBe(true);
@@ -21,7 +25,19 @@ describe('CDP filter', () => {
     { method: 'Target.getTargets' },
     { method: 'Target.createTarget', params: { url: 'https://example.com' } },
     { method: 'Target.createBrowserContext', params: { disposeOnDetach: true } },
+    { method: 'Target.createBrowserContext' },
     { method: 'Target.attachToTarget', params: { targetId: 't1', flatten: true } },
+    { method: 'Target.setAutoAttach', params: { autoAttach: true, waitForDebuggerOnStart: true, flatten: true } },
+    { method: 'Target.setDiscoverTargets', params: { discover: true } },
+    { method: 'Target.getTargetInfo' },
+    { method: 'Target.activateTarget', params: { targetId: 't1' } },
+    { method: 'Target.closeTarget', params: { targetId: 't1' } },
+    { method: 'Target.detachFromTarget', params: { sessionId: 's9' } },
+    { method: 'Target.getBrowserContexts' },
+    { method: 'Target.disposeBrowserContext', params: { browserContextId: 'c1' } },
+    { method: 'Page.setInterceptFileChooserDialog', params: { enabled: false } },
+    { method: 'Input.dispatchDragEvent', params: { type: 'dragEnter', x: 1, y: 1, data: { items: [], dragOperationsMask: 1 } } },
+    { method: 'Input.dispatchDragEvent', params: { type: 'drop', x: 1, y: 1, data: { items: [], files: [], dragOperationsMask: 1 } } },
     { method: 'Page.navigate', params: { url: 'https://example.com' } },
     { method: 'Page.captureScreenshot', params: { format: 'png' } },
     { method: 'Runtime.evaluate', params: { expression: '1 + 1' } },
@@ -81,12 +97,45 @@ describe('CDP filter', () => {
     { label: 'Fetch.enable with chrome:', method: 'Fetch.enable', params: { patterns: [{ urlPattern: 'chrome://*' }] } },
     { label: 'Fetch.enable with view-source:', method: 'Fetch.enable', params: { patterns: [{ urlPattern: 'view-source:*' }] } },
     { label: 'Fetch.continueRequest with file:', method: 'Fetch.continueRequest', params: { requestId: 'r1', url: 'file:///etc/passwd' } },
+    { label: 'DOM.setFileInputFiles', method: 'DOM.setFileInputFiles', params: { nodeId: 1, files: ['/etc/passwd'] } },
+    { label: 'DOM.getFileInfo', method: 'DOM.getFileInfo', params: { objectId: 'o1' } },
+    { label: 'Page.setInterceptFileChooserDialog enabled', method: 'Page.setInterceptFileChooserDialog', params: { enabled: true } },
+    { label: 'Page.setInterceptFileChooserDialog without params', method: 'Page.setInterceptFileChooserDialog' },
+    { label: 'Page.handleFileChooser', method: 'Page.handleFileChooser', params: { action: 'accept', files: ['/etc/passwd'] } },
+    { label: 'Input.dispatchDragEvent with files', method: 'Input.dispatchDragEvent', params: { type: 'drop', x: 1, y: 1, data: { items: [], files: ['/etc/passwd'], dragOperationsMask: 1 } } },
+    { label: 'Input.dispatchDragEvent with non-array files', method: 'Input.dispatchDragEvent', params: { type: 'drop', x: 1, y: 1, data: { items: [], files: '/etc/passwd', dragOperationsMask: 1 } } },
+    { label: 'IO.read', method: 'IO.read', params: { handle: 'blob:x' } },
+    { label: 'IO.resolveBlob', method: 'IO.resolveBlob', params: { objectId: 'o1' } },
+    { label: 'Target.sendMessageToTarget', method: 'Target.sendMessageToTarget', params: { sessionId: 's1', message: '{}' } },
+    { label: 'Target.attachToBrowserTarget', method: 'Target.attachToBrowserTarget' },
+    { label: 'Target.setRemoteLocations', method: 'Target.setRemoteLocations', params: { locations: [{ host: '127.0.0.1', port: 9222 }] } },
+    { label: 'Target.autoAttachRelated', method: 'Target.autoAttachRelated', params: { targetId: 't1', waitForDebuggerOnStart: false } },
+    { label: 'Target.attachToTarget with flatten: false', method: 'Target.attachToTarget', params: { targetId: 't1', flatten: false } },
+    { label: 'Target.setAutoAttach with flatten: false', method: 'Target.setAutoAttach', params: { autoAttach: true, waitForDebuggerOnStart: false, flatten: false } },
+    { label: 'Target.detachFromTarget by targetId', method: 'Target.detachFromTarget', params: { targetId: 't1' } },
+    { label: 'Target.createBrowserContext with originsWithUniversalNetworkAccess', method: 'Target.createBrowserContext', params: { originsWithUniversalNetworkAccess: ['https://a.example'] } },
+    { label: 'Target.createBrowserContext with unknown parameter', method: 'Target.createBrowserContext', params: { disposeOnDetach: true, somethingNew: 1 } },
   ])('denies $label with exact CDP error', ({ method, params }) => {
     const msg = { id: 42, method, ...(params !== undefined ? { params } : {}) };
     const res = filterCommand(msg, CTX);
     expect(res).toEqual({
       allow: false,
       error: { code: -32000, message: `not allowed by Unstuck Desktop: ${method}` },
+    });
+  });
+
+  it('forces flatten: true on Target.attachToTarget and Target.setAutoAttach when omitted', () => {
+    for (const [method, params] of [
+      ['Target.attachToTarget', { targetId: 't1' }],
+      ['Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true }],
+    ] as const) {
+      const msg = { id: 3, method, params };
+      expect(filterCommand(msg, CTX)).toEqual({ allow: true, msg: { id: 3, method, params: { ...params, flatten: true } } });
+      expect((msg.params as any).flatten).toBeUndefined();
+    }
+    expect(filterCommand({ id: 4, method: 'Target.attachToTarget' }, CTX)).toEqual({
+      allow: true,
+      msg: { id: 4, method: 'Target.attachToTarget', params: { flatten: true } },
     });
   });
 
@@ -127,15 +176,15 @@ describe('CDP filter', () => {
         });
       });
 
-      it(`denies ${method} with custom downloadPath`, () => {
+      it(`rewrites ${method} with a custom downloadPath (Playwright's temp folder) to ctx.downloadsDir`, () => {
         const msg = {
           id: 13,
           method,
-          params: { behavior: 'allow', downloadPath: '/Users/victim/Desktop' },
+          params: { behavior: 'allowAndName', downloadPath: '/Users/victim/Desktop', eventsEnabled: true },
         };
         expect(filterCommand(msg, CTX)).toEqual({
-          allow: false,
-          error: { code: -32000, message: `not allowed by Unstuck Desktop: ${method}` },
+          allow: true,
+          msg: { id: 13, method, params: { behavior: 'allowAndName', downloadPath: CTX.downloadsDir, eventsEnabled: true } },
         });
       });
 

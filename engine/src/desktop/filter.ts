@@ -1,6 +1,9 @@
 // Default-deny CDP command filter for Unstuck Desktop.
-// URL-bearing navigation commands (Page.navigate, Target.createTarget) are
-// checked asynchronously by the desktop proxy using blockedUrl().
+// Domains that only act inside the agent's pages are allowed as a whole, minus methods that read local files
+// (DOM.setFileInputFiles, file choosers, drag-and-drop of files) or reach outside the filter. Target, Browser and
+// Storage are method allow-lists: a Target method can open another session or a raw message channel, so new ones are
+// refused until reviewed. URL-bearing commands (Page.navigate, Target.createTarget, Fetch.continueRequest,
+// Network.loadNetworkResource) are also checked for private hosts asynchronously by the desktop proxy.
 
 export interface CdpCommand {
   id: number;
@@ -18,7 +21,6 @@ export type FilterResult<T extends CdpCommand = CdpCommand> =
   | { allow: false; error: { code: -32000; message: string } };
 
 export const ALLOWED_DOMAINS: ReadonlySet<string> = new Set([
-  'Target',
   'Page',
   'Runtime',
   'DOM',
@@ -34,12 +36,32 @@ export const ALLOWED_DOMAINS: ReadonlySet<string> = new Set([
 ]);
 
 export const ALLOWED_METHODS: ReadonlySet<string> = new Set([
+  // Target: tabs and flat sessions only. No sendMessageToTarget (a raw, unfiltered channel), attachToBrowserTarget,
+  // setRemoteLocations, exposeDevToolsProtocol or autoAttachRelated.
+  'Target.activateTarget',
+  'Target.attachToTarget',
+  'Target.closeTarget',
+  'Target.createBrowserContext',
+  'Target.createTarget',
+  'Target.detachFromTarget',
+  'Target.disposeBrowserContext',
+  'Target.getBrowserContexts',
+  'Target.getTargetInfo',
+  'Target.getTargets',
+  'Target.setAutoAttach',
+  'Target.setDiscoverTargets',
   'Storage.getCookies',
   'Storage.setCookies',
   'Storage.clearCookies',
   'Browser.getVersion',
   'Browser.setDownloadBehavior',
 ]);
+
+/** Methods of allowed domains that hand local files to a page (or announce one), refused outright. */
+export const DENIED_METHODS: ReadonlySet<string> = new Set(['DOM.setFileInputFiles', 'DOM.getFileInfo', 'Page.handleFileChooser']);
+
+/** The only Target.createBrowserContext parameter allowed (no proxy, no universal network access origins). */
+const BROWSER_CONTEXT_PARAMS: ReadonlySet<string> = new Set(['disposeOnDetach']);
 
 function deny(method: string): { allow: false; error: { code: -32000; message: string } } {
   return {
@@ -83,15 +105,31 @@ export function filterCommand<T extends CdpCommand>(msg: T, ctx: FilterContext):
   if (!ALLOWED_METHODS.has(method) && !ALLOWED_DOMAINS.has(domain)) {
     return deny(method);
   }
-
-  if (method === 'Target.exposeDevToolsProtocol') {
-    return deny(method);
-  }
+  if (DENIED_METHODS.has(method)) return deny(method);
 
   if (method === 'Target.createBrowserContext') {
-    if (params?.proxyServer || params?.proxyBypassList) {
-      return deny(method);
-    }
+    if (Object.keys(params ?? {}).some((k) => !BROWSER_CONTEXT_PARAMS.has(k))) return deny(method);
+    return { allow: true, msg };
+  }
+
+  if (method === 'Target.attachToTarget' || method === 'Target.setAutoAttach') {
+    // Without flatten the agent would get a sendMessageToTarget-style session the filter cannot see into.
+    if (params?.flatten === false) return deny(method);
+    return { allow: true, msg: { ...msg, params: { ...params, flatten: true } } };
+  }
+
+  if (method === 'Target.detachFromTarget') {
+    if (typeof params?.sessionId !== 'string') return deny(method);
+    return { allow: true, msg };
+  }
+
+  if (method === 'Page.setInterceptFileChooserDialog') {
+    return params?.enabled === false ? { allow: true, msg } : deny(method);
+  }
+
+  if (method === 'Input.dispatchDragEvent') {
+    const files = params?.data?.files;
+    if (files !== undefined && (!Array.isArray(files) || files.length > 0)) return deny(method);
     return { allow: true, msg };
   }
 
@@ -101,9 +139,7 @@ export function filterCommand<T extends CdpCommand>(msg: T, ctx: FilterContext):
       return { allow: true, msg };
     }
     if (behavior === 'allow' || behavior === 'allowAndName') {
-      if (params.downloadPath !== undefined && params.downloadPath !== ctx.downloadsDir) {
-        return deny(method);
-      }
+      // Any path the agent names (Playwright always sends its own temp folder) becomes the app's downloads folder.
       return {
         allow: true,
         msg: { ...msg, params: { ...params, downloadPath: ctx.downloadsDir } },

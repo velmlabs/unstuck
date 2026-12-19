@@ -16,7 +16,8 @@ import { chromium, chromiumNoSandbox, CHROMIUM, ENGINE } from './examples/harnes
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const AGENT_KEY = 'k1';
-const KEY_HINT = `…${AGENT_KEY.slice(-4)}`; // relay-node's hint format (parseAgentKeys)
+// relay-node's stable key id (first 16 hex of the key's SHA-256); "Always allow" is stored per key id and profile.
+const KEY_ID = crypto.createHash('sha256').update(AGENT_KEY).digest('hex').slice(0, 16);
 const PNG_1x1 = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==', 'base64');
 const b64url = (b: Uint8Array) => Buffer.from(b).toString('base64url');
 const runnable = fs.existsSync(ENGINE) && fs.existsSync(CHROMIUM);
@@ -144,7 +145,7 @@ describe.skipIf(!runnable)('Unstuck Desktop through a self-hosted relay (real Ch
       downloadsDir: path.join(tmp, 'downloads'),
       allowPrivate: true, // the fixture site is on loopback
       askEveryConnect: false,
-      allowedKeys: [KEY_HINT],
+      allowedKeys: [{ keyId: KEY_ID, profileId: 'agent' }],
     });
 
     unstuck = new Unstuck({ relay: relayWs, agentKey: AGENT_KEY });

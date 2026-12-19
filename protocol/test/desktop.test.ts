@@ -6,7 +6,12 @@ import { exportDevicePublicKey, newDeviceKeyPair } from '../src/alerts';
 import { b64urlDecode, b64urlEncode } from '../src/e2e';
 import {
   DESKTOP_CHUNK_BYTES,
+  DESKTOP_HELLO_BYTES,
+  DESKTOP_HELLO_TAG,
+  DESKTOP_MAX_CHUNKS,
+  DESKTOP_MAX_MESSAGE_BYTES,
   createDesktopEphemeralKey,
+  parseDesktopHello,
   desktopHandshakeAccept,
   desktopHandshakeInit,
   type DesktopChannel,
@@ -20,9 +25,10 @@ const vectorFile = path.join(path.dirname(fileURLToPath(import.meta.url)), 'fixt
 async function makeChannels(sessionId = 'sess_desktop_1') {
   const desktopPair = await newDeviceKeyPair();
   const desktopPublicKey = await exportDevicePublicKey(desktopPair.publicKey);
-  const { agentPublicKey, channel: agent } = await desktopHandshakeInit(desktopPublicKey, sessionId);
-  const desktop = await desktopHandshakeAccept(desktopPair.privateKey, agentPublicKey, sessionId);
-  return { desktopPair, desktopPublicKey, agentPublicKey, agent, desktop };
+  const init = await desktopHandshakeInit(desktopPublicKey, sessionId);
+  const { hello, channel: desktop } = await desktopHandshakeAccept(desktopPair.privateKey, init.agentPublicKey, sessionId);
+  const agent = await init.finish(hello);
+  return { desktopPair, desktopPublicKey, agentPublicKey: init.agentPublicKey, agent, desktop, hello };
 }
 
 describe('desktop channel', () => {
@@ -53,8 +59,10 @@ describe('desktop channel', () => {
     const eph = await createDesktopEphemeralKey();
     expect(b64urlDecode(eph.publicKey)?.length).toBe(65);
 
-    const agent = await eph.finish(desktopPublicKey, 'sess_split');
-    const desktop = await desktopHandshakeAccept(desktopPair.privateKey, eph.publicKey, 'sess_split');
+    const { hello, channel: desktop } = await desktopHandshakeAccept(desktopPair.privateKey, eph.publicKey, 'sess_split');
+    expect(hello).toHaveLength(DESKTOP_HELLO_BYTES);
+    expect(hello[0]).toBe(DESKTOP_HELLO_TAG);
+    const agent = await eph.finish(desktopPublicKey, 'sess_split', hello);
 
     const [c1] = await agent.seal(enc.encode('ping'));
     expect(dec.decode((await desktop.open(c1!)) as Uint8Array)).toBe('ping');
@@ -111,7 +119,7 @@ describe('desktop channel', () => {
     expect(await desktop.open(d2a!)).toBeNull();
 
     // Another sessionId with the same keys.
-    const wrongSessionDesktop = await desktopHandshakeAccept(desktopPair.privateKey, agentPublicKey, 'sess_b');
+    const { channel: wrongSessionDesktop } = await desktopHandshakeAccept(desktopPair.privateKey, agentPublicKey, 'sess_b');
     expect(await wrongSessionDesktop.open(a2d!)).toBeNull();
   });
 
@@ -161,61 +169,106 @@ describe('desktop channel', () => {
     await expect(desktopHandshakeAccept(desktopPair.privateKey, badPoint, 'sess')).rejects.toThrow();
   });
 
+  it('rejects a malformed desktop hello frame', async () => {
+    const desktopPair = await newDeviceKeyPair();
+    const desktopPublicKey = await exportDevicePublicKey(desktopPair.publicKey);
+    const init = await desktopHandshakeInit(desktopPublicKey, 'sess');
+    const { hello } = await desktopHandshakeAccept(desktopPair.privateKey, init.agentPublicKey, 'sess');
+    expect(parseDesktopHello(hello)).toHaveLength(65);
+    expect(parseDesktopHello(hello.slice(0, 65))).toBeNull();
+    const wrongTag = hello.slice();
+    wrongTag[0] = 0x02;
+    expect(parseDesktopHello(wrongTag)).toBeNull();
+    await expect(init.finish(wrongTag)).rejects.toThrow('invalid desktop hello');
+    const badPoint = new Uint8Array(DESKTOP_HELLO_BYTES);
+    badPoint[0] = DESKTOP_HELLO_TAG;
+    await expect(init.finish(badPoint)).rejects.toThrow();
+  });
+
+  it('mixes a fresh desktop key into every session: a replayed agent stream does not decrypt', async () => {
+    const desktopPair = await newDeviceKeyPair();
+    const desktopPublicKey = await exportDevicePublicKey(desktopPair.publicKey);
+    const init = await desktopHandshakeInit(desktopPublicKey, 'sess_replay');
+    const first = await desktopHandshakeAccept(desktopPair.privateKey, init.agentPublicKey, 'sess_replay');
+    const agent = await init.finish(first.hello);
+    const recorded = await agent.seal(enc.encode('{"k":"cdp","m":{"id":1,"method":"Runtime.evaluate"}}'));
+    expect(await first.channel.open(recorded[0]!)).toBeInstanceOf(Uint8Array);
+
+    // A dishonest relay replays the same agent frame and chunks into a new accept.
+    const second = await desktopHandshakeAccept(desktopPair.privateKey, init.agentPublicKey, 'sess_replay');
+    expect(Buffer.compare(second.hello, first.hello)).not.toBe(0);
+    expect(await second.channel.open(recorded[0]!)).toBeNull();
+  });
+
+  it('caps a reassembled message at DESKTOP_MAX_MESSAGE_BYTES on both seal and open', async () => {
+    expect(DESKTOP_MAX_MESSAGE_BYTES).toBe(64 * 1024 * 1024);
+    expect(DESKTOP_MAX_CHUNKS).toBe(DESKTOP_MAX_MESSAGE_BYTES / DESKTOP_CHUNK_BYTES);
+    const { agent } = await makeChannels();
+    await expect(agent.seal(new Uint8Array(DESKTOP_MAX_MESSAGE_BYTES + 1))).rejects.toThrow(RangeError);
+  });
+
   it('matches fixed JWK test vector and rejects header/index tampering under valid key', async () => {
     const v = JSON.parse(fs.readFileSync(vectorFile, 'utf8'));
     const curve = { name: 'ECDH', namedCurve: 'P-256' } as const;
-    const desktopPriv = await crypto.subtle.importKey('jwk', v.desktopPrivateJwk, curve, false, ['deriveBits']);
-    const desktop = await desktopHandshakeAccept(desktopPriv, v.agentPublicKey, v.sessionId);
+    const importPriv = (jwk: JsonWebKey) => crypto.subtle.importKey('jwk', jwk, curve, false, ['deriveBits']);
+    const importPub = (b64: string) => crypto.subtle.importKey('raw', new Uint8Array(b64urlDecode(b64)!), curve, true, []);
+    const desktopPriv = await importPriv(v.desktopPrivateJwk);
+    const ephemeral = { privateKey: await importPriv(v.desktopEphemeralPrivateJwk), publicKey: await importPub(v.desktopEphemeralPublicKey) };
+    const accept = () => desktopHandshakeAccept(desktopPriv, v.agentPublicKey, v.sessionId, ephemeral);
+    const { hello, channel: desktop } = await accept();
+    expect(b64urlEncode(hello)).toBe(v.desktopHello);
 
-    // Deterministic d2a seal from fixed keys matches the fixture prefix and full chunk.
+    // Deterministic d2a seal from fixed keys matches the fixture.
     const [d2a] = await desktop.seal(enc.encode(v.plaintext));
-    const d2aB64 = b64urlEncode(d2a!);
-    expect(d2aB64.slice(0, 16)).toBe(v.d2aChunk.slice(0, 16));
-    expect(d2aB64).toBe(v.d2aChunk);
+    expect(b64urlEncode(d2a!)).toBe(v.d2aChunk);
 
     // Deterministic a2d chunk from fixture opens cleanly to the expected plaintext.
     const opened = await desktop.open(b64urlDecode(v.a2dChunk)!);
     expect(dec.decode(opened as Uint8Array)).toBe(v.plaintext);
 
-    // Verify inner header validation (unknown flag bits and mismatched message index).
-    const agentPriv = await crypto.subtle.importKey('jwk', v.agentPrivateJwk, curve, false, ['deriveBits']);
-    const desktopPubRaw = b64urlDecode(v.desktopPublicKey)!;
-    const desktopPub = await crypto.subtle.importKey('raw', new Uint8Array(desktopPubRaw), curve, false, []);
-    const secret = await crypto.subtle.deriveBits({ name: 'ECDH', public: desktopPub } as never, agentPriv, 256);
-    const hkdf = await crypto.subtle.importKey('raw', secret, 'HKDF', false, ['deriveKey']);
+    // The agent side derives the same keys from the hello.
+    const agentPriv = await importPriv(v.agentPrivateJwk);
+    const desktopPub = await importPub(v.desktopPublicKey);
+    const ss1 = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: desktopPub } as never, agentPriv, 256));
+    const ss2 = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: ephemeral.publicKey } as never, agentPriv, 256));
+    const ikm = new Uint8Array(64);
+    ikm.set(ss1, 0);
+    ikm.set(ss2, 32);
+    const hkdf = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveKey']);
     const a2dKey = await crypto.subtle.deriveKey(
-      { name: 'HKDF', hash: 'SHA-256', salt: enc.encode('unstuck-desktop-v1'), info: enc.encode(`${v.sessionId}|a2d`) },
+      { name: 'HKDF', hash: 'SHA-256', salt: enc.encode('unstuck-desktop-v2'), info: enc.encode(`${v.sessionId}|a2d`) },
       hkdf,
       { name: 'AES-GCM', length: 256 },
       false,
       ['encrypt'],
     );
+    const sealAt = async (counter: bigint, inner: Uint8Array) =>
+      new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: counterNonce(counter) }, a2dKey, new Uint8Array(inner)));
+    expect(b64urlEncode(await sealAt(0n, new Uint8Array([0x01, 0, 0, 0, 0, ...enc.encode(v.plaintext)])))).toBe(v.a2dChunk);
 
-    // Craft chunk with invalid flags byte (0x02) at counter 0 on a fresh desktop channel.
-    const desktopBadFlags = await desktopHandshakeAccept(desktopPriv, v.agentPublicKey, v.sessionId);
-    const badFlagsInner = new Uint8Array([0x02, 0, 0, 0, 0, 0x61]);
-    const badFlagsCt = new Uint8Array(
-      await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, a2dKey, badFlagsInner),
-    );
-    expect(await desktopBadFlags.open(badFlagsCt)).toBeNull();
+    // Invalid flags byte (0x02) at counter 0.
+    expect(await (await accept()).channel.open(await sealAt(0n, new Uint8Array([0x02, 0, 0, 0, 0, 0x61])))).toBeNull();
 
-    // Craft chunk with wrong message index (msgIndex = 1 when 0 is expected) at counter 0.
-    const desktopWrongIdx: DesktopChannel = await desktopHandshakeAccept(desktopPriv, v.agentPublicKey, v.sessionId);
-    const wrongIdxInner = new Uint8Array([0x01, 0, 0, 0, 1, 0x61]);
-    const wrongIdxCt = new Uint8Array(
-      await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, a2dKey, wrongIdxInner),
-    );
-    expect(await desktopWrongIdx.open(wrongIdxCt)).toBeNull();
+    // Wrong message index (msgIndex = 1 when 0 is expected).
+    const wrongIdx: DesktopChannel = (await accept()).channel;
+    expect(await wrongIdx.open(await sealAt(0n, new Uint8Array([0x01, 0, 0, 0, 1, 0x61])))).toBeNull();
 
     // Truncated multi-chunk message: chunk 0 (non-last, msgIndex=0) followed by msgIndex=1 at counter 1.
-    const desktopTruncMulti = await desktopHandshakeAccept(desktopPriv, v.agentPublicKey, v.sessionId);
-    const firstPart = new Uint8Array(
-      await crypto.subtle.encrypt({ name: 'AES-GCM', iv: counterNonce(0n) }, a2dKey, new Uint8Array([0x00, 0, 0, 0, 0, 0x61])),
-    );
-    const prematureNextMsg = new Uint8Array(
-      await crypto.subtle.encrypt({ name: 'AES-GCM', iv: counterNonce(1n) }, a2dKey, new Uint8Array([0x01, 0, 0, 0, 1, 0x62])),
-    );
-    expect(await desktopTruncMulti.open(firstPart)).toBe('pending');
-    expect(await desktopTruncMulti.open(prematureNextMsg)).toBeNull();
+    const truncMulti = (await accept()).channel;
+    expect(await truncMulti.open(await sealAt(0n, new Uint8Array([0x00, 0, 0, 0, 0, 0x61])))).toBe('pending');
+    expect(await truncMulti.open(await sealAt(1n, new Uint8Array([0x01, 0, 0, 0, 1, 0x62])))).toBeNull();
+
+    // A chunk whose payload is larger than DESKTOP_CHUNK_BYTES poisons the channel.
+    const oversized = (await accept()).channel;
+    const bigInner = new Uint8Array(5 + DESKTOP_CHUNK_BYTES + 1);
+    bigInner[0] = 0x01;
+    expect(await oversized.open(await sealAt(0n, bigInner))).toBeNull();
+
+    // More than DESKTOP_MAX_CHUNKS non-final chunks of one message poisons the channel.
+    const endless = (await accept()).channel;
+    for (let i = 0; i < DESKTOP_MAX_CHUNKS; i++) {
+      expect(await endless.open(await sealAt(BigInt(i), new Uint8Array([0x00, 0, 0, 0, 0, 0x61])))).toBe('pending');
+    }
+    expect(await endless.open(await sealAt(BigInt(DESKTOP_MAX_CHUNKS), new Uint8Array([0x00, 0, 0, 0, 0, 0x61])))).toBeNull();
   });
 });

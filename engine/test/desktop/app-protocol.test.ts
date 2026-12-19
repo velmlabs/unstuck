@@ -19,7 +19,7 @@ describe('app-protocol', () => {
         downloadsDir: '/tmp/downloads',
         allowPrivate: false,
         askEveryConnect: true,
-        allowedKeys: ['hint1'],
+        allowedKeys: [{ keyId: 'key_1', profileId: 'agent' }],
       },
       { t: 'approve', sessionId: 's1', decision: 'once' },
       { t: 'approve', sessionId: 's1', decision: 'always' },
@@ -37,6 +37,7 @@ describe('app-protocol', () => {
       { t: 'needs_you_answer', outcome: 'done' },
       { t: 'needs_you_answer', outcome: 'cant_solve' },
       { t: 'settings', allowPrivate: true, askEveryConnect: false, allowedKeys: [] },
+      { t: 'settings', allowPrivate: false, askEveryConnect: false, allowedKeys: [{ keyId: 'key_1', profileId: 'work' }] },
       { t: 'quit' },
     ];
 
@@ -87,6 +88,11 @@ describe('app-protocol', () => {
       JSON.stringify({ t: 'profile_clear_site', id: '', domain: 'github.com' }),
       JSON.stringify({ t: 'needs_you_answer', outcome: 'skip' }),
       JSON.stringify({ t: 'settings', allowPrivate: 'yes', askEveryConnect: false, allowedKeys: [] }),
+      // allowedKeys are { keyId, profileId } pairs, not key hints.
+      JSON.stringify({ t: 'settings', allowPrivate: false, askEveryConnect: false, allowedKeys: ['uk_1234'] }),
+      JSON.stringify({ t: 'settings', allowPrivate: false, askEveryConnect: false, allowedKeys: [{ keyId: 'k' }] }),
+      JSON.stringify({ t: 'settings', allowPrivate: false, askEveryConnect: false, allowedKeys: [{ keyId: '', profileId: 'p' }] }),
+      JSON.stringify({ t: 'settings', allowPrivate: false, askEveryConnect: false, allowedKeys: [null] }),
     ];
 
     for (const raw of invalid) {
@@ -119,13 +125,21 @@ describe('app-protocol', () => {
           { domain: 'linear.app', cookieCount: 1 },
         ],
       },
-      { t: 'approve_request', sessionId: 's1', keyName: 'Claude', keyHint: 'uk_1234', profileName: 'Agent' },
+      {
+        t: 'approve_request',
+        sessionId: 's1',
+        keyId: 'key_1',
+        keyName: 'Claude',
+        keyHint: 'uk_1234',
+        profileId: 'agent',
+        profileName: 'Agent',
+      },
       { t: 'needs_you', site: 'bank.com', kind: 'challenge' },
       { t: 'activity', at: 1700000000000, text: 'Connected' },
       { t: 'error', error: 'auth_revoked' },
       { t: 'error', error: 'chrome_missing', detail: 'no chrome' },
       { t: 'error', error: 'profile_error', detail: 'cannot delete default' },
-      { t: 'always_allowed', keyHint: 'uk_1234' },
+      { t: 'always_allowed', keyId: 'key_1', keyHint: 'uk_1234', keyName: 'Claude', profileId: 'agent', profileName: 'Agent' },
     ];
 
     for (const msg of valid) {
@@ -149,6 +163,8 @@ describe('app-protocol', () => {
       JSON.stringify({ t: 'activity', at: 'now', text: 'hi' }),
       JSON.stringify({ t: 'error', error: 'not_a_valid_error' }),
       JSON.stringify({ t: 'always_allowed', keyHint: 5 }),
+      JSON.stringify({ t: 'always_allowed', keyHint: 'uk_1234' }),
+      JSON.stringify({ t: 'approve_request', sessionId: 's1', keyName: 'Claude', keyHint: 'uk_1234', profileName: 'Agent' }),
     ];
 
     for (const raw of invalid) {

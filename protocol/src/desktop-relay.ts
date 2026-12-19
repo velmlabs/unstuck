@@ -33,6 +33,8 @@ export type RelayToHost =
   | {
       t: 'agent';
       sessionId: string;
+      /** Stable id of the agent's key (Cloud api_keys.id, relay-node key hash); "Always allow" is stored per keyId + profile. */
+      keyId: string;
       keyName: string;
       keyHint: string;
       agentPublicKey: string;
@@ -93,6 +95,7 @@ const RelayToHostSchema = Type.Union([
     {
       t: Type.Literal('agent'),
       sessionId: NonEmptyId,
+      keyId: NonEmptyId,
       keyName: Type.String({ maxLength: 256 }),
       keyHint: Type.String({ maxLength: 64 }),
       agentPublicKey: Type.String({ minLength: 1, maxLength: 256 }),
