@@ -1,8 +1,19 @@
 //! OS keychain storage. Nothing here is exposed to the webview: tokens and the private
 //! key are read only by Rust (sidecar `start`, Cloud requests, Inbox unsealing).
+//!
+//! All credentials live in a single JSON keychain entry (`KEY_BUNDLE`) and are cached in
+//! memory for the lifetime of the process so periodic background calls (e.g. 5s inbox
+//! polling) never re-query the OS keychain. Existing installs with legacy per-key entries
+//! are migrated automatically on first read.
+use std::collections::HashMap;
+use std::sync::Mutex;
+
 use serde::{Deserialize, Serialize};
 
 pub const SERVICE_NAME: &str = "sh.unstuck.desktop";
+
+/// Single keychain entry holding all credential fields as a JSON object.
+pub const KEY_BUNDLE: &str = "credentials";
 
 pub const KEY_DESKTOP_TOKEN: &str = "desktop-token";
 pub const KEY_USER_SESSION_TOKEN: &str = "user-session-token";
@@ -85,6 +96,7 @@ impl SecretBackend for KeyringBackend {
 pub struct SecretsStore<B: SecretBackend = KeyringBackend> {
     service: String,
     backend: B,
+    cache: Mutex<Option<HashMap<String, String>>>,
 }
 
 impl Default for SecretsStore<KeyringBackend> {
@@ -98,29 +110,113 @@ impl<B: SecretBackend> SecretsStore<B> {
         Self {
             service: service.into(),
             backend,
+            cache: Mutex::new(None),
         }
+    }
+
+    fn persist_bundle(&self, map: &HashMap<String, String>) -> Result<(), String> {
+        if map.is_empty() {
+            self.backend.delete(&self.service, KEY_BUNDLE)
+        } else {
+            let json = serde_json::to_string(map).map_err(|e| e.to_string())?;
+            self.backend.set(&self.service, KEY_BUNDLE, &json)
+        }
+    }
+
+    fn ensure_loaded<'a>(
+        &self,
+        guard: &'a mut Option<HashMap<String, String>>,
+    ) -> Result<&'a mut HashMap<String, String>, String> {
+        if guard.is_none() {
+            let loaded = match self.backend.get(&self.service, KEY_BUNDLE)? {
+                Some(raw) => serde_json::from_str::<HashMap<String, String>>(&raw)
+                    .map(|m| {
+                        m.into_iter()
+                            .filter(|(k, _)| ALLOWED_KEYS.contains(&k.as_str()))
+                            .collect::<HashMap<_, _>>()
+                    })
+                    .unwrap_or_default(),
+                None => {
+                    // One-time migration from legacy per-key keychain entries (0.1.0–0.1.2).
+                    let mut migrated = HashMap::new();
+                    for key in ALLOWED_KEYS {
+                        if let Some(val) = self.backend.get(&self.service, key)? {
+                            if !val.is_empty() {
+                                migrated.insert((*key).to_string(), val);
+                            }
+                        }
+                    }
+                    if !migrated.is_empty() {
+                        self.persist_bundle(&migrated)?;
+                        for key in ALLOWED_KEYS {
+                            let _ = self.backend.delete(&self.service, key);
+                        }
+                    }
+                    migrated
+                }
+            };
+            *guard = Some(loaded);
+        }
+        Ok(guard.as_mut().expect("cache initialized"))
     }
 
     pub fn get(&self, key: &str) -> Result<Option<String>, String> {
         validate_key(key)?;
-        self.backend.get(&self.service, key)
+        let mut guard = self.cache.lock().expect("lock poisoned");
+        let map = self.ensure_loaded(&mut guard)?;
+        Ok(map.get(key).cloned())
     }
 
     pub fn set(&self, key: &str, value: &str) -> Result<(), String> {
         validate_key(key)?;
         validate_value(key, value)?;
-        self.backend.set(&self.service, key, value)
+        let mut guard = self.cache.lock().expect("lock poisoned");
+        let map = self.ensure_loaded(&mut guard)?;
+        let mut next = map.clone();
+        next.insert(key.to_string(), value.to_string());
+        self.persist_bundle(&next)?;
+        *map = next;
+        Ok(())
     }
 
     pub fn delete(&self, key: &str) -> Result<(), String> {
         validate_key(key)?;
-        self.backend.delete(&self.service, key)
+        let mut guard = self.cache.lock().expect("lock poisoned");
+        let map = self.ensure_loaded(&mut guard)?;
+        if !map.contains_key(key) {
+            return Ok(());
+        }
+        let mut next = map.clone();
+        next.remove(key);
+        self.persist_bundle(&next)?;
+        *map = next;
+        Ok(())
+    }
+
+    /// Atomically replaces all stored credentials in a single keychain write.
+    pub fn replace_all(&self, entries: &[(&str, &str)]) -> Result<(), String> {
+        let mut next = HashMap::with_capacity(entries.len());
+        for (key, value) in entries {
+            validate_key(key)?;
+            validate_value(key, value)?;
+            next.insert((*key).to_string(), (*value).to_string());
+        }
+        let mut guard = self.cache.lock().expect("lock poisoned");
+        self.persist_bundle(&next)?;
+        for key in ALLOWED_KEYS {
+            let _ = self.backend.delete(&self.service, key);
+        }
+        *guard = Some(next);
+        Ok(())
     }
 
     pub fn clear_all(&self) -> Result<(), String> {
+        let mut guard = self.cache.lock().expect("lock poisoned");
+        self.backend.delete(&self.service, KEY_BUNDLE)?;
         for key in ALLOWED_KEYS {
             self.backend.delete(&self.service, key)?;
         }
+        *guard = Some(HashMap::new());
         Ok(())
     }
 
@@ -159,21 +255,45 @@ pub type SecretsState = SecretsStore<KeyringBackend>;
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[derive(Default)]
     pub struct InMemoryBackend {
         entries: Mutex<HashMap<(String, String), String>>,
+        get_calls: Arc<AtomicUsize>,
+        set_calls: Arc<AtomicUsize>,
+    }
+
+    impl InMemoryBackend {
+        pub fn get_count(&self) -> usize {
+            self.get_calls.load(Ordering::SeqCst)
+        }
+
+        pub fn set_count(&self) -> usize {
+            self.set_calls.load(Ordering::SeqCst)
+        }
+
+        pub fn raw_set(&self, service: &str, key: &str, value: &str) {
+            let mut map = self.entries.lock().expect("lock poisoned");
+            map.insert((service.to_string(), key.to_string()), value.to_string());
+        }
+
+        pub fn raw_keys(&self) -> Vec<String> {
+            let map = self.entries.lock().expect("lock poisoned");
+            map.keys().map(|(_, k)| k.clone()).collect()
+        }
     }
 
     impl SecretBackend for InMemoryBackend {
         fn get(&self, service: &str, key: &str) -> Result<Option<String>, String> {
+            self.get_calls.fetch_add(1, Ordering::SeqCst);
             let map = self.entries.lock().expect("lock poisoned");
             Ok(map.get(&(service.to_string(), key.to_string())).cloned())
         }
 
         fn set(&self, service: &str, key: &str, value: &str) -> Result<(), String> {
+            self.set_calls.fetch_add(1, Ordering::SeqCst);
             let mut map = self.entries.lock().expect("lock poisoned");
             map.insert((service.to_string(), key.to_string()), value.to_string());
             Ok(())
@@ -247,5 +367,140 @@ pub(crate) mod tests {
         assert_eq!(loaded.mode, MODE_CLOUD);
         assert_eq!(loaded.user_session_token.as_deref(), Some("user_tok"));
         assert_eq!(loaded.private_key_jwk["kty"], "EC");
+    }
+
+    #[test]
+    fn caches_reads_in_memory_and_uses_single_keychain_entry() {
+        let backend = InMemoryBackend::default();
+        backend.raw_set(
+            SERVICE_NAME,
+            KEY_BUNDLE,
+            r#"{"desktop-token":"tok1","relay-url":"wss://relay.unstuck.sh","mode":"cloud","private-key-jwk":"{\"kty\":\"EC\"}"}"#,
+        );
+        let store = SecretsStore::new(SERVICE_NAME, backend);
+
+        // Multiple reads + load_start_secrets only touch the backend ONCE.
+        assert_eq!(
+            store.get(KEY_DESKTOP_TOKEN).unwrap().as_deref(),
+            Some("tok1")
+        );
+        assert_eq!(store.get(KEY_MODE).unwrap().as_deref(), Some("cloud"));
+        assert!(store.load_start_secrets().unwrap().is_some());
+        assert_eq!(store.backend.get_count(), 1);
+    }
+
+    #[test]
+    fn migrates_legacy_per_key_entries_into_single_bundle() {
+        let backend = InMemoryBackend::default();
+        backend.raw_set(SERVICE_NAME, KEY_DESKTOP_TOKEN, "legacy_tok");
+        backend.raw_set(SERVICE_NAME, KEY_RELAY_URL, "wss://relay.unstuck.sh");
+        backend.raw_set(SERVICE_NAME, KEY_MODE, MODE_CLOUD);
+        let store = SecretsStore::new(SERVICE_NAME, backend);
+
+        assert_eq!(
+            store.get(KEY_DESKTOP_TOKEN).unwrap().as_deref(),
+            Some("legacy_tok")
+        );
+        // Only the consolidated KEY_BUNDLE entry remains in the backend.
+        assert_eq!(store.backend.raw_keys(), vec![KEY_BUNDLE.to_string()]);
+        assert_eq!(store.backend.set_count(), 1);
+    }
+
+    #[test]
+    fn replace_all_persists_in_a_single_write() {
+        let store = SecretsStore::new(SERVICE_NAME, InMemoryBackend::default());
+        store
+            .replace_all(&[
+                (KEY_DESKTOP_TOKEN, "tok"),
+                (KEY_RELAY_URL, "wss://relay.unstuck.sh"),
+                (KEY_MODE, MODE_CLOUD),
+            ])
+            .unwrap();
+
+        assert_eq!(store.backend.set_count(), 1);
+        assert_eq!(store.backend.get_count(), 0);
+        assert_eq!(
+            store.get(KEY_DESKTOP_TOKEN).unwrap().as_deref(),
+            Some("tok")
+        );
+        assert_eq!(store.backend.get_count(), 0);
+    }
+
+    #[test]
+    fn handles_corrupt_bundle_json_and_filters_unknown_keys() {
+        let corrupt = InMemoryBackend::default();
+        corrupt.raw_set(SERVICE_NAME, KEY_BUNDLE, "{not valid json");
+        let store_corrupt = SecretsStore::new(SERVICE_NAME, corrupt);
+        assert_eq!(store_corrupt.get(KEY_DESKTOP_TOKEN).unwrap(), None);
+
+        let extra = InMemoryBackend::default();
+        extra.raw_set(
+            SERVICE_NAME,
+            KEY_BUNDLE,
+            r#"{"desktop-token":"tok","rogue-key":"ignored"}"#,
+        );
+        let store_extra = SecretsStore::new(SERVICE_NAME, extra);
+        assert_eq!(
+            store_extra.get(KEY_DESKTOP_TOKEN).unwrap().as_deref(),
+            Some("tok")
+        );
+        assert!(store_extra.get("rogue-key").is_err());
+    }
+
+    #[test]
+    fn delete_missing_key_is_noop_and_deleting_last_key_removes_bundle() {
+        let store = SecretsStore::new(SERVICE_NAME, InMemoryBackend::default());
+        store.set(KEY_DESKTOP_TOKEN, "only_tok").unwrap();
+        assert_eq!(store.backend.set_count(), 1);
+        assert_eq!(store.backend.raw_keys(), vec![KEY_BUNDLE.to_string()]);
+
+        // Deleting a key that isn't present does not rewrite the bundle.
+        store.delete(KEY_USER_SESSION_TOKEN).unwrap();
+        assert_eq!(store.backend.set_count(), 1);
+
+        // Deleting the last remaining key removes KEY_BUNDLE completely.
+        store.delete(KEY_DESKTOP_TOKEN).unwrap();
+        assert!(store.backend.raw_keys().is_empty());
+        assert_eq!(store.get(KEY_DESKTOP_TOKEN).unwrap(), None);
+    }
+
+    #[test]
+    fn replace_all_validates_atomically_and_clears_legacy_entries() {
+        let backend = InMemoryBackend::default();
+        backend.raw_set(SERVICE_NAME, KEY_DESKTOP_TOKEN, "legacy_old");
+        let store = SecretsStore::new(SERVICE_NAME, backend);
+
+        // Invalid key/mode fails before mutating backend or cache.
+        assert!(store
+            .replace_all(&[(KEY_MODE, MODE_CLOUD), ("bad-key", "x")])
+            .is_err());
+        assert!(store.replace_all(&[(KEY_MODE, "bogus")]).is_err());
+        assert_eq!(store.backend.set_count(), 0);
+
+        // Valid replace_all writes KEY_BUNDLE once and removes legacy entries.
+        store
+            .replace_all(&[(KEY_DESKTOP_TOKEN, "fresh"), (KEY_MODE, MODE_CLOUD)])
+            .unwrap();
+        assert_eq!(store.backend.set_count(), 1);
+        assert_eq!(store.backend.raw_keys(), vec![KEY_BUNDLE.to_string()]);
+        assert_eq!(
+            store.get(KEY_DESKTOP_TOKEN).unwrap().as_deref(),
+            Some("fresh")
+        );
+    }
+
+    #[test]
+    fn legacy_migration_skips_empty_values() {
+        let backend = InMemoryBackend::default();
+        backend.raw_set(SERVICE_NAME, KEY_DESKTOP_TOKEN, "");
+        backend.raw_set(SERVICE_NAME, KEY_MODE, MODE_SELF_HOSTED);
+        let store = SecretsStore::new(SERVICE_NAME, backend);
+
+        assert_eq!(store.get(KEY_DESKTOP_TOKEN).unwrap(), None);
+        assert_eq!(
+            store.get(KEY_MODE).unwrap().as_deref(),
+            Some(MODE_SELF_HOSTED)
+        );
+        assert_eq!(store.backend.raw_keys(), vec![KEY_BUNDLE.to_string()]);
     }
 }

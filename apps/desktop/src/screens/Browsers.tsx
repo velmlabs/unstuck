@@ -24,9 +24,10 @@ export function Browsers({
   const [editingName, setEditingName] = useState('');
   const [inspectedProfileId, setInspectedProfileId] = useState<string | null>(null);
   const [loadingProfileId, setLoadingProfileId] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    void onSend({ t: 'profile_list' });
+    void Promise.resolve(onSend({ t: 'profile_list' })).catch(() => undefined);
   }, [onSend]);
 
   useEffect(() => {
@@ -57,20 +58,36 @@ export function Browsers({
   async function handleCreate(e: FormEvent) {
     e.preventDefault();
     if (!newName.trim()) return;
-    await onSend({ t: 'profile_create', name: newName.trim() });
-    setNewName('');
+    setError(null);
+    try {
+      await onSend({ t: 'profile_create', name: newName.trim() });
+      setNewName('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   }
 
   async function handleRename(id: string) {
     if (!editingName.trim()) return;
-    await onSend({ t: 'profile_rename', id, name: editingName.trim() });
-    setEditingId(null);
-    setEditingName('');
+    setError(null);
+    try {
+      await onSend({ t: 'profile_rename', id, name: editingName.trim() });
+      setEditingId(null);
+      setEditingName('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   }
 
   return (
     <div className="stack">
       <h1 style={{ margin: 0 }}>Browsers &amp; Sessions</h1>
+
+      {error ? (
+        <div className="error-banner" role="alert">
+          {error}
+        </div>
+      ) : null}
 
       {agent ? (
         <section className="card stack">
