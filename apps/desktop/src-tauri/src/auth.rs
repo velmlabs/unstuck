@@ -339,6 +339,12 @@ mod tests {
         let bad_relay =
             json!({ "token": "t", "userSessionToken": "u", "relayUrl": "https://relay.example" });
         assert!(store_cloud_session(&s, &bad_relay, "{}").is_err());
+
+        // Cloud session without desktopId clears any previous desktopId
+        let no_id = json!({ "token": "usdt_2", "userSessionToken": "uss_2", "relayUrl": "wss://relay.unstuck.sh" });
+        let st2 = store_cloud_session(&s, &no_id, "{\"d\":\"k2\"}").unwrap();
+        assert_eq!(st2.desktop_id, None);
+        assert_eq!(s.get(KEY_DESKTOP_ID).unwrap(), None);
     }
 
     #[test]
@@ -362,6 +368,18 @@ mod tests {
             "ws://10.0.0.2:8080"
         );
         assert!(store_self_hosted_session(&s, &json!({}), "ws://x", "{}").is_err());
+
+        // Self-hosted session with desktopId stores desktopId while keeping user token absent
+        let st_with_id = store_self_hosted_session(
+            &s,
+            &json!({ "token": "usdt_2", "desktopId": "sh_1" }),
+            "ws://10.0.0.2:8080",
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(st_with_id.desktop_id.as_deref(), Some("sh_1"));
+        assert_eq!(s.get(KEY_DESKTOP_ID).unwrap().as_deref(), Some("sh_1"));
+        assert_eq!(s.get(KEY_USER_SESSION_TOKEN).unwrap(), None);
     }
 
     #[test]

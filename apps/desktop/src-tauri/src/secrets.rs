@@ -425,4 +425,82 @@ pub(crate) mod tests {
         );
         assert_eq!(store.backend.get_count(), 0);
     }
+
+    #[test]
+    fn handles_corrupt_bundle_json_and_filters_unknown_keys() {
+        let corrupt = InMemoryBackend::default();
+        corrupt.raw_set(SERVICE_NAME, KEY_BUNDLE, "{not valid json");
+        let store_corrupt = SecretsStore::new(SERVICE_NAME, corrupt);
+        assert_eq!(store_corrupt.get(KEY_DESKTOP_TOKEN).unwrap(), None);
+
+        let extra = InMemoryBackend::default();
+        extra.raw_set(
+            SERVICE_NAME,
+            KEY_BUNDLE,
+            r#"{"desktop-token":"tok","rogue-key":"ignored"}"#,
+        );
+        let store_extra = SecretsStore::new(SERVICE_NAME, extra);
+        assert_eq!(
+            store_extra.get(KEY_DESKTOP_TOKEN).unwrap().as_deref(),
+            Some("tok")
+        );
+        assert!(store_extra.get("rogue-key").is_err());
+    }
+
+    #[test]
+    fn delete_missing_key_is_noop_and_deleting_last_key_removes_bundle() {
+        let store = SecretsStore::new(SERVICE_NAME, InMemoryBackend::default());
+        store.set(KEY_DESKTOP_TOKEN, "only_tok").unwrap();
+        assert_eq!(store.backend.set_count(), 1);
+        assert_eq!(store.backend.raw_keys(), vec![KEY_BUNDLE.to_string()]);
+
+        // Deleting a key that isn't present does not rewrite the bundle.
+        store.delete(KEY_USER_SESSION_TOKEN).unwrap();
+        assert_eq!(store.backend.set_count(), 1);
+
+        // Deleting the last remaining key removes KEY_BUNDLE completely.
+        store.delete(KEY_DESKTOP_TOKEN).unwrap();
+        assert!(store.backend.raw_keys().is_empty());
+        assert_eq!(store.get(KEY_DESKTOP_TOKEN).unwrap(), None);
+    }
+
+    #[test]
+    fn replace_all_validates_atomically_and_clears_legacy_entries() {
+        let backend = InMemoryBackend::default();
+        backend.raw_set(SERVICE_NAME, KEY_DESKTOP_TOKEN, "legacy_old");
+        let store = SecretsStore::new(SERVICE_NAME, backend);
+
+        // Invalid key/mode fails before mutating backend or cache.
+        assert!(store
+            .replace_all(&[(KEY_MODE, MODE_CLOUD), ("bad-key", "x")])
+            .is_err());
+        assert!(store.replace_all(&[(KEY_MODE, "bogus")]).is_err());
+        assert_eq!(store.backend.set_count(), 0);
+
+        // Valid replace_all writes KEY_BUNDLE once and removes legacy entries.
+        store
+            .replace_all(&[(KEY_DESKTOP_TOKEN, "fresh"), (KEY_MODE, MODE_CLOUD)])
+            .unwrap();
+        assert_eq!(store.backend.set_count(), 1);
+        assert_eq!(store.backend.raw_keys(), vec![KEY_BUNDLE.to_string()]);
+        assert_eq!(
+            store.get(KEY_DESKTOP_TOKEN).unwrap().as_deref(),
+            Some("fresh")
+        );
+    }
+
+    #[test]
+    fn legacy_migration_skips_empty_values() {
+        let backend = InMemoryBackend::default();
+        backend.raw_set(SERVICE_NAME, KEY_DESKTOP_TOKEN, "");
+        backend.raw_set(SERVICE_NAME, KEY_MODE, MODE_SELF_HOSTED);
+        let store = SecretsStore::new(SERVICE_NAME, backend);
+
+        assert_eq!(store.get(KEY_DESKTOP_TOKEN).unwrap(), None);
+        assert_eq!(
+            store.get(KEY_MODE).unwrap().as_deref(),
+            Some(MODE_SELF_HOSTED)
+        );
+        assert_eq!(store.backend.raw_keys(), vec![KEY_BUNDLE.to_string()]);
+    }
 }
