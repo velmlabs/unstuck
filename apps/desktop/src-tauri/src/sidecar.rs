@@ -13,7 +13,10 @@ use crate::windows::{
     AuxiliaryPromptState, APPROVE_WINDOW_LABEL, MAIN_WINDOW_LABEL, NEEDS_YOU_WINDOW_LABEL,
 };
 
-pub const SIDECAR_BIN_NAME: &str = "binaries/unstuck-engine";
+/// Bare executable name passed to `tauri_plugin_shell::ShellExt::sidecar()`, which joins it
+/// directly onto `current_exe().parent()` (no `binaries/` prefix — Tauri places bundled
+/// `externalBin` executables alongside the main binary).
+pub const SIDECAR_BIN_NAME: &str = "unstuck-engine";
 pub const SIDECAR_ARGS: &[&str] = &["desktop-host"];
 pub const SIDECAR_EVENT_NAME: &str = "sidecar";
 
@@ -637,6 +640,10 @@ mod tests {
 
         let spec = build_spawn_spec();
         assert_eq!(spec.program, SIDECAR_BIN_NAME);
+        assert!(
+            !spec.program.contains('/') && !spec.program.contains('\\'),
+            "sidecar program must be a bare filename alongside the main binary"
+        );
         assert_eq!(spec.args, vec!["desktop-host"]);
 
         let joined_args = spec.args.join(" ");

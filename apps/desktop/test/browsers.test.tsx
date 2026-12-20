@@ -167,4 +167,34 @@ describe('Browsers screen cookie & site-session inspector', () => {
     await click(findButton('Hide sites'));
     expect(container.textContent).not.toContain('github.com');
   });
+
+  it('displays an error banner if profile_create fails', async () => {
+    const onSend = vi.fn().mockImplementation(async (cmd: { t: string }) => {
+      if (cmd.t === 'profile_create') {
+        throw new Error('sidecar process is not running');
+      }
+    });
+
+    await render(
+      <Browsers
+        profiles={[]}
+        agent={null}
+        onSend={onSend}
+        onOpenBrowser={vi.fn()}
+        onStopAgent={vi.fn()}
+      />,
+    );
+
+    const input = container.querySelector('input[placeholder="New profile name"]') as HTMLInputElement;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+      setter?.call(input, 'My Browser');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    await click(findButton('Create profile'));
+
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain('sidecar process is not running');
+  });
 });
