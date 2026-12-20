@@ -126,15 +126,17 @@ pub fn store_cloud_session<B: SecretBackend>(
         return Err("Sign-in failed (invalid relay URL)".to_string());
     }
     let desktop_id = str_of(body, "desktopId");
-    store.set(KEY_DESKTOP_TOKEN, &token)?;
-    store.set(KEY_USER_SESSION_TOKEN, &session)?;
-    store.set(KEY_PRIVATE_KEY_JWK, private_jwk)?;
-    store.set(KEY_RELAY_URL, &relay_url)?;
-    store.set(KEY_MODE, MODE_CLOUD)?;
-    match &desktop_id {
-        Some(id) => store.set(KEY_DESKTOP_ID, id)?,
-        None => store.delete(KEY_DESKTOP_ID)?,
+    let mut entries: Vec<(&str, &str)> = vec![
+        (KEY_DESKTOP_TOKEN, &token),
+        (KEY_USER_SESSION_TOKEN, &session),
+        (KEY_PRIVATE_KEY_JWK, private_jwk),
+        (KEY_RELAY_URL, &relay_url),
+        (KEY_MODE, MODE_CLOUD),
+    ];
+    if let Some(id) = desktop_id.as_deref() {
+        entries.push((KEY_DESKTOP_ID, id));
     }
+    store.replace_all(&entries)?;
     Ok(AuthStatus {
         mode: MODE_CLOUD.to_string(),
         relay_url,
@@ -201,15 +203,16 @@ pub fn store_self_hosted_session<B: SecretBackend>(
     let token = str_of(body, "token")
         .ok_or_else(|| "Relay pairing failed (incomplete response)".to_string())?;
     let desktop_id = str_of(body, "desktopId");
-    store.set(KEY_DESKTOP_TOKEN, &token)?;
-    store.set(KEY_PRIVATE_KEY_JWK, private_jwk)?;
-    store.set(KEY_RELAY_URL, ws_url)?;
-    store.set(KEY_MODE, MODE_SELF_HOSTED)?;
-    store.delete(KEY_USER_SESSION_TOKEN)?;
-    match &desktop_id {
-        Some(id) => store.set(KEY_DESKTOP_ID, id)?,
-        None => store.delete(KEY_DESKTOP_ID)?,
+    let mut entries: Vec<(&str, &str)> = vec![
+        (KEY_DESKTOP_TOKEN, &token),
+        (KEY_PRIVATE_KEY_JWK, private_jwk),
+        (KEY_RELAY_URL, ws_url),
+        (KEY_MODE, MODE_SELF_HOSTED),
+    ];
+    if let Some(id) = desktop_id.as_deref() {
+        entries.push((KEY_DESKTOP_ID, id));
     }
+    store.replace_all(&entries)?;
     Ok(AuthStatus {
         mode: MODE_SELF_HOSTED.to_string(),
         relay_url: ws_url.to_string(),
