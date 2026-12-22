@@ -4,7 +4,7 @@
 //   desktop-update-check.mjs config --out <file>    Tauri config for the older version: 0.0.1, looking for updates here.
 //                                                   Build it with UNSTUCK_UPDATE_CHECK_BUILD=1, so it doesn't wait for a click.
 //   desktop-update-check.mjs run --app <installed 0.0.1 executable> --expected <copy of the released executable>
-//                                --bundle <update file> --platform <darwin-aarch64|...>
+//                                --bundle <update file> --platform <darwin-aarch64|...> --version <the released version>
 import fs from 'node:fs';
 import http from 'node:http';
 import { spawn } from 'node:child_process';
@@ -27,13 +27,16 @@ export function buildOldVersionConfig(pubkey, port = FEED_PORT) {
   };
 }
 
-/** Serves the update the way GitHub does: the manifest, and the file it points to. */
-export function serveUpdate({ bundle, platform, port = FEED_PORT }) {
+/**
+ * Serves the update the way GitHub does: the manifest, and the file it points to. `version` must be the real one: it is
+ * part of the signature, and the app refuses an update that claims another.
+ */
+export function serveUpdate({ bundle, platform, version, port = FEED_PORT }) {
   const signature = fs.readFileSync(`${bundle}.sig`, 'utf8');
   const server = http.createServer((req, res) => {
     if (req.url === '/desktop-latest.json') {
       const url = `http://127.0.0.1:${server.address().port}/bundle`;
-      const manifest = buildLatestJson({ version: '99.0.0', platforms: { [platform]: { signature, url } } });
+      const manifest = buildLatestJson({ version, platforms: { [platform]: { signature, url } } });
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(manifest));
     } else if (req.url === '/bundle') {
       res.writeHead(200, { 'content-length': fs.statSync(bundle).size });
@@ -48,12 +51,12 @@ export function serveUpdate({ bundle, platform, port = FEED_PORT }) {
 
 /** Resolves once the updated app's engine has run for `steadyMs`; rejects with the step that did not happen. */
 export async function checkUpdate(
-  { app: appPath, expected, bundle, platform },
+  { app: appPath, expected, bundle, platform, version },
   { port = FEED_PORT, timeoutMs = 180_000, steadyMs = 10_000, pollMs = 1000, processes = listProcesses } = {},
 ) {
   const want = sha256(expected);
   if (sha256(appPath) === want) throw new Error('the installed app is already the new version: nothing to update');
-  const server = await serveUpdate({ bundle, platform, port });
+  const server = await serveUpdate({ bundle, platform, version, port });
   const before = new Set(processes().filter(isEngine).map((p) => p.pid));
   let output = '';
   let exited = false;
@@ -125,7 +128,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const { out } = parseArgs(rest, ['out']);
       fs.writeFileSync(out, JSON.stringify(buildOldVersionConfig(process.env.TAURI_UPDATER_PUBKEY), null, 2) + '\n');
     } else if (cmd === 'run') {
-      const pid = await checkUpdate(parseArgs(rest, ['app', 'expected', 'bundle', 'platform']));
+      const pid = await checkUpdate(parseArgs(rest, ['app', 'expected', 'bundle', 'platform', 'version']));
       console.log(`OK: version 0.0.1 updated itself, reopened as the new version and started its engine (pid ${pid})`);
     } else throw new Error('usage: desktop-update-check.mjs config|run ...');
     process.exit(0);

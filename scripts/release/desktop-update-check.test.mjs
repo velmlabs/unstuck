@@ -34,11 +34,11 @@ describe('desktop update check', () => {
   it('serves the manifest and the update', async () => {
     const bundle = file('b.tar.gz', 'bytes');
     file('b.tar.gz.sig', 'sig\n');
-    const server = await serveUpdate({ bundle, platform: 'darwin-aarch64', port: 0 });
+    const server = await serveUpdate({ bundle, platform: 'darwin-aarch64', version: '0.2.0', port: 0 });
     const base = `http://127.0.0.1:${server.address().port}`;
     try {
       const manifest = await (await fetch(`${base}/desktop-latest.json`)).json();
-      expect(manifest.version).toBe('99.0.0');
+      expect(manifest.version).toBe('0.2.0');
       expect(manifest.platforms['darwin-aarch64']).toEqual({ signature: 'sig', url: `${base}/bundle` });
       expect(await (await fetch(`${base}/bundle`)).text()).toBe('bytes');
       expect((await fetch(`${base}/other`)).status).toBe(404);
@@ -63,7 +63,7 @@ describe('desktop update check', () => {
       const app = file('unstuck-desktop', oldApp);
       const bundle = file('bundle', 'x');
       file('bundle.sig', 'sig');
-      return { app, expected, bundle, platform: 'darwin-aarch64' };
+      return { app, expected, bundle, platform: 'darwin-aarch64', version: '0.2.0' };
     }
     const running = () => `#!/bin/sh\n"${dir}/unstuck-engine" desktop-host &\nwait\n`;
     const swap = () => `cp "${dir}/released" "${dir}/next"; mv "${dir}/next" "${dir}/unstuck-desktop"`;
