@@ -4,7 +4,8 @@ import { DESKTOP_ERRORS, type CheckKind, type DesktopError } from '@velmlabs/uns
 export type ApproveDecision = 'once' | 'always' | 'deny';
 export type NeedsYouOutcome = 'done' | 'cant_solve';
 export type SidecarStatusState = 'ready' | 'agent' | 'needs_you' | 'offline';
-export type SidecarErrorCode = DesktopError | 'auth_revoked' | 'profile_error';
+/** `engine_failed` comes from the app itself: the engine could not start, or stopped. */
+export type SidecarErrorCode = DesktopError | 'auth_revoked' | 'profile_error' | 'engine_failed';
 
 export interface SidecarTabInfo {
   id: string;
@@ -119,7 +120,7 @@ export const MAX_ACTIVITY_ENTRIES = 200;
 
 const CHECK_KINDS: readonly string[] = ['challenge', 'approval', 'login', '2fa'];
 const STATUS_STATES: readonly string[] = ['ready', 'agent', 'needs_you', 'offline'];
-const SIDECAR_ERRORS: readonly string[] = [...DESKTOP_ERRORS, 'auth_revoked', 'profile_error'];
+const SIDECAR_ERRORS: readonly string[] = [...DESKTOP_ERRORS, 'auth_revoked', 'profile_error', 'engine_failed'];
 
 function isObj(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === 'object' && !Array.isArray(v);
@@ -222,6 +223,11 @@ export function createInitialState(): DesktopAppState {
   };
 }
 
+/** A report from the engine means it is running again. */
+function withoutEngineFailure(error: SidecarErrorState | null): SidecarErrorState | null {
+  return error?.error === 'engine_failed' ? null : error;
+}
+
 export function reduceSidecarEvent(state: DesktopAppState, event: SidecarToApp): DesktopAppState {
   switch (event.t) {
     case 'status':
@@ -231,13 +237,14 @@ export function reduceSidecarEvent(state: DesktopAppState, event: SidecarToApp):
         agent: event.agent ?? null,
         needsYou: event.state === 'needs_you' ? state.needsYou : null,
         pendingApproval: event.state === 'offline' ? null : state.pendingApproval,
-        lastError: event.state === 'ready' || event.state === 'agent' ? null : state.lastError,
+        lastError: event.state === 'ready' || event.state === 'agent' ? null : withoutEngineFailure(state.lastError),
       };
 
     case 'profiles':
       return {
         ...state,
         profiles: [...event.profiles],
+        lastError: withoutEngineFailure(state.lastError),
       };
 
     case 'profile_sites':

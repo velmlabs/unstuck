@@ -912,6 +912,41 @@ describe('Hub shell integration (App)', () => {
     expect(container.textContent).toContain('Sign in with Unstuck');
   });
 
+  it.each([true, false])('says why the engine is not running, until it is (firstRunDone: %s)', async (firstRunDone) => {
+    const fake = createFakeTransport();
+    const settingsStore = createBrowserSettingsStore();
+    settingsStore.save({
+      computerName: 'Win Box',
+      startAtLogin: false,
+      askEveryConnect: true,
+      allowPrivate: false,
+      allowedKeys: [],
+      firstRunDone,
+    });
+    await render(
+      <App
+        bridge={createSidecarBridge(fake.transport)}
+        auth={createFakeAuth({ mode: 'self-hosted', relayUrl: 'wss://relay.self.test' })}
+        settingsStore={settingsStore}
+      />,
+    );
+
+    // Losing the relay is not an engine failure.
+    fake.emit({ t: 'error', error: 'desktop_offline', detail: 'reconnecting' });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+
+    fake.emit({ t: 'error', error: 'engine_failed', detail: 'failed to spawn sidecar: No such file or directory' });
+    const alert = container.querySelector('[role="alert"]');
+    expect(alert?.textContent).toContain("The browser engine isn't running");
+    expect(alert?.textContent).toContain('No such file or directory');
+
+    fake.emit({ t: 'error', error: 'engine_failed' });
+    expect(container.querySelector('[role="alert"] code')).toBeNull();
+
+    fake.emit({ t: 'profiles', profiles: [] });
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+  });
+
   it('opens and closes auxiliary windows on approve_request/needs_you transitions and syncs initial prompt without touching tray or auth', async () => {
     const fake = createFakeTransport();
     const bridge = createSidecarBridge(fake.transport);

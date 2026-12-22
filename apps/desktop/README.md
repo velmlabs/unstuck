@@ -48,6 +48,10 @@ the engine built from the same commit, and creates a **draft** GitHub release wi
 2. `git tag desktop-v0.1.0 && git push origin desktop-v0.1.0`
 3. Review the draft release and publish it.
 
+Before anything is uploaded, each build installs its own `.dmg` or `-setup.exe`, launches the app and checks that it
+starts the engine and the engine keeps running (`scripts/release/desktop-smoke.mjs`). If not, the build fails and no
+release is created.
+
 To try a build without releasing: Actions → *Desktop release* → *Run workflow* (`dry_run` on): the installers are
 uploaded as workflow artifacts.
 

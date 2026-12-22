@@ -151,6 +151,20 @@ describe('reduceSidecarEvent', () => {
     expect(state.lastError).toEqual({ error: 'auth_revoked' });
   });
 
+  it('keeps an engine failure until the engine reports again', () => {
+    const failed = { t: 'error', error: 'engine_failed', detail: 'exit code 1' } as const;
+    expect(isSidecarEvent(failed)).toBe(true);
+    const broken = reduceSidecarEvent(createInitialState(), failed);
+    expect(broken.lastError).toEqual({ error: 'engine_failed', detail: 'exit code 1' });
+
+    // A running engine answers with profiles or a status, even when its relay is unreachable.
+    expect(reduceSidecarEvent(broken, { t: 'profiles', profiles: [] }).lastError).toBeNull();
+    expect(reduceSidecarEvent(broken, { t: 'status', state: 'offline' }).lastError).toBeNull();
+    // Profiles don't clear other errors.
+    const profileError = reduceSidecarEvent(createInitialState(), { t: 'error', error: 'profile_error' });
+    expect(reduceSidecarEvent(profileError, { t: 'profiles', profiles: [] }).lastError).toEqual({ error: 'profile_error' });
+  });
+
   it('updates profiles, deduplicates always_allowed hints, and bounds activity log', () => {
     let state = createInitialState();
     state = reduceSidecarEvent(state, {

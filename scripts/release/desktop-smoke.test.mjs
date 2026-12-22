@@ -1,0 +1,90 @@
+import { describe, it, expect, afterAll } from 'vitest';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { findEngine, parsePs, parseWindowsProcesses, smoke } from './desktop-smoke.mjs';
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-smoke-'));
+afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+/** An executable stand-in for the app or the engine. */
+function script(name, body) {
+  const file = path.join(dir, name);
+  fs.writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  return file;
+}
+const isAlive = (pid) => {
+  try {
+    // A killed child can stay as a zombie until its new parent reaps it.
+    return !execFileSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' }).trim().startsWith('Z');
+  } catch {
+    return false;
+  }
+};
+
+describe('process lists', () => {
+  it('reads ps output', () => {
+    expect(parsePs('    1     0 /sbin/init\n  42     1 /Apps/Unstuck.app/Contents/MacOS/unstuck-engine desktop-host\n\n')).toEqual([
+      { pid: 1, ppid: 0, command: '/sbin/init' },
+      { pid: 42, ppid: 1, command: '/Apps/Unstuck.app/Contents/MacOS/unstuck-engine desktop-host' },
+    ]);
+  });
+
+  it('reads the Windows process list, one process or many, with and without a command line', () => {
+    const one = { ProcessId: 5, ParentProcessId: 4, CommandLine: null };
+    expect(parseWindowsProcesses(JSON.stringify(one))).toEqual([{ pid: 5, ppid: 4, command: '' }]);
+    expect(parseWindowsProcesses(JSON.stringify([one, { ProcessId: 6, ParentProcessId: 5, CommandLine: 'x' }]))).toHaveLength(2);
+  });
+
+  it("finds only the app's own engine", () => {
+    const engine = { pid: 12, ppid: 11, command: 'C:\\Unstuck\\unstuck-engine.exe desktop-host' };
+    const helper = { pid: 11, ppid: 10, command: 'helper' };
+    const other = { pid: 20, ppid: 1, command: 'unstuck-engine desktop-host' };
+    const version = { pid: 13, ppid: 10, command: 'unstuck-engine --version' };
+    expect(findEngine([other, version, helper, engine], 10)).toEqual(engine);
+    expect(findEngine([other, version], 10)).toBeUndefined();
+  });
+});
+
+describe('smoke', () => {
+  const fast = { timeoutMs: 4000, steadyMs: 600, pollMs: 100 };
+
+  it('passes when the engine keeps running, then stops the app and the engine', async () => {
+    script('unstuck-engine', 'while :; do sleep 0.1; done');
+    const app = script('good-app', `"${dir}/unstuck-engine" desktop-host &\nwait`);
+    const pid = await smoke(app, fast);
+    expect(pid).toBeGreaterThan(0);
+    await expect.poll(() => isAlive(pid)).toBe(false);
+  });
+
+  it('fails when the app never starts the engine, and shows what the app printed', async () => {
+    const app = script('no-engine-app', 'echo "no such file" >&2\nwhile :; do sleep 0.1; done');
+    await expect(smoke(app, { ...fast, timeoutMs: 800 })).rejects.toThrow(/did not start[^]*no such file/);
+  });
+
+  it('fails when the engine keeps crashing', async () => {
+    script('unstuck-engine', 'sleep 0.3');
+    const app = script('crashy-app', `while :; do "${dir}/unstuck-engine" desktop-host; done`);
+    await expect(smoke(app, { ...fast, timeoutMs: 2000 })).rejects.toThrow(/did not keep running/);
+  });
+
+  it('fails when the app exits or cannot be launched', async () => {
+    await expect(smoke(script('dead-app', 'exit 3'), fast)).rejects.toThrow(/app exited \(3\)/);
+    await expect(smoke(path.join(dir, 'missing'), fast)).rejects.toThrow(/ENOENT/);
+  });
+
+  it('runs from the command line', () => {
+    const cli = path.join(import.meta.dirname, 'desktop-smoke.mjs');
+    expect(() => execFileSync(process.execPath, [cli], { stdio: 'pipe' })).toThrow(/usage/);
+  });
+});
+
+it('the desktop release checks every installer before it is uploaded', () => {
+  const workflow = fs.readFileSync(path.join(import.meta.dirname, '../../.github/workflows/desktop.yml'), 'utf8');
+  const uploaded = workflow.indexOf('name: desktop-${{ matrix.updater_target }}');
+  for (const step of ['Check the installed app starts its engine (macOS)', 'Check the installed app starts its engine (Windows)']) {
+    expect(workflow.indexOf(step), step).toBeGreaterThan(0);
+    expect(workflow.indexOf(step), step).toBeLessThan(uploaded);
+  }
+});

@@ -768,6 +768,13 @@ body {
   font-size: 13px;
 }
 
+.error-detail {
+  display: block;
+  margin-top: 6px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 /* Desktop Data Table */
 .table {
   width: 100%;

@@ -1,8 +1,10 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { buildConnectSnippet } from "../state";
 
 export interface FirstRunProps {
   computerName: string;
+  /** Shown above the steps, e.g. when the engine is not running. */
+  notice?: ReactNode;
   onOpenAgentBrowser: () => Promise<void> | void;
   onCopy: (text: string) => Promise<void> | void;
   onContinue: () => void;
@@ -10,6 +12,7 @@ export interface FirstRunProps {
 
 export function FirstRun({
   computerName,
+  notice,
   onOpenAgentBrowser,
   onCopy,
   onContinue,
@@ -28,6 +31,7 @@ export function FirstRun({
       <main className="auth-shell onboarding-card">
         <div className="card stack">
           <h1 style={{ margin: 0 }}>Set up your Agent browser</h1>
+          {notice}
 
           <section className="stack">
             <h2 style={{ margin: 0, fontSize: 16 }}>

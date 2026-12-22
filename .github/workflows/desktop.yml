@@ -204,6 +204,29 @@ jobs:
               spctl --assess --type execute -vv "$app"
             fi
           done
+      # Launch what people download, not the build folder: the app must find its engine where the installer puts it.
+      - name: Check the installed app starts its engine (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          dmg="$(find "apps/desktop/src-tauri/target/${TRIPLE}/release/bundle/dmg" -name '*.dmg')"
+          mount="$RUNNER_TEMP/unstuck-dmg"
+          hdiutil attach "$dmg" -nobrowse -readonly -mountpoint "$mount"
+          ditto "$mount/Unstuck.app" "$RUNNER_TEMP/installed/Unstuck.app"
+          hdiutil detach "$mount"
+          node scripts/release/desktop-smoke.mjs "$RUNNER_TEMP/installed/Unstuck.app/Contents/MacOS/unstuck-desktop"
+      - name: Check the installed app starts its engine (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $setup = Get-ChildItem "apps/desktop/src-tauri/target/$env:TRIPLE/release/bundle/nsis/*-setup.exe"
+          $install = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "installer exited with $($install.ExitCode)" }
+          node scripts/release/desktop-smoke.mjs "$env:LOCALAPPDATA/Unstuck/unstuck-desktop.exe"
+          exit $LASTEXITCODE
       - name: Collect release artifacts
         shell: bash
         run: |

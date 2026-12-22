@@ -9,6 +9,7 @@ import type {
   SidecarStatusState,
 } from './bridge';
 import { createCloudApi, type CloudApi, type CloudTransport } from './cloud-api';
+import { EngineError } from './components/EngineError';
 import { Sidebar } from './components/Sidebar';
 import { createInboxPoller, validateViewerUrl, type InboxFetch, type InboxPoller, type InboxState } from './inbox';
 import { Approve } from './screens/Approve';
@@ -611,6 +612,7 @@ export function App({
     return (
       <FirstRun
         computerName={settings.computerName}
+        notice={<EngineError error={sidecarState.lastError} />}
         onOpenAgentBrowser={() => bridge.openAgentBrowser()}
         onCopy={copyText}
         onContinue={() => {
@@ -666,6 +668,7 @@ export function App({
         </header>
         <main className="hub-main">
           <div className="hub-content">
+            <EngineError error={sidecarState.lastError} />
             {sidecarState.pendingApproval ? (
               <div className="connect-banner" role="status">
                 <span>

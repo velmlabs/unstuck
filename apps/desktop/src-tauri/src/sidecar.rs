@@ -28,6 +28,36 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 /// How long Quit waits for the engine (and its Chrome) to exit before killing it.
 pub const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Longest engine stderr line shown to the user when the engine stops.
+pub const MAX_STDERR_CHARS: usize = 300;
+
+/// Tells the windows that the engine could not start or stopped by itself, and why.
+pub fn engine_failed(detail: &str) -> SidecarEvent {
+    SidecarEvent(serde_json::json!({ "t": "error", "error": "engine_failed", "detail": detail }))
+}
+
+/// Why the engine stopped: its exit code or signal, then the last line it wrote to stderr.
+pub fn exit_detail(code: Option<i32>, signal: Option<i32>, last_stderr: &str) -> String {
+    let how = match (code, signal) {
+        (Some(code), _) => format!("exit code {code}"),
+        (None, Some(signal)) => format!("killed by signal {signal}"),
+        (None, None) => "stopped unexpectedly".to_string(),
+    };
+    if last_stderr.is_empty() {
+        how
+    } else {
+        format!("{how}: {last_stderr}")
+    }
+}
+
+/// Keeps the last non-empty stderr line, capped at `MAX_STDERR_CHARS`.
+pub fn remember_stderr(last: &mut String, chunk: &[u8]) {
+    let text = String::from_utf8_lossy(chunk);
+    if let Some(line) = text.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+        *last = line.chars().take(MAX_STDERR_CHARS).collect();
+    }
+}
+
 /// Exponential restart backoff starting at 1s and capped at 30s:
 /// attempt 0 -> 1s, 1 -> 2s, 2 -> 4s, 3 -> 8s, 4 -> 16s, 5+ -> 30s.
 pub fn restart_backoff(attempt: u32) -> Duration {
@@ -269,7 +299,7 @@ impl KeepAwakeController {
     }
 }
 
-/// The engine's latest `profiles` and `status` reports. The engine starts with the app and can report before the
+/// The engine's latest `profiles` and `status` reports, and why it is not running if it failed since. The engine starts with the app and can report before the
 /// webview listens; the window reads these with `sidecar_snapshot` once it does, so nothing it needs is lost.
 #[derive(Default)]
 pub struct LastReports(Mutex<Vec<serde_json::Value>>);
@@ -279,11 +309,15 @@ impl LastReports {
 
     pub fn record(&self, ev: &SidecarEvent) {
         let Some(t) = ev.event_type() else { return };
-        if !Self::KEPT.contains(&t) {
+        let failed = |e: &serde_json::Value| {
+            e.get("error").and_then(|v| v.as_str()) == Some("engine_failed")
+        };
+        if !Self::KEPT.contains(&t) && !failed(&ev.0) {
             return;
         }
         if let Ok(mut kept) = self.0.lock() {
-            kept.retain(|e| e.get("t").and_then(|v| v.as_str()) != Some(t));
+            // Any report from the engine means it is running again.
+            kept.retain(|e| e.get("t").and_then(|v| v.as_str()) != Some(t) && !failed(e));
             kept.push(ev.0.clone());
         }
     }
@@ -298,6 +332,8 @@ struct Inner {
     child: Mutex<Option<CommandChild>>,
     keepawake: KeepAwakeController,
     stopping: AtomicBool,
+    /// Set while the app itself is stopping the engine, so that exit is not reported as a failure.
+    expected_exit: AtomicBool,
     last: LastReports,
 }
 
@@ -325,6 +361,9 @@ impl Inner {
     fn stop_child(&self, timeout: Duration, stop_loop: bool) {
         if stop_loop {
             self.stopping.store(true, Ordering::SeqCst);
+        }
+        if self.is_running() {
+            self.expected_exit.store(true, Ordering::SeqCst);
         }
         let _ = self.write(&serde_json::json!({ "t": "quit" }));
         let deadline = Instant::now() + timeout;
@@ -403,10 +442,7 @@ impl SidecarManager {
                 let (mut rx, mut child) = match spawned {
                     Ok(pair) => pair,
                     Err(detail) => {
-                        let _ = app.emit(
-                            SIDECAR_EVENT_NAME,
-                            serde_json::json!({ "t": "error", "error": "desktop_offline", "detail": detail }),
-                        );
+                        report(&app, &inner, &engine_failed(&detail));
                         tokio::time::sleep(restart_backoff(attempt)).await;
                         attempt = attempt.saturating_add(1);
                         continue;
@@ -425,6 +461,8 @@ impl SidecarManager {
                 }
 
                 let mut parser = JsonLineParser::new();
+                let mut last_stderr = String::new();
+                let mut exit = (None, None);
 
                 while let Some(event) = rx.recv().await {
                     match event {
@@ -441,7 +479,9 @@ impl SidecarManager {
                                 }
                             }
                         }
-                        CommandEvent::Terminated(_) => {
+                        CommandEvent::Stderr(bytes) => remember_stderr(&mut last_stderr, &bytes),
+                        CommandEvent::Terminated(payload) => {
+                            exit = (payload.code, payload.signal);
                             if let Some(Ok(ev)) = parser.flush() {
                                 handle_event(&app, &inner, &ev);
                             }
@@ -455,10 +495,15 @@ impl SidecarManager {
                     *slot = None;
                 }
                 inner.keepawake.set_active(false);
-                let _ = app.emit(
-                    SIDECAR_EVENT_NAME,
-                    serde_json::json!({ "t": "status", "state": "offline" }),
+                report(
+                    &app,
+                    &inner,
+                    &SidecarEvent(serde_json::json!({ "t": "status", "state": "offline" })),
                 );
+                if !inner.expected_exit.swap(false, Ordering::SeqCst) {
+                    let detail = exit_detail(exit.0, exit.1, &last_stderr);
+                    report(&app, &inner, &engine_failed(&detail));
+                }
 
                 if inner.stopping.load(Ordering::SeqCst) {
                     break;
@@ -469,6 +514,12 @@ impl SidecarManager {
             }
         });
     }
+}
+
+/// Sends the windows an event about the engine process itself, and keeps it for windows that open later.
+fn report(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
+    inner.last.record(ev);
+    let _ = app.emit(SIDECAR_EVENT_NAME, &ev.0);
 }
 
 /// Side effects Rust applies itself before forwarding an event to the webview: sleep
@@ -575,6 +626,60 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert!(kept.contains(&serde_json::json!({ "t": "status", "state": "ready" })));
         assert!(kept.contains(&serde_json::json!({ "t": "profiles", "profiles": [] })));
+    }
+
+    #[test]
+    fn engine_failure_is_kept_for_late_windows_until_the_engine_reports() {
+        let last = LastReports::default();
+        last.record(&SidecarEvent(
+            serde_json::json!({ "t": "status", "state": "offline" }),
+        ));
+        last.record(&engine_failed("no such file"));
+        last.record(&engine_failed("exit code 1"));
+        // Other errors (a lost relay connection, a profile problem) are not kept.
+        last.record(&SidecarEvent(
+            serde_json::json!({ "t": "error", "error": "profile_error" }),
+        ));
+        let failed =
+            serde_json::json!({ "t": "error", "error": "engine_failed", "detail": "exit code 1" });
+        assert_eq!(last.list().len(), 2);
+        // After the status, so replaying the list in order leaves the failure showing.
+        assert_eq!(last.list().last(), Some(&failed));
+
+        last.record(&SidecarEvent(
+            serde_json::json!({ "t": "profiles", "profiles": [] }),
+        ));
+        assert!(!last.list().contains(&failed));
+    }
+
+    #[test]
+    fn exit_detail_names_the_code_or_signal_and_the_last_stderr_line() {
+        assert_eq!(exit_detail(Some(1), None, ""), "exit code 1");
+        assert_eq!(exit_detail(None, Some(9), ""), "killed by signal 9");
+        assert_eq!(exit_detail(None, None, ""), "stopped unexpectedly");
+        assert_eq!(
+            exit_detail(Some(134), None, "Library not loaded"),
+            "exit code 134: Library not loaded"
+        );
+    }
+
+    #[test]
+    fn last_stderr_line_is_trimmed_and_capped() {
+        let mut last = String::new();
+        remember_stderr(&mut last, b"first\n");
+        remember_stderr(&mut last, b"  \n");
+        assert_eq!(last, "first");
+        remember_stderr(&mut last, b"second\r\nthird\r\n");
+        assert_eq!(last, "third");
+        remember_stderr(&mut last, "\u{e9}".repeat(1000).as_bytes());
+        assert_eq!(last.chars().count(), MAX_STDERR_CHARS);
+    }
+
+    #[test]
+    fn stopping_with_no_engine_running_does_not_hide_a_later_crash() {
+        let inner = Inner::default();
+        inner.stop_child(Duration::ZERO, false);
+        assert!(!inner.expected_exit.load(Ordering::SeqCst));
     }
 
     #[test]

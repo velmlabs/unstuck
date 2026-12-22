@@ -1,0 +1,99 @@
+#!/usr/bin/env node
+// Release check: launches an installed Unstuck Desktop and makes sure it starts its bundled engine and the engine
+// keeps running. Usage: node scripts/release/desktop-smoke.mjs <path to the app executable>
+import { execFileSync, spawn } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** `ps -axo pid=,ppid=,command=` output. */
+export function parsePs(text) {
+  return [...text.matchAll(/^\s*(\d+)\s+(\d+)\s+(.*)$/gm)].map((m) => ({ pid: Number(m[1]), ppid: Number(m[2]), command: m[3] }));
+}
+
+/** `Get-CimInstance Win32_Process | ConvertTo-Json` output: an object for one process, an array for more. */
+export function parseWindowsProcesses(json) {
+  return [JSON.parse(json)].flat().map((p) => ({ pid: p.ProcessId, ppid: p.ParentProcessId, command: p.CommandLine ?? '' }));
+}
+
+/* v8 ignore start -- each branch runs on its own OS, in the release workflow */
+function listProcesses() {
+  const opts = { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 };
+  if (process.platform !== 'win32') return parsePs(execFileSync('ps', ['-axo', 'pid=,ppid=,command='], opts));
+  const query = 'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress';
+  return parseWindowsProcesses(execFileSync('powershell', ['-NoProfile', '-Command', query], opts));
+}
+/* v8 ignore stop */
+
+/** The engine the app `appPid` started, directly or through a helper process. */
+export function findEngine(processes, appPid) {
+  const parentOf = new Map(processes.map((p) => [p.pid, p.ppid]));
+  const startedByApp = (pid) => {
+    const seen = new Set();
+    for (let at = parentOf.get(pid); at !== undefined && !seen.has(at); at = parentOf.get(at)) {
+      if (at === appPid) return true;
+      seen.add(at);
+    }
+    return false;
+  };
+  return processes.find((p) => /unstuck-engine\S*"?\s+desktop-host/.test(p.command) && startedByApp(p.pid));
+}
+
+function kill(pid) {
+  try {
+    process.kill(pid, 'SIGKILL');
+  } catch {
+    // already gone
+  }
+}
+
+/** Resolves with the engine's pid once the same engine process has run for `steadyMs`; rejects with the reason if not. */
+export async function smoke(appPath, { timeoutMs = 90_000, steadyMs = 10_000, pollMs = 1000 } = {}) {
+  let output = '';
+  let ended = null;
+  const app = spawn(appPath, [], { stdio: ['ignore', 'pipe', 'pipe'] });
+  app.stdout.on('data', (d) => (output += d));
+  app.stderr.on('data', (d) => (output += d));
+  app.on('error', (e) => (ended = e.message));
+  app.on('exit', (code, signal) => (ended = `the app exited (${code ?? signal})`));
+
+  const fail = (reason) => new Error(`${reason}\n--- app output ---\n${output.slice(-4000)}`);
+  const deadline = Date.now() + timeoutMs;
+  let engine;
+  let since = 0;
+  let everSeen = false;
+  try {
+    for (;;) {
+      await sleep(pollMs);
+      if (ended) throw fail(ended);
+      const found = findEngine(listProcesses(), app.pid);
+      if (found && found.pid !== engine?.pid) since = Date.now();
+      engine = found;
+      everSeen ||= Boolean(found);
+      if (engine && Date.now() - since >= steadyMs) return engine.pid;
+      if (Date.now() > deadline) {
+        throw fail(everSeen ? `the engine did not keep running for ${steadyMs / 1000}s` : 'the app did not start its engine');
+      }
+    }
+  } finally {
+    if (app.pid) kill(app.pid);
+    if (engine) kill(engine.pid);
+  }
+}
+
+/* v8 ignore start -- the entry point; its proof is the release workflow */
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const appPath = process.argv[2];
+  if (!appPath) {
+    console.error('usage: desktop-smoke.mjs <path to the app executable>');
+    process.exit(2);
+  }
+  try {
+    console.log(`OK: ${appPath} started its engine (pid ${await smoke(appPath)}) and it kept running`);
+    process.exit(0);
+  } catch (e) {
+    console.error(`::error::${e.message}`);
+    process.exit(1);
+  }
+}
+/* v8 ignore stop */
