@@ -325,6 +325,16 @@ impl LastReports {
     pub fn list(&self) -> Vec<serde_json::Value> {
         self.0.lock().map(|k| k.clone()).unwrap_or_default()
     }
+
+    pub fn agent_connected(&self) -> bool {
+        self.list().iter().any(|e| {
+            e.get("t").and_then(|v| v.as_str()) == Some("status")
+                && matches!(
+                    e.get("state").and_then(|v| v.as_str()),
+                    Some("agent" | "needs_you")
+                )
+        })
+    }
 }
 
 #[derive(Default)]
@@ -332,6 +342,8 @@ struct Inner {
     child: Mutex<Option<CommandChild>>,
     keepawake: KeepAwakeController,
     stopping: AtomicBool,
+    /// True while the spawn loop runs.
+    looping: AtomicBool,
     /// Set while the app itself is stopping the engine, so that exit is not reported as a failure.
     expected_exit: AtomicBool,
     last: LastReports,
@@ -418,8 +430,24 @@ impl SidecarManager {
         self.inner.stop_child(timeout, true);
     }
 
+    pub fn agent_connected(&self) -> bool {
+        self.inner.last.agent_connected()
+    }
+
+    /// Starts the engine again after `quit_and_wait`, when the app keeps running after all. Blocks briefly.
+    pub fn resume(&self, app: AppHandle) {
+        let deadline = Instant::now() + QUIT_TIMEOUT;
+        while self.inner.looping.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.inner.stopping.store(false, Ordering::SeqCst);
+        self.inner.expected_exit.store(false, Ordering::SeqCst);
+        self.spawn_loop(app);
+    }
+
     pub fn spawn_loop(&self, app: AppHandle) {
         let inner = Arc::clone(&self.inner);
+        inner.looping.store(true, Ordering::SeqCst);
 
         tauri::async_runtime::spawn(async move {
             let mut attempt: u32 = 0;
@@ -512,6 +540,7 @@ impl SidecarManager {
                 tokio::time::sleep(restart_backoff(attempt)).await;
                 attempt = attempt.saturating_add(1);
             }
+            inner.looping.store(false, Ordering::SeqCst);
         });
     }
 }
@@ -919,5 +948,22 @@ mod tests {
         let other =
             SidecarEvent(serde_json::json!({ "t": "status", "keyId": "k", "profileId": "p" }));
         assert_eq!(other.always_allowed_pair(), None);
+    }
+
+    #[test]
+    fn knows_when_an_agent_is_connected() {
+        let last = LastReports::default();
+        assert!(!last.agent_connected());
+        for (state, connected) in [
+            ("ready", false),
+            ("agent", true),
+            ("needs_you", true),
+            ("offline", false),
+        ] {
+            last.record(&SidecarEvent(
+                serde_json::json!({ "t": "status", "state": state }),
+            ));
+            assert_eq!(last.agent_connected(), connected, "{state}");
+        }
     }
 }

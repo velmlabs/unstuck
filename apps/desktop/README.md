@@ -84,3 +84,8 @@ The committed config has no updater key, so builds without one ship with the upd
 
 Releases then also carry signed updater bundles and `desktop-latest.json`; publishing a draft copies that manifest to
 the rolling `desktop-latest` release, which installed apps poll.
+
+Installed apps check 10 seconds after they start and every 4 hours (`src-tauri/src/updates.rs`). They download in the
+background and install on **Restart to update** or on quit, never while an agent is connected. The release workflow proves
+it on every platform: it builds the same app as version 0.0.1, installs it and lets it update itself to the release that
+was just built (`scripts/release/desktop-update-check.mjs`).

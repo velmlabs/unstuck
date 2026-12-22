@@ -11,6 +11,7 @@ import type {
 import { createCloudApi, type CloudApi, type CloudTransport } from './cloud-api';
 import { EngineError } from './components/EngineError';
 import { Sidebar } from './components/Sidebar';
+import { UpdateBanner } from './components/UpdateBanner';
 import { createInboxPoller, validateViewerUrl, type InboxFetch, type InboxPoller, type InboxState } from './inbox';
 import { Approve } from './screens/Approve';
 import { Billing } from './screens/Billing';
@@ -37,6 +38,7 @@ import {
   type HubTab,
   type LocalSettings,
 } from './state';
+import type { UpdateStatus, Updates } from './updates';
 
 const TAB_TITLES: Record<HubTab, string> = {
   overview: 'Overview',
@@ -81,6 +83,7 @@ export interface AppProps {
   inboxPollIntervalMs?: number;
   /** This computer's name from the OS (Rust `system_computer_name`); replaces the default "My Computer". */
   getComputerName?: () => Promise<string | null>;
+  updates?: Updates;
 }
 
 const defaultCopyText = async (text: string) => {
@@ -115,6 +118,7 @@ export function App({
   windowKind = 'main',
   inboxPollIntervalMs,
   getComputerName,
+  updates,
 }: AppProps) {
   const settingsStore = useMemo(() => providedStore ?? createBrowserSettingsStore(), [providedStore]);
   const [settings, setSettings] = useState<LocalSettings>(() => settingsStore.load());
@@ -124,6 +128,7 @@ export function App({
   const [authLoaded, setAuthLoaded] = useState(false);
   const [authSlow, setAuthSlow] = useState(false);
   const [showGuide, setShowGuide] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [authView, setAuthView] = useState<'signin' | 'own-relay'>('signin');
   const [pendingPkce, setPendingPkce] = useState<PkceSession | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -157,6 +162,34 @@ export function App({
       bridge.stop();
     };
   }, [bridge]);
+
+  // Updates (main window only). Listen first, so nothing between the two is missed.
+  useEffect(() => {
+    if (windowKind !== 'main' || !updates) return;
+    let off: (() => void) | undefined;
+    let cancelled = false;
+    void (async () => {
+      off = await updates.subscribe((next) => {
+        if (!cancelled) setUpdateStatus(next);
+      });
+      if (cancelled) return off();
+      const now = await updates.status();
+      if (!cancelled) setUpdateStatus(now);
+    })().catch(() => undefined);
+    return () => {
+      cancelled = true;
+      off?.();
+    };
+  }, [windowKind, updates]);
+
+  // Unstuck often runs with only its tray icon, where nobody sees the banner.
+  const readyVersion = updateStatus?.state === 'ready' ? updateStatus.version : null;
+  const notifiedVersionRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!readyVersion || notifiedVersionRef.current === readyVersion) return;
+    notifiedVersionRef.current = readyVersion;
+    void sendNotification?.(`Unstuck ${readyVersion} is ready`, 'It installs when you quit, or open Unstuck to restart now.');
+  }, [readyVersion, sendNotification]);
 
   // Load initial prompt for auxiliary windows
   useEffect(() => {
@@ -443,6 +476,15 @@ export function App({
     );
   }
 
+  const updateBanner = updates ? (
+    <UpdateBanner
+      status={updateStatus}
+      agentConnected={sidecarState.agent !== null}
+      onInstall={updates.install}
+      onOpen={(url) => void openExternal?.(url)}
+    />
+  ) : null;
+
   if (!authLoaded) {
     return (
       <main className="auth-shell">
@@ -564,6 +606,7 @@ export function App({
           </header>
           <main className="hub-main">
             <div className="hub-content">
+              {updateBanner}
               {activeTab === 'browsers' || activeTab === 'settings' ? (
                 <div className="connect-banner">
                   <div>
@@ -599,6 +642,8 @@ export function App({
                   mode="self-hosted"
                   relayUrl="Not connected"
                   settings={settings}
+                  update={updateStatus}
+                  onCheckForUpdates={updates?.check}
                   onUpdateSettings={updateSettings}
                   onRenameComputer={async (name) => {
                     const next = { ...settings, computerName: name };
@@ -640,7 +685,12 @@ export function App({
         mode={session.mode}
         agent={sidecarState.agent}
         error={sidecarState.lastError}
-        notice={<EngineError error={sidecarState.lastError} />}
+        notice={
+          <>
+            {updateBanner}
+            <EngineError error={sidecarState.lastError} />
+          </>
+        }
         onOpenAgentBrowser={async () => {
           if (sidecarState.lastError?.error === 'chrome_missing') bridge.dismissError();
           await bridge.openAgentBrowser();
@@ -696,6 +746,7 @@ export function App({
         </header>
         <main className="hub-main">
           <div className="hub-content">
+            {updateBanner}
             <EngineError error={sidecarState.lastError} />
             {sidecarState.pendingApproval ? (
               <div className="connect-banner" role="status">
@@ -799,6 +850,8 @@ export function App({
             mode={session.mode}
             relayUrl={session.relayUrl}
             settings={settings}
+            update={updateStatus}
+            onCheckForUpdates={updates?.check}
             onUpdateSettings={updateSettings}
             onRenameComputer={async (name) => {
               if (session.mode === 'cloud' && cloudApi) {

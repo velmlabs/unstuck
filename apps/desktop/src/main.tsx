@@ -10,6 +10,7 @@ import { createTauriAuth } from './auth';
 import { createTauriCloudTransport } from './cloud-api';
 import { createTauriInboxFetch } from './inbox';
 import { createSidecarBridge, createTauriTransport, type NeedsYouPrompt, type PendingApproval } from './bridge';
+import { createTauriUpdates } from './updates';
 import { App, type WindowKind } from './App';
 import './styles.css';
 
@@ -17,6 +18,7 @@ const bridge = createSidecarBridge(createTauriTransport({ invoke, listen }));
 const auth = createTauriAuth(invoke);
 const cloudTransport = createTauriCloudTransport(invoke);
 const fetchInbox = createTauriInboxFetch(invoke);
+const updates = createTauriUpdates({ invoke, listen });
 
 const params = new URLSearchParams(window.location.search);
 const rawKind = params.get('window');
@@ -31,6 +33,7 @@ if (rootEl) {
         auth={auth}
         cloudTransport={cloudTransport}
         fetchInbox={fetchInbox}
+        updates={updates}
         windowKind={windowKind}
         openExternal={(url) => openUrl(url)}
         sendNotification={async (title, body) => {

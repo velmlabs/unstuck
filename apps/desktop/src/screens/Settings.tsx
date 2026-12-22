@@ -1,21 +1,49 @@
 import { useState, type FormEvent } from 'react';
 import type { AuthMode } from '../auth';
 import type { LocalSettings } from '../state';
+import type { UpdateStatus } from '../updates';
 
 export interface SettingsProps {
   mode: AuthMode;
   relayUrl: string;
   settings: LocalSettings;
+  update?: UpdateStatus | null;
+  onCheckForUpdates?: () => Promise<void>;
   onUpdateSettings: (next: LocalSettings) => void;
   onRenameComputer: (name: string) => Promise<void>;
   onToggleAutostart: (enabled: boolean) => Promise<void>;
   onSignOut: () => Promise<void>;
 }
 
+function updateText(update: UpdateStatus): string {
+  switch (update.state) {
+    case 'off':
+      return 'This copy was built without automatic updates.';
+    case 'idle':
+      return 'Updates are downloaded automatically.';
+    case 'checking':
+      return 'Checking for updates…';
+    case 'latest':
+      return 'You have the latest version.';
+    case 'downloading':
+      return `Downloading ${update.version}…`;
+    case 'ready':
+      return `${update.version} installs when you restart or quit.`;
+    case 'installing':
+      return `Installing ${update.version}…`;
+    case 'check_failed':
+      return `Couldn't check: ${update.detail}`;
+    case 'install_failed':
+      return `Couldn't install: ${update.detail}`;
+  }
+}
+
 export function Settings({
   mode,
   relayUrl,
   settings,
+  update,
+  onCheckForUpdates,
   onUpdateSettings,
   onRenameComputer,
   onToggleAutostart,
@@ -131,6 +159,27 @@ export function Settings({
           </button>
         </div>
       </section>
+
+      {update ? (
+        <section className="card between">
+          <div>
+            <strong>Unstuck {update.current}</strong>
+            <div className="muted" style={{ fontSize: 12 }} role="status">
+              {updateText(update)}
+            </div>
+          </div>
+          {update.state === 'off' ? null : (
+            <button
+              type="button"
+              className="btn"
+              disabled={update.state === 'checking' || update.state === 'downloading' || update.state === 'installing'}
+              onClick={() => void onCheckForUpdates?.()}
+            >
+              Check for updates
+            </button>
+          )}
+        </section>
+      ) : null}
     </div>
   );
 }

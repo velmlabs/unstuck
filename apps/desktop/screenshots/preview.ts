@@ -112,6 +112,8 @@ mockIPC(
         const key = `${a.method} ${String(a.path).split('?')[0]}`;
         return key in cloud ? { status: 200, body: cloud[key] } : { status: 404, body: { error: 'not_found' } };
       }
+      case 'update_status':
+        return scene === 'update' ? { current: '0.1.6', state: 'ready', version: '0.1.7' } : { current: '0.1.6', state: 'latest' };
       case 'inbox_poll':
         return { status: 200, items: [], rejectedCount: 0 };
       case 'window_get_prompt':

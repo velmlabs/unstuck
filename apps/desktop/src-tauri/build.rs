@@ -16,6 +16,9 @@ const COMMANDS: &[&str] = &[
     "window_close_auxiliary",
     "system_computer_name",
     "sidecar_snapshot",
+    "update_status",
+    "update_check",
+    "update_install",
 ];
 
 fn main() {

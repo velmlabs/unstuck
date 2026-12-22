@@ -6,6 +6,7 @@ pub mod settings;
 pub mod sidecar;
 pub mod system;
 pub mod tray;
+pub mod updates;
 pub mod windows;
 
 use std::time::Duration;
@@ -18,6 +19,7 @@ use crate::secrets::SecretsState;
 use crate::settings::{SettingsStore, SETTINGS_FILE};
 use crate::sidecar::SidecarManager;
 use crate::tray::TrayManager;
+use crate::updates::UpdateManager;
 use crate::windows::AuxiliaryPromptState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -41,6 +43,7 @@ pub fn run() {
         .manage(SidecarManager::new())
         .manage(TrayManager::new())
         .manage(AuxiliaryPromptState::default())
+        .manage(UpdateManager::default())
         .invoke_handler(tauri::generate_handler![
             sidecar::sidecar_send,
             auth::auth_status,
@@ -57,6 +60,9 @@ pub fn run() {
             windows::window_close_auxiliary,
             system::system_computer_name,
             sidecar::sidecar_snapshot,
+            updates::update_status,
+            updates::update_check,
+            updates::update_install,
         ])
         .setup(|app| {
             // The updater is only configured when the build had a signing public key
@@ -64,6 +70,7 @@ pub fn run() {
             if app.config().plugins.0.contains_key("updater") {
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
+                updates::start(app.handle());
             }
             if let Ok(dir) = app.path().app_config_dir() {
                 app.state::<SettingsStore>()
@@ -92,6 +99,7 @@ pub fn run() {
             // Covers exits that did not go through the tray's Quit (e.g. Cmd+Q).
             app.state::<SidecarManager>()
                 .quit_and_wait(Duration::from_secs(2));
+            updates::install_on_quit(app);
         }
     });
 }

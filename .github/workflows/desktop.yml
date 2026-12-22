@@ -254,6 +254,47 @@ jobs:
           path: dist-desktop/
           retention-days: 7
           if-no-files-found: error
+      # Builds the same app as version 0.0.1 (after the release files are collected: it reuses the build folder), installs
+      # it, and lets it find, download, verify and install the release built above through the real updater.
+      - name: Build an older version to update from
+        if: steps.updater.outputs.config != ''
+        shell: bash
+        env:
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && '-' || '' }}
+          UNSTUCK_UPDATE_CHECK_BUILD: '1'
+        run: |
+          set -euo pipefail
+          config="$GITHUB_WORKSPACE/apps/desktop/src-tauri/tauri.old-version.json"
+          node scripts/release/desktop-update-check.mjs config --out "$config"
+          bundles=app
+          [[ "$RUNNER_OS" == "Windows" ]] && bundles=nsis
+          pnpm --filter @velmlabs/unstuck-desktop exec tauri build --target "$TRIPLE" --bundles "$bundles" --config "$config"
+      - name: Check an older version updates itself to this one (macOS)
+        if: runner.os == 'macOS' && steps.updater.outputs.config != ''
+        shell: bash
+        timeout-minutes: 6
+        run: |
+          set -euo pipefail
+          installed="$RUNNER_TEMP/installed/Unstuck.app"
+          cp "$installed/Contents/MacOS/unstuck-desktop" "$RUNNER_TEMP/released-app"
+          rm -rf "$installed"
+          ditto "apps/desktop/src-tauri/target/${TRIPLE}/release/bundle/macos/Unstuck.app" "$installed"
+          node scripts/release/desktop-update-check.mjs run --app "$installed/Contents/MacOS/unstuck-desktop" \
+            --expected "$RUNNER_TEMP/released-app" --bundle "dist-desktop/Unstuck_${UPDATER_TARGET}.app.tar.gz" --platform "$UPDATER_TARGET"
+      - name: Check an older version updates itself to this one (Windows)
+        if: runner.os == 'Windows' && steps.updater.outputs.config != ''
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          $app = "$env:LOCALAPPDATA/Unstuck/unstuck-desktop.exe"
+          Copy-Item $app "$env:RUNNER_TEMP/released-app.exe"
+          $setup = Get-ChildItem "apps/desktop/src-tauri/target/$env:TRIPLE/release/bundle/nsis/*_0.0.1_*-setup.exe"
+          $install = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "installer exited with $($install.ExitCode)" }
+          $bundle = Get-ChildItem "dist-desktop/*-setup.exe"
+          node scripts/release/desktop-update-check.mjs run --app $app --expected "$env:RUNNER_TEMP/released-app.exe" --bundle $bundle.FullName --platform $env:UPDATER_TARGET
+          exit $LASTEXITCODE
 
   release:
     needs: build

@@ -17,7 +17,7 @@ export function parseWindowsProcesses(json) {
 }
 
 /* v8 ignore start -- each branch runs on its own OS, in the release workflow */
-function listProcesses() {
+export function listProcesses() {
   const opts = { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 };
   if (process.platform !== 'win32') return parsePs(execFileSync('ps', ['-axo', 'pid=,ppid=,command='], opts));
   const query = 'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress';
@@ -36,10 +36,12 @@ export function findEngine(processes, appPid) {
     }
     return false;
   };
-  return processes.find((p) => /unstuck-engine\S*"?\s+desktop-host/.test(p.command) && startedByApp(p.pid));
+  return processes.find((p) => isEngine(p) && startedByApp(p.pid));
 }
 
-function kill(pid) {
+export const isEngine = (p) => /unstuck-engine\S*"?\s+desktop-host/.test(p.command);
+
+export function kill(pid) {
   try {
     process.kill(pid, 'SIGKILL');
   } catch {
