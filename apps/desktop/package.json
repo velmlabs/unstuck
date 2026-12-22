@@ -1,7 +1,7 @@
 {
   "name": "@velmlabs/unstuck-desktop",
   "private": true,
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "Unstuck Desktop: Tauri 2 shell wrapping the unstuck-engine sidecar",
   "license": "Apache-2.0",
   "type": "module",

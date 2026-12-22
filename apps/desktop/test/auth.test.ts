@@ -84,7 +84,6 @@ describe('exchangeCloudAuth', () => {
       pending,
       callbackUrl: `unstuck://auth/callback?code=code_999&state=${encodeURIComponent(pending.state)}`,
       computerName: ' Studio Mac ',
-      platform: 'darwin',
       native,
     });
 
@@ -92,7 +91,6 @@ describe('exchangeCloudAuth', () => {
       verifier: pending.verifier,
       code: 'code_999',
       name: 'Studio Mac',
-      platform: 'darwin',
     });
     expect(result).toEqual({ mode: 'cloud', relayUrl: 'wss://relay.unstuck.sh', desktopId: 'desk_1' });
   });

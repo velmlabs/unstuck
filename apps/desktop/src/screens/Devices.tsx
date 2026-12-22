@@ -8,10 +8,13 @@ export interface DevicesProps {
   currentDesktopId?: string;
 }
 
+/** Names for the systems a desktop reports (Node's platform names). */
+const SYSTEMS: Record<string, string> = { darwin: 'macOS', win32: 'Windows', linux: 'Linux' };
+
 function deviceTypeLabel(device: CloudDeviceInfo): string {
   switch (device.kind) {
     case 'desktop':
-      return device.platform ? `Desktop · ${device.platform}` : 'Desktop';
+      return device.platform ? `Desktop · ${SYSTEMS[device.platform] ?? device.platform}` : 'Desktop';
     case 'android':
       return 'Android app';
     case 'browser':

@@ -266,12 +266,12 @@ describe('Devices screen', () => {
 
     expect(text).toContain('Work Mac');
     expect(text).toContain('(this computer)');
-    expect(text).toContain('Desktop · darwin');
+    expect(text).toContain('Desktop · macOS');
     expect(text).toContain('Online');
     expect(text).toContain('Claude Code');
 
     expect(text).toContain('Home PC');
-    expect(text).toContain('Desktop · win32');
+    expect(text).toContain('Desktop · Windows');
     expect(text).toContain('Offline');
 
     // Desktop rows must NOT show "Test alert"; phone/android/browser rows do

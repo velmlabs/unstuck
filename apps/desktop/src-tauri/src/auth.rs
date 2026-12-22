@@ -6,6 +6,7 @@ use tauri::{AppHandle, State, Url};
 
 use crate::cloud::{cloud_origin, send_json, HttpClient};
 use crate::crypto;
+use crate::install::{self, InstallId};
 use crate::secrets::{
     SecretBackend, SecretsState, SecretsStore, KEY_DESKTOP_ID, KEY_DESKTOP_TOKEN, KEY_MODE,
     KEY_PRIVATE_KEY_JWK, KEY_RELAY_URL, KEY_USER_SESSION_TOKEN, MODE_CLOUD, MODE_SELF_HOSTED,
@@ -58,7 +59,6 @@ pub struct CloudSignIn {
     pub code: Option<String>,
     pub short_code: Option<String>,
     pub name: Option<String>,
-    pub platform: Option<String>,
 }
 
 fn non_empty(v: &Option<String>) -> Option<&str> {
@@ -69,6 +69,7 @@ fn non_empty(v: &Option<String>) -> Option<&str> {
 pub fn cloud_token_payload(
     req: &CloudSignIn,
     public_key: &str,
+    install_id: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let v = req.verifier.as_str();
     if !(43..=128).contains(&v.len())
@@ -78,7 +79,7 @@ pub fn cloud_token_payload(
     {
         return Err("invalid PKCE verifier".to_string());
     }
-    let mut body = serde_json::json!({ "verifier": v, "publicKey": public_key });
+    let mut body = serde_json::json!({ "verifier": v, "publicKey": public_key, "platform": install::platform() });
     match (non_empty(&req.code), non_empty(&req.short_code)) {
         (Some(code), None) => body["code"] = code.into(),
         (None, Some(short)) => body["shortCode"] = short.into(),
@@ -87,8 +88,8 @@ pub fn cloud_token_payload(
     if let Some(name) = non_empty(&req.name) {
         body["name"] = name.into();
     }
-    if let Some(platform) = non_empty(&req.platform) {
-        body["platform"] = platform.into();
+    if let Some(id) = install_id {
+        body["installId"] = id.into();
     }
     Ok(body)
 }
@@ -151,10 +152,11 @@ pub async fn auth_cloud_sign_in(
     secrets: State<'_, SecretsState>,
     http: State<'_, HttpClient>,
     sidecar: State<'_, SidecarManager>,
+    install_id: State<'_, InstallId>,
     request: CloudSignIn,
 ) -> Result<AuthStatus, String> {
     let key = crypto::generate_device_key();
-    let payload = cloud_token_payload(&request, &key.public_key)?;
+    let payload = cloud_token_payload(&request, &key.public_key, install_id.get(&app).as_deref())?;
     let url = Url::parse(&format!("{}/api/v1/desktop/token", cloud_origin()))
         .map_err(|e| e.to_string())?;
     let res = send_json(&http.0, "POST", url, None, Some(&payload)).await?;
@@ -297,20 +299,23 @@ mod tests {
             code: code.map(str::to_string),
             short_code: short.map(str::to_string),
             name: Some(" Laptop ".to_string()),
-            platform: None,
         };
-        let body = cloud_token_payload(&req(Some("c1"), None, VERIFIER), "PUB").unwrap();
+        let body =
+            cloud_token_payload(&req(Some("c1"), None, VERIFIER), "PUB", Some("i1")).unwrap();
         assert_eq!(
             body,
-            json!({ "verifier": VERIFIER, "publicKey": "PUB", "code": "c1", "name": "Laptop" })
+            json!({ "verifier": VERIFIER, "publicKey": "PUB", "code": "c1", "name": "Laptop", "platform": install::platform(), "installId": "i1" })
         );
-        let body = cloud_token_payload(&req(None, Some(" ABCD-EFGH "), VERIFIER), "PUB").unwrap();
+        let body =
+            cloud_token_payload(&req(None, Some(" ABCD-EFGH "), VERIFIER), "PUB", None).unwrap();
         assert_eq!(body["shortCode"], "ABCD-EFGH");
-        assert!(cloud_token_payload(&req(None, None, VERIFIER), "PUB").is_err());
-        assert!(cloud_token_payload(&req(Some("c"), Some("s"), VERIFIER), "PUB").is_err());
-        assert!(cloud_token_payload(&req(Some("c"), None, "short"), "PUB").is_err());
+        assert!(body.get("installId").is_none());
+        assert!(cloud_token_payload(&req(None, None, VERIFIER), "PUB", None).is_err());
+        assert!(cloud_token_payload(&req(Some("c"), Some("s"), VERIFIER), "PUB", None).is_err());
+        assert!(cloud_token_payload(&req(Some("c"), None, "short"), "PUB", None).is_err());
         assert!(
-            cloud_token_payload(&req(Some("c"), None, &format!("{VERIFIER}!")), "PUB").is_err()
+            cloud_token_payload(&req(Some("c"), None, &format!("{VERIFIER}!")), "PUB", None)
+                .is_err()
         );
     }
 

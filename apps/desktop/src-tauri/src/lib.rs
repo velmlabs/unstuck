@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod cloud;
 pub mod crypto;
+pub mod install;
 pub mod secrets;
 pub mod settings;
 pub mod sidecar;
@@ -15,6 +16,7 @@ use tauri::Manager;
 use tauri_plugin_autostart::MacosLauncher;
 
 use crate::cloud::HttpClient;
+use crate::install::InstallId;
 use crate::secrets::SecretsState;
 use crate::settings::{SettingsStore, SETTINGS_FILE};
 use crate::sidecar::SidecarManager;
@@ -40,6 +42,7 @@ pub fn run() {
         .manage(SecretsState::default())
         .manage(SettingsStore::default())
         .manage(HttpClient::default())
+        .manage(InstallId::default())
         .manage(SidecarManager::new())
         .manage(TrayManager::new())
         .manage(AuxiliaryPromptState::default())
@@ -78,6 +81,7 @@ pub fn run() {
             }
             let sidecar = app.state::<SidecarManager>();
             sidecar.spawn_loop(app.handle().clone());
+            install::report_at_start(app.handle().clone());
             let tray = app.state::<TrayManager>();
             tray::init_tray(app.handle(), tray.current_state())?;
             Ok(())

@@ -32,7 +32,6 @@ export interface CloudSignInRequest {
   code?: string;
   shortCode?: string;
   name?: string;
-  platform?: string;
 }
 
 export interface SelfHostedPairRequest {
@@ -137,7 +136,6 @@ export async function exchangeCloudAuth(params: {
   callbackUrl?: string;
   shortCode?: string;
   computerName?: string;
-  platform?: string;
   native: NativeAuth;
 }): Promise<StoredAuthSession> {
   const request: CloudSignInRequest = { verifier: params.pending.verifier };
@@ -153,6 +151,5 @@ export async function exchangeCloudAuth(params: {
     throw new Error('Either callbackUrl or shortCode is required');
   }
   if (params.computerName?.trim()) request.name = params.computerName.trim();
-  if (params.platform?.trim()) request.platform = params.platform.trim();
   return params.native.cloudSignIn(request);
 }
