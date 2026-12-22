@@ -14,6 +14,7 @@ export interface OverviewProps {
   inboxWaitingCount?: number;
   localActivity?: ActivityEntry[];
   onNavigate?: (tab: HubTab) => void;
+  onOpenGuide?: () => void;
   onStopAgent: () => Promise<void> | void;
   onCopy: (text: string) => Promise<void> | void;
 }
@@ -28,6 +29,7 @@ export function Overview({
   inboxWaitingCount = 0,
   localActivity = [],
   onNavigate,
+  onOpenGuide,
   onStopAgent,
   onCopy,
 }: OverviewProps) {
@@ -71,10 +73,17 @@ export function Overview({
             {computerName} · {mode === 'cloud' ? 'Unstuck Cloud' : 'Self-hosted relay'}
           </div>
         </div>
-        <span className={`badge badge-${status}`}>
-          <span className={`status-dot status-dot-${status}`} aria-hidden="true" />
-          {statusLabel(status)}
-        </span>
+        <div className="row">
+          {onOpenGuide ? (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenGuide}>
+              Setup guide
+            </button>
+          ) : null}
+          <span className={`badge badge-${status}`}>
+            <span className={`status-dot status-dot-${status}`} aria-hidden="true" />
+            {statusLabel(status)}
+          </span>
+        </div>
       </div>
 
       {/* KPI Metric Strip */}

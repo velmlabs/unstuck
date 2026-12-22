@@ -16,7 +16,7 @@ import { Approve } from './screens/Approve';
 import { Billing } from './screens/Billing';
 import { Browsers } from './screens/Browsers';
 import { Devices } from './screens/Devices';
-import { FirstRun } from './screens/FirstRun';
+import { SetupGuide } from './screens/SetupGuide';
 import { History } from './screens/History';
 import { Inbox } from './screens/Inbox';
 import { Keys } from './screens/Keys';
@@ -95,6 +95,9 @@ const EMPTY_INBOX_STATE: InboxState = {
   rejectedCount: 0,
 };
 
+const KEYCHAIN_REFUSED =
+  "Unstuck couldn't read your saved sign-in from this computer's keychain. Reopen Unstuck and choose Always Allow, or sign in again.";
+
 export function App({
   bridge,
   auth,
@@ -119,6 +122,8 @@ export function App({
   const [sidecarState, setSidecarState] = useState<DesktopAppState>(() => bridge.getState());
   const [session, setSession] = useState<StoredAuthSession | null>(null);
   const [authLoaded, setAuthLoaded] = useState(false);
+  const [authSlow, setAuthSlow] = useState(false);
+  const [showGuide, setShowGuide] = useState(false);
   const [authView, setAuthView] = useState<'signin' | 'own-relay'>('signin');
   const [pendingPkce, setPendingPkce] = useState<PkceSession | null>(null);
   const [authError, setAuthError] = useState<string | null>(null);
@@ -175,10 +180,16 @@ export function App({
   useEffect(() => {
     if (windowKind !== 'main') return;
     let cancelled = false;
+    // Still waiting after a moment: the system is probably asking the person for access to the keychain.
+    const slow = setTimeout(() => setAuthSlow(true), 1000);
     void auth
       .status()
-      .catch(() => null)
+      .catch(() => {
+        if (!cancelled) setAuthError(KEYCHAIN_REFUSED);
+        return null;
+      })
       .then((stored) => {
+        clearTimeout(slow);
         if (!cancelled) {
           setSession(stored);
           setAuthLoaded(true);
@@ -186,6 +197,7 @@ export function App({
       });
     return () => {
       cancelled = true;
+      clearTimeout(slow);
     };
   }, [auth, windowKind]);
 
@@ -435,6 +447,11 @@ export function App({
     return (
       <main className="auth-shell">
         <p className="muted">Loading Unstuck…</p>
+        {authSlow ? (
+          <p className="muted">
+            If your computer asks for access to the keychain, choose <strong>Always Allow</strong>. Unstuck keeps your sign-in there.
+          </p>
+        ) : null}
       </main>
     );
   }
@@ -608,18 +625,29 @@ export function App({
     );
   }
 
-  if (!settings.firstRunDone) {
+  if (!settings.firstRunDone || showGuide) {
+    const finish = (tab: HubTab) => {
+      setShowGuide(false);
+      setActiveTab(tab);
+      if (settings.firstRunDone) return;
+      const next = { ...settings, firstRunDone: true };
+      setSettings(next);
+      settingsStore.save(next);
+    };
     return (
-      <FirstRun
+      <SetupGuide
         computerName={settings.computerName}
+        mode={session.mode}
+        agent={sidecarState.agent}
+        error={sidecarState.lastError}
         notice={<EngineError error={sidecarState.lastError} />}
-        onOpenAgentBrowser={() => bridge.openAgentBrowser()}
-        onCopy={copyText}
-        onContinue={() => {
-          const next = { ...settings, firstRunDone: true };
-          setSettings(next);
-          settingsStore.save(next);
+        onOpenAgentBrowser={async () => {
+          if (sidecarState.lastError?.error === 'chrome_missing') bridge.dismissError();
+          await bridge.openAgentBrowser();
         }}
+        onCopy={copyText}
+        onOpenKeys={() => finish('keys')}
+        onDone={() => finish('overview')}
       />
     );
   }
@@ -703,6 +731,7 @@ export function App({
                 inboxWaitingCount={session.mode === 'cloud' ? inboxState.waitingCount : 0}
                 localActivity={localActivity}
                 onNavigate={setActiveTab}
+                onOpenGuide={() => setShowGuide(true)}
                 onStopAgent={() => bridge.stopAgent()}
                 onCopy={copyText}
               />

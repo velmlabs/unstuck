@@ -17,7 +17,7 @@ import {
 import { App } from '../src/App';
 import { Approve } from '../src/screens/Approve';
 import { NeedsYou, needsYouAsk } from '../src/screens/NeedsYou';
-import { FirstRun } from '../src/screens/FirstRun';
+import { SetupGuide, type SetupGuideProps } from '../src/screens/SetupGuide';
 import { Overview } from '../src/screens/Overview';
 import { Browsers } from '../src/screens/Browsers';
 import { History } from '../src/screens/History';
@@ -241,31 +241,107 @@ describe('Phase 1 individual screens', () => {
     expect(onAnswer).toHaveBeenNthCalledWith(2, 'cant_solve');
   });
 
-  it('FirstRun sends open_agent_browser, renders remoteBrowser snippet, copies, and continues', async () => {
-    const onOpenAgentBrowser = vi.fn();
-    const onCopy = vi.fn();
-    const onContinue = vi.fn();
-    await render(
-      <FirstRun
-        computerName="Work Mac"
-        onOpenAgentBrowser={onOpenAgentBrowser}
-        onCopy={onCopy}
-        onContinue={onContinue}
-      />,
-    );
+  describe('SetupGuide', () => {
+    function guide(overrides: Partial<SetupGuideProps> = {}) {
+      const props: SetupGuideProps = {
+        computerName: 'Work Mac',
+        mode: 'cloud',
+        agent: null,
+        error: null,
+        onOpenAgentBrowser: vi.fn(async () => undefined),
+        onCopy: vi.fn(),
+        onOpenKeys: vi.fn(),
+        onDone: vi.fn(),
+        ...overrides,
+      };
+      return { props, el: <SetupGuide {...props} /> };
+    }
+    const heading = () => container.querySelector('h1')?.textContent;
+    const current = () => container.querySelector('[aria-current="step"]')?.textContent;
 
-    expect(container.textContent).toContain('Open the Agent browser');
-    expect(container.textContent).toContain('unstuck.remoteBrowser({ desktop: "Work Mac" })');
-    expect(container.textContent).toContain('chromium.connectOverCDP(rb.wsEndpoint)');
+    it('walks through how it works, the browser, connecting and staying in control', async () => {
+      const { props, el } = guide();
+      await render(el);
+      expect(heading()).toBe('Your agent uses Chrome on this computer');
+      expect(current()).toContain('How it works');
+      expect(container.querySelector('svg[role="img"] title')?.textContent).toContain('Unstuck Cloud');
+      expect(findButton('Back')).toBeNull();
 
-    await click(findButton(/Open the Agent browser/i));
-    expect(onOpenAgentBrowser).toHaveBeenCalledTimes(1);
+      await click(findButton('Next'));
+      expect(heading()).toBe('Log in to the sites your agent needs');
+      // Screen readers and the keyboard follow the step.
+      expect(document.activeElement).toBe(container.querySelector('h1'));
+      await click(findButton('Open the Agent browser'));
+      expect(props.onOpenAgentBrowser).toHaveBeenCalledTimes(1);
+      expect(container.textContent).toContain('Chrome is opening');
 
-    await click(findButton('Copy'));
-    expect(onCopy).toHaveBeenCalledWith(expect.stringContaining('unstuck.remoteBrowser({ desktop: "Work Mac" })'));
+      await click(findButton('Next'));
+      expect(heading()).toBe('Connect your agent');
+      expect(container.textContent).toContain('unstuck.remoteBrowser({ desktop: "Work Mac" })');
+      expect(container.textContent).toContain('Waiting for your agent');
+      await click(findButton('Copy'));
+      expect(props.onCopy).toHaveBeenLastCalledWith(expect.stringContaining('remoteBrowser({ desktop: "Work Mac" })'));
+      expect(findButton('Copied')).not.toBeNull();
+      await click(findButton('Command line'));
+      expect(findButton('Copied')).toBeNull();
+      await click(findButton('Copy'));
+      expect(props.onCopy).toHaveBeenLastCalledWith(expect.stringContaining('desktop connect --desktop "Work Mac"'));
+      await click(findButton('Open API Keys'));
+      expect(props.onOpenKeys).toHaveBeenCalledTimes(1);
 
-    await click(findButton(/Continue/i));
-    expect(onContinue).toHaveBeenCalledTimes(1);
+      await click(findButton('Next'));
+      expect(heading()).toBe('You stay in control');
+      expect(findButton('Skip')).toBeNull();
+      await click(findButton('Back'));
+      expect(heading()).toBe('Connect your agent');
+      await click(findButton('Next'));
+      await click(findButton('Finish'));
+      expect(props.onDone).toHaveBeenCalledTimes(1);
+    });
+
+    it('can be skipped, and shows an own relay instead of the Cloud', async () => {
+      const { props, el } = guide({ mode: 'self-hosted' });
+      await render(el);
+      expect(container.querySelector('svg[role="img"] title')?.textContent).toContain('your relay');
+      expect(container.textContent).not.toContain('Unstuck Cloud');
+      await click(findButton('Next'));
+      await click(findButton('Next'));
+      expect(findButton('Open API Keys')).toBeNull();
+      await click(findButton('Skip'));
+      expect(props.onDone).toHaveBeenCalledTimes(1);
+    });
+
+    it('says when the agent connects', async () => {
+      const { el } = guide({ agent: { keyName: 'tiktok-bot', profileId: 'p1', profileName: 'Agent' } });
+      await render(el);
+      await click(findButton('Next'));
+      await click(findButton('Next'));
+      expect(container.querySelector('[role="status"]')?.textContent).toContain('tiktok-bot is connected');
+    });
+
+    it.each([
+      [{ error: 'chrome_missing' } as const, "Google Chrome isn't installed"],
+      [{ error: 'chrome_missing', detail: 'spawn EACCES' } as const, "Chrome didn't open: spawn EACCES"],
+    ])('explains why Chrome did not open (%o)', async (error, text) => {
+      const { el } = guide({ error });
+      await render(el);
+      await click(findButton('Next'));
+      await click(findButton('Open the Agent browser'));
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain(text);
+      expect(container.textContent).not.toContain('Chrome is opening');
+    });
+
+    it('shows a failed request to open Chrome, and clears it on the next try', async () => {
+      const onOpenAgentBrowser = vi.fn().mockRejectedValueOnce('sidecar process is not running').mockResolvedValue(undefined);
+      const { el } = guide({ onOpenAgentBrowser });
+      await render(el);
+      await click(findButton('Next'));
+      await click(findButton('Open the Agent browser'));
+      expect(container.querySelector('[role="alert"]')?.textContent).toContain('sidecar process is not running');
+      await click(findButton('Open the Agent browser'));
+      expect(container.querySelector('[role="alert"]')).toBeNull();
+      expect(container.textContent).toContain('Chrome is opening');
+    });
   });
 
   it('Overview shows Stop agent ONLY while an agent is connected and loads Cloud stats only in Cloud mode', async () => {
@@ -778,7 +854,7 @@ describe('Hub shell integration (App)', () => {
     expect(container.textContent).toContain('Sign in with Unstuck');
   });
 
-  it('completes Cloud PKCE deep-link sign-in, FirstRun, all Hub tabs, overlays, and Settings sign-out', async () => {
+  it('completes Cloud PKCE deep-link sign-in, the setup guide, all Hub tabs, overlays, and Settings sign-out', async () => {
     const fake = createFakeTransport();
     const bridge = createSidecarBridge(fake.transport);
     const secrets = createFakeAuth();
@@ -843,11 +919,24 @@ describe('Hub shell integration (App)', () => {
 
     expect(secrets.cloudSignIn).toHaveBeenCalledWith(expect.objectContaining({ code: 'cb_123', name: 'Kresna Mac' }));
 
-    // Should land on FirstRun
-    expect(container.textContent).toContain('Set up your Agent browser');
+    // Should land on the setup guide
+    expect(container.textContent).toContain('Your agent uses Chrome on this computer');
+    await click(findButton('Next'));
+    fake.emit({ t: 'error', error: 'chrome_missing' });
+    expect(container.textContent).toContain("Google Chrome isn't installed");
     await click(findButton('Open the Agent browser'));
     expect(fake.sent).toContainEqual({ t: 'open_agent_browser' });
-    await click(findButton('Continue to Hub'));
+    expect(container.textContent).not.toContain("Google Chrome isn't installed");
+    await click(findButton('Skip'));
+    expect(settingsStore.load().firstRunDone).toBe(true);
+
+    // It can be opened again from Overview, and leads to the API keys.
+    await click(findButton('Setup guide'));
+    await click(findButton('Next'));
+    await click(findButton('Next'));
+    await click(findButton('Open API Keys'));
+    expect(container.querySelector('.topbar-title')?.textContent).toContain('API Keys');
+    await click(findButton(/^Overview/));
 
     // Emit sidecar activity, always_allowed, approve_request, and needs_you
     fake.emit({ t: 'activity', at: 1700000100000, text: 'Connected to example.com' });
@@ -910,6 +999,25 @@ describe('Hub shell integration (App)', () => {
     expect(secrets.signOut).toHaveBeenCalledWith(true);
     expect(fake.sent.some((c) => (c as { t: string }).t === 'quit')).toBe(false);
     expect(container.textContent).toContain('Sign in with Unstuck');
+  });
+
+  it('explains a keychain it may not read instead of looking signed out, and points at the prompt while it waits', async () => {
+    vi.useFakeTimers();
+    try {
+      const auth = createFakeAuth({ mode: 'cloud', relayUrl: 'wss://relay.unstuck.sh' });
+      let deny: (e: unknown) => void = () => undefined;
+      auth.status.mockReturnValue(new Promise((_, reject) => (deny = reject)));
+      await render(<App bridge={createSidecarBridge(createFakeTransport().transport)} auth={auth} />);
+      expect(container.textContent).not.toContain('Always Allow');
+      await act(async () => void vi.advanceTimersByTime(1500));
+      expect(container.textContent).toContain('Always Allow');
+
+      await act(async () => deny('User canceled the operation.'));
+      expect(container.textContent).toContain("couldn't read your saved sign-in");
+      expect(container.textContent).toContain('Sign in with Unstuck');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it.each([true, false])('says why the engine is not running, until it is (firstRunDone: %s)', async (firstRunDone) => {

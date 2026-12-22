@@ -489,7 +489,227 @@ body {
 }
 
 .onboarding-card {
-  max-width: 640px;
+  max-width: 880px;
+  width: 100%;
+}
+
+.setup-guide {
+  gap: 16px;
+}
+
+.setup-guide h1 {
+  margin: 0;
+  font-size: 20px;
+  letter-spacing: -0.02em;
+  outline: none;
+}
+
+.setup-guide p {
+  margin: 0;
+}
+
+/* Tall enough for the longest step, so the buttons stay put. */
+.setup-body {
+  min-height: 222px;
+}
+
+.setup-steps {
+  display: flex;
+  gap: 20px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12.5px;
+  color: var(--color-subtle-foreground);
+}
+
+.setup-steps li {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.setup-steps li.done {
+  color: var(--color-muted-foreground);
+}
+
+.setup-steps li[aria-current] {
+  color: var(--color-foreground);
+  font-weight: 600;
+}
+
+.setup-step-number {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  background: var(--color-muted);
+}
+
+.setup-steps li.done .setup-step-number {
+  background: var(--color-accent-soft);
+  color: var(--color-accent);
+}
+
+.setup-steps li[aria-current] .setup-step-number {
+  background: var(--color-accent);
+  color: var(--color-on-accent);
+}
+
+.setup-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.setup-live {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.setup-scene {
+  display: block;
+  width: 100%;
+  height: auto;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+
+.setup-scene text {
+  font-family: var(--font);
+  text-anchor: middle;
+  fill: var(--color-foreground);
+}
+
+.setup-scene .scene-label {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.setup-scene .scene-note {
+  font-size: 11px;
+  fill: var(--color-muted-foreground);
+}
+
+.setup-scene .scene-code {
+  font-family: var(--mono);
+  font-size: 11px;
+  text-anchor: start;
+  white-space: pre;
+}
+
+.setup-scene .scene-accent {
+  fill: var(--color-accent);
+}
+
+.setup-scene .scene-start {
+  text-anchor: start;
+}
+
+.setup-scene .scene-strong {
+  font-weight: 600;
+  fill: var(--color-foreground);
+}
+
+.scene-part {
+  transition: opacity 0.25s ease;
+}
+
+.scene-dim {
+  opacity: 0.28;
+}
+
+.scene-card {
+  fill: var(--color-card-elevated);
+  stroke: var(--color-border-strong);
+}
+
+.scene-window {
+  fill: var(--color-background);
+  stroke: var(--color-border-strong);
+}
+
+.scene-agent {
+  stroke: var(--color-accent);
+  stroke-width: 1.5;
+}
+
+.scene-tabs {
+  fill: var(--color-muted);
+}
+
+.scene-own {
+  opacity: 0.6;
+}
+
+.scene-own.scene-dim {
+  opacity: 0.2;
+}
+
+.scene-bar {
+  fill: var(--color-muted-hover);
+}
+
+.scene-cursor {
+  fill: var(--color-foreground);
+  stroke: var(--color-background);
+}
+
+.scene-needs {
+  fill: var(--color-card-elevated);
+  stroke: var(--color-warn);
+  stroke-width: 1.5;
+}
+
+.scene-wire {
+  fill: none;
+  stroke: var(--color-info);
+  stroke-width: 2.5;
+  stroke-linecap: round;
+  stroke-dasharray: 1 9;
+  animation: scene-flow 0.9s linear infinite;
+}
+
+.scene-live .scene-wire {
+  stroke: var(--color-accent);
+}
+
+/* The smallest window: everything still fits without scrolling. */
+@media (max-height: 700px) {
+  .onboarding-page {
+    padding: 10px 24px;
+  }
+
+  .setup-guide {
+    gap: 12px;
+  }
+
+  .setup-scene {
+    height: 150px;
+  }
+}
+
+@keyframes scene-flow {
+  to {
+    stroke-dashoffset: -10;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scene-wire {
+    animation: none;
+  }
+
+  .scene-part {
+    transition: none;
+  }
 }
 
 .connect-banner {

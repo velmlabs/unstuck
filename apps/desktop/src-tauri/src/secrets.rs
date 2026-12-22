@@ -3,8 +3,12 @@
 //!
 //! All credentials live in a single JSON keychain entry (`KEY_BUNDLE`) and are cached in
 //! memory for the lifetime of the process so periodic background calls (e.g. 5s inbox
-//! polling) never re-query the OS keychain. Existing installs with legacy per-key entries
-//! are migrated automatically on first read.
+//! polling) never re-query the OS keychain. A refused read is remembered too, so the app asks
+//! once per launch.
+//!
+//! Versions 0.1.0-0.1.2 used one entry per key. They are migrated on first read, except on
+//! macOS: there every read and every delete of an entry made by another version is a password
+//! prompt (up to 12 in a row), so those entries are left alone and the person signs in once.
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -96,8 +100,12 @@ impl SecretBackend for KeyringBackend {
 pub struct SecretsStore<B: SecretBackend = KeyringBackend> {
     service: String,
     backend: B,
-    cache: Mutex<Option<HashMap<String, String>>>,
+    legacy: bool,
+    cache: Mutex<Option<Loaded>>,
 }
+
+/// What the keychain answered: the credentials, or why they could not be read.
+type Loaded = Result<HashMap<String, String>, String>;
 
 impl Default for SecretsStore<KeyringBackend> {
     fn default() -> Self {
@@ -107,9 +115,15 @@ impl Default for SecretsStore<KeyringBackend> {
 
 impl<B: SecretBackend> SecretsStore<B> {
     pub fn new(service: impl Into<String>, backend: B) -> Self {
+        Self::with_legacy(service, backend, !cfg!(target_os = "macos"))
+    }
+
+    /// `legacy`: whether the per-key entries of 0.1.0-0.1.2 may be read and deleted.
+    pub fn with_legacy(service: impl Into<String>, backend: B, legacy: bool) -> Self {
         Self {
             service: service.into(),
             backend,
+            legacy,
             cache: Mutex::new(None),
         }
     }
@@ -123,41 +137,49 @@ impl<B: SecretBackend> SecretsStore<B> {
         }
     }
 
+    fn load(&self) -> Loaded {
+        if let Some(raw) = self.backend.get(&self.service, KEY_BUNDLE)? {
+            return Ok(serde_json::from_str::<HashMap<String, String>>(&raw)
+                .map(|m| {
+                    m.into_iter()
+                        .filter(|(k, _)| ALLOWED_KEYS.contains(&k.as_str()))
+                        .collect()
+                })
+                .unwrap_or_default());
+        }
+        let mut migrated = HashMap::new();
+        if self.legacy {
+            for key in ALLOWED_KEYS {
+                if let Some(val) = self.backend.get(&self.service, key)? {
+                    if !val.is_empty() {
+                        migrated.insert((*key).to_string(), val);
+                    }
+                }
+            }
+            if !migrated.is_empty() {
+                self.persist_bundle(&migrated)?;
+                self.delete_legacy();
+            }
+        }
+        Ok(migrated)
+    }
+
+    fn delete_legacy(&self) {
+        if self.legacy {
+            for key in ALLOWED_KEYS {
+                let _ = self.backend.delete(&self.service, key);
+            }
+        }
+    }
+
     fn ensure_loaded<'a>(
         &self,
-        guard: &'a mut Option<HashMap<String, String>>,
+        guard: &'a mut Option<Loaded>,
     ) -> Result<&'a mut HashMap<String, String>, String> {
-        if guard.is_none() {
-            let loaded = match self.backend.get(&self.service, KEY_BUNDLE)? {
-                Some(raw) => serde_json::from_str::<HashMap<String, String>>(&raw)
-                    .map(|m| {
-                        m.into_iter()
-                            .filter(|(k, _)| ALLOWED_KEYS.contains(&k.as_str()))
-                            .collect::<HashMap<_, _>>()
-                    })
-                    .unwrap_or_default(),
-                None => {
-                    // One-time migration from legacy per-key keychain entries (0.1.0–0.1.2).
-                    let mut migrated = HashMap::new();
-                    for key in ALLOWED_KEYS {
-                        if let Some(val) = self.backend.get(&self.service, key)? {
-                            if !val.is_empty() {
-                                migrated.insert((*key).to_string(), val);
-                            }
-                        }
-                    }
-                    if !migrated.is_empty() {
-                        self.persist_bundle(&migrated)?;
-                        for key in ALLOWED_KEYS {
-                            let _ = self.backend.delete(&self.service, key);
-                        }
-                    }
-                    migrated
-                }
-            };
-            *guard = Some(loaded);
-        }
-        Ok(guard.as_mut().expect("cache initialized"))
+        guard
+            .get_or_insert_with(|| self.load())
+            .as_mut()
+            .map_err(|e| e.clone())
     }
 
     pub fn get(&self, key: &str) -> Result<Option<String>, String> {
@@ -203,20 +225,16 @@ impl<B: SecretBackend> SecretsStore<B> {
         }
         let mut guard = self.cache.lock().expect("lock poisoned");
         self.persist_bundle(&next)?;
-        for key in ALLOWED_KEYS {
-            let _ = self.backend.delete(&self.service, key);
-        }
-        *guard = Some(next);
+        self.delete_legacy();
+        *guard = Some(Ok(next));
         Ok(())
     }
 
     pub fn clear_all(&self) -> Result<(), String> {
         let mut guard = self.cache.lock().expect("lock poisoned");
         self.backend.delete(&self.service, KEY_BUNDLE)?;
-        for key in ALLOWED_KEYS {
-            self.backend.delete(&self.service, key)?;
-        }
-        *guard = Some(HashMap::new());
+        self.delete_legacy();
+        *guard = Some(Ok(HashMap::new()));
         Ok(())
     }
 
@@ -404,6 +422,84 @@ pub(crate) mod tests {
         // Only the consolidated KEY_BUNDLE entry remains in the backend.
         assert_eq!(store.backend.raw_keys(), vec![KEY_BUNDLE.to_string()]);
         assert_eq!(store.backend.set_count(), 1);
+    }
+
+    /// Counts what would be a keychain prompt on macOS: every read, and every delete (it reads first).
+    #[derive(Default)]
+    struct Prompting {
+        inner: InMemoryBackend,
+        prompts: AtomicUsize,
+        denied: bool,
+    }
+
+    impl Prompting {
+        fn ask(&self, key: &str) -> Result<(), String> {
+            if self.inner.raw_keys().iter().any(|k| k == key) {
+                self.prompts.fetch_add(1, Ordering::SeqCst);
+                if self.denied {
+                    return Err("User canceled the operation.".to_string());
+                }
+            }
+            Ok(())
+        }
+    }
+
+    impl SecretBackend for Prompting {
+        fn get(&self, service: &str, key: &str) -> Result<Option<String>, String> {
+            self.ask(key)?;
+            self.inner.get(service, key)
+        }
+        fn set(&self, service: &str, key: &str, value: &str) -> Result<(), String> {
+            self.inner.set(service, key, value)
+        }
+        fn delete(&self, service: &str, key: &str) -> Result<(), String> {
+            self.ask(key)?;
+            self.inner.delete(service, key)
+        }
+    }
+
+    #[test]
+    fn without_legacy_access_old_entries_never_prompt() {
+        let backend = Prompting::default();
+        for key in ALLOWED_KEYS {
+            backend.inner.raw_set(SERVICE_NAME, key, "old");
+        }
+        let store = SecretsStore::with_legacy(SERVICE_NAME, backend, false);
+        // Signed out, signs in once, signs out: no prompt for the old entries.
+        assert_eq!(store.load_start_secrets().unwrap(), None);
+        store
+            .replace_all(&[(KEY_DESKTOP_TOKEN, "new"), (KEY_MODE, MODE_CLOUD)])
+            .unwrap();
+        assert_eq!(
+            store.get(KEY_DESKTOP_TOKEN).unwrap().as_deref(),
+            Some("new")
+        );
+        assert_eq!(store.backend.prompts.load(Ordering::SeqCst), 0);
+        store.clear_all().unwrap();
+        // Only the app's own entry was touched.
+        assert_eq!(store.backend.prompts.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_denied_keychain_is_asked_once_until_the_next_sign_in() {
+        let backend = Prompting {
+            denied: true,
+            ..Default::default()
+        };
+        backend.inner.raw_set(SERVICE_NAME, KEY_BUNDLE, "{}");
+        let store = SecretsStore::with_legacy(SERVICE_NAME, backend, false);
+        for _ in 0..5 {
+            assert!(store.get(KEY_DESKTOP_TOKEN).is_err());
+            assert!(store.load_start_secrets().is_err());
+        }
+        assert_eq!(store.backend.prompts.load(Ordering::SeqCst), 1);
+        // Nothing is written over an entry that could not be read, except by signing in.
+        assert!(store.set(KEY_DESKTOP_TOKEN, "x").is_err());
+        store.replace_all(&[(KEY_DESKTOP_TOKEN, "new")]).unwrap();
+        assert_eq!(
+            store.get(KEY_DESKTOP_TOKEN).unwrap().as_deref(),
+            Some("new")
+        );
     }
 
     #[test]

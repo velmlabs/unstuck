@@ -45,7 +45,8 @@ pub fn read_status<B: SecretBackend>(
     }))
 }
 
-#[tauri::command]
+/// Off the main thread: the keychain can be waiting for the person, and the window must keep drawing.
+#[tauri::command(async)]
 pub fn auth_status(secrets: State<'_, SecretsState>) -> Result<Option<AuthStatus>, String> {
     read_status(&secrets)
 }
