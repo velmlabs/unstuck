@@ -12,7 +12,10 @@ Shows why the browser engine isn't running instead of only saying `Offline`. If 
 
 These v1 installers are **unsigned** (not Apple-notarized or Windows Authenticode-signed yet). You only need to allow the app once on first launch:
 
-- **macOS:** Drag **Unstuck.app** to **Applications**, then **right-click → Open** and confirm **Open**. If macOS still blocks it, open **System Settings → Privacy & Security** and click **Open Anyway**.
+- **macOS:** Drag **Unstuck.app** to **Applications** and open it. When macOS says *"Unstuck" Not Opened*, click **Done** (not **Move to Trash**), go to **System Settings → Privacy & Security**, scroll to **Security**, click **Open Anyway** and confirm. Or, in Terminal, remove the download block for this app only:
+  ```sh
+  xattr -dr com.apple.quarantine /Applications/Unstuck.app
+  ```
 - **Windows (SmartScreen):** When Windows Defender SmartScreen appears, click **More info → Run anyway**.
 
 ### Verifying downloads (SHA-256)

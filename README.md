@@ -112,6 +112,8 @@ const browser = await chromium.connectOverCDP(rb.wsEndpoint); // Playwright, Pup
 
 **Download** for macOS (Apple Silicon, Intel) and Windows from the [Desktop releases](https://github.com/velmlabs/unstuck/releases?q=desktop-v), built from this repository by GitHub Actions ([`apps/desktop`](apps/desktop)). Guide: [Unstuck Desktop](https://unstuck.sh/docs/desktop/).
 
+> **macOS says "Unstuck" Not Opened?** The app isn't signed with an Apple Developer ID yet. Click **Done**, then **System Settings → Privacy & Security → Open Anyway**. Or run `xattr -dr com.apple.quarantine /Applications/Unstuck.app` in Terminal. You only need to do this once per download.
+
 ## 📱 How the person gets the link
 
 - **Local, free, no account:** the link opens on the machine your agent runs on (and your local network).

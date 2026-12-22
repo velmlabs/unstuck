@@ -57,7 +57,8 @@ uploaded as workflow artifacts.
 
 ### macOS signing and notarization (one-time owner setup)
 
-Without these secrets the macOS build is ad-hoc signed and users must choose **Open Anyway** once. With them, the
+Without these secrets the macOS build is ad-hoc signed and users must choose **Open Anyway** once
+(System Settings → Privacy & Security), or run `xattr -dr com.apple.quarantine /Applications/Unstuck.app`. With them, the
 release workflow signs with your Developer ID, notarizes with Apple and staples the ticket, so the app opens normally:
 
 | Secret | Value |
