@@ -1015,8 +1015,30 @@ describe('Hub shell integration (App)', () => {
       await act(async () => deny('User canceled the operation.'));
       expect(container.textContent).toContain("couldn't read your saved sign-in");
       expect(container.textContent).toContain('Sign in with Unstuck');
+      expect(container.textContent).not.toContain('Sign in once more');
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it('on a Mac, asks for one more sign-in after the update and never mentions keychain access', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15');
+    vi.useFakeTimers();
+    try {
+      const auth = createFakeAuth(null);
+      let fail: (e: unknown) => void = () => undefined;
+      auth.status.mockReturnValue(new Promise((_, reject) => (fail = reject)));
+      await render(<App bridge={createSidecarBridge(createFakeTransport().transport)} auth={auth} />);
+      await act(async () => void vi.advanceTimersByTime(1500));
+      expect(container.textContent).not.toContain('Always Allow');
+
+      await act(async () => fail('Permission denied'));
+      expect(container.textContent).toContain("couldn't read your saved sign-in on this Mac");
+      expect(container.textContent).not.toContain('Always Allow');
+      expect(container.textContent).toContain('Sign in once more');
+    } finally {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
     }
   });
 

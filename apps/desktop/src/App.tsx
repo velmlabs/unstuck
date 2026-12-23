@@ -13,6 +13,7 @@ import { EngineError } from './components/EngineError';
 import { Sidebar } from './components/Sidebar';
 import { UpdateBanner } from './components/UpdateBanner';
 import { createInboxPoller, validateViewerUrl, type InboxFetch, type InboxPoller, type InboxState } from './inbox';
+import { isMac } from './platform';
 import { Approve } from './screens/Approve';
 import { Billing } from './screens/Billing';
 import { Browsers } from './screens/Browsers';
@@ -98,8 +99,10 @@ const EMPTY_INBOX_STATE: InboxState = {
   rejectedCount: 0,
 };
 
-const KEYCHAIN_REFUSED =
-  "Unstuck couldn't read your saved sign-in from this computer's keychain. Reopen Unstuck and choose Always Allow, or sign in again.";
+const signInUnreadable = () =>
+  isMac()
+    ? "Unstuck couldn't read your saved sign-in on this Mac. Sign in again."
+    : "Unstuck couldn't read your saved sign-in from this computer's keychain. Reopen Unstuck and choose Always Allow, or sign in again.";
 
 export function App({
   bridge,
@@ -218,7 +221,7 @@ export function App({
     void auth
       .status()
       .catch(() => {
-        if (!cancelled) setAuthError(KEYCHAIN_REFUSED);
+        if (!cancelled) setAuthError(signInUnreadable());
         return null;
       })
       .then((stored) => {
@@ -489,7 +492,7 @@ export function App({
     return (
       <main className="auth-shell">
         <p className="muted">Loading Unstuck…</p>
-        {authSlow ? (
+        {authSlow && !isMac() ? (
           <p className="muted">
             If your computer asks for access to the keychain, choose <strong>Always Allow</strong>. Unstuck keeps your sign-in there.
           </p>

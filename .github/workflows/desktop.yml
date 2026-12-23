@@ -204,6 +204,11 @@ jobs:
               spctl --assess --type execute -vv "$app"
             fi
           done
+      # The macOS sign-in storage only compiles on macOS; the other Rust tests come along.
+      - name: Rust tests (macOS)
+        if: matrix.triple == 'aarch64-apple-darwin'
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --lib
       # Launch what people download, not the build folder: the app must find its engine where the installer puts it.
       - name: Check the installed app starts its engine (macOS)
         if: runner.os == 'macOS'

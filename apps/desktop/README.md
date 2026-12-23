@@ -7,21 +7,24 @@ Tauri 2 desktop app (`sh.unstuck.desktop`) that hosts the `unstuck-engine deskto
 - **Frontend (`src/`)**: React + Vite UI. It never holds a token or the device private key: it talks to Rust through
   a few commands, each allowed only for the window that needs it (`src-tauri/capabilities/*.json`).
 - **Auth (`src-tauri/src/auth.rs`, `crypto.rs`)**: Cloud PKCE sign-in, self-hosted relay pairing and sign-out. The
-  P-256 device key is generated in Rust; the private JWK goes straight to the keychain and only the public key is
+  P-256 device key is generated in Rust; the private JWK goes straight to the secrets store and only the public key is
   sent. The UI makes the PKCE verifier (single-use, bound to the challenge) and gets back only the mode, relay URL and
   desktop id.
 - **Cloud (`src-tauri/src/cloud.rs`)**: `cloud_request(method, path, body)` calls an allow-listed route on
   `https://unstuck.sh` (the staging origin only in debug builds, via `UNSTUCK_CLOUD_ORIGIN`) with the user session
   token, no redirects. `inbox_poll` fetches the Inbox with the desktop token and unseals alerts in Rust.
 - **Sidecar (`src-tauri/src/sidecar.rs`)**: spawns `unstuck-engine desktop-host` with no secrets in `argv`, sends
-  `start` (built from the keychain) and `settings` (saved in `host-settings.json`) itself at every start, parses
+  `start` (built from the stored secrets) and `settings` (saved in `host-settings.json`) itself at every start, parses
   JSON lines (lines over 1 MiB are dropped), restarts with backoff (`1s -> 30s`) and keeps the computer awake while an
   agent is connected. `sidecar_send` accepts only: settings/profile/open/stop messages from the main window, `approve`
   from the approve window, `needs_you_answer` from the needs-you window. "Always allow" grants are key id + profile id
   pairs.
 - **Lifecycle**: closing the main window hides it to the tray; Quit asks the engine to quit, waits up to 5 s, then
   kills it.
-- **Secrets (`src-tauri/src/secrets.rs`)**: OS keychain (service `sh.unstuck.desktop`), read by Rust only.
+- **Secrets (`src-tauri/src/secrets.rs`)**: OS keychain (service `sh.unstuck.desktop`) on Windows and Linux; on macOS
+  a file only the person's account can read (`~/Library/Application Support/sh.unstuck.desktop/credentials.json`, mode
+  `0600`), because without a Developer ID signature the keychain asks for the password after every update. Read by
+  Rust only.
 - **External binary**: place the engine from `release/engines/<platform>` at
   `src-tauri/binaries/unstuck-engine-<target-triple>` (`pnpm --filter @velmlabs/unstuck-desktop stage:sidecar`).
 

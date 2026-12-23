@@ -1,6 +1,6 @@
 [package]
 name = "unstuck-desktop"
-version = "0.1.7"
+version = "0.1.8"
 description = "Unstuck Desktop: Tauri 2 shell wrapping the unstuck-engine sidecar"
 authors = ["Velm Labs"]
 license = "Apache-2.0"
@@ -22,7 +22,6 @@ tauri-plugin-opener = "2"
 tauri-plugin-shell = "2"
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri-plugin-updater = "2"
-keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
 keepawake = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -34,3 +33,6 @@ hkdf = "0.12"
 sha2 = "0.10"
 aes-gcm = "0.10"
 base64 = "0.22"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+keyring = { version = "3", features = ["windows-native", "sync-secret-service"] }

@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { CLOUD_ORIGIN, type PkceSession } from '../auth';
+import { isMac } from '../platform';
 import type { HubTab } from '../state';
 
 export interface SignInProps {
@@ -85,6 +86,13 @@ export function SignIn({
           <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void onStartCloudSignIn()}>
             {busy ? 'Opening browser…' : 'Sign in with Unstuck'}
           </button>
+
+          {isMac() && !pendingPkce ? (
+            <p className="muted" style={{ margin: 0, fontSize: 12 }}>
+              Updated from version 0.1.7 or earlier? Sign in once more. Unstuck no longer uses the macOS keychain, so updates
+              stop asking for your password.
+            </p>
+          ) : null}
 
           {pendingPkce ? (
             <p className="muted" style={{ margin: 0, fontSize: 12 }}>
@@ -173,7 +181,7 @@ export function SignIn({
           <div className="kpi-value" style={{ fontSize: 17 }}>
             P-256 E2EE
           </div>
-          <span className="kpi-sub">Keys stored in OS keychain</span>
+          <span className="kpi-sub">Keys stay on this computer</span>
         </div>
       </div>
 

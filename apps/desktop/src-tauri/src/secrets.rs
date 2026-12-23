@@ -1,14 +1,17 @@
-//! OS keychain storage. Nothing here is exposed to the webview: tokens and the private
-//! key are read only by Rust (sidecar `start`, Cloud requests, Inbox unsealing).
+//! Where the sign-in is kept: the OS keychain, or on macOS a file only the person's account can read. Nothing here is
+//! exposed to the webview: tokens and the private key are read only by Rust (sidecar `start`, Cloud requests, Inbox
+//! unsealing).
 //!
-//! All credentials live in a single JSON keychain entry (`KEY_BUNDLE`) and are cached in
-//! memory for the lifetime of the process so periodic background calls (e.g. 5s inbox
-//! polling) never re-query the OS keychain. A refused read is remembered too, so the app asks
-//! once per launch.
+//! Why not the keychain on macOS: it recognises an app by its code signature, and without an Apple Developer ID every
+//! version has a different one, so each update asked for the person's password. Versions up to 0.1.7 used it; their
+//! entries are left alone (reading or deleting them would ask too) and the person signs in once. Go back to the
+//! keychain when the builds are signed with a Developer ID.
 //!
-//! Versions 0.1.0-0.1.2 used one entry per key. They are migrated on first read, except on
-//! macOS: there every read and every delete of an entry made by another version is a password
-//! prompt (up to 12 in a row), so those entries are left alone and the person signs in once.
+//! All credentials live in a single JSON entry (`KEY_BUNDLE`) and are cached in memory for the lifetime of the process
+//! so periodic background calls (e.g. 5s inbox polling) never re-query the store. A refused read is remembered too, so
+//! the app asks once per launch.
+//!
+//! Versions 0.1.0-0.1.2 used one keychain entry per key. Elsewhere than on macOS they are migrated on first read.
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -16,7 +19,7 @@ use serde::{Deserialize, Serialize};
 
 pub const SERVICE_NAME: &str = "sh.unstuck.desktop";
 
-/// Single keychain entry holding all credential fields as a JSON object.
+/// Single entry holding all credential fields as a JSON object.
 pub const KEY_BUNDLE: &str = "credentials";
 
 pub const KEY_DESKTOP_TOKEN: &str = "desktop-token";
@@ -70,9 +73,86 @@ pub trait SecretBackend: Send + Sync {
     fn delete(&self, service: &str, key: &str) -> Result<(), String>;
 }
 
+/// One JSON file per entry in `root/<service>/`, readable and writable by the person's account only.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+pub struct FileBackend {
+    root: Option<std::path::PathBuf>,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for FileBackend {
+    /// The app's own folder: its bundle identifier is `SERVICE_NAME`.
+    fn default() -> Self {
+        Self {
+            root: std::env::home_dir().map(|home| home.join("Library/Application Support")),
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+impl FileBackend {
+    fn file(&self, service: &str, key: &str) -> Result<std::path::PathBuf, String> {
+        let root = self.root.as_ref().ok_or("no home folder")?;
+        Ok(root.join(service).join(format!("{key}.json")))
+    }
+}
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+impl SecretBackend for FileBackend {
+    fn get(&self, service: &str, key: &str) -> Result<Option<String>, String> {
+        match std::fs::read_to_string(self.file(service, key)?) {
+            Ok(secret) => Ok(Some(secret)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Written to a new private file that then takes the old one's place: never readable by others, never half written.
+    fn set(&self, service: &str, key: &str, value: &str) -> Result<(), String> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let file = self.file(service, key)?;
+        let new = file.with_extension("new");
+        let write = || -> std::io::Result<()> {
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            // Left by a write that was cut short.
+            let _ = std::fs::remove_file(&new);
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&new)?;
+            out.write_all(value.as_bytes())?;
+            out.sync_all()?;
+            std::fs::rename(&new, &file)
+        };
+        write().map_err(|e| {
+            let _ = std::fs::remove_file(&new);
+            e.to_string()
+        })
+    }
+
+    fn delete(&self, service: &str, key: &str) -> Result<(), String> {
+        match std::fs::remove_file(self.file(service, key)?) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub type SystemBackend = FileBackend;
+#[cfg(not(target_os = "macos"))]
+pub type SystemBackend = KeyringBackend;
+
+#[cfg(not(target_os = "macos"))]
 #[derive(Default)]
 pub struct KeyringBackend;
 
+#[cfg(not(target_os = "macos"))]
 impl SecretBackend for KeyringBackend {
     fn get(&self, service: &str, key: &str) -> Result<Option<String>, String> {
         let entry = keyring::Entry::new(service, key).map_err(|e| e.to_string())?;
@@ -97,19 +177,19 @@ impl SecretBackend for KeyringBackend {
     }
 }
 
-pub struct SecretsStore<B: SecretBackend = KeyringBackend> {
+pub struct SecretsStore<B: SecretBackend = SystemBackend> {
     service: String,
     backend: B,
     legacy: bool,
     cache: Mutex<Option<Loaded>>,
 }
 
-/// What the keychain answered: the credentials, or why they could not be read.
+/// What the store answered: the credentials, or why they could not be read.
 type Loaded = Result<HashMap<String, String>, String>;
 
-impl Default for SecretsStore<KeyringBackend> {
+impl Default for SecretsStore<SystemBackend> {
     fn default() -> Self {
-        Self::new(SERVICE_NAME, KeyringBackend)
+        Self::new(SERVICE_NAME, SystemBackend::default())
     }
 }
 
@@ -215,7 +295,7 @@ impl<B: SecretBackend> SecretsStore<B> {
         Ok(())
     }
 
-    /// Atomically replaces all stored credentials in a single keychain write.
+    /// Atomically replaces all stored credentials in a single write.
     pub fn replace_all(&self, entries: &[(&str, &str)]) -> Result<(), String> {
         let mut next = HashMap::with_capacity(entries.len());
         for (key, value) in entries {
@@ -268,7 +348,7 @@ impl<B: SecretBackend> SecretsStore<B> {
     }
 }
 
-pub type SecretsState = SecretsStore<KeyringBackend>;
+pub type SecretsState = SecretsStore<SystemBackend>;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -345,6 +425,81 @@ pub(crate) mod tests {
         store.clear_all().unwrap();
         assert_eq!(store.get(KEY_DESKTOP_TOKEN).unwrap(), None);
         assert_eq!(store.get(KEY_MODE).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    fn temp_root(name: &str) -> std::path::PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("unstuck-secrets-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        root
+    }
+
+    #[cfg(unix)]
+    fn file_store(root: &std::path::Path) -> SecretsStore<FileBackend> {
+        let root = Some(root.to_path_buf());
+        SecretsStore::with_legacy(SERVICE_NAME, FileBackend { root }, false)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_keeps_the_sign_in_across_restarts_and_only_its_owner_can_read_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("restart");
+        let file = root.join(SERVICE_NAME).join("credentials.json");
+
+        let store = file_store(&root);
+        assert_eq!(store.get(KEY_DESKTOP_TOKEN).unwrap(), None);
+        // A copy others can read, and a write that was cut short, don't change what the next write leaves.
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for old in [&file, &file.with_extension("new")] {
+            std::fs::write(old, "old").unwrap();
+            std::fs::set_permissions(old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        store
+            .replace_all(&[(KEY_DESKTOP_TOKEN, "tok"), (KEY_MODE, MODE_CLOUD)])
+            .unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+
+        let restarted = file_store(&root);
+        assert_eq!(
+            restarted.get(KEY_DESKTOP_TOKEN).unwrap().as_deref(),
+            Some("tok")
+        );
+        restarted.clear_all().unwrap();
+        restarted.clear_all().unwrap();
+        // Nothing of the sign-in is left behind.
+        let left = std::fs::read_dir(file.parent().unwrap()).unwrap().count();
+        assert_eq!(left, 0);
+        assert_eq!(file_store(&root).get(KEY_DESKTOP_TOKEN).unwrap(), None);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_read_or_written_is_an_error_not_signed_out() {
+        let root = temp_root("broken");
+        let entry = root.join(SERVICE_NAME).join("credentials.json");
+        std::fs::create_dir_all(entry.join("not-a-file")).unwrap();
+        let store = file_store(&root);
+        assert!(store.get(KEY_DESKTOP_TOKEN).is_err());
+        assert!(store.replace_all(&[(KEY_DESKTOP_TOKEN, "tok")]).is_err());
+        assert!(!entry.with_extension("new").exists());
+        assert!(store.clear_all().is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let homeless = SecretsStore::with_legacy(SERVICE_NAME, FileBackend { root: None }, false);
+        assert!(homeless.get(KEY_DESKTOP_TOKEN).is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn on_macos_the_app_uses_the_file_in_its_own_folder() {
+        let store = SecretsState::default();
+        let file = store.backend.file(SERVICE_NAME, KEY_BUNDLE).unwrap();
+        assert!(file.ends_with("Library/Application Support/sh.unstuck.desktop/credentials.json"));
+        assert!(!store.legacy);
     }
 
     #[test]
