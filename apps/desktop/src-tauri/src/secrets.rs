@@ -568,7 +568,7 @@ pub(crate) mod tests {
         backend.raw_set(SERVICE_NAME, KEY_DESKTOP_TOKEN, "legacy_tok");
         backend.raw_set(SERVICE_NAME, KEY_RELAY_URL, "wss://relay.unstuck.sh");
         backend.raw_set(SERVICE_NAME, KEY_MODE, MODE_CLOUD);
-        let store = SecretsStore::new(SERVICE_NAME, backend);
+        let store = SecretsStore::with_legacy(SERVICE_NAME, backend, true);
 
         assert_eq!(
             store.get(KEY_DESKTOP_TOKEN).unwrap().as_deref(),
@@ -719,7 +719,7 @@ pub(crate) mod tests {
     fn replace_all_validates_atomically_and_clears_legacy_entries() {
         let backend = InMemoryBackend::default();
         backend.raw_set(SERVICE_NAME, KEY_DESKTOP_TOKEN, "legacy_old");
-        let store = SecretsStore::new(SERVICE_NAME, backend);
+        let store = SecretsStore::with_legacy(SERVICE_NAME, backend, true);
 
         // Invalid key/mode fails before mutating backend or cache.
         assert!(store
@@ -745,7 +745,7 @@ pub(crate) mod tests {
         let backend = InMemoryBackend::default();
         backend.raw_set(SERVICE_NAME, KEY_DESKTOP_TOKEN, "");
         backend.raw_set(SERVICE_NAME, KEY_MODE, MODE_SELF_HOSTED);
-        let store = SecretsStore::new(SERVICE_NAME, backend);
+        let store = SecretsStore::with_legacy(SERVICE_NAME, backend, true);
 
         assert_eq!(store.get(KEY_DESKTOP_TOKEN).unwrap(), None);
         assert_eq!(
