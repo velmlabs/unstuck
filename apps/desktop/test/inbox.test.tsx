@@ -411,6 +411,37 @@ describe('Inbox screen and Sidebar badge', () => {
     expect(container.textContent).toContain('No pending requests');
   });
 
+  it('cancels a takeover after asking once more, says when it could not, and offers no Cancel for a question', async () => {
+    const items = [item('s_1'), item('s_q', { mode: 'question', kind: 'question' })];
+    const onRefresh = vi.fn(async () => undefined);
+    const onCancel = vi.fn(async (_url: string) => undefined);
+    await render(
+      <Inbox items={items} loading={false} error={null} onRefresh={onRefresh} onOpenViewer={vi.fn()} onCancel={onCancel} />,
+    );
+    expect(Array.from(container.querySelectorAll('button')).filter((b) => b.textContent === 'Cancel')).toHaveLength(1);
+
+    await click(findButton('Cancel'));
+    await click(findButton('Keep waiting'));
+    expect(findButton('Cancel request')).toBeNull();
+    expect(onCancel).not.toHaveBeenCalled();
+
+    onCancel.mockRejectedValueOnce(new Error('This request is already over.'));
+    await click(findButton('Cancel'));
+    await click(findButton('Cancel request'));
+    expect(container.textContent).toContain('This request is already over.');
+
+    let ended!: () => void;
+    onCancel.mockImplementationOnce(() => new Promise<undefined>((r) => (ended = () => r(undefined))));
+    await click(findButton('Cancel'));
+    await click(findButton('Cancel request'));
+    expect(findButton('Cancelling…')?.disabled).toBe(true);
+    expect(onRefresh).not.toHaveBeenCalled();
+    await act(async () => ended());
+    expect(onCancel).toHaveBeenLastCalledWith(items[0]!.viewerUrl);
+    expect(container.textContent).toContain('Cancelled. Agent has been told.');
+    expect(onRefresh).toHaveBeenCalled();
+  });
+
   it('Sidebar renders Inbox (N) waiting count badge in Cloud mode and hides Inbox in self-hosted mode', async () => {
     const onSelect = vi.fn();
     await render(
@@ -476,6 +507,7 @@ describe('App live Inbox integration', () => {
     const sendNotification = vi.fn(async () => undefined);
     const openViewer = vi.fn(async () => undefined);
     const openExternal = vi.fn(async () => undefined);
+    const cancelRequest = vi.fn(async () => undefined);
 
     await render(
       <App
@@ -486,6 +518,7 @@ describe('App live Inbox integration', () => {
         cloudApiFactory={() => createStubCloudApi()}
         sendNotification={sendNotification}
         openExternal={openExternal}
+        cancelRequest={cancelRequest}
         windows={{
           openApprove: vi.fn(async () => undefined),
           openNeedsYou: vi.fn(async () => undefined),
@@ -517,6 +550,10 @@ describe('App live Inbox integration', () => {
 
     await click(findButton('Open in browser'));
     expect(openExternal).toHaveBeenCalledWith(viewerUrl);
+
+    await click(findButton('Cancel'));
+    await click(findButton('Cancel request'));
+    expect(cancelRequest).toHaveBeenCalledWith(viewerUrl);
 
     // Fallback: when windows.openViewer is omitted, Open uses openExternal and notifies question alerts
     const qUrl = 'https://view.unstuck.sh/s/sess_q_1';

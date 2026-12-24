@@ -12,6 +12,7 @@ import { createCloudApi, type CloudApi, type CloudTransport } from './cloud-api'
 import { EngineError } from './components/EngineError';
 import { Sidebar } from './components/Sidebar';
 import { UpdateBanner } from './components/UpdateBanner';
+import { cancelTakeover } from './cancel';
 import { createInboxPoller, validateViewerUrl, type InboxFetch, type InboxPoller, type InboxState } from './inbox';
 import { isMac } from './platform';
 import { Approve } from './screens/Approve';
@@ -72,6 +73,8 @@ export interface AppProps {
   cloudTransport?: CloudTransport;
   /** Inbox fetch + unseal through Rust (`inbox_poll`). */
   fetchInbox?: InboxFetch;
+  /** Cancels a waiting request by its link. */
+  cancelRequest?: (link: string) => Promise<void>;
   openExternal?: (url: string) => Promise<void>;
   copyText?: (text: string) => Promise<void>;
   sendNotification?: (title: string, body: string) => Promise<void>;
@@ -110,6 +113,7 @@ export function App({
   settingsStore: providedStore,
   cloudTransport,
   fetchInbox,
+  cancelRequest = cancelTakeover,
   openExternal,
   copyText = defaultCopyText,
   sendNotification,
@@ -828,6 +832,11 @@ export function App({
                   }
                 : undefined
             }
+            onCancel={async (url) => {
+              const safe = validateViewerUrl(url);
+              if (!safe) throw new Error('Untrusted viewer URL origin');
+              await cancelRequest(safe);
+            }}
           />
         ) : null}
 

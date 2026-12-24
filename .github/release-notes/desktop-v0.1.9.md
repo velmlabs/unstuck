@@ -1,8 +1,11 @@
 ## Unstuck Desktop 0.1.9
 
-Requests in the Inbox open again.
+Requests in the Inbox open again, and you can cancel them.
 
 **If you have 0.1.6 or later, this version arrives by itself.** Unstuck downloads it in the background and shows **Restart to update**. If you have 0.1.5 or earlier, install it by hand once, over the old one: your browser profiles are kept.
+
+### New
+- **Cancel** in the Inbox, for takeovers and approvals: your agent is told right away that you won't do it, instead of waiting until the request expires. It gets the status `cancelled`, so what it does next is up to your agent.
 
 ### Fixed
 - **Open** and **Open in browser** in the Inbox showed *"This link is not valid"* for every takeover, question and approval. They open the request now.

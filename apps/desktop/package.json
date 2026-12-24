@@ -23,6 +23,7 @@
     "@tauri-apps/plugin-notification": "^2.2.2",
     "@tauri-apps/plugin-opener": "^2.2.6",
     "@velmlabs/unstuck-protocol": "workspace:*",
+    "@velmlabs/unstuck-viewer": "workspace:*",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },

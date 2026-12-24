@@ -59,6 +59,9 @@ importers:
       '@velmlabs/unstuck-protocol':
         specifier: workspace:*
         version: link:../../protocol
+      '@velmlabs/unstuck-viewer':
+        specifier: workspace:*
+        version: link:../../viewer
       react:
         specifier: ^19.1.0
         version: 19.3.1

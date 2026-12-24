@@ -12,6 +12,7 @@ import { createEngine, createRelayTransport, type LinkInfo } from '@velmlabs/uns
 import type { RelayEvent } from '@velmlabs/unstuck-relay-core';
 import { cdpFor, launchWithCdpPort, RELAY_KEY, startRelay, tapStart } from './relay-harness';
 import { waitFramed } from './framed';
+import { CANCEL_REASON, cancelTakeover } from '../apps/desktop/src/cancel';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const { chromium, devices } = createRequire(import.meta.url)('playwright');
@@ -101,6 +102,35 @@ describe('takeover through a relay, end to end', () => {
     await engine.close();
     await page.close();
   }, 60_000);
+
+  it("Cancel in the desktop app's Inbox tells the agent at once, and a request someone opened stays theirs", async () => {
+    const start = async () => {
+      const page = await agentPage();
+      const links: LinkInfo[] = [];
+      const engine = createEngine({ transport: createRelayTransport({ url: relays.node!.url, agentKey: RELAY_KEY }), onLink: (l) => links.push(l) });
+      const result = engine.takeover(await cdpFor(page), { reason: 'Sign in', timeoutS: 60 });
+      await expect.poll(() => links.length, { timeout: 20_000 }).toBe(1);
+      return { page, engine, result, url: links[0]!.url };
+    };
+    const a = await start();
+    await cancelTakeover(a.url);
+    await expect(a.result).resolves.toMatchObject({ status: 'cancelled', detail: CANCEL_REASON });
+    await expect(cancelTakeover(a.url)).rejects.toThrow();
+
+    const b = await start();
+    const human = await humanBrowser.newPage();
+    await human.goto(b.url);
+    await tapStart(human);
+    await waitFramed(human, 20_000);
+    await expect(cancelTakeover(b.url)).rejects.toThrow(/already opened/);
+    await human.getByRole('button', { name: 'Done' }).click();
+    await expect(b.result).resolves.toMatchObject({ status: 'resolved' });
+    for (const s of [a, b]) {
+      await s.engine.close();
+      await s.page.close();
+    }
+    await human.close();
+  }, 90_000);
 
   it('a phone that was away while the session ended says so when it comes back, instead of "Reconnecting"', async () => {
     const page = await agentPage();
