@@ -298,6 +298,8 @@ export function reduceSidecarEvent(state: DesktopAppState, event: SidecarToApp):
     case 'error':
       return {
         ...state,
+        // The request ended with the engine: Review would have nothing to show.
+        pendingApproval: event.error === 'engine_failed' ? null : state.pendingApproval,
         lastError: event.detail !== undefined ? { error: event.error, detail: event.detail } : { error: event.error },
       };
 

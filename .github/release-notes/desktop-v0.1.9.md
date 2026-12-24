@@ -9,7 +9,7 @@ Requests in the Inbox open again, and you can cancel them.
 
 ### Fixed
 - **Open** and **Open in browser** in the Inbox showed *"This link is not valid"* for every takeover, question and approval. They open the request now.
-- *"… wants to use …"* no longer stays in the main window after you answer the request, it times out or the agent leaves.
+- *"… wants to use …"* no longer stays in the main window after you answer the request, it times out or the agent leaves, so **Review** no longer opens an empty window.
 
 On a Mac, if you update from 0.1.7 or earlier, you sign in once more: since 0.1.8 your sign-in is kept in a file only your Mac account can read instead of the keychain. From 0.1.8, you stay signed in.
 

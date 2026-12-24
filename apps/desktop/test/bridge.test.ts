@@ -105,6 +105,20 @@ describe('isSidecarEvent', () => {
 });
 
 describe('reduceSidecarEvent', () => {
+  it('drops a waiting approval when the engine stops, not on other errors', () => {
+    const waiting = reduceSidecarEvent(createInitialState(), {
+      t: 'approve_request',
+      sessionId: 's1',
+      keyId: 'k',
+      keyName: 'Agent',
+      keyHint: 'ab12',
+      profileId: 'agent',
+      profileName: 'Agent',
+    });
+    expect(reduceSidecarEvent(waiting, { t: 'error', error: 'profile_error' }).pendingApproval?.sessionId).toBe('s1');
+    expect(reduceSidecarEvent(waiting, { t: 'error', error: 'engine_failed' }).pendingApproval).toBeNull();
+  });
+
   it('maps status transitions and clears stale prompts/errors appropriately', () => {
     let state = createInitialState();
     state = reduceSidecarEvent(state, { t: 'error', error: 'desktop_offline', detail: 'reconnecting' });
