@@ -77,6 +77,8 @@ export type SidecarToApp =
       profileId: string;
       profileName: string;
     }
+  /** The request is over: answered (in any window), timed out, or the agent left. */
+  | { t: 'approval_closed'; sessionId: string }
   | { t: 'needs_you'; site: string; kind: CheckKind }
   | { t: 'activity'; at: number; text: string }
   | { t: 'error'; error: SidecarErrorCode; detail?: string }
@@ -236,6 +238,9 @@ export function parseSidecarToApp(raw: string): SidecarToApp | null {
         return null;
       }
       return v as SidecarToApp;
+
+    case 'approval_closed':
+      return isNonEmptyString(v.sessionId) ? (v as SidecarToApp) : null;
 
     case 'needs_you':
       if (typeof v.site !== 'string' || typeof v.kind !== 'string' || !CHECK_KINDS.includes(v.kind)) return null;

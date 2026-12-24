@@ -334,8 +334,11 @@ describe('runDesktopHost', () => {
       error: 'desktop_busy',
     });
 
+    const closed = { t: 'approval_closed', sessionId: 's-timeout' };
+    expect(h.out).not.toContainEqual(closed);
     vi.advanceTimersByTime(DESKTOP_LIMITS.approvalMs);
     await flushMicrotasks(10);
+    expect(h.out).toContainEqual(closed);
 
     expect(h.sockets[0]!.sock.sentText).toContainEqual({
       t: 'refuse',
@@ -414,6 +417,8 @@ describe('runDesktopHost', () => {
     expect(h.out.some((m) => m.t === 'status' && m.state === 'agent')).toBe(true);
 
     // Agent disconnects -> back to ready
+    // Answered in the approval window: every window is told.
+    expect(h.out).toContainEqual({ t: 'approval_closed', sessionId: 's-always-1' });
     h.sockets[0]!.sock.emitText({ t: 'agent_gone', sessionId: 's-always-1', reason: 'closed' });
     await vi.waitFor(() =>
       expect(h.out.filter((m) => m.t === 'status').at(-1)).toMatchObject({ t: 'status', state: 'ready' }),
@@ -758,6 +763,7 @@ describe('runDesktopHost', () => {
     });
     await vi.waitFor(() => expect(h.out.some((m) => m.t === 'approve_request' && m.sessionId === 's-pend-gone')).toBe(true));
     sock.emitText({ t: 'agent_gone', sessionId: 's-pend-gone', reason: 'client_left' });
+    expect(h.out).toContainEqual({ t: 'approval_closed', sessionId: 's-pend-gone' });
 
     // Pending approval interrupted by stop_agent
     const { agentPublicKey: pk3 } = await desktopHandshakeInit(desktopKeys.publicKey, 's-pend-stop');

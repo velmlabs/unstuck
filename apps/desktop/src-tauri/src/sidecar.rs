@@ -562,6 +562,7 @@ fn handle_event(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
     if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
         match ev.event_type() {
             Some("approve_request") => prompts.set(APPROVE_WINDOW_LABEL, Some(ev.0.clone())),
+            Some("approval_closed") => prompts.clear(APPROVE_WINDOW_LABEL),
             Some("needs_you") => prompts.set(NEEDS_YOU_WINDOW_LABEL, Some(ev.0.clone())),
             _ => {}
         }

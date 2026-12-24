@@ -89,6 +89,8 @@ describe('isSidecarEvent', () => {
     expect(isSidecarEvent({ t: 'profiles', profiles: [{ id: '1' }] })).toBe(false);
     expect(isSidecarEvent({ t: 'profile_sites', id: '', sites: [] })).toBe(false);
     expect(isSidecarEvent({ t: 'profile_sites', id: 'default', sites: [{ domain: 'x.com', cookieCount: -1 }] })).toBe(false);
+    expect(isSidecarEvent({ t: 'approval_closed', sessionId: 's' })).toBe(true);
+    expect(isSidecarEvent({ t: 'approval_closed' })).toBe(false);
     expect(isSidecarEvent({ t: 'approve_request', sessionId: '', keyName: 'a', keyHint: 'b', profileName: 'c' })).toBe(false);
     expect(isSidecarEvent({ t: 'needs_you', site: 'x', kind: 'unknown' })).toBe(false);
     expect(isSidecarEvent({ t: 'activity', at: 'now', text: 'hi' })).toBe(false);
@@ -121,6 +123,12 @@ describe('reduceSidecarEvent', () => {
     expect(state.agent).toBeNull();
     expect(state.lastError).toBeNull();
     expect(state.pendingApproval?.sessionId).toBe('s1');
+
+    // Only the request that is over goes away.
+    state = reduceSidecarEvent(state, { t: 'approval_closed', sessionId: 's0' });
+    expect(state.pendingApproval?.sessionId).toBe('s1');
+    state = reduceSidecarEvent(state, { t: 'approval_closed', sessionId: 's1' });
+    expect(state.pendingApproval).toBeNull();
 
     state = reduceSidecarEvent(state, {
       t: 'status',

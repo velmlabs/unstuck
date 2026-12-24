@@ -1119,8 +1119,10 @@ describe('Hub shell integration (App)', () => {
     await click(findButton('Review'));
     expect(windows.openApprove).toHaveBeenCalledTimes(2);
 
-    // Approval answered elsewhere (engine goes offline clears it) -> closes approve window
-    fake.emit({ t: 'status', state: 'offline' });
+    // Answered in the approval window -> the banner goes and that window closes
+    expect(container.textContent).toContain('wants to use');
+    fake.emit({ t: 'approval_closed', sessionId: 's_aux' });
+    expect(container.textContent).not.toContain('wants to use');
     expect(windows.closeAuxiliary).toHaveBeenCalledWith('approve');
 
     // Trigger needs_you -> opens needs-you auxiliary window

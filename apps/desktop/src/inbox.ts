@@ -18,6 +18,7 @@ export interface InboxItem {
   reason: string;
   mode: SessionMode;
   question?: string;
+  /** Opens the takeover: it ends with the link's secret, so it is never stored or logged. */
   viewerUrl: string;
 }
 

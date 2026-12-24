@@ -208,6 +208,24 @@ fn str_field<'a>(v: &'a serde_json::Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(|x| x.as_str())
 }
 
+/// Cloud sends the link without its secret, which is sealed for this computer: puts it back as the `#t=…&k=…` the
+/// viewer reads, with the `&m=` hint of a question or an approval.
+fn with_secret(mut viewer: Url, payload: &serde_json::Value) -> Option<Url> {
+    let secret = |k| str_field(payload, k).filter(|v| !v.is_empty());
+    let mut form = viewer.clone();
+    form.set_query(None);
+    form.query_pairs_mut()
+        .append_pair("t", secret("t")?)
+        .append_pair("k", secret("k")?);
+    match str_field(payload, "mode") {
+        Some("question") => drop(form.query_pairs_mut().append_pair("m", "q")),
+        Some("approval") => drop(form.query_pairs_mut().append_pair("m", "a")),
+        _ => {}
+    }
+    viewer.set_fragment(form.query());
+    Some(viewer)
+}
+
 /// Unseals each alert with the device key; alerts with an untrusted viewer URL or a blob
 /// that does not open are counted as rejected.
 pub fn open_inbox(
@@ -233,6 +251,7 @@ pub fn open_inbox(
                 .or_else(|| str_field(raw, "deviceId").map(str::to_string))
                 .unwrap_or_default();
             let payload = crypto::open_alert(secret, &device_id, session_id, blob)?;
+            let viewer = with_secret(viewer, &payload)?;
             let mode = str_field(&payload, "mode").unwrap_or("control").to_string();
             let agent_name = str_field(raw, "agentName")
                 .or_else(|| str_field(raw, "keyName"))
@@ -394,35 +413,52 @@ mod tests {
     #[test]
     fn open_inbox_unseals_and_rejects() {
         let secret = p256::SecretKey::random(&mut OsRng);
-        let payload = json!({ "t": "takeover", "k": "k", "reason": "captcha", "site": "a.example", "expiresAt": 99, "question": "Pick?" });
+        let payload = json!({ "t": "to+k/n=", "k": "key_1", "reason": "captcha", "site": "a.example", "expiresAt": 99, "question": "Pick?" });
         let good = crypto::seal_alert(&secret.public_key(), "dev1", "s1", &payload);
         let frag_blob = crypto::seal_alert(
             &secret.public_key(),
             "devF",
             "s2",
-            &json!({ "reason": "r", "site": "b", "expiresAt": 1, "mode": "view" }),
+            &json!({ "t": "t2", "k": "k2", "reason": "r", "site": "b", "expiresAt": 1, "mode": "question" }),
+        );
+        // Without its secret a link opens nothing.
+        let no_secret = crypto::seal_alert(
+            &secret.public_key(),
+            "dev1",
+            "s4",
+            &json!({ "t": "", "k": "k", "reason": "r", "site": "b", "expiresAt": 1 }),
         );
         let body = json!({ "alerts": [
-            { "sessionId": "s1", "blob": good, "viewerUrl": "https://view.unstuck.sh/s/s1", "createdAt": 5, "keyName": "Claude" },
+            { "sessionId": "s1", "blob": good, "viewerUrl": "https://view.unstuck.sh/v/0.7.0/s/s1?r=wss%3A%2F%2Frelay.unstuck.sh", "createdAt": 5, "keyName": "Claude" },
             { "sessionId": "s2", "blob": frag_blob, "viewerUrl": "https://view.unstuck.sh/s/s2#x=devF.abc", "createdAt": 6, "agentName": "Bot", "kind": "ask" },
             { "sessionId": "s3", "blob": good, "viewerUrl": "https://evil.example/s/s3" },
             { "sessionId": "s1", "blob": "AAAA", "viewerUrl": "https://view.unstuck.sh/s/s1" },
-            { "blob": good }
+            { "blob": good },
+            { "sessionId": "s4", "blob": no_secret, "viewerUrl": "https://view.unstuck.sh/s/s4" }
         ]});
 
         let (items, rejected) = open_inbox(&body, &secret, None);
         // s1 has no fragment and no device id: it does not open without the configured id.
         assert_eq!(items.len(), 1);
-        assert_eq!(rejected, 4);
+        assert_eq!(rejected, 5);
         assert_eq!(items[0].session_id, "s2");
-        assert_eq!(items[0].mode, "view");
+        assert_eq!(items[0].mode, "question");
+        assert_eq!(
+            items[0].viewer_url,
+            "https://view.unstuck.sh/s/s2#t=t2&k=k2&m=q"
+        );
         assert_eq!(items[0].kind, "ask");
         assert_eq!(items[0].agent_name, "Bot");
         assert_eq!(items[0].key_name, "Bot");
 
         let (items, rejected) = open_inbox(&body, &secret, Some("dev1"));
-        assert_eq!(rejected, 4);
+        assert_eq!(items.len(), 1);
+        assert_eq!(rejected, 5);
         assert_eq!(items[0].session_id, "s1");
+        assert_eq!(
+            items[0].viewer_url,
+            "https://view.unstuck.sh/v/0.7.0/s/s1?r=wss%3A%2F%2Frelay.unstuck.sh#t=to%2Bk%2Fn%3D&k=key_1"
+        );
         assert_eq!(items[0].agent_name, "Claude");
         assert_eq!(items[0].kind, "control");
         assert_eq!(items[0].question.as_deref(), Some("Pick?"));

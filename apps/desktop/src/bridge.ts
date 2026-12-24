@@ -68,6 +68,8 @@ export type SidecarToApp =
       profileId: string;
       profileName: string;
     }
+  /** The request is over: answered (in any window), timed out, or the agent left. */
+  | { t: 'approval_closed'; sessionId: string }
   | { t: 'needs_you'; site: string; kind: CheckKind }
   | { t: 'activity'; at: number; text: string }
   | { t: 'error'; error: SidecarErrorCode; detail?: string }
@@ -186,6 +188,8 @@ export function isSidecarEvent(v: unknown): v is SidecarToApp {
         isNonEmptyString(v.profileId) &&
         typeof v.profileName === 'string'
       );
+    case 'approval_closed':
+      return isNonEmptyString(v.sessionId);
     case 'needs_you':
       return typeof v.site === 'string' && typeof v.kind === 'string' && CHECK_KINDS.includes(v.kind);
     case 'activity':
@@ -268,6 +272,9 @@ export function reduceSidecarEvent(state: DesktopAppState, event: SidecarToApp):
           profileName: event.profileName,
         },
       };
+
+    case 'approval_closed':
+      return state.pendingApproval?.sessionId === event.sessionId ? { ...state, pendingApproval: null } : state;
 
     case 'needs_you':
       return {

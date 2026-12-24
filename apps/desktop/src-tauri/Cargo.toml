@@ -1,6 +1,6 @@
 [package]
 name = "unstuck-desktop"
-version = "0.1.8"
+version = "0.1.9"
 description = "Unstuck Desktop: Tauri 2 shell wrapping the unstuck-engine sidecar"
 authors = ["Velm Labs"]
 license = "Apache-2.0"

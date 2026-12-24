@@ -239,6 +239,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     if (!p) return null;
     clearTimeout(p.timer);
     pendingApproval = null;
+    emit({ t: 'approval_closed', sessionId: p.req.sessionId });
     return p;
   };
 
@@ -458,7 +459,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
 
     const timer = setTimeout(() => {
       if (pendingApproval?.req.sessionId !== req.sessionId) return;
-      pendingApproval = null;
+      clearPendingApproval();
       sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_not_approved' });
       emit({ t: 'activity', at: now(), text: `Approval timed out for ${req.keyName}` });
     }, DESKTOP_LIMITS.approvalMs);
