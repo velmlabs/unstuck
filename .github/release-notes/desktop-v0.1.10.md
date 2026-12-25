@@ -5,8 +5,8 @@ The Agent browser you open yourself is now ordinary Chrome.
 **If you have 0.1.6 or later, this version arrives by itself.** Unstuck downloads it in the background and shows **Restart to update**. If you have 0.1.5 or earlier, install it by hand once, over the old one: your browser profiles are kept.
 
 ### New
-- **Open** and **Open the Agent browser** start ordinary Chrome, without remote control. Chrome tells every site when it is under remote control, and some sites then ask for more checks or refuse the sign-in. Now you sign in, and do a check by hand, without that. The window opens with the tabs you had last time.
-- When an agent connects, Unstuck closes that window and opens it again under remote control, with the same tabs and sign-ins. **Finish what you are typing first:** text you haven't sent can be lost.
+- **Open** and **Open the Agent browser** start ordinary Chrome, without remote control. Chrome tells every site when it is under remote control, and some sites then ask for more checks or refuse the sign-in. Now you sign in, and do a check by hand, without that.
+- When an agent connects, Unstuck closes that window and opens it again under remote control, with the same tabs and sign-ins. **Finish what you are typing first:** text you haven't sent can be lost. On Windows, sites that sign you out whenever Chrome closes also ask you to sign in again.
 - After an agent has finished, its window stays under remote control until you click **Open** again.
 
 Sites can still see remote control while an agent is connected, and can still ask for a check then.

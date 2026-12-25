@@ -1220,7 +1220,7 @@ describe('runDesktopHost', () => {
       await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'accept', sessionId: 's-1' }));
       expect(h.ordinary[0]!.closeSpy).toHaveBeenCalled();
       expect(h.launches).toEqual([
-        { mode: 'ordinary', restoreTabs: true },
+        { mode: 'ordinary', restoreTabs: false },
         { mode: 'controlled', restoreTabs: true, headless: undefined },
       ]);
       expect(h.out).toContainEqual({ t: 'activity', at: 1700000000000, text: 'Restarted the Agent browser so Claude can use it' });
@@ -1252,7 +1252,7 @@ describe('runDesktopHost', () => {
       h.sendApp({ t: 'open_agent_browser' });
       h.sendApp({ t: 'open_agent_browser' });
       await vi.waitFor(() => expect(h.ordinary).toHaveLength(2));
-      expect(h.launches.map((l) => l.restoreTabs)).toEqual([true, false]);
+      expect(h.launches.map((l) => l.restoreTabs)).toEqual([false, false]);
       h.ordinary[1]!.exit(); // the second Chrome hands over to the first and exits
       h.sendApp({ t: 'profile_list' });
       await vi.waitFor(() => expect(lastProfiles(h)).toMatchObject({ profiles: [{ active: true }] }));

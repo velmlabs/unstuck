@@ -26,14 +26,15 @@ it('switches ordinary -> controlled -> ordinary', async () => {
     if (firstVisit) res.setHeader('set-cookie', ['a=1', 'b=1; max-age=99999']);
     firstVisit = false;
     res.setHeader('content-type', 'text/html');
-    res.end('<script>fetch("/seen?w=" + navigator.webdriver + "&c=" + encodeURIComponent(document.cookie))</script>');
+    res.end('<script>fetch("/seen?w=" + navigator.webdriver + "&c=" + encodeURIComponent(document.cookie), { cache: "no-store" })</script>');
   });
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
   const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/page`;
 
   // Linux (not a supported desktop) runs headless and stops ordinary Chrome with a signal, which can lose tabs and
   // cookies: there the page is opened each time, and only the remote-control signal is checked.
-  const cookies = linux ? expect.any(String) : 'a=1; b=1';
+  // Chrome on Windows drops the cookies that last until it closes (a) when its last window closes.
+  const cookies = linux ? expect.any(String) : process.platform === 'win32' ? expect.stringContaining('b=1') : 'a=1; b=1';
   const base = { browserPath, profileDir: path.join(tmp, 'profile'), headless: linux };
   const visit = async (webdriver: string, chrome: { close(): Promise<void> }) => {
     step++;
@@ -54,7 +55,7 @@ it('switches ordinary -> controlled -> ordinary', async () => {
     const openPage = ((cmd: string, args: string[], opts: object) =>
       spawn(cmd, cmd === browserPath ? [...args, url] : args, opts)) as typeof spawn;
     const restored = linux ? { spawn: openPage } : { restoreTabs: true };
-    await visit('false', await launchOrdinaryChrome({ ...base, spawn: openPage, restoreTabs: true }));
+    await visit('false', await launchOrdinaryChrome({ ...base, spawn: openPage }));
     await visit('true', await launchDesktopChrome({ ...base, ...restored, downloadsDir: tmp }));
     await visit('false', await launchOrdinaryChrome({ ...base, ...restored }));
   } finally {

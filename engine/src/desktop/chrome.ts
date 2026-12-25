@@ -165,7 +165,7 @@ function chromeCloser(o: LaunchOptions, proc: ChildProcess, pid: number, ask: (s
 const macQuitScript = (pid: number): string =>
   `ObjC.import('AppKit'); if (!$.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid}).terminate) throw new Error('not running');`;
 
-/** macOS: the same as Quit in the Dock, for this process. It keeps the tabs; Browser.close closes them first there. */
+/** macOS: the same as Quit in the Dock, for this process. It keeps tabs and sign-ins. */
 function quitOnMac(o: LaunchOptions, pid: number, stop: () => void): void {
   const asker = (o.spawn ?? nodeSpawn)('/usr/bin/osascript', ['-l', 'JavaScript', '-e', macQuitScript(pid)], { stdio: 'ignore' });
   asker.once('error', stop);
