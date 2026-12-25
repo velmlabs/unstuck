@@ -1,5 +1,6 @@
-// Finds and launches headful desktop Chrome (or Edge on Windows) with a persistent profile over a CDP pipe.
-import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
+// Finds and launches headful desktop Chrome (or Edge on Windows) with a persistent profile: over a CDP pipe for an
+// agent, or as ordinary Chrome (no remote control) for the person.
+import { execFile, spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +8,8 @@ import type { Readable, Writable } from 'node:stream';
 import { PipeCdp } from './pipe-cdp';
 
 const STOP_GRACE_MS = 3_000;
+/** With the grace period, stays under the 5 seconds the app gives the engine to quit. */
+const KILL_AFTER_MS = 1_000;
 
 export interface DesktopBrowserMatch {
   path: string;
@@ -56,10 +59,11 @@ export function findDesktopBrowser(
   return null;
 }
 
-export interface LaunchDesktopChromeOptions {
+interface LaunchOptions {
   browserPath: string;
   profileDir: string;
-  downloadsDir: string;
+  /** Reopen the tabs of the Chrome that was just closed on this profile. */
+  restoreTabs?: boolean;
   spawn?: typeof nodeSpawn;
   headless?: boolean;
   env?: Record<string, string | undefined>;
@@ -68,39 +72,35 @@ export interface LaunchDesktopChromeOptions {
   killProcess?: (pid: number, signal: NodeJS.Signals) => void;
 }
 
+export interface LaunchDesktopChromeOptions extends LaunchOptions {
+  downloadsDir: string;
+}
+
+export type LaunchOrdinaryChromeOptions = LaunchOptions;
+
 export interface LaunchedDesktopChrome {
   cdp: PipeCdp;
   pid: number;
   close(): Promise<void>;
 }
 
-/** Launches headful Chrome with a persistent profile communicating over CDP fds 3/4. */
-export async function launchDesktopChrome(o: LaunchDesktopChromeOptions): Promise<LaunchedDesktopChrome> {
-  const spawnImpl = o.spawn ?? nodeSpawn;
-  const platform = o.platform ?? process.platform;
-  const env = o.env ?? process.env;
-  const killProcess = o.killProcess ?? ((pid: number, signal: NodeJS.Signals) => process.kill(pid, signal));
-  const graceMs = o.stopGraceMs ?? STOP_GRACE_MS;
+export interface OrdinaryChrome {
+  pid: number;
+  onExit(h: () => void): void;
+  close(): Promise<void>;
+}
 
-  const args = [
-    '--remote-debugging-pipe',
-    `--user-data-dir=${o.profileDir}`,
-    '--no-first-run',
-    '--no-default-browser-check',
-    '--start-minimized',
-  ];
-  if (o.headless ?? env.UNSTUCK_DESKTOP_HEADLESS === '1') {
-    args.push('--headless=new');
-  }
+const hasExited = (proc: ChildProcess): boolean => proc.exitCode !== null || proc.signalCode !== null;
 
-  const spawnOpts: SpawnOptions =
-    platform === 'win32'
-      ? { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], windowsHide: true, detached: false }
-      : { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], detached: true };
+function profileArgs(o: LaunchOptions): string[] {
+  const args = [`--user-data-dir=${o.profileDir}`, '--no-first-run', '--no-default-browser-check'];
+  if (o.restoreTabs) args.push('--restore-last-session');
+  if (o.headless ?? (o.env ?? process.env).UNSTUCK_DESKTOP_HEADLESS === '1') args.push('--headless=new');
+  return args;
+}
 
-  const proc: ChildProcess = spawnImpl(o.browserPath, args, spawnOpts);
-  proc.stderr?.resume();
-
+async function startChrome(o: LaunchOptions, args: string[], opts: SpawnOptions): Promise<{ proc: ChildProcess; pid: number }> {
+  const proc = (o.spawn ?? nodeSpawn)(o.browserPath, args, opts);
   const pid = await new Promise<number>((resolve, reject) => {
     if (proc.pid !== undefined) {
       resolve(proc.pid);
@@ -109,19 +109,22 @@ export async function launchDesktopChrome(o: LaunchDesktopChromeOptions): Promis
     proc.once('spawn', () => resolve(proc.pid!));
     proc.once('error', (err) => reject(new Error(`could not start ${o.browserPath}: ${err.message}`)));
   });
+  return { proc, pid };
+}
 
-  const writeStream = proc.stdio[3] as Writable | null | undefined;
-  const readStream = proc.stdio[4] as Readable | null | undefined;
-  if (!writeStream || !readStream) {
-    throw new Error('Chrome did not expose CDP pipe streams on fds 3 and 4');
-  }
+/**
+ * Closes Chrome: `ask` requests a normal quit, which saves the newest cookies (a signal can lose them). When Chrome is
+ * still there after the grace period it is stopped, and then killed with its helpers.
+ */
+function chromeCloser(o: LaunchOptions, proc: ChildProcess, pid: number, ask: (stop: () => void) => void): () => Promise<void> {
+  const spawnImpl = o.spawn ?? nodeSpawn;
+  const windows = (o.platform ?? process.platform) === 'win32';
+  const killProcess = o.killProcess ?? ((p: number, signal: NodeJS.Signals) => process.kill(p, signal));
 
-  const cdp = new PipeCdp(writeStream, readStream);
-
-  let closing: Promise<void> | null = null;
-  const signalPosix = (sig: NodeJS.Signals) => {
+  const signal = (target: number, sig: NodeJS.Signals) => {
+    if (hasExited(proc)) return;
     try {
-      killProcess(-pid, sig);
+      killProcess(target, sig);
     } catch {
       try {
         proc.kill(sig);
@@ -130,36 +133,133 @@ export async function launchDesktopChrome(o: LaunchDesktopChromeOptions): Promis
       }
     }
   };
+  const stop = () => {
+    if (!windows) {
+      signal(pid, 'SIGTERM');
+      return;
+    }
+    const fallbackKill = () => {
+      if (!hasExited(proc)) proc.kill();
+    };
+    const killer = spawnImpl('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    killer.once('error', fallbackKill);
+    killer.once('exit', (code) => {
+      if (code !== 0) fallbackKill();
+    });
+  };
 
-  const close = (): Promise<void> =>
+  let closing: Promise<void> | null = null;
+  return () =>
     (closing ??= (async () => {
-      if (proc.exitCode !== null || proc.signalCode !== null) return;
+      if (hasExited(proc)) return;
+      const graceMs = o.stopGraceMs ?? STOP_GRACE_MS;
       const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()));
-      if (platform === 'win32') {
-        const fallbackKill = () => {
-          if (proc.exitCode !== null || proc.signalCode !== null) return;
-          try {
-            proc.kill();
-          } catch {
-            // already exited
-          }
-        };
-        const killer = spawnImpl('taskkill', ['/PID', String(pid), '/T', '/F'], {
-          stdio: 'ignore',
-          windowsHide: true,
-        });
-        killer.once('error', fallbackKill);
-        killer.once('exit', (code) => {
-          if (code !== 0) fallbackKill();
-        });
-        await exited;
-      } else {
-        signalPosix('SIGTERM');
-        const timer = setTimeout(() => signalPosix('SIGKILL'), graceMs);
-        await exited;
-        clearTimeout(timer);
-      }
+      const timers = [setTimeout(stop, graceMs)];
+      if (!windows) timers.push(setTimeout(() => signal(-pid, 'SIGKILL'), graceMs + KILL_AFTER_MS));
+      ask(stop);
+      await exited;
+      timers.forEach(clearTimeout);
     })());
+}
 
+/** Launches headful Chrome with a persistent profile communicating over CDP fds 3/4. */
+export async function launchDesktopChrome(o: LaunchDesktopChromeOptions): Promise<LaunchedDesktopChrome> {
+  const windows = (o.platform ?? process.platform) === 'win32';
+  const { proc, pid } = await startChrome(o, ['--remote-debugging-pipe', ...profileArgs(o), '--start-minimized'], {
+    stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
+    ...(windows ? { windowsHide: true, detached: false } : { detached: true }),
+  });
+  proc.stderr?.resume();
+
+  const writeStream = proc.stdio[3] as Writable | null | undefined;
+  const readStream = proc.stdio[4] as Readable | null | undefined;
+  if (!writeStream || !readStream) {
+    throw new Error('Chrome did not expose CDP pipe streams on fds 3 and 4');
+  }
+
+  const cdp = new PipeCdp(writeStream, readStream);
+  const close = chromeCloser(o, proc, pid, (stop) => {
+    try {
+      cdp.send({ id: 0, method: 'Browser.close' });
+    } catch {
+      stop(); // the pipe is gone
+    }
+  });
   return { cdp, pid, close };
+}
+
+const macQuitScript = (pid: number): string =>
+  `ObjC.import('AppKit'); if (!$.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid}).terminate) throw new Error('not running');`;
+
+/**
+ * Launches the same profile as ordinary Chrome, with no remote control, for the person to use while no agent is
+ * connected. When Chrome already has the profile open, it shows a window there and this process exits.
+ */
+export async function launchOrdinaryChrome(o: LaunchOrdinaryChromeOptions): Promise<OrdinaryChrome> {
+  const platform = o.platform ?? process.platform;
+  const { proc, pid } = await startChrome(o, profileArgs(o), { stdio: 'ignore', detached: platform !== 'win32' });
+  const close = chromeCloser(o, proc, pid, (stop) => {
+    if (platform !== 'win32' && platform !== 'darwin') {
+      stop();
+      return;
+    }
+    // Windows: without /F, taskkill asks the windows to close. macOS: the same as Quit in the Dock, for this process.
+    const [cmd, args] =
+      platform === 'win32'
+        ? ['taskkill', ['/PID', String(pid), '/T']]
+        : ['/usr/bin/osascript', ['-l', 'JavaScript', '-e', macQuitScript(pid)]];
+    const asker = (o.spawn ?? nodeSpawn)(cmd, args, { stdio: 'ignore', windowsHide: true });
+    asker.once('error', stop);
+    asker.once('exit', (code) => {
+      if (code !== 0 && platform === 'darwin') stop();
+    });
+  });
+  return {
+    pid,
+    onExit: (h) => {
+      if (hasExited(proc)) h();
+      else proc.once('exit', () => h());
+    },
+    close,
+  };
+}
+
+/**
+ * Closes an ordinary Chrome that an earlier engine run left open on this profile (after a crash): while it runs, a
+ * controlled Chrome can't start there. Chrome's own lock names the process; it is only touched when its command line
+ * is for this profile. Returns whether one was closed. macOS and Linux only: Windows has no readable lock.
+ */
+export async function closeLeftoverChrome(
+  profileDir: string,
+  o: { platform?: NodeJS.Platform; graceMs?: number } = {},
+): Promise<boolean> {
+  if ((o.platform ?? process.platform) === 'win32') return false;
+  let pid: number;
+  try {
+    pid = Number(/-(\d+)$/.exec(fs.readlinkSync(path.join(profileDir, 'SingletonLock')))?.[1]);
+  } catch {
+    return false;
+  }
+  if (!pid) return false;
+  const isOurs = () =>
+    new Promise<boolean>((resolve) => {
+      execFile('ps', ['-ww', '-o', 'command=', '-p', String(pid)], (err, stdout) => {
+        resolve(!err && `${stdout.trim()} `.includes(`--user-data-dir=${profileDir} `));
+      });
+    });
+  if (!(await isOurs())) return false;
+  try {
+    process.kill(pid, 'SIGTERM');
+    const deadline = Date.now() + (o.graceMs ?? STOP_GRACE_MS);
+    while (await isOurs()) {
+      if (Date.now() > deadline) {
+        process.kill(pid, 'SIGKILL');
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  } catch {
+    // It exited in between.
+  }
+  return true;
 }

@@ -18,7 +18,7 @@ import {
 import { PipeCdp } from '../../src/desktop/pipe-cdp';
 import { SEEN_AGENT_KEYS_MAX, hostSocketUrl, runDesktopHost, wrapWebSocket, type DesktopHostDeps, type HostSocket } from '../../src/desktop/host';
 import type { SidecarToApp } from '../../src/desktop/app-protocol';
-import type { LaunchedDesktopChrome } from '../../src/desktop/chrome';
+import type { LaunchDesktopChromeOptions, LaunchedDesktopChrome, LaunchOrdinaryChromeOptions, OrdinaryChrome } from '../../src/desktop/chrome';
 import type { AttachDesktopGuardOptions, DesktopGuard } from '../../src/desktop/guard';
 import { createDesktopProxy, type DesktopProxyOptions } from '../../src/desktop/proxy';
 
@@ -107,6 +107,16 @@ function makeFakeChrome(): {
   };
 }
 
+function makeFakeOrdinary() {
+  const handlers: Array<() => void> = [];
+  const exit = () => {
+    for (const h of handlers.splice(0)) h();
+  };
+  const closeSpy = vi.fn(async () => exit());
+  const chrome: OrdinaryChrome = { pid: 222, onExit: (h) => void handlers.push(h), close: closeSpy };
+  return { chrome, exit, closeSpy };
+}
+
 async function generateDesktopKeys() {
   const pair = (await crypto.subtle.generateKey(
     { name: 'ECDH', namedCurve: 'P-256' },
@@ -161,6 +171,8 @@ describe('runDesktopHost', () => {
 
     const sockets: Array<{ url: string; protocols: string[]; sock: FakeHostSocket }> = [];
     const chromeInstances: Array<ReturnType<typeof makeFakeChrome>> = [];
+    const launches: Array<{ mode: 'controlled' | 'ordinary'; restoreTabs?: boolean; headless?: boolean }> = [];
+    const ordinary: Array<ReturnType<typeof makeFakeOrdinary>> = [];
     let lastGuardOpts: AttachDesktopGuardOptions | null = null;
     const proxyOpts: DesktopProxyOptions[] = [];
     const guardDone = vi.fn();
@@ -174,7 +186,14 @@ describe('runDesktopHost', () => {
         return sock;
       },
       findBrowser: () => ({ path: '/fake/chrome', kind: 'chrome' }),
-      launchChrome: async () => {
+      launchOrdinary: async (o: LaunchOrdinaryChromeOptions) => {
+        launches.push({ mode: 'ordinary', restoreTabs: o.restoreTabs });
+        const c = makeFakeOrdinary();
+        ordinary.push(c);
+        return c.chrome;
+      },
+      launchChrome: async (o: LaunchDesktopChromeOptions) => {
+        launches.push({ mode: 'controlled', restoreTabs: o.restoreTabs, headless: o.headless });
         const c = makeFakeChrome();
         chromeInstances.push(c);
         return c.launched;
@@ -221,6 +240,8 @@ describe('runDesktopHost', () => {
       stderrText: () => stderrText,
       sockets,
       chromeInstances,
+      launches,
+      ordinary,
       proxyOpts,
       guard: { opts: () => lastGuardOpts, done: guardDone, cantSolve: guardCantSolve, dispose: guardDispose },
       done,
@@ -621,9 +642,10 @@ describe('runDesktopHost', () => {
     h.sendApp({ t: 'profile_delete', id: 'agent' });
     await vi.waitFor(() => expect(h.out.some((m) => m.t === 'error' && m.error === 'profile_error')).toBe(true));
 
-    // open_agent_browser launches Chrome for default profile
+    // open_agent_browser opens ordinary Chrome for the default profile
     h.sendApp({ t: 'open_agent_browser' });
-    await vi.waitFor(() => expect(h.chromeInstances).toHaveLength(1));
+    await vi.waitFor(() => expect(h.ordinary).toHaveLength(1));
+    expect(h.chromeInstances).toHaveLength(0);
 
     // settings updates askEveryConnect so allowedKeys still prompts
     h.sendApp({ t: 'settings', allowPrivate: true, askEveryConnect: true, allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
@@ -676,6 +698,9 @@ describe('runDesktopHost', () => {
 
     // 2. Chrome launch error refuses chrome_missing with detail
     const launchFail = setup({
+      launchOrdinary: async () => {
+        throw new Error('spawn ENOENT');
+      },
       launchChrome: async () => {
         throw new Error('spawn ENOENT');
       },
@@ -1088,21 +1113,6 @@ describe('runDesktopHost', () => {
       }),
     );
 
-    // Open browser (running profile) -> reuses existing browser without launching headless Chrome
-    const beforeOpenLaunches = launchCalls.length;
-    h.sendApp({ t: 'open_agent_browser', profileId: 'agent' });
-    await vi.waitFor(() => expect(launchCalls.length).toBe(beforeOpenLaunches + 1));
-    h.out.length = 0;
-    h.sendApp({ t: 'profile_sites', id: 'agent' });
-    await vi.waitFor(() =>
-      expect(h.out).toContainEqual({
-        t: 'profile_sites',
-        id: 'agent',
-        sites: [{ domain: 'linear.app', cookieCount: 1 }],
-      }),
-    );
-    expect(launchCalls.length).toBe(beforeOpenLaunches + 1);
-
     // Unknown profile -> profile_error
     h.sendApp({ t: 'profile_sites', id: 'nonexistent' });
     h.sendApp({ t: 'profile_clear_site', id: 'nonexistent', domain: 'linear.app' });
@@ -1122,13 +1132,13 @@ describe('runDesktopHost', () => {
 
     // Non-chrome_missing error on profile_sites / profile_clear_site -> profile_error
     h.out.length = 0;
+    browserMissing = false;
     h.sendApp({ t: 'profile_clear_site', id: 'agent', domain: '...' });
     await vi.waitFor(() =>
       expect(h.out.some((m) => m.t === 'error' && m.error === 'profile_error')).toBe(true),
     );
 
     // Active agent session reuses proxy.engine()
-    browserMissing = false;
     const sock = h.sockets[0]!.sock;
     sock.emitOpen();
     h.sendApp({ t: 'settings', allowPrivate: false, askEveryConnect: false, allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
@@ -1184,6 +1194,113 @@ describe('runDesktopHost', () => {
     });
     return init;
   }
+
+  describe('ordinary Chrome while no agent is connected', () => {
+    async function ready(overrides: Partial<DesktopHostDeps> = {}) {
+      const h = setup(overrides);
+      h.startHost({ allowedKeys: [{ keyId: 'key_ok', profileId: 'agent' }] });
+      await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
+      const sock = h.sockets[0]!.sock;
+      sock.emitOpen();
+      return { h, sock };
+    }
+    const quit = async (h: ReturnType<typeof setup>) => {
+      h.sendApp({ t: 'quit' });
+      await expect(h.done).resolves.toBe(0);
+    };
+    const lastProfiles = (h: ReturnType<typeof setup>) => h.out.filter((m) => m.t === 'profiles').at(-1);
+
+    it('restarts it under control, with its tabs, when an agent connects', async () => {
+      const { h, sock } = await ready();
+      h.sendApp({ t: 'open_agent_browser' });
+      await vi.waitFor(() => expect(h.ordinary).toHaveLength(1));
+      await vi.waitFor(() => expect(lastProfiles(h)).toMatchObject({ profiles: [{ id: 'agent', active: true }] }));
+
+      await connectAgent(h, sock, 's-1');
+      await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'accept', sessionId: 's-1' }));
+      expect(h.ordinary[0]!.closeSpy).toHaveBeenCalled();
+      expect(h.launches).toEqual([
+        { mode: 'ordinary', restoreTabs: false },
+        { mode: 'controlled', restoreTabs: true, headless: undefined },
+      ]);
+      expect(h.out).toContainEqual({ t: 'activity', at: 1700000000000, text: 'Restarted the Agent browser so Claude can use it' });
+      await quit(h);
+    });
+
+    it('leaves the browser alone while an agent uses it, and opens it as ordinary Chrome afterwards', async () => {
+      const { h, sock } = await ready();
+      await connectAgent(h, sock, 's-1');
+      await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'accept', sessionId: 's-1' }));
+      expect(h.launches).toEqual([{ mode: 'controlled', restoreTabs: false, headless: undefined }]);
+
+      h.sendApp({ t: 'open_agent_browser' });
+      h.sendApp({ t: 'stop_agent' });
+      await vi.waitFor(() => expect(h.out).toContainEqual({ t: 'activity', at: 1700000000000, text: 'Agent stopped' }));
+      expect(h.launches).toHaveLength(1);
+      expect(h.chromeInstances[0]!.closeSpy).not.toHaveBeenCalled();
+
+      h.sendApp({ t: 'open_agent_browser' });
+      await vi.waitFor(() => expect(h.ordinary).toHaveLength(1));
+      expect(h.chromeInstances[0]!.closeSpy).toHaveBeenCalled();
+      expect(h.launches[1]).toEqual({ mode: 'ordinary', restoreTabs: true });
+      await quit(h);
+      expect(h.ordinary[0]!.closeSpy).toHaveBeenCalled();
+    });
+
+    it('brings up the open window on a second click, and forgets it once the person closes it', async () => {
+      const { h, sock } = await ready();
+      h.sendApp({ t: 'open_agent_browser' });
+      h.sendApp({ t: 'open_agent_browser' });
+      await vi.waitFor(() => expect(h.ordinary).toHaveLength(2));
+      expect(h.launches.map((l) => l.restoreTabs)).toEqual([false, false]);
+      h.ordinary[1]!.exit(); // the second Chrome hands over to the first and exits
+      h.sendApp({ t: 'profile_list' });
+      await vi.waitFor(() => expect(lastProfiles(h)).toMatchObject({ profiles: [{ active: true }] }));
+
+      h.ordinary[0]!.exit();
+      await vi.waitFor(() => expect(lastProfiles(h)).toMatchObject({ profiles: [{ active: false }] }));
+      await connectAgent(h, sock, 's-1');
+      await vi.waitFor(() => expect(sock.sentText).toContainEqual({ t: 'accept', sessionId: 's-1' }));
+      expect(h.launches.at(-1)).toMatchObject({ mode: 'controlled', restoreTabs: false });
+      await quit(h);
+    });
+
+    it('closes a browser that finishes starting while the app quits', async () => {
+      let finish!: () => void;
+      const fake = makeFakeOrdinary();
+      const launching = vi.fn(() => new Promise<OrdinaryChrome>((r) => (finish = () => r(fake.chrome))));
+      const { h } = await ready({ launchOrdinary: launching });
+      h.sendApp({ t: 'open_agent_browser' });
+      await vi.waitFor(() => expect(launching).toHaveBeenCalled());
+      h.stdin.end();
+      finish();
+      await expect(h.done).resolves.toBe(0);
+      expect(fake.closeSpy).toHaveBeenCalled();
+    });
+
+    it('closes it for a moment to list the sites, then opens it again', async () => {
+      const { h } = await ready({
+        launchChrome: async () => {
+          const c = makeFakeChrome();
+          const send = c.launched.cdp.send.bind(c.launched.cdp);
+          c.launched.cdp.send = (m: any) => {
+            send(m);
+            setTimeout(() => c.sendFromChrome({ id: m.id, result: { cookies: [{ name: 'a', domain: 'x.com' }] } }), 0);
+          };
+          return c.launched;
+        },
+      });
+      h.sendApp({ t: 'open_agent_browser' });
+      h.sendApp({ t: 'profile_sites', id: 'agent' });
+      await vi.waitFor(() =>
+        expect(h.out).toContainEqual({ t: 'profile_sites', id: 'agent', sites: [{ domain: 'x.com', cookieCount: 1 }] }),
+      );
+      await vi.waitFor(() => expect(h.ordinary).toHaveLength(2));
+      expect(h.ordinary[0]!.closeSpy).toHaveBeenCalled();
+      expect(h.launches.at(-1)).toEqual({ mode: 'ordinary', restoreTabs: true });
+      await quit(h);
+    });
+  });
 
   it('refuses a replayed agent frame (an agent public key it has already seen), even after the session ended', async () => {
     const h = setup();

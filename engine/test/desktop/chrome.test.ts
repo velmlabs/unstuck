@@ -5,7 +5,8 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { describe, expect, it, vi } from 'vitest';
-import { findDesktopBrowser, launchDesktopChrome } from '../../src/desktop/chrome';
+import { spawn } from 'node:child_process';
+import { closeLeftoverChrome, findDesktopBrowser, launchDesktopChrome, launchOrdinaryChrome } from '../../src/desktop/chrome';
 
 function makeFakeProc(pid: number | null = 4242) {
   const proc = new EventEmitter() as ChildProcess & {
@@ -118,7 +119,7 @@ describe('launchDesktopChrome', () => {
       return proc;
     });
     const killProcess = vi.fn((pid: number, sig: NodeJS.Signals) => {
-      expect(pid).toBe(-9001);
+      expect(pid).toBe(9001);
       proc.signalCode = sig;
       proc.emit('exit', null, sig);
     });
@@ -130,6 +131,7 @@ describe('launchDesktopChrome', () => {
       spawn: fakeSpawn as unknown as typeof import('node:child_process').spawn,
       platform: 'darwin',
       env: {},
+      stopGraceMs: 10,
       killProcess,
     });
 
@@ -158,7 +160,7 @@ describe('launchDesktopChrome', () => {
     expect(msgs).toEqual([{ id: 1, result: { product: 'Chrome' } }]);
 
     await launched.close();
-    expect(killProcess).toHaveBeenCalledWith(-9001, 'SIGTERM');
+    expect(killProcess).toHaveBeenCalledWith(9001, 'SIGTERM');
 
     // Calling close() a second time is a no-op
     await launched.close();
@@ -176,6 +178,7 @@ describe('launchDesktopChrome', () => {
       spawn: fakeSpawn as unknown as typeof import('node:child_process').spawn,
       platform: 'linux',
       env: { UNSTUCK_DESKTOP_HEADLESS: '1' },
+      stopGraceMs: 10,
       killProcess: () => {
         proc.signalCode = 'SIGTERM';
         proc.emit('exit', null, 'SIGTERM');
@@ -217,13 +220,13 @@ describe('launchDesktopChrome', () => {
     });
 
     await launched.close();
-    expect(killProcess).toHaveBeenCalledWith(-9003, 'SIGTERM');
+    expect(killProcess).toHaveBeenCalledWith(9003, 'SIGTERM');
     expect(proc.kill).toHaveBeenCalledWith('SIGTERM');
     expect(killProcess).toHaveBeenCalledWith(-9003, 'SIGKILL');
   });
 
   it('uses windowsHide and kills process tree with taskkill on win32', async () => {
-    const { proc } = makeFakeProc(7777);
+    const { proc, fd3 } = makeFakeProc(7777);
     const killerProc = new EventEmitter() as ChildProcess;
     const spawnCalls: Array<{ cmd: string; args: readonly string[]; opts: SpawnOptions }> = [];
     const fakeSpawn = vi.fn((cmd: string, args: readonly string[], opts: SpawnOptions) => {
@@ -246,12 +249,17 @@ describe('launchDesktopChrome', () => {
       spawn: fakeSpawn as unknown as typeof import('node:child_process').spawn,
       platform: 'win32',
       env: {},
+      stopGraceMs: 10,
     });
 
     expect(spawnCalls[0]!.opts.windowsHide).toBe(true);
     expect(spawnCalls[0]!.opts.detached).toBe(false);
 
+    const asked: string[] = [];
+    fd3.on('data', (c: Buffer) => asked.push(c.toString('utf8')));
     await launched.close();
+    // Chrome is asked to close first, so it can save the newest sign-ins; the kill is the fallback.
+    expect(asked.join('')).toContain('Browser.close');
     expect(spawnCalls[1]!.cmd).toBe('taskkill');
     expect(spawnCalls[1]!.args).toEqual(['/PID', '7777', '/T', '/F']);
     expect(spawnCalls[1]!.opts.windowsHide).toBe(true);
@@ -275,6 +283,7 @@ describe('launchDesktopChrome', () => {
       spawn: fakeSpawn as unknown as typeof import('node:child_process').spawn,
       platform: 'win32',
       env: {},
+      stopGraceMs: 10,
     });
 
     await launched.close();
@@ -299,6 +308,7 @@ describe('launchDesktopChrome', () => {
       spawn: fakeSpawn as unknown as typeof import('node:child_process').spawn,
       platform: 'win32',
       env: {},
+      stopGraceMs: 10,
     });
 
     await launched.close();
@@ -317,6 +327,7 @@ describe('launchDesktopChrome', () => {
       spawn: (() => proc) as unknown as typeof import('node:child_process').spawn,
       platform: 'linux',
       env: {},
+      stopGraceMs: 10,
       killProcess,
     });
 
@@ -383,6 +394,7 @@ setInterval(() => {}, 10_000);
       browserPath: fakeBin,
       profileDir: path.join(dir, 'profile'),
       downloadsDir: path.join(dir, 'downloads'),
+      stopGraceMs: 100,
       env: {},
     });
 
@@ -400,4 +412,227 @@ setInterval(() => {}, 10_000);
     // Verify process is actually gone
     expect(() => process.kill(launched.pid, 0)).toThrow();
   });
+});
+
+type Spawn = typeof import('node:child_process').spawn;
+
+describe('restoreTabs', () => {
+  it('reopens the previous tabs only when asked', async () => {
+    const { proc } = makeFakeProc(9100);
+    const fakeSpawn = vi.fn((_cmd: string, _args: string[]) => proc);
+    const base = {
+      browserPath: '/chrome',
+      profileDir: '/tmp/p',
+      downloadsDir: '/tmp/d',
+      spawn: fakeSpawn as unknown as Spawn,
+      platform: 'linux' as const,
+      env: {},
+    };
+    await launchDesktopChrome(base);
+    await launchDesktopChrome({ ...base, restoreTabs: true });
+    expect(fakeSpawn.mock.calls[0]![1]).not.toContain('--restore-last-session');
+    expect(fakeSpawn.mock.calls[1]![1]).toContain('--restore-last-session');
+  });
+});
+
+describe('launchOrdinaryChrome', () => {
+  it('starts Chrome on the profile without remote control, and reports when it exits', async () => {
+    const { proc } = makeFakeProc(9200);
+    const fakeSpawn = vi.fn((_cmd: string, _args: string[], _opts: SpawnOptions) => proc);
+    const killProcess = vi.fn(() => {
+      proc.signalCode = 'SIGTERM';
+      proc.emit('exit', null, 'SIGTERM');
+    });
+    const chrome = await launchOrdinaryChrome({
+      browserPath: '/chrome',
+      profileDir: '/tmp/p',
+      restoreTabs: true,
+      spawn: fakeSpawn as unknown as Spawn,
+      platform: 'linux',
+      env: {},
+      stopGraceMs: 10,
+      killProcess,
+    });
+    const [cmd, args, opts] = fakeSpawn.mock.calls[0]!;
+    expect(cmd).toBe('/chrome');
+    expect(args).toEqual(['--user-data-dir=/tmp/p', '--no-first-run', '--no-default-browser-check', '--restore-last-session']);
+    expect(opts).toEqual({ stdio: 'ignore', detached: true });
+
+    const onExit = vi.fn();
+    chrome.onExit(onExit);
+    await chrome.close();
+    expect(killProcess).toHaveBeenCalledWith(9200, 'SIGTERM');
+    expect(onExit).toHaveBeenCalledTimes(1);
+    const late = vi.fn();
+    chrome.onExit(late);
+    expect(late).toHaveBeenCalledTimes(1);
+  });
+
+  it('on win32 asks Chrome to close, and forces it only when it stays open', async () => {
+    const { proc } = makeFakeProc(9201);
+    const kills: string[][] = [];
+    const fakeSpawn = vi.fn((cmd: string, args: string[]) => {
+      if (cmd !== 'taskkill') return proc;
+      kills.push(args);
+      const killer = new EventEmitter();
+      queueMicrotask(() => {
+        killer.emit('exit', 0);
+        if (args.includes('/F')) {
+          proc.exitCode = 1;
+          proc.emit('exit', 1, null);
+        }
+      });
+      return killer;
+    });
+    const chrome = await launchOrdinaryChrome({
+      browserPath: 'C:\\chrome.exe',
+      profileDir: 'C:\\p',
+      spawn: fakeSpawn as unknown as Spawn,
+      platform: 'win32',
+      env: { UNSTUCK_DESKTOP_HEADLESS: '1' },
+      stopGraceMs: 10,
+    });
+    expect(fakeSpawn.mock.calls[0]![1]).toContain('--headless=new');
+    await chrome.close();
+    expect(kills).toEqual([['/PID', '9201', '/T'], ['/PID', '9201', '/T', '/F']]);
+  });
+
+  it('on win32 does not force Chrome when it closes by itself', async () => {
+    const { proc } = makeFakeProc(9202);
+    const kills: string[][] = [];
+    const fakeSpawn = vi.fn((cmd: string, args: string[]) => {
+      if (cmd !== 'taskkill') return proc;
+      kills.push(args);
+      const killer = new EventEmitter();
+      queueMicrotask(() => {
+        killer.emit('exit', 0);
+        proc.exitCode = 0;
+        proc.emit('exit', 0, null);
+      });
+      return killer;
+    });
+    const chrome = await launchOrdinaryChrome({
+      browserPath: 'C:\\chrome.exe',
+      profileDir: 'C:\\p',
+      spawn: fakeSpawn as unknown as Spawn,
+      platform: 'win32',
+      env: {},
+    });
+    await chrome.close();
+    expect(kills).toEqual([['/PID', '9202', '/T']]);
+  });
+
+  it('on macOS quits that Chrome like the Dock does, and signals it only when that fails', async () => {
+    for (const [code, signals] of [[0, 0], [1, 1]] as const) {
+      const { proc } = makeFakeProc(9203);
+      const fakeSpawn = vi.fn((cmd: string, _args: string[]) => {
+        if (cmd !== '/usr/bin/osascript') return proc;
+        const asker = new EventEmitter();
+        queueMicrotask(() => {
+          asker.emit('exit', code);
+          if (code === 0) {
+            proc.exitCode = 0;
+            proc.emit('exit', 0, null);
+          }
+        });
+        return asker;
+      });
+      const killProcess = vi.fn(() => {
+        proc.signalCode = 'SIGTERM';
+        proc.emit('exit', null, 'SIGTERM');
+      });
+      const chrome = await launchOrdinaryChrome({
+        browserPath: '/chrome',
+        profileDir: '/tmp/p',
+        spawn: fakeSpawn as unknown as Spawn,
+        platform: 'darwin',
+        env: {},
+        killProcess,
+      });
+      await chrome.close();
+      expect(fakeSpawn.mock.calls[1]![1].at(-1)).toContain('ProcessIdentifier(9203).terminate');
+      expect(killProcess).toHaveBeenCalledTimes(signals);
+    }
+  });
+
+  it('stops a controlled Chrome whose pipe is already gone', async () => {
+    const { proc, fd3 } = makeFakeProc(9204);
+    const killProcess = vi.fn(() => {
+      proc.signalCode = 'SIGTERM';
+      proc.emit('exit', null, 'SIGTERM');
+    });
+    const chrome = await launchDesktopChrome({
+      browserPath: '/chrome',
+      profileDir: '/tmp/p',
+      downloadsDir: '/tmp/d',
+      spawn: (() => proc) as unknown as Spawn,
+      platform: 'linux',
+      env: {},
+      killProcess,
+    });
+    fd3.destroy();
+    await chrome.close();
+    expect(killProcess).toHaveBeenCalledWith(9204, 'SIGTERM');
+  });
+
+  it('rejects when Chrome cannot start', async () => {
+    await expect(launchOrdinaryChrome({ browserPath: '/nonexistent/chrome', profileDir: '/tmp/p' })).rejects.toThrow(
+      /could not start/,
+    );
+  });
+});
+
+describe('closeLeftoverChrome', () => {
+  const withDir = async (fn: (dir: string) => Promise<void>) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'leftover-'));
+    try {
+      await fn(dir);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  };
+  const sleeper = (code: string, ...args: string[]) =>
+    new Promise<ReturnType<typeof spawn>>((resolve) => {
+      const p = spawn(process.execPath, ['-e', `${code};setInterval(()=>{},1e4);console.log('up')`, '--', ...args], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      p.stdout!.once('data', () => resolve(p));
+    });
+  const lock = (dir: string, pid: number) => fs.symlinkSync(`my-mac.local-${pid}`, path.join(dir, 'SingletonLock'));
+
+  it('closes a Chrome an earlier run left open on this profile', () =>
+    withDir(async (dir) => {
+      const p = await sleeper('', `--user-data-dir=${dir}`);
+      lock(dir, p.pid!);
+      expect(await closeLeftoverChrome(dir)).toBe(true);
+      await vi.waitFor(() => expect(p.signalCode).toBe('SIGTERM'));
+    }));
+
+  it('forces one that ignores the request', () =>
+    withDir(async (dir) => {
+      const p = await sleeper("process.on('SIGTERM',()=>{})", `--user-data-dir=${dir}`);
+      lock(dir, p.pid!);
+      expect(await closeLeftoverChrome(dir, { graceMs: 100 })).toBe(true);
+      await vi.waitFor(() => expect(p.signalCode).toBe('SIGKILL'));
+    }));
+
+  it('never touches another program that now has the same process id', () =>
+    withDir(async (dir) => {
+      const p = await sleeper('', `--user-data-dir=${dir}-other`);
+      lock(dir, p.pid!);
+      expect(await closeLeftoverChrome(dir)).toBe(false);
+      expect(p.signalCode).toBeNull();
+      p.kill('SIGKILL');
+    }));
+
+  it('does nothing without a lock, with an unreadable one, for a dead process, or on win32', () =>
+    withDir(async (dir) => {
+      expect(await closeLeftoverChrome(dir)).toBe(false);
+      fs.symlinkSync('garbage', path.join(dir, 'SingletonLock'));
+      expect(await closeLeftoverChrome(dir)).toBe(false);
+      fs.rmSync(path.join(dir, 'SingletonLock'));
+      lock(dir, 2 ** 22 + 1);
+      expect(await closeLeftoverChrome(dir)).toBe(false);
+      expect(await closeLeftoverChrome(dir, { platform: 'win32' })).toBe(false);
+    }));
 });

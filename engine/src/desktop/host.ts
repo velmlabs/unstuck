@@ -23,11 +23,15 @@ import {
   type SidecarToApp,
 } from './app-protocol';
 import {
+  closeLeftoverChrome,
   findDesktopBrowser,
   launchDesktopChrome,
+  launchOrdinaryChrome,
   type DesktopBrowserMatch,
   type LaunchDesktopChromeOptions,
   type LaunchedDesktopChrome,
+  type LaunchOrdinaryChromeOptions,
+  type OrdinaryChrome,
 } from './chrome';
 import { clearProfileSiteByPath, inspectProfileSites } from './cookies';
 import { attachDesktopGuard, type AttachDesktopGuardOptions, type DesktopGuard } from './guard';
@@ -62,6 +66,7 @@ export interface DesktopHostDeps {
   connectSocket?: (url: string, protocols: string[]) => HostSocket;
   findBrowser?: () => DesktopBrowserMatch | null;
   launchChrome?: (opts: LaunchDesktopChromeOptions) => Promise<LaunchedDesktopChrome>;
+  launchOrdinary?: (opts: LaunchOrdinaryChromeOptions) => Promise<OrdinaryChrome>;
   createProxy?: (opts: DesktopProxyOptions) => DesktopProxy;
   attachGuard?: (opts: AttachDesktopGuardOptions) => DesktopGuard;
   viewerBase?: string;
@@ -145,6 +150,7 @@ interface PendingApproval {
 interface StartingSession {
   sessionId: string;
   keyName: string;
+  profileId: string;
   sock: HostSocket;
   cancelled: boolean;
 }
@@ -167,6 +173,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
   const connectSocket = deps.connectSocket ?? defaultConnectSocket;
   const findBrowser = deps.findBrowser ?? (() => findDesktopBrowser());
   const launchChrome = deps.launchChrome ?? launchDesktopChrome;
+  const launchOrdinary = deps.launchOrdinary ?? launchOrdinaryChrome;
   const createProxy = deps.createProxy ?? createDesktopProxy;
   const attachGuard = deps.attachGuard ?? attachDesktopGuard;
   const now = deps.now ?? Date.now;
@@ -200,7 +207,17 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
   let pendingApproval: PendingApproval | null = null;
   let startingSession: StartingSession | null = null;
   let activeSession: ActiveSession | null = null;
+  /** Chrome under remote control, for agents. */
   const browsers = new Map<string, LaunchedDesktopChrome>();
+  /** Ordinary Chrome the person opened. A profile is open in one of the two at most. */
+  const ordinary = new Map<string, OrdinaryChrome>();
+  /** Opening, closing and switching browsers happen one at a time. */
+  let browserQueue: Promise<unknown> = Promise.resolve();
+  const inBrowserQueue = <T>(fn: () => Promise<T>): Promise<T> => {
+    const next = browserQueue.then(fn);
+    browserQueue = next.catch(() => {});
+    return next;
+  };
 
   const rl = readline.createInterface({ input: io.stdin, crlfDelay: Infinity });
   let resolveDone!: (code: number) => void;
@@ -269,39 +286,111 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     emitProfiles();
   };
 
-  const ensureChrome = async (profile: ProfileEntry): Promise<LaunchedDesktopChrome | { error: string }> => {
-    const existing = browsers.get(profile.id);
-    if (existing) return existing;
+  /** Closes the person's ordinary Chrome on a profile, if any. Call it in the browser queue. */
+  const closeOrdinary = async (profileId: string): Promise<boolean> => {
+    const open = ordinary.get(profileId);
+    if (!open) return closeLeftoverChrome(registry!.profileDir(profileId));
+    ordinary.delete(profileId);
+    await open.close();
+    return true;
+  };
+
+  /** Starts ordinary Chrome on a profile. Call it in the browser queue. */
+  const startOrdinary = async (profileId: string, restoreTabs: boolean): Promise<{ error: string } | null> => {
     const match = findBrowser();
     if (!match) return { error: 'chrome_missing' };
     try {
-      const launched = await launchChrome({
+      const launched = await launchOrdinary({
         browserPath: match.path,
-        profileDir: registry!.profileDir(profile.id),
-        downloadsDir,
+        profileDir: registry!.profileDir(profileId),
+        restoreTabs,
       });
-      browsers.set(profile.id, launched);
-      launched.cdp.onClose(() => {
-        if (browsers.get(profile.id) === launched) {
-          browsers.delete(profile.id);
-          emitProfiles();
-          if (activeSession?.profileId === profile.id) {
-            void stopActiveSession('desktop_stopped', true);
-          }
-        }
+      if (quitting) {
+        await launched.close();
+        return null;
+      }
+      // Already open: this one only brought up a window there, and exits by itself.
+      if (ordinary.has(profileId)) return null;
+      ordinary.set(profileId, launched);
+      launched.onExit(() => {
+        if (ordinary.get(profileId) !== launched) return;
+        ordinary.delete(profileId);
+        emitProfiles();
       });
       emitProfiles();
-      return launched;
+      return null;
     } catch (err) {
       return { error: errorText(err) };
     }
   };
+
+  /** Opens a profile for the person: ordinary Chrome, unless an agent is using it. */
+  const openForPerson = (profileId: string): Promise<{ error: string } | null> =>
+    inBrowserQueue(async () => {
+      if (quitting || activeSession?.profileId === profileId || startingSession?.profileId === profileId) return null;
+      const controlled = browsers.get(profileId);
+      if (controlled) {
+        browsers.delete(profileId);
+        await controlled.close();
+      }
+      return startOrdinary(profileId, controlled !== undefined);
+    });
+
+  const profileCdp = (id: string) =>
+    activeSession?.profileId === id ? activeSession.proxy.engine() : browsers.get(id)?.cdp ?? null;
+
+  /** Runs a cookie task on a profile. Ordinary Chrome holds the profile, so it is closed for it and opened again. */
+  const withProfileFree = <T>(profileId: string, fn: () => Promise<T>): Promise<T> =>
+    inBrowserQueue(async () => {
+      const reopen = ordinary.has(profileId);
+      if (!browsers.has(profileId)) await closeOrdinary(profileId);
+      try {
+        return await fn();
+      } finally {
+        if (reopen && !quitting) await startOrdinary(profileId, true);
+      }
+    });
+
+  const ensureChrome = (profile: ProfileEntry, keyName: string): Promise<LaunchedDesktopChrome | { error: string }> =>
+    inBrowserQueue(async () => {
+      const existing = browsers.get(profile.id);
+      if (existing) return existing;
+      const match = findBrowser();
+      if (!match) return { error: 'chrome_missing' };
+      try {
+        const restoreTabs = await closeOrdinary(profile.id);
+        const launched = await launchChrome({
+          browserPath: match.path,
+          profileDir: registry!.profileDir(profile.id),
+          downloadsDir,
+          restoreTabs,
+        });
+        browsers.set(profile.id, launched);
+        launched.cdp.onClose(() => {
+          if (browsers.get(profile.id) === launched) {
+            browsers.delete(profile.id);
+            emitProfiles();
+            if (activeSession?.profileId === profile.id) {
+              void stopActiveSession('desktop_stopped', true);
+            }
+          }
+        });
+        if (restoreTabs) {
+          emit({ t: 'activity', at: now(), text: `Restarted the ${profile.name} browser so ${keyName} can use it` });
+        }
+        emitProfiles();
+        return launched;
+      } catch (err) {
+        return { error: errorText(err) };
+      }
+    });
 
   const startSession = async (req: AgentRequest, profile: ProfileEntry): Promise<void> => {
     if (!socket || !wsOpen || quitting) return;
     const starting: StartingSession = {
       sessionId: req.sessionId,
       keyName: req.keyName,
+      profileId: profile.id,
       sock: socket,
       cancelled: false,
     };
@@ -309,7 +398,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     const aborted = () => starting.cancelled || socket !== starting.sock || quitting || !wsOpen;
 
     try {
-      const browser = await ensureChrome(profile);
+      const browser = await ensureChrome(profile, req.keyName);
       if (aborted()) return;
       if ('error' in browser) {
         const detail = browser.error === 'chrome_missing' ? undefined : browser.error;
@@ -581,8 +670,11 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
         wsOpen = false;
         s.close(1000, 'quit');
       }
-      const toClose = [...browsers.values()];
+      // A browser still starting is waited for, so it can't be left open.
+      await browserQueue;
+      const toClose = [...browsers.values(), ...ordinary.values()];
       browsers.clear();
+      ordinary.clear();
       await Promise.all(toClose.map((b) => b.close().catch(() => {})));
       resolveDone(0);
     })());
@@ -613,7 +705,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       askEveryConnect = msg.askEveryConnect;
       allowedKeys = allowedKeySet(msg.allowedKeys);
       registry = createProfileRegistry(msg.profilesDir, {
-        isActive: (id) => activeSession?.profileId === id || browsers.has(id),
+        isActive: (id) => activeSession?.profileId === id || browsers.has(id) || ordinary.has(id),
       });
       started = true;
       emitProfiles();
@@ -667,9 +759,9 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
           emit({ t: 'error', error: 'profile_error', detail: `unknown profile: ${msg.profileId}` });
           return;
         }
-        const launched = await ensureChrome(profile);
-        if ('error' in launched) {
-          const detail = launched.error === 'chrome_missing' ? undefined : launched.error;
+        const failed = await openForPerson(profile.id);
+        if (failed) {
+          const detail = failed.error === 'chrome_missing' ? undefined : failed.error;
           emit({ t: 'error', error: 'chrome_missing', ...(detail ? { detail } : {}) });
         }
         return;
@@ -726,18 +818,17 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
           emit({ t: 'error', error: 'profile_error', detail: `unknown profile: ${msg.id}` });
           return;
         }
-        const activeCdp =
-          activeSession?.profileId === msg.id
-            ? activeSession.proxy.engine()
-            : browsers.get(msg.id)?.cdp ?? null;
+        const { id } = msg;
         try {
-          const sites = await inspectProfileSites({
-            profileDir: registry.profileDir(msg.id),
-            downloadsDir,
-            activeCdp,
-            findBrowser,
-            launchChrome,
-          });
+          const sites = await withProfileFree(id, () =>
+            inspectProfileSites({
+              profileDir: registry!.profileDir(id),
+              downloadsDir,
+              activeCdp: profileCdp(id),
+              findBrowser,
+              launchChrome,
+            }),
+          );
           emit({ t: 'profile_sites', id: msg.id, sites });
         } catch (err) {
           const text = errorText(err);
@@ -756,19 +847,18 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
           emit({ t: 'error', error: 'profile_error', detail: `unknown profile: ${msg.id}` });
           return;
         }
-        const activeCdp =
-          activeSession?.profileId === msg.id
-            ? activeSession.proxy.engine()
-            : browsers.get(msg.id)?.cdp ?? null;
+        const { id } = msg;
         try {
-          const sites = await clearProfileSiteByPath({
-            profileDir: registry.profileDir(msg.id),
-            downloadsDir,
-            domain: msg.domain,
-            activeCdp,
-            findBrowser,
-            launchChrome,
-          });
+          const sites = await withProfileFree(id, () =>
+            clearProfileSiteByPath({
+              profileDir: registry!.profileDir(id),
+              downloadsDir,
+              domain: msg.domain,
+              activeCdp: profileCdp(id),
+              findBrowser,
+              launchChrome,
+            }),
+          );
           emit({ t: 'profile_sites', id: msg.id, sites });
         } catch (err) {
           const text = errorText(err);
