@@ -54,7 +54,7 @@ it('switches ordinary -> controlled -> ordinary', async () => {
     const openPage = ((cmd: string, args: string[], opts: object) =>
       spawn(cmd, cmd === browserPath ? [...args, url] : args, opts)) as typeof spawn;
     const restored = linux ? { spawn: openPage } : { restoreTabs: true };
-    await visit('false', await launchOrdinaryChrome({ ...base, spawn: openPage }));
+    await visit('false', await launchOrdinaryChrome({ ...base, spawn: openPage, restoreTabs: true }));
     await visit('true', await launchDesktopChrome({ ...base, ...restored, downloadsDir: tmp }));
     await visit('false', await launchOrdinaryChrome({ ...base, ...restored }));
   } finally {

@@ -162,12 +162,24 @@ function chromeCloser(o: LaunchOptions, proc: ChildProcess, pid: number, ask: (s
     })());
 }
 
+const macQuitScript = (pid: number): string =>
+  `ObjC.import('AppKit'); if (!$.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid}).terminate) throw new Error('not running');`;
+
+/** macOS: the same as Quit in the Dock, for this process. It keeps the tabs; Browser.close closes them first there. */
+function quitOnMac(o: LaunchOptions, pid: number, stop: () => void): void {
+  const asker = (o.spawn ?? nodeSpawn)('/usr/bin/osascript', ['-l', 'JavaScript', '-e', macQuitScript(pid)], { stdio: 'ignore' });
+  asker.once('error', stop);
+  asker.once('exit', (code) => {
+    if (code !== 0) stop();
+  });
+}
+
 /** Launches headful Chrome with a persistent profile communicating over CDP fds 3/4. */
 export async function launchDesktopChrome(o: LaunchDesktopChromeOptions): Promise<LaunchedDesktopChrome> {
-  const windows = (o.platform ?? process.platform) === 'win32';
+  const platform = o.platform ?? process.platform;
   const { proc, pid } = await startChrome(o, ['--remote-debugging-pipe', ...profileArgs(o), '--start-minimized'], {
     stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
-    ...(windows ? { windowsHide: true, detached: false } : { detached: true }),
+    ...(platform === 'win32' ? { windowsHide: true, detached: false } : { detached: true }),
   });
   proc.stderr?.resume();
 
@@ -179,6 +191,10 @@ export async function launchDesktopChrome(o: LaunchDesktopChromeOptions): Promis
 
   const cdp = new PipeCdp(writeStream, readStream);
   const close = chromeCloser(o, proc, pid, (stop) => {
+    if (platform === 'darwin') {
+      quitOnMac(o, pid, stop);
+      return;
+    }
     try {
       cdp.send({ id: 0, method: 'Browser.close' });
     } catch {
@@ -188,9 +204,6 @@ export async function launchDesktopChrome(o: LaunchDesktopChromeOptions): Promis
   return { cdp, pid, close };
 }
 
-const macQuitScript = (pid: number): string =>
-  `ObjC.import('AppKit'); if (!$.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid}).terminate) throw new Error('not running');`;
-
 /**
  * Launches the same profile as ordinary Chrome, with no remote control, for the person to use while no agent is
  * connected. When Chrome already has the profile open, it shows a window there and this process exits.
@@ -199,20 +212,15 @@ export async function launchOrdinaryChrome(o: LaunchOrdinaryChromeOptions): Prom
   const platform = o.platform ?? process.platform;
   const { proc, pid } = await startChrome(o, profileArgs(o), { stdio: 'ignore', detached: platform !== 'win32' });
   const close = chromeCloser(o, proc, pid, (stop) => {
-    if (platform !== 'win32' && platform !== 'darwin') {
+    if (platform === 'darwin') {
+      quitOnMac(o, pid, stop);
+    } else if (platform === 'win32') {
+      // Without /F, taskkill asks the windows to close (with /T it refuses, as the helpers have none).
+      const asker = (o.spawn ?? nodeSpawn)('taskkill', ['/PID', String(pid)], { stdio: 'ignore', windowsHide: true });
+      asker.once('error', stop);
+    } else {
       stop();
-      return;
     }
-    // Windows: without /F, taskkill asks the windows to close (with /T it refuses, as the helpers have none). macOS: the same as Quit in the Dock, for this process.
-    const [cmd, args] =
-      platform === 'win32'
-        ? ['taskkill', ['/PID', String(pid)]]
-        : ['/usr/bin/osascript', ['-l', 'JavaScript', '-e', macQuitScript(pid)]];
-    const asker = (o.spawn ?? nodeSpawn)(cmd, args, { stdio: 'ignore', windowsHide: true });
-    asker.once('error', stop);
-    asker.once('exit', (code) => {
-      if (code !== 0 && platform === 'darwin') stop();
-    });
   });
   return {
     pid,

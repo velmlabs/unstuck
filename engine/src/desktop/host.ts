@@ -295,15 +295,18 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     return true;
   };
 
-  /** Starts ordinary Chrome on a profile. Call it in the browser queue. */
-  const startOrdinary = async (profileId: string, restoreTabs: boolean): Promise<{ error: string } | null> => {
+  /**
+   * Starts ordinary Chrome on a profile. Call it in the browser queue. It always continues where it left off: otherwise
+   * Chrome drops the sign-ins that last until it closes, and they must survive the restart for an agent.
+   */
+  const startOrdinary = async (profileId: string): Promise<{ error: string } | null> => {
     const match = findBrowser();
     if (!match) return { error: 'chrome_missing' };
     try {
       const launched = await launchOrdinary({
         browserPath: match.path,
         profileDir: registry!.profileDir(profileId),
-        restoreTabs,
+        restoreTabs: !ordinary.has(profileId),
       });
       if (quitting) {
         await launched.close();
@@ -333,7 +336,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
         browsers.delete(profileId);
         await controlled.close();
       }
-      return startOrdinary(profileId, controlled !== undefined);
+      return startOrdinary(profileId);
     });
 
   const profileCdp = (id: string) =>
@@ -347,7 +350,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       try {
         return await fn();
       } finally {
-        if (reopen && !quitting) await startOrdinary(profileId, true);
+        if (reopen && !quitting) await startOrdinary(profileId);
       }
     });
 

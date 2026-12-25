@@ -116,6 +116,11 @@ describe('launchDesktopChrome', () => {
     const calls: Array<{ cmd: string; args: readonly string[]; opts: SpawnOptions }> = [];
     const fakeSpawn = vi.fn((cmd: string, args: readonly string[], opts: SpawnOptions) => {
       calls.push({ cmd, args, opts });
+      if (cmd === '/usr/bin/osascript') {
+        const asker = new EventEmitter();
+        queueMicrotask(() => asker.emit('exit', 1));
+        return asker;
+      }
       return proc;
     });
     const killProcess = vi.fn((pid: number, sig: NodeJS.Signals) => {
@@ -159,7 +164,9 @@ describe('launchDesktopChrome', () => {
     fd4.write('{"id":1,"result":{"product":"Chrome"}}\0');
     expect(msgs).toEqual([{ id: 1, result: { product: 'Chrome' } }]);
 
+    // Quits like the Dock does; a signal only when that fails, as here.
     await launched.close();
+    expect(calls[1]!.args.at(-1)).toContain('ProcessIdentifier(9001).terminate');
     expect(killProcess).toHaveBeenCalledWith(9001, 'SIGTERM');
 
     // Calling close() a second time is a no-op
