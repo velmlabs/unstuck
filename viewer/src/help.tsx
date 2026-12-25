@@ -5,7 +5,7 @@
  */
 import { useEffect, useRef } from 'preact/hooks';
 import type { ComponentChildren } from 'preact';
-import { CheckIcon, ChevronDownIcon, ChevronUpIcon, DragIcon, FlagIcon, HoldDragIcon, KeyboardIcon, SwipeIcon, TapIcon, ZoomInIcon } from './icons';
+import { CheckIcon, ChevronDownIcon, ChevronUpIcon, DragIcon, FlagIcon, HoldDragIcon, KeyboardIcon, PasteIcon, SwipeIcon, TapIcon, ZoomInIcon } from './icons';
 
 export interface HelpItem {
   icon: () => ComponentChildren;
@@ -23,6 +23,7 @@ export const HELP_ITEMS: HelpItem[] = [
   { icon: ChevronUpIcon, icon2: ChevronDownIcon, name: 'Scroll up, Scroll down', text: 'Scroll the page.' },
   { icon: DragIcon, name: 'Drag mode', text: 'When on, swipes drag on the page (for long drag puzzles).' },
   { icon: KeyboardIcon, name: 'Keyboard', text: 'Type into the page.' },
+  { icon: PasteIcon, name: 'Paste', text: 'Paste what you copied into the field you tapped.' },
   { icon: FlagIcon, name: "Can't solve", text: 'Give it back to the agent unsolved.' },
   { icon: CheckIcon, name: 'Done', text: 'Finished: hand it back to the agent.' },
 ];
