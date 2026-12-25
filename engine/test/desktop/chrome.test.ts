@@ -494,7 +494,7 @@ describe('launchOrdinaryChrome', () => {
     });
     expect(fakeSpawn.mock.calls[0]![1]).toContain('--headless=new');
     await chrome.close();
-    expect(kills).toEqual([['/PID', '9201', '/T'], ['/PID', '9201', '/T', '/F']]);
+    expect(kills).toEqual([['/PID', '9201'], ['/PID', '9201', '/T', '/F']]);
   });
 
   it('on win32 does not force Chrome when it closes by itself', async () => {
@@ -519,7 +519,7 @@ describe('launchOrdinaryChrome', () => {
       env: {},
     });
     await chrome.close();
-    expect(kills).toEqual([['/PID', '9202', '/T']]);
+    expect(kills).toEqual([['/PID', '9202']]);
   });
 
   it('on macOS quits that Chrome like the Dock does, and signals it only when that fails', async () => {

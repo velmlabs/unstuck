@@ -18,6 +18,7 @@ it('switches ordinary -> controlled -> ordinary', async () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'unstuck-switch-'));
   const seen: Array<{ webdriver: string | null; cookies: string | null }> = [];
   let firstVisit = true;
+  let step = 0;
   const server = http.createServer((req, res) => {
     const u = new URL(req.url!, 'http://x');
     if (u.pathname === '/seen') seen.push({ webdriver: u.searchParams.get('w'), cookies: u.searchParams.get('c') });
@@ -35,11 +36,18 @@ it('switches ordinary -> controlled -> ordinary', async () => {
   const cookies = linux ? expect.any(String) : 'a=1; b=1';
   const base = { browserPath, profileDir: path.join(tmp, 'profile'), headless: linux };
   const visit = async (webdriver: string, chrome: { close(): Promise<void> }) => {
-    await vi.waitFor(() => expect(seen.length).toBeGreaterThan(0), { timeout: 30_000 });
-    // Chrome writes its open tabs down every few seconds.
-    await new Promise((r) => setTimeout(r, 3_000));
-    await chrome.close();
-    for (const s of seen.splice(0)) expect(s).toEqual({ webdriver, cookies });
+    step++;
+    try {
+      await vi.waitFor(() => expect(seen.length, `page opened in step ${step}`).toBeGreaterThan(0), { timeout: 30_000 });
+      // Chrome writes its open tabs down every few seconds.
+      await new Promise((r) => setTimeout(r, 3_000));
+    } finally {
+      const from = Date.now();
+      await chrome.close();
+      // Under the grace period: it quit by itself, so it saved its cookies.
+      if (!linux) expect(Date.now() - from, `time to quit in step ${step}`).toBeLessThan(3_000);
+    }
+    for (const s of seen.splice(0)) expect(s, `step ${step}`).toEqual({ webdriver, cookies });
   };
 
   try {
@@ -51,6 +59,10 @@ it('switches ordinary -> controlled -> ordinary', async () => {
     await visit('false', await launchOrdinaryChrome({ ...base, ...restored }));
   } finally {
     server.close();
-    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {
+      // Windows can hold files of a Chrome that just exited; the temp folder may stay.
+    }
   }
 }, 120_000);

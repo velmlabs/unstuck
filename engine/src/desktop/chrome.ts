@@ -203,10 +203,10 @@ export async function launchOrdinaryChrome(o: LaunchOrdinaryChromeOptions): Prom
       stop();
       return;
     }
-    // Windows: without /F, taskkill asks the windows to close. macOS: the same as Quit in the Dock, for this process.
+    // Windows: without /F, taskkill asks the windows to close (with /T it refuses, as the helpers have none). macOS: the same as Quit in the Dock, for this process.
     const [cmd, args] =
       platform === 'win32'
-        ? ['taskkill', ['/PID', String(pid), '/T']]
+        ? ['taskkill', ['/PID', String(pid)]]
         : ['/usr/bin/osascript', ['-l', 'JavaScript', '-e', macQuitScript(pid)]];
     const asker = (o.spawn ?? nodeSpawn)(cmd, args, { stdio: 'ignore', windowsHide: true });
     asker.once('error', stop);
