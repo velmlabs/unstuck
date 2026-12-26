@@ -7,6 +7,9 @@ export interface CuApproveProps {
   windows: CuWindows;
 }
 
+/** The window can appear, or change its question, under a click meant for something else. Too soon to be an answer. */
+const ALLOW_AFTER_MS = 800;
+
 /** The window that asks before the agent does something on this computer. */
 export function CuApprove({ bridge, windows }: CuApproveProps) {
   const shown = useCuQuestion('cu-approve', bridge, windows);
@@ -35,6 +38,7 @@ function useSecondsLeft(seconds: number): number {
 function Question({ bridge, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-approve'>, 'serial'>) {
   const heading = useRef<HTMLHeadingElement>(null);
   const left = useSecondsLeft(question.seconds);
+  const [canAllow, setCanAllow] = useState(false);
   const { sent, error, answer } = useCuAnswer();
   const over = ended ?? (left <= 0 ? 'Time is up.' : null);
   const picture = pictureSource(question.picture);
@@ -42,7 +46,15 @@ function Question({ bridge, question, ended }: { bridge: CuBridge } & Omit<Shown
   // A key pressed for something else must not allow anything, so the focus starts away from the buttons.
   useEffect(() => heading.current?.focus(), []);
 
-  const decide = (decision: 'once' | 'deny') => void answer(() => bridge.approve(question.id, decision));
+  useEffect(() => {
+    const timer = setTimeout(() => setCanAllow(true), ALLOW_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, []);
+
+  const decide = (decision: 'once' | 'deny') => {
+    if (decision === 'once' && !canAllow) return;
+    void answer(() => bridge.approve(question.id, decision));
+  };
 
   return (
     <div className="cu-question">
@@ -60,7 +72,7 @@ function Question({ bridge, question, ended }: { bridge: CuBridge } & Omit<Shown
       ) : null}
       <div className="between">
         <div className="row">
-          <button type="button" className="btn btn-primary" disabled={sent || over !== null} onClick={() => decide('once')}>
+          <button type="button" className="btn btn-primary" disabled={!canAllow || sent || over !== null} onClick={() => decide('once')}>
             Allow once
           </button>
           <button type="button" className="btn" disabled={sent || over !== null} onClick={() => decide('deny')}>

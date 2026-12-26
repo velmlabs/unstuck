@@ -306,6 +306,9 @@ describe('Computer use screen', () => {
   });
 });
 
+/** Past the moment in which a click may still be meant for something else. */
+const readyToAllow = () => wait(800);
+
 describe('Computer use approval window', () => {
   it('shows what is asked as text, with the picture', async () => {
     await open('cu-approve', { prompt: approval('a', { text: HTML }) });
@@ -340,8 +343,9 @@ describe('Computer use approval window', () => {
     ['Allow once', 'once'],
     ["Don't allow", 'deny'],
   ] as const)('%s sends %s once and closes when the engine has it', async (label, decision) => {
-    const app = await open('cu-approve', { prompt: approval('a') });
     vi.useFakeTimers();
+    const app = await open('cu-approve', { prompt: approval('a') });
+    await readyToAllow();
     await click(label);
     expect(app.sent).toEqual([{ t: 'approve', id: 'a', decision }]);
     expect(button('Allow once')!.disabled).toBe(true);
@@ -352,8 +356,52 @@ describe('Computer use approval window', () => {
     expect(app.windows.close.mock.calls).toEqual([['cu-approve']]);
   });
 
-  it('lets the person try again when the answer could not be sent', async () => {
+  /** A click that reaches the handler although the button is disabled. */
+  const callAllow = () =>
+    act(async () => {
+      const el = button('Allow once')! as unknown as Record<string, { onClick: () => void }>;
+      el[Object.keys(el).find((k) => k.startsWith('__reactProps$'))!]!.onClick();
+    });
+
+  it('takes no click on "Allow once" right after opening', async () => {
+    vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: approval('a') });
+    await click('Allow once');
+    await callAllow();
+    await wait(799);
+    await click('Allow once');
+    await callAllow();
+    expect(app.sent).toEqual([]);
+    await wait(1);
+    await click('Allow once');
+    expect(app.sent).toEqual([{ t: 'approve', id: 'a', decision: 'once' }]);
+  });
+
+  it('takes no click on "Allow once" right after another question took the place of an answered one', async () => {
+    vi.useFakeTimers();
+    const app = await open('cu-approve', { prompt: approval('a') });
+    await readyToAllow();
+    await click('Allow once');
+    await app.emit(closed('a'), approval('b'));
+    expect(container.querySelector('h1')!.textContent).toBe('Allow it to tap "Send b"?');
+    await click('Allow once');
+    await callAllow();
+    expect(app.sent).toEqual([{ t: 'approve', id: 'a', decision: 'once' }]);
+    await readyToAllow();
+    await click('Allow once');
+    expect(app.sent.slice(1)).toEqual([{ t: 'approve', id: 'b', decision: 'once' }]);
+  });
+
+  it('takes "Don\'t allow" at once', async () => {
+    const app = await open('cu-approve', { prompt: approval('a') });
+    await click("Don't allow");
+    expect(app.sent).toEqual([{ t: 'approve', id: 'a', decision: 'deny' }]);
+  });
+
+  it('lets the person try again when the answer could not be sent', async () => {
+    vi.useFakeTimers();
+    const app = await open('cu-approve', { prompt: approval('a') });
+    await readyToAllow();
     app.transport.send.mockRejectedValueOnce('computer use is not running');
     await click('Allow once');
     expect(container.querySelector('[role="alert"]')!.textContent).toContain('computer use is not running');
@@ -377,8 +425,9 @@ describe('Computer use approval window', () => {
     ['cancelled', 'cancelled'],
     ['resolved', 'no longer needed'],
   ] as const)('says how a question ended that was %s, then closes', async (how, words) => {
-    const app = await open('cu-approve', { prompt: approval('a') });
     vi.useFakeTimers();
+    const app = await open('cu-approve', { prompt: approval('a') });
+    await readyToAllow();
     await app.emit(closed('other', how));
     expect(button('Allow once')!.disabled).toBe(false);
     await app.emit(closed('a', how));
@@ -391,8 +440,9 @@ describe('Computer use approval window', () => {
   });
 
   it('stays open and shows a second question that arrives while it shows the first', async () => {
-    const app = await open('cu-approve', { prompt: approval('a') });
     vi.useFakeTimers();
+    const app = await open('cu-approve', { prompt: approval('a') });
+    await readyToAllow();
     button('Allow once')!.focus();
     // The next question comes before the window of the closed one has gone.
     await app.emit(closed('a', 'cancelled'), approval('b'));
@@ -406,17 +456,22 @@ describe('Computer use approval window', () => {
   });
 
   it('shows a second question that replaces the first without a closed', async () => {
+    vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: approval('a') });
     await app.emit(approval('b'), closed('a'));
+    await readyToAllow();
     expect(container.querySelector('h1')!.textContent).toBe('Allow it to tap "Send b"?');
     expect(button('Allow once')!.disabled).toBe(false);
     expect(app.windows.close).not.toHaveBeenCalled();
   });
 
   it('shows a new question under the id of one that ended, as after a restart of the engine', async () => {
+    vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: approval('a') });
+    await readyToAllow();
     await click('Allow once');
     await app.emit(closed('a', 'cancelled'), approval('a', { text: 'Again?' }));
+    await readyToAllow();
     expect(container.querySelector('h1')!.textContent).toBe('Again?');
     expect(button('Allow once')!.disabled).toBe(false);
   });
