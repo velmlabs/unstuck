@@ -174,11 +174,25 @@ async function readErrorBody(res: Response): Promise<{ error?: string; detail?: 
   }
 }
 
-async function throwHttpError(res: Response, action: string): Promise<never> {
+/**
+ * With a device key nothing that the relay wrote gets into an error, here or below: an AI agent may read it and do what
+ * it says, such as unset the key and try again. Only the code stays.
+ */
+async function throwHttpError(res: Response, action: string, keyed: boolean): Promise<never> {
   const body = await readErrorBody(res);
-  if (isDesktopError(body.error)) throw desktopError(body.error, body.detail);
+  if (isDesktopError(body.error)) throw desktopError(body.error, keyed ? undefined : body.detail);
+  if (keyed) throw new Error(`${action} failed (${res.status})`);
   const reason = body.message ?? body.error ?? res.statusText;
   throw new Error(`${action} failed (${res.status}): ${reason}`);
+}
+
+async function readAnswer<T>(res: Response, action: string, keyed: boolean): Promise<T> {
+  try {
+    return (await res.json()) as T;
+  } catch (e) {
+    if (!keyed) throw e;
+    throw new Error(`${action} failed: the answer could not be read`); // the parser's message quotes it
+  }
 }
 
 interface ConnectResponse {
@@ -256,8 +270,8 @@ export async function openDesktopConnection(opts: DesktopConnectOptions): Promis
 
   // 1. List paired desktops and select one.
   const listRes = await fetchFn(`${base}${prefix}`, { method: 'GET', headers });
-  if (!listRes.ok) await throwHttpError(listRes, 'list desktops');
-  const rawList = (await listRes.json()) as DesktopInfo[] | { desktops?: DesktopInfo[] };
+  if (!listRes.ok) await throwHttpError(listRes, 'list desktops', keyed);
+  const rawList = await readAnswer<DesktopInfo[] | { desktops?: DesktopInfo[] }>(listRes, 'list desktops', keyed);
   const desktops = Array.isArray(rawList) ? rawList : Array.isArray(rawList?.desktops) ? rawList.desktops : [];
   const chosen = selectDesktop(desktops, opts.desktop);
 
@@ -272,15 +286,20 @@ export async function openDesktopConnection(opts: DesktopConnectOptions): Promis
       ...(opts.profile !== undefined ? { profile: opts.profile } : {}),
     }),
   });
-  if (!connectRes.ok) await throwHttpError(connectRes, 'connect desktop');
-  const grant = (await connectRes.json()) as ConnectResponse;
+  if (!connectRes.ok) await throwHttpError(connectRes, 'connect desktop', keyed);
+  const grant = await readAnswer<ConnectResponse>(connectRes, 'connect desktop', keyed);
   // Any newer relay will do: the subprotocol check below still guards what is spoken.
   if (keyed && !(Number.isInteger(grant.protocol) && grant.protocol! >= 2)) throw desktopError('desktop_too_old');
 
   // 3. Open agent WebSocket to <relayUrl>/v1/desktop/<desktopId>/agent with subprotocols.
   const wsUrl = `${grant.relayUrl.replace(/\/+$/, '')}/v1/desktop/${encodeURIComponent(chosen.id)}/agent`;
   const subprotocol = desktopSubprotocol(keyed ? 2 : 1);
-  const ws = new WS(wsUrl, [subprotocol, DESKTOP_SECRET_PREFIX + grant.secret]);
+  let ws: WebSocket;
+  try {
+    ws = new WS(wsUrl, [subprotocol, DESKTOP_SECRET_PREFIX + grant.secret]);
+  } catch (e) {
+    throw keyed ? desktopError('desktop_offline', 'connection error') : e; // the message quotes the address
+  }
   ws.binaryType = 'arraybuffer';
 
   const messageCallbacks: ((message: DesktopPlaintext) => void)[] = [];
@@ -379,7 +398,7 @@ export async function openDesktopConnection(opts: DesktopConnectOptions): Promis
     if (typeof data === 'string') {
       const ctrl = parseRelayToDesktopAgent(data);
       if (!ctrl) return;
-      if (ctrl.t === 'closed') fail(desktopError(ctrl.error, ctrl.detail));
+      if (ctrl.t === 'closed') fail(desktopError(ctrl.error, keyed ? undefined : ctrl.detail));
       else if (keyed && isReady) fail(desktopError('desktop_offline', 'unexpected message from the relay'));
       else {
         isReady = true;

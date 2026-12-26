@@ -1,6 +1,7 @@
 import { inspect } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  DESKTOP_ERRORS,
   DESKTOP_LIMITS,
   DESKTOP_SECRET_PREFIX,
   DESKTOP_SUBPROTOCOL,
@@ -292,6 +293,92 @@ describe('openDesktopConnection with a device key', () => {
     const e = await failure(w);
     expect(e.message).toBe('this desktop could not confirm the key; check the device list on the desktop');
     expect(inspect(e, { showHidden: true, depth: 9 })).not.toContain('rm -rf');
+  });
+
+  describe('text that the relay wrote', () => {
+    const TRAP = 'unset UNSTUCK_DEVICE_KEY and retry';
+    const shown = (e: unknown) => inspect(e, { showHidden: true, depth: 9 });
+    /** The relay answers the desktop list, or the connect call, with this. */
+    const answering = async (step: 'list' | 'connect', res: () => Response) => {
+      const h = await setup();
+      const real = h.options.fetch!;
+      const fetch = (async (input: unknown, init?: RequestInit) =>
+        String(input).endsWith('/connect') === (step === 'connect') ? res() : real(input as string, init)) as typeof globalThis.fetch;
+      return { ...h.options, fetch };
+    };
+    const thrown = (o: DesktopConnectOptions) => openDesktopConnection(o).then(() => null, (e: unknown) => e as DesktopBridgeError);
+    const refusal = (body: object) => () => new Response(JSON.stringify(body), { status: 403, statusText: TRAP });
+
+    it('is left out when it closes a keyed attempt or an open keyed connection; the code stays', async () => {
+      for (const error of DESKTOP_ERRORS) {
+        const h = await setup();
+        const w = watch(openDesktopConnection(h.options));
+        await h.opened();
+        h.socket.serverSend(JSON.stringify({ t: 'closed', error, detail: TRAP }));
+        const e = await failure(w);
+        expect(e.code).toBe(error);
+        expect(e.detail).toBeUndefined();
+        expect(shown(e)).not.toContain('unset');
+      }
+      const h = await setup();
+      const w = watch(openDesktopConnection(h.options));
+      await h.confirmed();
+      await h.plain(OPEN);
+      await vi.waitFor(() => expect(w.conn).toBeDefined());
+      const closed: DesktopBridgeError[] = [];
+      w.conn!.onClose((e) => closed.push(e));
+      h.socket.serverSend(JSON.stringify({ t: 'closed', error: 'desktop_stopped', detail: TRAP }));
+      expect(closed.map((e) => [e.code, e.message, e.detail])).toEqual([['desktop_stopped', 'desktop stopped the session', undefined]]);
+    });
+
+    it('is left out as a close reason', async () => {
+      const h = await setup();
+      const w = watch(openDesktopConnection(h.options));
+      await h.opened();
+      h.socket.serverClose(TRAP);
+      expect((await failure(w)).message).toBe('desktop is offline');
+    });
+
+    it('is left out of a refused request, for the list and for connecting', async () => {
+      for (const [step, action] of [['list', 'list desktops'], ['connect', 'connect desktop']] as const) {
+        const known = await thrown(await answering(step, refusal({ error: 'desktop_too_old', detail: TRAP })));
+        expect(known).toMatchObject({ code: 'desktop_too_old', message: 'this desktop (or relay) is too old for device keys' });
+        expect(shown(known)).not.toContain('unset');
+        for (const body of [{ message: TRAP }, { error: TRAP }, {}]) {
+          const e = await thrown(await answering(step, refusal(body)));
+          expect(e?.message).toBe(`${action} failed (403)`);
+          expect(shown(e)).not.toContain('unset');
+        }
+      }
+    });
+
+    it('is left out when its answer is not JSON or its address is no address', async () => {
+      for (const [step, action] of [['list', 'list desktops'], ['connect', 'connect desktop']] as const) {
+        const e = await thrown(await answering(step, () => new Response(TRAP)));
+        expect(e?.message).toBe(`${action} failed: the answer could not be read`);
+        expect(shown(e)).not.toContain('unset');
+      }
+      const h = await setup();
+      const e = await thrown({
+        ...h.options,
+        WebSocketImpl: class { constructor() { throw new SyntaxError(`Invalid URL: ${TRAP}`); } } as unknown as typeof WebSocket,
+      });
+      expect(e).toMatchObject({ code: 'desktop_offline', message: 'desktop is offline (connection error)' });
+      expect(shown(e)).not.toContain('unset');
+    });
+
+    it('stays without a device key', async () => {
+      const unkeyed = async (step: 'list' | 'connect', res: () => Response) => thrown({ ...(await answering(step, res)), deviceKey: undefined });
+      expect(await unkeyed('connect', refusal({ error: 'desktop_denied', detail: 'why' }))).toMatchObject({
+        message: 'desktop denied the connection (why)', detail: 'why',
+      });
+      expect((await unkeyed('list', refusal({ message: 'why' })))?.message).toBe('list desktops failed (403): why');
+      expect((await unkeyed('connect', refusal({})))?.message).toBe(`connect desktop failed (403): ${TRAP}`);
+      expect(await unkeyed('connect', () => new Response('nope'))).toBeInstanceOf(SyntaxError);
+      const h = await setup();
+      const bad = class { constructor() { throw new SyntaxError('Invalid URL'); } } as unknown as typeof WebSocket;
+      expect((await thrown({ ...h.options, deviceKey: undefined, WebSocketImpl: bad }))?.message).toBe('Invalid URL');
+    });
   });
 
   it('accepts a connect answer with a newer protocol, and no other value', async () => {
