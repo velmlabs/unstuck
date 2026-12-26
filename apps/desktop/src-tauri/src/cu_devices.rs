@@ -202,12 +202,12 @@ struct Tools {
 }
 
 impl Tools {
-    fn find() -> Result<Self, String> {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let folder = exe.parent().ok_or(NO_DRIVER)?;
+    fn find(app: &AppHandle) -> Result<Self, String> {
+        // Not always the folder of the app's own program: on a Mac and on Linux the installers put it elsewhere.
+        let folder = app.path().resource_dir().map_err(|e| e.to_string())?;
         Ok(Self {
             program: installed_program().ok_or(NO_PROGRAM)?,
-            driver: find_driver(folder, std::env::var_os(DRIVER_VARIABLE)).ok_or(NO_DRIVER)?,
+            driver: find_driver(&folder, std::env::var_os(DRIVER_VARIABLE)).ok_or(NO_DRIVER)?,
             adb: adb::find().ok_or(NO_ADB)?,
         })
     }
@@ -469,7 +469,7 @@ fn prepare_in_app(app: &AppHandle, data_dir: &Path, phone: &Phone) -> Result<CuS
     phone_spawn(
         phone,
         data_dir,
-        Tools::find()?,
+        Tools::find(app)?,
         std::env::var_os("PATH"),
         || app.state::<SecretsState>().model_key_env(),
     )
@@ -948,12 +948,12 @@ mod tests {
     }
 
     #[test]
-    fn the_driver_is_beside_the_app_or_where_the_environment_says() {
+    fn the_driver_is_in_the_resources_or_where_the_environment_says() {
         let folder = Folder::new("driver");
         assert_eq!(find_driver(&folder.0, None), None);
-        let beside = folder.0.join("driver.jar");
-        std::fs::write(&beside, "").unwrap();
-        assert_eq!(find_driver(&folder.0, None), Some(beside));
+        let resource = folder.0.join("driver.jar");
+        std::fs::write(&resource, "").unwrap();
+        assert_eq!(find_driver(&folder.0, None), Some(resource));
         assert_eq!(
             find_driver(&folder.0, Some(folder.0.join("no").into())),
             None

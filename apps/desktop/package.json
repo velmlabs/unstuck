@@ -7,7 +7,7 @@
   "type": "module",
   "scripts": {
     "stage:sidecar": "node scripts/stage-sidecar.mjs",
-    "dev": "node scripts/stage-sidecar.mjs && tauri dev",
+    "dev": "node scripts/stage-sidecar.mjs --dev && tauri dev",
     "dev:web": "vite",
     "build": "tsc -p tsconfig.json --noEmit && vite build",
     "build:web": "tsc -p tsconfig.json --noEmit && vite build",

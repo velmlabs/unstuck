@@ -1,5 +1,5 @@
 # Builds Unstuck Desktop installers (.dmg for macOS arm64 and x64, ad-hoc signed; NSIS .exe for Windows x64) with the
-# engine sidecar built from the same commit, and publishes them as a DRAFT GitHub release with SHA256SUMS.txt (and the
+# engine sidecar and the phone driver (driver.jar) built from the same commit, and publishes them as a DRAFT GitHub release with SHA256SUMS.txt (and the
 # Tauri updater manifest desktop-latest.json when updater signing is configured).
 #
 # Cut a release:   git tag desktop-v0.1.0 && git push origin desktop-v0.1.0
@@ -31,7 +31,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   # The engine sidecars are built once on Linux for every desktop target (Bun cross-compiles them), the same proven
-  # path as the npm release; the macOS and Windows jobs only build the Tauri app around them.
+  # path as the npm release, and so is driver.jar, which is the same file for every system; the macOS and Windows jobs only build the Tauri app around them.
   engines:
     if: github.event_name != 'release'
     runs-on: ubuntu-24.04
@@ -55,6 +55,13 @@ jobs:
           pnpm --filter @velmlabs/unstuck-protocol build
           pnpm --filter @velmlabs/unstuck-core build
           for p in darwin-arm64 darwin-x64 win32-x64; do node scripts/release/build-engines.mjs --only "$p"; done
+      # The runner's own Temurin 21, as in android.yml. build.sh pins its other tools by checksum.
+      - name: Build the phone driver (this commit)
+        run: |
+          set -euo pipefail
+          test -n "$JAVA_HOME_21_X64" || { echo "::error::no JDK 21 on this runner"; exit 1; }
+          export JAVA_HOME="$JAVA_HOME_21_X64" PATH="$JAVA_HOME_21_X64/bin:$PATH"
+          node scripts/release/build-driver.mjs release/engines/driver.jar
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sidecar-engines
@@ -127,7 +134,7 @@ jobs:
         with:
           name: sidecar-engines
           path: release/engines/
-      - name: Stage engine sidecar
+      - name: Stage engine sidecar and phone driver
         shell: bash
         run: |
           set -euo pipefail
@@ -140,6 +147,7 @@ jobs:
             chmod +x "$dest"
             codesign --force -s - "$dest"
           fi
+          cp release/engines/driver.jar apps/desktop/src-tauri/binaries/driver.jar
       - name: Configure updater (only when signing secrets exist)
         id: updater
         shell: bash

@@ -43,7 +43,28 @@ const COMMANDS: &[&str] = &[
     "devices_only_keyed",
 ];
 
+const DRIVER: &str = "binaries/driver.jar";
+
+/// A debug build goes on without the phone driver, for people who don't work on phones: the app then says that phones
+/// are not part of this build. Everything that is given to others needs it, and Tauri stops when it is missing.
+fn allow_missing_driver() {
+    // The folder, so that a driver that comes later is noticed. The engine is in it too.
+    println!("cargo:rerun-if-changed=binaries");
+    let is_debug = std::env::var("PROFILE").is_ok_and(|p| p == "debug");
+    if !is_debug || std::path::Path::new(DRIVER).exists() {
+        return;
+    }
+    println!("cargo:warning={DRIVER} is missing, so phones are not part of this build");
+    let mut config: serde_json::Value = std::env::var("TAURI_CONFIG")
+        .ok()
+        .and_then(|c| serde_json::from_str(&c).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    config["bundle"]["resources"] = serde_json::Value::Null;
+    std::env::set_var("TAURI_CONFIG", config.to_string());
+}
+
 fn main() {
+    allow_missing_driver();
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),

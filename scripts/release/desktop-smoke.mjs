@@ -1,8 +1,10 @@
 #!/usr/bin/env node
-// Release check: launches an installed Unstuck Desktop and makes sure it starts its bundled engine and the engine
-// keeps running. Usage: node scripts/release/desktop-smoke.mjs <path to the app executable>
+// Release check: makes sure that an installed Unstuck Desktop has the phone driver where the app looks for it, launches
+// the app, and makes sure it starts its bundled engine and the engine keeps running. Usage: node scripts/release/desktop-smoke.mjs <path to the app executable>
 import { execFileSync, spawn } from 'node:child_process';
+import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { isDriver } from './build-driver.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -49,8 +51,16 @@ export function kill(pid) {
   }
 }
 
+/** Where the installed app looks for the phone driver: Tauri's folder for resources (`find_driver` in cu_devices.rs). */
+export function driverPath(appPath, platform = process.platform) {
+  const folder = { win32: '.', darwin: '../Resources' }[platform] ?? '../lib/Unstuck';
+  return path.resolve(path.dirname(appPath), folder, 'driver.jar');
+}
+
 /** Resolves with the engine's pid once the same engine process has run for `steadyMs`; rejects with the reason if not. */
 export async function smoke(appPath, { timeoutMs = 90_000, steadyMs = 10_000, pollMs = 1000 } = {}) {
+  const driver = driverPath(appPath);
+  if (!isDriver(driver)) throw new Error(`the phone driver is not in the installed app: ${driver}`);
   let output = '';
   let ended = null;
   const app = spawn(appPath, [], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -91,7 +101,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(2);
   }
   try {
-    console.log(`OK: ${appPath} started its engine (pid ${await smoke(appPath)}) and it kept running`);
+    console.log(`OK: ${appPath} has the phone driver and started its engine (pid ${await smoke(appPath)}) and it kept running`);
     process.exit(0);
   } catch (e) {
     console.error(`::error::${e.message}`);

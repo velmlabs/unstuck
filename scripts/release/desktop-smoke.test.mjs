@@ -1,12 +1,14 @@
-import { describe, it, expect, afterAll } from 'vitest';
+import { describe, it, expect, afterAll, beforeEach } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { findEngine, parsePs, parseWindowsProcesses, smoke } from './desktop-smoke.mjs';
+import { driverPath, findEngine, parsePs, parseWindowsProcesses, smoke } from './desktop-smoke.mjs';
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-smoke-'));
-afterAll(() => fs.rmSync(dir, { recursive: true, force: true }));
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-smoke-'));
+const dir = path.join(base, 'bin'); // the phone driver goes beside it, as in an installed app
+fs.mkdirSync(dir);
+afterAll(() => fs.rmSync(base, { recursive: true, force: true }));
 
 /** An executable stand-in for the app or the engine. */
 function script(name, body) {
@@ -49,6 +51,26 @@ describe('process lists', () => {
 
 describe('smoke', () => {
   const fast = { timeoutMs: 4000, steadyMs: 600, pollMs: 100 };
+  const jar = driverPath(path.join(dir, 'app'));
+  beforeEach(() => {
+    fs.mkdirSync(path.dirname(jar), { recursive: true });
+    fs.writeFileSync(jar, 'PK\x03\x04 classes.dex');
+  });
+
+  it('knows where each installer puts the phone driver', () => {
+    const at = (app, platform) => path.relative('/', driverPath(app, platform)).replaceAll('\\', '/');
+    expect(at('/Applications/Unstuck.app/Contents/MacOS/unstuck-desktop', 'darwin')).toBe('Applications/Unstuck.app/Contents/Resources/driver.jar');
+    expect(at('/Unstuck/unstuck-desktop.exe', 'win32')).toBe('Unstuck/driver.jar');
+    expect(at('/usr/bin/unstuck-desktop', 'linux')).toBe('usr/lib/Unstuck/driver.jar');
+  });
+
+  it('fails when the phone driver is missing or is something else', async () => {
+    const app = script('good-app', `"${dir}/unstuck-engine" desktop-host &\nwait`);
+    fs.writeFileSync(jar, 'no');
+    await expect(smoke(app, fast)).rejects.toThrow(/phone driver .*driver\.jar/);
+    fs.rmSync(jar);
+    await expect(smoke(app, fast)).rejects.toThrow(/phone driver .*driver\.jar/);
+  });
 
   it('passes when the engine keeps running, then stops the app and the engine', async () => {
     script('unstuck-engine', 'while :; do sleep 0.1; done');
