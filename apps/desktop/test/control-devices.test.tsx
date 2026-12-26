@@ -456,6 +456,11 @@ describe('in the app', () => {
       'Posting agent (device key) on Work',
       'An agent that calls itself “Claude” (…1234) on Work',
     ]);
+    // What a screen reader says is no surer of the name.
+    expect([...container.querySelectorAll('li button')].map((b) => b.getAttribute('aria-label'))).toEqual([
+      'Remove Posting agent on Work',
+      'Remove an agent that calls itself “Claude” on Work',
+    ]);
   });
 
   it('the setup guide offers that switch, off', async () => {

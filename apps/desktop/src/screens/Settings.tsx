@@ -137,7 +137,7 @@ export function Settings({
                 <button
                   type="button"
                   className="btn"
-                  aria-label={`Remove ${entry.keyName} on ${entry.profileName}`}
+                  aria-label={`Remove ${deviceIdOf(entry) ? entry.keyName : `an agent that calls itself “${entry.keyName}”`} on ${entry.profileName}`}
                   onClick={() => removeAllowedKey(entry.keyId, entry.profileId)}
                 >
                   Remove
