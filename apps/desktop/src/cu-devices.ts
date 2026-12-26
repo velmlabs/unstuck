@@ -29,7 +29,7 @@ export interface CuDevicesApi {
   list(): Promise<CuDevice[]>;
   /** `adb` is false when this computer has none. Can take 5 seconds. */
   findPhones(): Promise<{ adb: boolean; phones: FoundPhone[] }>;
-  /** Whether the person has agreed that text and pictures of a phone's screen go to the model service. */
+  /** Whether the person has agreed that text, pictures and sound of a phone go to the model services. */
   phoneConsent(): Promise<boolean>;
   /** Only after the person has read that. Before it no phone can be added. */
   givePhoneConsent(): Promise<void>;

@@ -521,7 +521,9 @@ function FirstRun({ disabled, onSwitchOn }: { disabled: boolean; onSwitchOn: () 
         An agent works in the apps on this computer for you. You give it a goal, see what it does, and can pause or stop it at
         any time. It asks you before it does anything that others will see.
       </p>
-      <strong>Text and pictures of your screen are sent to the model service you choose.</strong>
+      <strong>
+        Text and pictures of your screen are sent to the model services shown in Settings: Cloudflare and TypeSafe by default.
+      </strong>
       <CuSwitch phone={false} on={false} disabled={disabled} onChange={() => void onSwitchOn()} />
       <p className="muted" style={{ margin: 0 }}>
         After that you add your model keys and tick the apps that the agent may use. Some copies of Unstuck come without the

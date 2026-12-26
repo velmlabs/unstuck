@@ -33,8 +33,7 @@ const NO_DEVICE: &str = "There is no such device.";
 const NO_DRIVER: &str = "Phones are not part of this build yet.";
 const NO_ADB: &str =
     "Unstuck needs adb to reach a phone. Install the Android SDK Platform-Tools first.";
-const NO_CONSENT: &str =
-    "Agree first that text and pictures of the phone's screen are sent to the model service.";
+const NO_CONSENT: &str = "Agree first to what is sent to the model services.";
 const NAME_TAKEN: &str = "Another device has this name. Choose another one.";
 const NOT_READY: &str = "This phone is not connected, or it has not allowed this computer yet.";
 
@@ -63,7 +62,7 @@ struct Phone {
 
 #[derive(Default, Serialize)]
 struct Phones {
-    /// The person agreed that text and pictures of a phone's screen go to the model service. Asked once for all phones.
+    /// The person agreed that text, pictures and sound of a phone go to the model services. Asked once for all phones.
     consent: bool,
     phones: Vec<Phone>,
     /// The file was there and nothing in it was left out.
@@ -528,7 +527,7 @@ pub async fn cu_find_phones(app: AppHandle) -> Result<FoundPhones, String> {
         .map_err(|e| e.to_string())?
 }
 
-/// Whether the person has agreed that text and pictures of a phone's screen are sent to the model service.
+/// Whether the person has agreed that text, pictures and sound of a phone are sent to the model services.
 #[tauri::command]
 pub async fn cu_phone_consent(app: AppHandle) -> Result<bool, String> {
     alone_in_background(app, |app| Ok(Phones::load(&data_dir(app)?)?.consent)).await

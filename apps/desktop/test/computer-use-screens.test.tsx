@@ -510,7 +510,7 @@ const box = (label: string) =>
 const tick = (label: string) => act(async () => box(label)!.click());
 const alertText = () => container.querySelector('[role="alert"]')?.textContent ?? null;
 const NO_PROGRAM = 'Computer use is not part of this build yet.';
-const PRIVACY = 'Text and pictures of your screen are sent to the model service you choose.';
+const PRIVACY = 'Text and pictures of your screen are sent to the model services shown in Settings: Cloudflare and TypeSafe by default.';
 
 /** The settings screen, with the engine running. */
 async function openSettings(opts: Parameters<typeof open>[1] = {}) {
@@ -1776,7 +1776,9 @@ describe('Add a phone', () => {
     expect(steps[0]).toContain('USB debugging');
     expect(steps[1]).toContain('cable');
     expect(steps[2]).toContain('Allow');
-    expect(container.textContent).toContain("Text and pictures of the phone's screen are sent to the model service you choose.");
+    expect(container.textContent).toContain(
+      "Text and pictures of the phone's screen, and sound it plays when the agent listens, are sent to the model services shown in Settings: Cloudflare and TypeSafe by default.",
+    );
     expect(addButton(0).disabled).toBe(true);
     app.devices.api.givePhoneConsent.mockRejectedValueOnce('disk full');
     await tick('I agree');

@@ -114,7 +114,10 @@ export function AddPhone({ devices, api, onOpenLink, onClose, onChanged, onAdded
       <p className="muted" style={{ margin: 0 }}>
         An Android emulator that runs on this computer shows here too.
       </p>
-      <strong>Text and pictures of the phone&apos;s screen are sent to the model service you choose.</strong>
+      <strong>
+        Text and pictures of the phone&apos;s screen, and sound it plays when the agent listens, are sent to the model services
+        shown in Settings: Cloudflare and TypeSafe by default.
+      </strong>
       {agreed === false ? (
         <label className="row">
           <input type="checkbox" checked={false} disabled={busy} onChange={() => void agree()} />I agree
