@@ -11,6 +11,8 @@
 //! so periodic background calls (e.g. 5s inbox polling) never re-query the store. A refused read is remembered too, so
 //! the app asks once per launch.
 //!
+//! Model keys for computer use are a second entry (`KEY_MODEL_KEYS`), because signing in and out replace the first one.
+//!
 //! Versions 0.1.0-0.1.2 used one keychain entry per key. Elsewhere than on macOS they are migrated on first read.
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -21,6 +23,11 @@ pub const SERVICE_NAME: &str = "sh.unstuck.desktop";
 
 /// Single entry holding all credential fields as a JSON object.
 pub const KEY_BUNDLE: &str = "credentials";
+
+/// Entry with the model keys for computer use: a JSON object from the name of an environment variable to its value.
+pub const KEY_MODEL_KEYS: &str = "computer-use-keys";
+const MAX_MODEL_KEY_NAME: usize = 64;
+const MAX_MODEL_KEY_VALUE: usize = 512;
 
 pub const KEY_DESKTOP_TOKEN: &str = "desktop-token";
 pub const KEY_USER_SESSION_TOKEN: &str = "user-session-token";
@@ -65,6 +72,15 @@ pub fn validate_value(key: &str, value: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// Whether this can be the name of an environment variable with a model key.
+pub fn is_model_key_name(name: &str) -> bool {
+    name.len() <= MAX_MODEL_KEY_NAME
+        && name.starts_with(|c: char| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 pub trait SecretBackend: Send + Sync {
@@ -182,9 +198,10 @@ pub struct SecretsStore<B: SecretBackend = SystemBackend> {
     backend: B,
     legacy: bool,
     cache: Mutex<Option<Loaded>>,
+    model_keys: Mutex<Option<Loaded>>,
 }
 
-/// What the store answered: the credentials, or why they could not be read.
+/// What the store answered: the values of an entry, or why they could not be read.
 type Loaded = Result<HashMap<String, String>, String>;
 
 impl Default for SecretsStore<SystemBackend> {
@@ -205,6 +222,7 @@ impl<B: SecretBackend> SecretsStore<B> {
             backend,
             legacy,
             cache: Mutex::new(None),
+            model_keys: Mutex::new(None),
         }
     }
 
@@ -316,6 +334,60 @@ impl<B: SecretBackend> SecretsStore<B> {
         self.delete_legacy();
         *guard = Some(Ok(HashMap::new()));
         Ok(())
+    }
+
+    /// Works on the model keys, which are read from the store once.
+    fn with_model_keys<T>(
+        &self,
+        work: impl FnOnce(&mut HashMap<String, String>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut guard = self.model_keys.lock().expect("lock poisoned");
+        let keys = guard.get_or_insert_with(|| {
+            let raw = self.backend.get(&self.service, KEY_MODEL_KEYS)?;
+            let mut keys: HashMap<String, String> = raw
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            keys.retain(|name, _| is_model_key_name(name));
+            Ok(keys)
+        });
+        work(keys.as_mut().map_err(|e| e.clone())?)
+    }
+
+    /// The errors repeat neither the name nor the value: a key may have been put in the wrong field.
+    pub fn set_model_key(&self, name: &str, value: &str) -> Result<(), String> {
+        if !is_model_key_name(name) {
+            return Err("The name of a model key must look like MODEL_API_KEY.".into());
+        }
+        if value.is_empty()
+            || value.len() > MAX_MODEL_KEY_VALUE
+            || !value.chars().all(|c| matches!(c, ' '..='~'))
+        {
+            return Err(format!(
+                "A model key has 1 to {MAX_MODEL_KEY_VALUE} letters, digits and signs on one line."
+            ));
+        }
+        self.with_model_keys(|keys| {
+            let mut next = keys.clone();
+            next.insert(name.to_string(), value.to_string());
+            let json = serde_json::to_string(&next).map_err(|e| e.to_string())?;
+            self.backend.set(&self.service, KEY_MODEL_KEYS, &json)?;
+            *keys = next;
+            Ok(())
+        })
+    }
+
+    pub fn has_model_key(&self, name: &str) -> bool {
+        self.with_model_keys(|keys| Ok(keys.contains_key(name)))
+            .unwrap_or(false)
+    }
+
+    /// All model keys, for the environment of the computer-use engine only.
+    pub fn model_key_env(&self) -> Vec<(String, String)> {
+        self.with_model_keys(|keys| Ok(keys.clone().into_iter().collect()))
+            .unwrap_or_else(|e| {
+                eprintln!("unstuck-desktop: the model keys could not be read: {e}");
+                Vec::new()
+            })
     }
 
     pub fn load_start_secrets(&self) -> Result<Option<StoredSidecarSecrets>, String> {
@@ -753,5 +825,96 @@ pub(crate) mod tests {
             Some(MODE_SELF_HOSTED)
         );
         assert_eq!(store.backend.raw_keys(), vec![KEY_BUNDLE.to_string()]);
+    }
+
+    #[test]
+    fn model_keys_survive_signing_in_and_out() {
+        let backend = InMemoryBackend::default();
+        backend.raw_set(SERVICE_NAME, KEY_DESKTOP_TOKEN, "from an old version");
+        let store = SecretsStore::with_legacy(SERVICE_NAME, backend, true);
+        store.set_model_key("PLANNER_KEY", "sk-1").unwrap();
+
+        store.replace_all(&[(KEY_DESKTOP_TOKEN, "tok")]).unwrap();
+        let mut entries = store.backend.raw_keys();
+        entries.sort();
+        assert_eq!(entries, [KEY_MODEL_KEYS, KEY_BUNDLE]);
+        store.clear_all().unwrap();
+        assert_eq!(store.backend.raw_keys(), [KEY_MODEL_KEYS]);
+
+        // Read again from the entry, as after a restart.
+        let restarted = SecretsStore::with_legacy(SERVICE_NAME, store.backend, true);
+        assert!(restarted.has_model_key("PLANNER_KEY"));
+        assert_eq!(
+            restarted.model_key_env(),
+            [("PLANNER_KEY".to_string(), "sk-1".to_string())]
+        );
+        assert_eq!(restarted.get(KEY_DESKTOP_TOKEN).unwrap(), None);
+    }
+
+    #[test]
+    fn model_keys_are_read_once_and_a_new_value_takes_the_place_of_the_old_one() {
+        let store = SecretsStore::new(SERVICE_NAME, InMemoryBackend::default());
+        assert!(!store.has_model_key("A"));
+        assert!(store.model_key_env().is_empty());
+        store.set_model_key("A", "1").unwrap();
+        store.set_model_key("B_2", "2").unwrap();
+        store.set_model_key("A", "3").unwrap();
+        let mut env = store.model_key_env();
+        env.sort();
+        assert_eq!(
+            env,
+            [("A".into(), "3".into()), ("B_2".into(), "2".into())] as [(String, String); 2]
+        );
+        assert!(store.has_model_key("A") && !store.has_model_key("C"));
+        assert_eq!(store.backend.get_count(), 1);
+    }
+
+    #[test]
+    fn a_model_key_needs_a_proper_name_and_value() {
+        let store = SecretsStore::new(SERVICE_NAME, InMemoryBackend::default());
+        let long = "A".repeat(65);
+        for name in ["", "a", "1A", "_A", "A-B", "A=B", "A B", "\u{c9}", &long] {
+            let error = store.set_model_key(name, "sk-secret").unwrap_err();
+            assert!(!error.contains("sk-secret"), "{error}");
+            assert!(!store.has_model_key(name));
+        }
+        let long = "x".repeat(513);
+        for value in ["", "a\nb", "a\r", "a\0", "a\tb", "caf\u{e9}", &long] {
+            let error = store.set_model_key("A", value).unwrap_err();
+            assert!(value.is_empty() || !error.contains(value), "{error}");
+        }
+        assert_eq!(store.backend.set_count(), 0);
+
+        store
+            .set_model_key(&"A".repeat(64), &"x".repeat(512))
+            .unwrap();
+        // The sign-in and the model keys do not mix.
+        assert!(store.get(&"A".repeat(64)).is_err());
+        assert!(!store.has_model_key(KEY_DESKTOP_TOKEN));
+    }
+
+    #[test]
+    fn names_that_do_not_belong_in_the_model_keys_are_ignored() {
+        let backend = InMemoryBackend::default();
+        backend.raw_set(SERVICE_NAME, KEY_MODEL_KEYS, r#"{"A":"1","bad name":"2"}"#);
+        let store = SecretsStore::new(SERVICE_NAME, backend);
+        assert_eq!(store.model_key_env(), [("A".to_string(), "1".to_string())]);
+    }
+
+    #[test]
+    fn model_keys_that_cannot_be_read_are_not_written_over() {
+        let backend = Prompting {
+            denied: true,
+            ..Default::default()
+        };
+        backend
+            .inner
+            .raw_set(SERVICE_NAME, KEY_MODEL_KEYS, r#"{"A":"1"}"#);
+        let store = SecretsStore::new(SERVICE_NAME, backend);
+        assert!(!store.has_model_key("A"));
+        assert!(store.model_key_env().is_empty());
+        assert!(store.set_model_key("B", "2").is_err());
+        assert_eq!(store.backend.inner.set_count(), 0);
+        assert_eq!(store.backend.prompts.load(Ordering::SeqCst), 1);
     }
 }

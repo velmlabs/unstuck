@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-set-settings"
+description = "Enables the cu_set_settings command without any pre-configured scope."
+commands.allow = ["cu_set_settings"]
+
+[[permission]]
+identifier = "deny-cu-set-settings"
+description = "Denies the cu_set_settings command without any pre-configured scope."
+commands.deny = ["cu_set_settings"]

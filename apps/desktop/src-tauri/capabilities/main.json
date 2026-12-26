@@ -28,6 +28,11 @@
     "allow-window-close-auxiliary",
     "allow-cu-send",
     "allow-cu-snapshot",
+    "allow-cu-get-settings",
+    "allow-cu-set-settings",
+    "allow-cu-set-model-key",
+    "allow-cu-has-model-key",
+    "allow-cu-delete-runs",
     "allow-window-open-cu-approve",
     "allow-window-open-cu-needs-you"
   ]

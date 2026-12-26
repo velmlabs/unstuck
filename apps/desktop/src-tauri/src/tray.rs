@@ -158,10 +158,11 @@ pub fn dispatch_menu_action(app: &AppHandle, action: TrayMenuAction) {
             // Let both engines end cleanly (one has to close Chrome), then exit (kill after the timeout).
             let app = app.clone();
             std::thread::spawn(move || {
-                app.state::<SidecarManager>()
-                    .quit_and_wait(crate::sidecar::QUIT_TIMEOUT);
+                // Computer use first: its agent must leave the mouse and keyboard alone.
                 app.state::<ComputerUseManager>()
                     .stop(Duration::from_secs(5));
+                app.state::<SidecarManager>()
+                    .quit_and_wait(crate::sidecar::QUIT_TIMEOUT);
                 app.exit(0);
             });
         }

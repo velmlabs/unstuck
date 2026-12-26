@@ -1,5 +1,6 @@
 //! Updates: looks for a signed new version when the app starts and every few hours, downloads it in the background,
-//! and installs it when the person restarts or quits. Never restarts by itself, and never while an agent is connected.
+//! and installs it when the person restarts or quits. Never restarts by itself, and never while an agent is connected or
+//! works on this computer.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -8,6 +9,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
+use crate::computer_use::ComputerUseManager;
+use crate::cu_settings;
 use crate::sidecar::{SidecarManager, QUIT_TIMEOUT};
 
 pub const UPDATE_EVENT_NAME: &str = "update";
@@ -124,9 +127,11 @@ impl<P> Updates<P> {
     }
 
     /// Hands out the package once, so nothing installs twice.
-    pub fn take(&mut self, agent_connected: bool) -> Result<P, String> {
-        if agent_connected {
-            return Err("An agent is connected. Stop it or wait until it finishes.".into());
+    pub fn take(&mut self, agent_at_work: bool) -> Result<P, String> {
+        if agent_at_work {
+            return Err(
+                "An agent is connected or at work. Stop it or wait until it finishes.".into(),
+            );
         }
         let (version, package) = self.package.take().ok_or("No update is ready.")?;
         self.state = UpdateState::Installing { version };
@@ -232,15 +237,24 @@ async fn check_and_download(
     Ok(())
 }
 
-/// Installs the ready version and opens it. The work happens on its own thread: it stops the engine first (Windows
-/// can't replace a running program) and brings it back if the install fails.
+/// Whether an agent uses the browser, or this computer.
+fn agent_at_work(browser: &SidecarManager, computer: &ComputerUseManager) -> bool {
+    browser.agent_connected() || computer.goal_under_way()
+}
+
+/// Installs the ready version and opens it. The work happens on its own thread: it stops both engines first (Windows
+/// can't replace a running program) and brings them back if the install fails.
 fn install_and_restart(app: &AppHandle) -> Result<(), String> {
-    let agent = app.state::<SidecarManager>().agent_connected();
+    let agent = agent_at_work(
+        &app.state::<SidecarManager>(),
+        &app.state::<ComputerUseManager>(),
+    );
     let (update, bytes) = app
         .state::<UpdateManager>()
         .change(app, |u| u.take(agent))?;
     let app = app.clone();
     std::thread::spawn(move || {
+        app.state::<ComputerUseManager>().stop(QUIT_TIMEOUT);
         let sidecar = app.state::<SidecarManager>();
         sidecar.quit_and_wait(QUIT_TIMEOUT);
         // On Windows a successful install ends this process; the installer opens the new version.
@@ -251,13 +265,14 @@ fn install_and_restart(app: &AppHandle) -> Result<(), String> {
                 app.state::<UpdateManager>()
                     .change(&app, |u| u.install_failed(e.to_string()));
                 sidecar.resume(app.clone());
+                cu_settings::start_in_background(app.clone());
             }
         }
     });
     Ok(())
 }
 
-/// Installs a ready version while the app quits, without opening it again. Call after the engine has stopped.
+/// Installs a ready version while the app quits, without opening it again. Call after both engines have stopped.
 pub fn install_on_quit(app: &AppHandle) {
     let taken = app.state::<UpdateManager>().change(app, |u| u.take(false));
     if let Ok((update, bytes)) = taken {
@@ -387,6 +402,17 @@ mod tests {
         let mut u = ready("0.2.0");
         assert!(u.take(true).unwrap_err().contains("agent"));
         assert_eq!(u.take(false), Ok("package"));
+    }
+
+    #[test]
+    fn it_waits_for_a_goal_of_computer_use() {
+        let browser = SidecarManager::new();
+        let computer = ComputerUseManager::new();
+        let mut u = ready("0.2.0");
+        computer.record(&serde_json::json!({ "t": "status", "state": "agent" }));
+        assert!(u.take(agent_at_work(&browser, &computer)).is_err());
+        computer.record(&serde_json::json!({ "t": "result", "ok": true }));
+        assert_eq!(u.take(agent_at_work(&browser, &computer)), Ok("package"));
     }
 
     #[test]

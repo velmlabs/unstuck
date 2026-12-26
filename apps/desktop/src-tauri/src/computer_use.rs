@@ -272,6 +272,12 @@ impl ComputerUseManager {
     pub fn is_running(&self) -> bool {
         lock(&self.run).as_ref().is_some_and(|r| r.is_running())
     }
+
+    /// As if the engine had said it.
+    #[cfg(test)]
+    pub(crate) fn record(&self, ev: &Value) {
+        self.reports.record(ev);
+    }
 }
 
 /// Keeps the open question for the window that shows it, so that its content comes from the engine and not from

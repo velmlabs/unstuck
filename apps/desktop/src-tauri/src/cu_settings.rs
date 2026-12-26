@@ -1,0 +1,646 @@
+//! Settings of computer use, and the switch that starts and stops its engine. The app keeps them in a file of its own
+//! and writes the engine's settings file (`plan6.toml`) from it. Model keys are in neither: these files hold only the
+//! names of the environment variables that carry them (see `secrets.rs`).
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
+
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager};
+
+use crate::computer_use::{ComputerUseManager, CuSpawn};
+use crate::secrets::{is_model_key_name, SecretsState};
+use crate::sidecar::QUIT_TIMEOUT;
+
+const SETTINGS_FILE: &str = "computer-use.json";
+const PROGRAM: &str = if cfg!(windows) { "plan6.exe" } else { "plan6" };
+const PROGRAM_VARIABLE: &str = "UNSTUCK_PLAN6_BIN";
+/// Seconds that the mouse and keyboard have to be left alone before the agent goes on.
+const QUIET: u32 = 5;
+/// This app, as a person or the system may call it (its program is `unstuck-desktop`). In here the agent could answer
+/// its own questions.
+const OWN_NAMES: [&str; 3] = ["Unstuck", "Unstuck Desktop", "unstuck-desktop"];
+
+const GOAL_UNDER_WAY: &str = "Stop the current task first.";
+const NO_PROGRAM: &str = "Computer use is not part of this build yet.";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Api {
+    Openai,
+    Anthropic,
+}
+
+/// A model service, in the words of `plan6.toml`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelRef {
+    /// Only for the planner: the quick model has one interface.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<Api>,
+    /// `{NAME}` in it stands for the environment variable NAME.
+    pub url: String,
+    pub model: String,
+    /// The name of the environment variable that carries the key, never the key.
+    pub key_env: String,
+    /// Dollars per million tokens, for the spending limit.
+    pub price_in: f64,
+    /// Only for the planner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price_out: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CuSettings {
+    pub enabled: bool,
+    /// The only apps the agent may use.
+    pub apps: Vec<String>,
+    pub max_steps: u32,
+    /// For each goal.
+    pub max_dollars: f64,
+    pub planner: ModelRef,
+    pub quick: ModelRef,
+}
+
+impl Default for CuSettings {
+    /// The same as in `computer-use/plan6.*.example.toml`, but off and without apps.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            apps: Vec::new(),
+            max_steps: 60,
+            max_dollars: 0.25,
+            planner: ModelRef {
+                api: Some(Api::Openai),
+                url: "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+                    .into(),
+                model: "@cf/deepseek-ai/deepseek-v4.1-flash-1214".into(),
+                key_env: "CLOUDFLARE_API_TOKEN".into(),
+                price_in: 0.30,
+                price_out: Some(1.20),
+            },
+            quick: ModelRef {
+                api: None,
+                url: "https://api.typesafe.ai".into(),
+                model: "jev-1.16.0".into(),
+                key_env: "TYPESAFE_API_KEY".into(),
+                price_in: 0.042,
+                price_out: None,
+            },
+        }
+    }
+}
+
+impl CuSettings {
+    fn check(&self) -> Result<(), String> {
+        for app in &self.apps {
+            // `*` stands for all apps, this one too.
+            if app == "*" || OWN_NAMES.iter().any(|own| own.eq_ignore_ascii_case(app)) {
+                return Err(format!("The agent may not use \"{app}\"."));
+            }
+        }
+        if self.max_steps == 0 {
+            return Err("The limit for steps must be at least 1.".into());
+        }
+        if !self.max_dollars.is_finite() || self.max_dollars <= 0.0 {
+            return Err("The limit for dollars must be more than 0.".into());
+        }
+        if self.planner.api.is_none() || self.planner.price_out.is_none() {
+            return Err("The planner needs an interface and a price for its answers.".into());
+        }
+        for model in [&self.planner, &self.quick] {
+            // Does not repeat what was given: it could be a key in the wrong field.
+            if !is_model_key_name(&model.key_env) {
+                return Err("The name of a model key must look like MODEL_API_KEY.".into());
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The settings kept in `data_dir`; the defaults when there are none or they cannot be read.
+fn load(data_dir: &Path) -> CuSettings {
+    std::fs::read_to_string(data_dir.join(SETTINGS_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+fn save(settings: &CuSettings, data_dir: &Path) -> Result<(), String> {
+    let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    write(&data_dir.join(SETTINGS_FILE), &raw)
+}
+
+fn write(file: &Path, text: &str) -> Result<(), String> {
+    file.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|()| std::fs::write(file, text))
+        .map_err(|e| format!("The settings could not be saved: {e}"))
+}
+
+fn engine_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("computer-use")
+}
+
+/// Where the engine keeps its logs and pictures of the screen.
+fn runs_dir(data_dir: &Path) -> PathBuf {
+    engine_dir(data_dir).join("runs")
+}
+
+fn text(path: &Path) -> Result<&str, String> {
+    path.to_str()
+        .ok_or_else(|| "The app's data folder has a name that cannot be used.".into())
+}
+
+/// What the engine reads. It refuses fields that it does not know.
+#[derive(Serialize)]
+struct EngineSettings<'a> {
+    runs: &'a str,
+    desktop: EngineDesktop,
+    planner: &'a ModelRef,
+    decider: ModelRef,
+    rules: EngineRules<'a>,
+}
+
+#[derive(Serialize)]
+struct EngineDesktop {
+    connect: &'static str,
+    quiet: u32,
+}
+
+#[derive(Serialize)]
+struct EngineRules<'a> {
+    apps: &'a [String],
+    max_steps: u32,
+    max_dollars: f64,
+}
+
+/// Writes the engine's settings file and returns where it is. `platform` is a name as in `std::env::consts::OS`; the
+/// settings are the same for each one that has a desktop the engine can use.
+pub fn write_plan6_toml(
+    settings: &CuSettings,
+    data_dir: &Path,
+    platform: &str,
+) -> Result<PathBuf, String> {
+    if !matches!(platform, "macos" | "windows" | "linux") {
+        return Err(format!("Computer use does not work on {platform}."));
+    }
+    settings.check()?;
+    let runs = runs_dir(data_dir);
+    let toml = toml::to_string(&EngineSettings {
+        runs: text(&runs)?,
+        desktop: EngineDesktop {
+            connect: "here",
+            quiet: QUIET,
+        },
+        planner: &settings.planner,
+        decider: ModelRef {
+            api: None,
+            price_out: None,
+            ..settings.quick.clone()
+        },
+        rules: EngineRules {
+            apps: &settings.apps,
+            max_steps: settings.max_steps,
+            max_dollars: settings.max_dollars,
+        },
+    })
+    .map_err(|e| e.to_string())?;
+    let file = engine_dir(data_dir).join("plan6.toml");
+    write(&file, &toml)?;
+    Ok(file)
+}
+
+/// The engine: the program that `UNSTUCK_PLAN6_BIN` names, or else the one in `resource_dir`, the folder of the app's
+/// own program. `None` when it is not there.
+pub fn cu_program(resource_dir: &Path) -> Option<PathBuf> {
+    find_program(resource_dir, std::env::var_os(PROGRAM_VARIABLE))
+}
+
+fn find_program(resource_dir: &Path, named: Option<OsString>) -> Option<PathBuf> {
+    let program = named
+        .filter(|n| !n.is_empty())
+        .map_or_else(|| resource_dir.join(PROGRAM), PathBuf::from);
+    program.is_file().then_some(program)
+}
+
+fn installed_program() -> Option<PathBuf> {
+    cu_program(std::env::current_exe().ok()?.parent()?)
+}
+
+fn no_goal_under_way(manager: &ComputerUseManager) -> Result<(), String> {
+    if manager.goal_under_way() {
+        return Err(GOAL_UNDER_WAY.into());
+    }
+    Ok(())
+}
+
+/// Takes over `next`: starts the engine (again) when it is on, stops it when it is off. When it cannot be switched on,
+/// everything stays as it was. Blocks.
+fn change(
+    next: &CuSettings,
+    data_dir: &Path,
+    program: Option<PathBuf>,
+    manager: &ComputerUseManager,
+    keys: impl FnOnce() -> Vec<(String, String)>,
+    start: impl FnOnce(CuSpawn),
+) -> Result<(), String> {
+    if !next.enabled {
+        manager.stop(QUIT_TIMEOUT);
+        return save(next, data_dir);
+    }
+    no_goal_under_way(manager)?;
+    let program = program.ok_or(NO_PROGRAM)?;
+    let file = write_plan6_toml(next, data_dir, std::env::consts::OS)?;
+    let args = vec!["--config".into(), text(&file)?.into(), "host".into()];
+    save(next, data_dir)?;
+    start(CuSpawn {
+        program,
+        args,
+        env: keys(),
+    });
+    Ok(())
+}
+
+/// Deletes the engine's logs and pictures. Stops the engine, which has files open there. Blocks.
+fn delete_runs(data_dir: &Path, manager: &ComputerUseManager) -> Result<(), String> {
+    no_goal_under_way(manager)?;
+    manager.stop(QUIT_TIMEOUT);
+    match std::fs::remove_dir_all(runs_dir(data_dir)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("Not everything could be deleted: {e}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Lets one change at a time write the files and start or stop the engine.
+#[derive(Default)]
+pub struct CuSwitch(Mutex<()>);
+
+impl CuSwitch {
+    fn alone<T>(&self, work: impl FnOnce() -> T) -> T {
+        let _alone = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        work()
+    }
+}
+
+fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    app.path().app_data_dir().map_err(|e| e.to_string())
+}
+
+fn change_in_app(app: &AppHandle, next: &CuSettings) -> Result<(), String> {
+    let manager = app.state::<ComputerUseManager>();
+    change(
+        next,
+        &data_dir(app)?,
+        installed_program(),
+        &manager,
+        || app.state::<SecretsState>().model_key_env(),
+        |spawn| manager.start(app.clone(), spawn),
+    )
+}
+
+/// Starts the engine (again) if the person has switched it on and this build has it.
+fn start_if_on(app: &AppHandle) -> Result<(), String> {
+    let settings = load(&data_dir(app)?);
+    if !settings.enabled || installed_program().is_none() {
+        return Ok(());
+    }
+    change_in_app(app, &settings)
+}
+
+/// For when the app starts, or goes on after all. Returns at once.
+pub fn start_in_background(app: AppHandle) {
+    std::thread::spawn(move || {
+        if let Err(e) = app.state::<CuSwitch>().alone(|| start_if_on(&app)) {
+            eprintln!("unstuck-desktop: computer use was not started: {e}");
+        }
+    });
+}
+
+/// Runs work that can block for seconds away from the main thread, one at a time.
+async fn alone_in_background<T: Send + 'static>(
+    app: AppHandle,
+    work: impl FnOnce(&AppHandle) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<CuSwitch>().alone(|| work(&app)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn cu_get_settings(app: AppHandle) -> Result<CuSettings, String> {
+    Ok(load(&data_dir(&app)?))
+}
+
+#[tauri::command]
+pub async fn cu_set_settings(app: AppHandle, next: CuSettings) -> Result<(), String> {
+    alone_in_background(app, move |app| change_in_app(app, &next)).await
+}
+
+/// The engine gets its keys when it starts, so it is started again.
+#[tauri::command]
+pub async fn cu_set_model_key(app: AppHandle, name: String, value: String) -> Result<(), String> {
+    alone_in_background(app, move |app| {
+        no_goal_under_way(&app.state::<ComputerUseManager>())?;
+        app.state::<SecretsState>().set_model_key(&name, &value)?;
+        start_if_on(app)
+    })
+    .await
+}
+
+/// Whether there is a key, never the key.
+#[tauri::command]
+pub async fn cu_has_model_key(app: AppHandle, name: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<SecretsState>().has_model_key(&name))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// The engine makes its folder when it starts, so it is started again.
+#[tauri::command]
+pub async fn cu_delete_runs(app: AppHandle) -> Result<(), String> {
+    alone_in_background(app, |app| {
+        let manager = app.state::<ComputerUseManager>();
+        no_goal_under_way(&manager)?;
+        // Also when something could not be deleted: the engine has been stopped.
+        let deleted = delete_runs(&data_dir(app)?, &manager);
+        let started = start_if_on(app);
+        deleted.and(started)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::cell::RefCell;
+
+    /// A folder of its own that goes away with the test.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            // A space and a letter outside ASCII have to survive the settings file.
+            let dir = std::env::temp_dir().join(format!("cu {name} é {}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn on(apps: &[&str]) -> CuSettings {
+        CuSettings {
+            enabled: true,
+            apps: apps.iter().map(|a| a.to_string()).collect(),
+            ..CuSettings::default()
+        }
+    }
+
+    fn written(settings: &CuSettings, dir: &Path) -> toml::Table {
+        let file = write_plan6_toml(settings, dir, "macos").unwrap();
+        assert_eq!(file, dir.join("computer-use").join("plan6.toml"));
+        std::fs::read_to_string(file).unwrap().parse().unwrap()
+    }
+
+    #[test]
+    fn it_is_off_at_first_and_the_rest_is_as_in_the_example() {
+        let d = CuSettings::default();
+        assert!(!d.enabled);
+        assert!(d.apps.is_empty());
+
+        let mut example: toml::Table =
+            include_str!("../../../../computer-use/plan6.mac.example.toml")
+                .parse()
+                .unwrap();
+        let folder = Folder::new("defaults");
+        let mut ours = written(&d, &folder.0);
+        // The app says where the runs go and which apps are allowed, and `links` is empty anyway.
+        ours.remove("runs");
+        for t in [&mut example, &mut ours] {
+            let rules = t["rules"].as_table_mut().unwrap();
+            rules.remove("apps");
+            rules.remove("links");
+        }
+        assert_eq!(ours, example);
+    }
+
+    #[test]
+    fn settings_are_kept_in_a_file() {
+        let folder = Folder::new("round-trip");
+        let dir = folder.0.join("not there yet");
+        assert_eq!(load(&dir), CuSettings::default());
+        let mut settings = on(&["TextEdit"]);
+        settings.max_steps = 7;
+        settings.max_dollars = 1.5;
+        settings.planner.api = Some(Api::Anthropic);
+        settings.quick.model = "other".into();
+        save(&settings, &dir).unwrap();
+        assert!(dir.join("computer-use.json").is_file());
+        assert_eq!(load(&dir), settings);
+        // Off, not a guess, when the file cannot be understood.
+        std::fs::write(dir.join("computer-use.json"), r#"{"enabled":true"#).unwrap();
+        assert_eq!(load(&dir), CuSettings::default());
+    }
+
+    #[test]
+    fn the_engine_gets_a_full_path_and_exactly_the_ticked_apps() {
+        let folder = Folder::new("toml");
+        let apps = ["TextEdit", r#"A "quoted" \ name"#];
+        let toml = written(&on(&apps), &folder.0);
+        let runs = Path::new(toml["runs"].as_str().unwrap());
+        assert!(runs.is_absolute());
+        assert_eq!(runs, folder.0.join("computer-use").join("runs"));
+        assert_eq!(toml["desktop"]["connect"].as_str(), Some("here"));
+        assert_eq!(toml["desktop"]["quiet"].as_integer(), Some(5));
+        let listed: Vec<_> = toml["rules"]["apps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.as_str())
+            .collect();
+        assert_eq!(listed, apps);
+
+        let none = written(&on(&[]), &folder.0);
+        assert_eq!(none["rules"]["apps"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn the_quick_model_gets_only_the_fields_that_the_engine_knows() {
+        let folder = Folder::new("quick");
+        let mut settings = on(&["TextEdit"]);
+        settings.quick.api = Some(Api::Openai);
+        settings.quick.price_out = Some(1.0);
+        let toml = written(&settings, &folder.0);
+        let mut fields: Vec<_> = toml["decider"].as_table().unwrap().keys().collect();
+        fields.sort();
+        assert_eq!(fields, ["key_env", "model", "price_in", "url"]);
+    }
+
+    #[test]
+    fn settings_that_would_do_harm_are_refused() {
+        let folder = Folder::new("refused");
+        let refused = |change: &dyn Fn(&mut CuSettings)| {
+            let mut settings = on(&["TextEdit"]);
+            change(&mut settings);
+            write_plan6_toml(&settings, &folder.0, "macos").unwrap_err()
+        };
+        // It could answer its own questions there. `*` would include it.
+        for own in [
+            "Unstuck",
+            "unstuck desktop",
+            "UNSTUCK DESKTOP",
+            "unstuck-desktop",
+            "*",
+        ] {
+            let error = refused(&|s| s.apps.push(own.into()));
+            assert!(error.contains(own), "{error}");
+        }
+        for name in ["", "sk-live-123", "lower"] {
+            // Perhaps a key, put in the wrong field: it must not reach the file or a message.
+            for error in [
+                refused(&|s| s.planner.key_env = name.into()),
+                refused(&|s| s.quick.key_env = name.into()),
+            ] {
+                assert!(name.is_empty() || !error.contains(name), "{error}");
+            }
+        }
+        refused(&|s| s.planner.api = None);
+        refused(&|s| s.planner.price_out = None);
+        refused(&|s| s.max_steps = 0);
+        for dollars in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            refused(&|s| s.max_dollars = dollars);
+        }
+        assert!(write_plan6_toml(&on(&["TextEdit"]), &folder.0, "android").is_err());
+        assert!(!folder.0.join("computer-use").exists());
+        // Another app that only starts like it is fine.
+        write_plan6_toml(&on(&["Unstuck Notes"]), &folder.0, "windows").unwrap();
+    }
+
+    #[test]
+    fn the_program_is_the_one_named_in_the_environment_or_the_one_beside_the_app() {
+        let folder = Folder::new("program");
+        let beside = folder.0.join(PROGRAM);
+        let other = folder.0.join("other");
+        let find = |named: Option<&Path>| find_program(&folder.0, named.map(|p| p.into()));
+        assert_eq!(cu_program(&folder.0.join("nowhere")), None);
+        assert_eq!(find(None), None);
+        std::fs::write(&beside, "").unwrap();
+        assert_eq!(find(None), Some(beside.clone()));
+        assert_eq!(find(Some(Path::new(""))), Some(beside));
+        assert_eq!(find(Some(&other)), None);
+        std::fs::write(&other, "").unwrap();
+        assert_eq!(find(Some(&other)), Some(other.clone()));
+        // A folder is not a program.
+        assert_eq!(find(Some(&folder.0)), None);
+    }
+
+    /// Changes the settings and returns the answer and how the engine was started, if it was.
+    fn try_change(
+        next: &CuSettings,
+        dir: &Path,
+        program: Option<&str>,
+        manager: &ComputerUseManager,
+    ) -> (Result<(), String>, Option<CuSpawn>) {
+        let started = RefCell::new(None);
+        let keys = || vec![("CLOUDFLARE_API_TOKEN".to_string(), "sk-secret".to_string())];
+        let result = change(next, dir, program.map(PathBuf::from), manager, keys, |s| {
+            started.replace(Some(s));
+        });
+        (result, started.into_inner())
+    }
+
+    #[test]
+    fn switching_on_starts_the_engine_with_its_file_and_its_keys() {
+        let folder = Folder::new("on");
+        let manager = ComputerUseManager::new();
+        let (result, started) = try_change(&on(&["TextEdit"]), &folder.0, Some("plan6"), &manager);
+        assert_eq!(result, Ok(()));
+        let started = started.expect("started");
+        let file = folder.0.join("computer-use").join("plan6.toml");
+        assert_eq!(started.program, Path::new("plan6"));
+        assert_eq!(started.args, ["--config", file.to_str().unwrap(), "host"]);
+        assert_eq!(started.env[0].1, "sk-secret");
+        assert_eq!(load(&folder.0), on(&["TextEdit"]));
+        for name in ["computer-use/plan6.toml", "computer-use.json"] {
+            let text = std::fs::read_to_string(folder.0.join(name)).unwrap();
+            assert!(!text.contains("sk-secret"), "{name}");
+        }
+
+        // The same again starts it again: the engine may have given up on wrong settings.
+        assert!(
+            try_change(&on(&["TextEdit"]), &folder.0, Some("plan6"), &manager)
+                .1
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn nothing_changes_when_it_cannot_be_switched_on() {
+        let folder = Folder::new("cannot");
+        let manager = ComputerUseManager::new();
+        let (result, started) = try_change(&on(&["TextEdit"]), &folder.0, None, &manager);
+        assert_eq!(
+            result,
+            Err("Computer use is not part of this build yet.".into())
+        );
+        assert!(started.is_none());
+        let (result, started) = try_change(&on(&["Unstuck"]), &folder.0, Some("plan6"), &manager);
+        assert!(result.is_err() && started.is_none());
+        assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn during_a_goal_it_can_only_be_switched_off() {
+        let folder = Folder::new("goal");
+        let manager = ComputerUseManager::new();
+        manager.record(&json!({ "t": "status", "state": "agent" }));
+        let (result, started) = try_change(&on(&["TextEdit"]), &folder.0, Some("plan6"), &manager);
+        assert_eq!(result, Err("Stop the current task first.".into()));
+        assert!(started.is_none());
+        assert_eq!(load(&folder.0), CuSettings::default());
+
+        save(&on(&["TextEdit"]), &folder.0).unwrap();
+        let off = CuSettings {
+            enabled: false,
+            ..on(&["TextEdit"])
+        };
+        // Also when the engine is not there any more.
+        let (result, started) = try_change(&off, &folder.0, None, &manager);
+        assert_eq!(result, Ok(()));
+        assert!(started.is_none());
+        assert_eq!(load(&folder.0), off);
+    }
+
+    #[test]
+    fn only_the_runs_are_deleted_and_not_during_a_goal() {
+        let folder = Folder::new("runs");
+        let runs = folder.0.join("computer-use").join("runs");
+        let manager = ComputerUseManager::new();
+        written(&on(&["TextEdit"]), &folder.0);
+        std::fs::create_dir_all(runs.join("deeper")).unwrap();
+        std::fs::write(runs.join("1.jsonl"), "x").unwrap();
+
+        manager.record(&json!({ "t": "status", "state": "needs_you" }));
+        assert_eq!(
+            delete_runs(&folder.0, &manager),
+            Err("Stop the current task first.".into())
+        );
+        assert!(runs.join("1.jsonl").exists());
+
+        manager.record(&json!({ "t": "result", "ok": true }));
+        assert_eq!(delete_runs(&folder.0, &manager), Ok(()));
+        assert!(!runs.exists());
+        assert!(folder.0.join("computer-use").join("plan6.toml").exists());
+        // Nothing to delete is fine too.
+        assert_eq!(delete_runs(&folder.0, &manager), Ok(()));
+    }
+}

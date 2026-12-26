@@ -21,6 +21,11 @@ const COMMANDS: &[&str] = &[
     "update_install",
     "cu_send",
     "cu_snapshot",
+    "cu_get_settings",
+    "cu_set_settings",
+    "cu_set_model_key",
+    "cu_has_model_key",
+    "cu_delete_runs",
     "window_open_cu_approve",
     "window_open_cu_needs_you",
 ];

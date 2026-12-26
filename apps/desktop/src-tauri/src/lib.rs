@@ -2,6 +2,7 @@ pub mod auth;
 pub mod cloud;
 pub mod computer_use;
 pub mod crypto;
+pub mod cu_settings;
 pub mod install;
 pub mod secrets;
 pub mod settings;
@@ -18,6 +19,7 @@ use tauri_plugin_autostart::MacosLauncher;
 
 use crate::cloud::HttpClient;
 use crate::computer_use::ComputerUseManager;
+use crate::cu_settings::CuSwitch;
 use crate::install::InstallId;
 use crate::secrets::SecretsState;
 use crate::settings::{SettingsStore, SETTINGS_FILE};
@@ -47,6 +49,7 @@ pub fn run() {
         .manage(InstallId::default())
         .manage(SidecarManager::new())
         .manage(ComputerUseManager::new())
+        .manage(CuSwitch::default())
         .manage(TrayManager::new())
         .manage(AuxiliaryPromptState::default())
         .manage(UpdateManager::default())
@@ -71,6 +74,11 @@ pub fn run() {
             updates::update_install,
             computer_use::cu_send,
             computer_use::cu_snapshot,
+            cu_settings::cu_get_settings,
+            cu_settings::cu_set_settings,
+            cu_settings::cu_set_model_key,
+            cu_settings::cu_has_model_key,
+            cu_settings::cu_delete_runs,
             windows::window_open_cu_approve,
             windows::window_open_cu_needs_you,
         ])
@@ -88,6 +96,7 @@ pub fn run() {
             }
             let sidecar = app.state::<SidecarManager>();
             sidecar.spawn_loop(app.handle().clone());
+            cu_settings::start_in_background(app.handle().clone());
             install::report_at_start(app.handle().clone());
             let tray = app.state::<TrayManager>();
             tray::init_tray(app.handle(), tray.current_state())?;
@@ -108,10 +117,11 @@ pub fn run() {
     app.run(|app, event| {
         if let tauri::RunEvent::Exit = event {
             // Covers exits that did not go through the tray's Quit (e.g. Cmd+Q).
-            app.state::<SidecarManager>()
-                .quit_and_wait(Duration::from_secs(2));
+            // Computer use first: its agent must leave the mouse and keyboard alone.
             app.state::<ComputerUseManager>()
                 .stop(Duration::from_secs(5));
+            app.state::<SidecarManager>()
+                .quit_and_wait(Duration::from_secs(2));
             updates::install_on_quit(app);
         }
     });
