@@ -2,13 +2,17 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
-use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+};
 
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const APPROVE_WINDOW_LABEL: &str = "approve";
 pub const NEEDS_YOU_WINDOW_LABEL: &str = "needs-you";
 pub const CU_APPROVE_WINDOW_LABEL: &str = "cu-approve";
 pub const CU_NEEDS_YOU_WINDOW_LABEL: &str = "cu-needs-you";
+/// Whether the main window can be seen, for its page. WebView2 does not tell the page that its window was hidden.
+const SEEN_EVENT_NAME: &str = "window-seen";
 pub const VIEWER_WINDOW_LABEL: &str = "viewer";
 pub const VIEWER_ALLOWED_HOST: &str = "view.unstuck.sh";
 
@@ -160,10 +164,48 @@ pub fn needs_you_banner_position(screen_width: f64, window_width: f64, margin: f
     (x, y)
 }
 
+fn can_be_seen(visible: bool, minimised: bool) -> bool {
+    visible && !minimised
+}
+
+/// Minimising and restoring have no event of their own: they come as a new size or as the focus.
+pub fn may_change_seen(label: &str, event: &WindowEvent) -> bool {
+    label == MAIN_WINDOW_LABEL
+        && matches!(event, WindowEvent::Resized(_) | WindowEvent::Focused(true))
+}
+
+/// Tells the main window's page whether it can be seen. `visible` is given where the window was just shown or hidden,
+/// which it may not say itself yet.
+pub fn tell_main_window_seen(app: &AppHandle, visible: Option<bool>) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let visible = visible.unwrap_or_else(|| window.is_visible().unwrap_or(true));
+        let seen = can_be_seen(visible, window.is_minimized().unwrap_or(false));
+        let _ = app.emit_to(MAIN_WINDOW_LABEL, SEEN_EVENT_NAME, seen);
+    }
+}
+
+/// The present value, for a page that has just loaded.
+#[tauri::command]
+pub fn window_seen(window: tauri::Window) -> bool {
+    can_be_seen(
+        window.is_visible().unwrap_or(true),
+        window.is_minimized().unwrap_or(false),
+    )
+}
+
 pub fn show_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = window.show();
         let _ = window.set_focus();
+        tell_main_window_seen(app, Some(true));
+    }
+}
+
+/// Unstuck goes on in the tray.
+pub fn hide_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.hide();
+        tell_main_window_seen(app, Some(false));
     }
 }
 
@@ -356,6 +398,28 @@ pub fn window_close_auxiliary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_is_seen_when_it_is_shown_and_not_minimised() {
+        assert!(can_be_seen(true, false));
+        assert!(!can_be_seen(true, true));
+        assert!(!can_be_seen(false, false));
+        assert!(!can_be_seen(false, true));
+    }
+
+    #[test]
+    fn only_the_main_window_is_looked_at_again_when_it_may_have_been_minimised_or_restored() {
+        let resized = WindowEvent::Resized(tauri::PhysicalSize::new(0, 0));
+        for ev in [&resized, &WindowEvent::Focused(true)] {
+            assert!(may_change_seen(MAIN_WINDOW_LABEL, ev));
+            assert!(!may_change_seen(VIEWER_WINDOW_LABEL, ev));
+        }
+        assert!(!may_change_seen(
+            MAIN_WINDOW_LABEL,
+            &WindowEvent::Focused(false)
+        ));
+        assert!(!may_change_seen(MAIN_WINDOW_LABEL, &WindowEvent::Destroyed));
+    }
 
     #[test]
     fn approve_and_needs_you_specs_are_always_on_top() {

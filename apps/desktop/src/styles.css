@@ -1141,7 +1141,7 @@ body {
   max-height: 60vh;
 }
 
-.live-picture-off img {
+.live-picture-old img {
   opacity: 0.35;
 }
 

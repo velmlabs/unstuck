@@ -2,6 +2,7 @@ import { act, StrictMode } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LivePicture, type PictureSource } from '../src/components/LivePicture';
+import { WindowSeenContext } from '../src/window';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -42,6 +43,7 @@ function fakeSource() {
 const show = (source: PictureSource, live = true) =>
   act(async () => root.render(<LivePicture source={source} live={live} viewOnly label="This computer" />));
 const img = () => container.querySelector('img');
+const isOld = () => container.querySelector('.live-picture-old') !== null;
 const happens = (event: 'load' | 'error') => act(async () => void img()!.dispatchEvent(new Event(event)));
 const setHidden = (value: boolean) =>
   act(async () => {
@@ -107,9 +109,9 @@ describe('LivePicture', () => {
     await f.send(1);
     expect(img()!.getAttribute('src')).toBe('data:image/jpeg;base64,jpeg1');
     expect(img()!.alt).toBe('This computer');
-    expect(container.textContent).not.toContain('Waiting');
     expect(f.drawn()).toEqual([]);
     await happens('load');
+    expect(container.textContent).not.toContain('Waiting');
     expect(f.drawn()).toEqual([1]);
     // A picture that can't be read must not hold up the next ones.
     await f.send(2);
@@ -129,32 +131,67 @@ describe('LivePicture', () => {
     expect(f.drawn()).toEqual([1, 2]);
   });
 
-  it('never goes back to an older picture, until the count begins again', async () => {
-    const f = fakeSource();
-    await show(f.source);
-    await f.send(5);
-    await f.send(4);
-    await f.send(5, 'twice');
-    expect(img()!.getAttribute('src')).toContain('jpeg5');
-    // The engine counts from 1 after each `watch`.
-    await f.send(1);
-    expect(img()!.getAttribute('src')).toContain('jpeg1');
-    await f.send(2);
-    expect(img()!.getAttribute('src')).toContain('jpeg2');
-  });
-
-  it('dims the last picture while the device is offline', async () => {
+  it('dims the last picture while the device is offline, and until the next one is shown', async () => {
     const f = fakeSource();
     await show(f.source);
     await f.send(1);
-    expect(container.querySelector('.live-picture-off')).toBeNull();
+    await happens('load');
+    expect(isOld()).toBe(false);
     await show(f.source, false);
-    expect(container.querySelector('.live-picture-off img')).not.toBeNull();
+    expect(isOld()).toBe(true);
+    expect(img()).not.toBeNull();
     expect(container.textContent).toContain('Not connected');
     await show(f.source);
-    expect(container.querySelector('.live-picture-off')).toBeNull();
-    expect(container.textContent).not.toContain('Not connected');
+    expect(isOld()).toBe(true);
+    expect(container.textContent).toContain('Waiting for the picture…');
+    await f.send(2);
+    expect(isOld()).toBe(true);
+    await happens('load');
+    expect(isOld()).toBe(false);
+    expect(container.querySelector('[role="status"]')).toBeNull();
     expect(f.watched()).toEqual([true]);
+  });
+
+  it('dims the last picture after the window was hidden, until the next one is shown', async () => {
+    const f = fakeSource();
+    await show(f.source);
+    await f.send(1);
+    await happens('load');
+    await f.send(2);
+    await setHidden(true);
+    // Still loading when the pictures stopped.
+    await happens('load');
+    await f.send(3);
+    expect(isOld()).toBe(true);
+    await setHidden(false);
+    expect(isOld()).toBe(true);
+    await f.send(1);
+    await happens('error');
+    expect(isOld()).toBe(true);
+    await f.send(2);
+    await happens('load');
+    expect(isOld()).toBe(false);
+    expect(f.drawn()).toEqual([1, 1, 2]);
+  });
+
+  it('does not watch while Rust says that the window cannot be seen', async () => {
+    const f = fakeSource();
+    let seen = true;
+    let tell = () => undefined as void;
+    const windowSeen = { get: () => seen, subscribe: (cb: () => void) => ((tell = cb), () => undefined) };
+    await act(async () =>
+      root.render(
+        <WindowSeenContext.Provider value={windowSeen}>
+          <LivePicture source={f.source} live label="Phone" />
+        </WindowSeenContext.Provider>,
+      ),
+    );
+    const change = (value: boolean) => act(async () => ((seen = value), tell()));
+    await change(false);
+    expect(document.hidden).toBe(false);
+    expect(f.watched()).toEqual([true, false]);
+    await change(true);
+    expect(f.watched()).toEqual([true, false, true]);
   });
 
   it('does not wait for a picture from a device that is offline', async () => {

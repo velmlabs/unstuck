@@ -14,6 +14,7 @@ const COMMANDS: &[&str] = &[
     "window_open_viewer",
     "window_get_prompt",
     "window_close_auxiliary",
+    "window_seen",
     "system_computer_name",
     "sidecar_snapshot",
     "update_status",

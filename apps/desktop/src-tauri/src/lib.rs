@@ -70,6 +70,7 @@ pub fn run() {
             windows::window_open_viewer,
             windows::window_get_prompt,
             windows::window_close_auxiliary,
+            windows::window_seen,
             system::system_computer_name,
             sidecar::sidecar_snapshot,
             updates::update_status,
@@ -115,11 +116,14 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if windows::may_change_seen(window.label(), event) {
+                windows::tell_main_window_seen(window.app_handle(), None);
+            }
             // Closing the main window keeps Unstuck running in the tray.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == windows::MAIN_WINDOW_LABEL {
                     api.prevent_close();
-                    let _ = window.hide();
+                    windows::hide_main_window(window.app_handle());
                 } else {
                     windows::window_closing(window.app_handle(), window.label());
                 }

@@ -26,6 +26,7 @@
     "allow-window-open-needs-you",
     "allow-window-open-viewer",
     "allow-window-close-auxiliary",
+    "allow-window-seen",
     "allow-cu-send",
     "allow-cu-snapshot",
     "allow-cu-get-settings",

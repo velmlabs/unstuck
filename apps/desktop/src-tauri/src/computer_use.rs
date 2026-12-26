@@ -298,13 +298,12 @@ impl ComputerUseManager {
     }
 }
 
-/// The live picture is for the main window only. This holds because each page listens under its own label (main.tsx):
-/// a listener without one gets everything.
+/// The live picture, and where its text boxes are, is for the main window only. This holds because each page listens
+/// under its own label (`listenAs` in window.ts): a listener without one gets everything.
 fn receiver(ev: &Value) -> EventTarget {
-    if ev["t"] == "picture" {
-        EventTarget::labeled(MAIN_WINDOW_LABEL)
-    } else {
-        EventTarget::any()
+    match ev["t"].as_str() {
+        Some("picture" | "fields" | "focus") => EventTarget::labeled(MAIN_WINDOW_LABEL),
+        _ => EventTarget::any(),
     }
 }
 
@@ -693,6 +692,14 @@ mod tests {
         assert!(!reports.goal_under_way());
     }
 
+    fn live_events() -> [Value; 3] {
+        [
+            json!({ "t": "picture", "n": 1, "w": 2, "h": 3, "jpeg": "x" }),
+            json!({ "t": "fields", "fields": [] }),
+            json!({ "t": "focus", "kind": null }),
+        ]
+    }
+
     const WINDOWS: [&str; 7] = [
         "main",
         "approve",
@@ -785,10 +792,9 @@ mod tests {
 
     #[test]
     fn the_live_picture_goes_to_the_main_window_only() {
-        assert_eq!(
-            receiver(&json!({ "t": "picture", "n": 1, "w": 2, "h": 3, "jpeg": "x" })),
-            EventTarget::labeled("main")
-        );
+        for live in live_events() {
+            assert_eq!(receiver(&live), EventTarget::labeled("main"), "{live}");
+        }
         for ev in [status("ready"), question("1"), json!("no type")] {
             assert_eq!(receiver(&ev), EventTarget::any(), "{ev}");
         }
@@ -798,11 +804,7 @@ mod tests {
     fn the_live_picture_is_not_kept() {
         let reports = CuReports::default();
         reports.record(&status("ready"));
-        for live in [
-            json!({ "t": "picture", "n": 1, "w": 2, "h": 3, "jpeg": "x" }),
-            json!({ "t": "fields", "fields": [] }),
-            json!({ "t": "focus", "kind": null }),
-        ] {
+        for live in live_events() {
             reports.record(&live);
         }
         assert_eq!(reports.list(), vec![status("ready")]);

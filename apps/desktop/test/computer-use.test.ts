@@ -258,6 +258,74 @@ describe('createCuBridge', () => {
     expect(f.sent.slice(2)).toEqual([{ t: 'watch', on: false }]);
   });
 
+  const picture = (n: number, jpeg = `${n}`): Plan6ToApp => ({ t: 'picture', n, w: 2, h: 3, jpeg });
+  const watched = (on: boolean): CuEvent => ({ ...status('ready'), watching: on });
+
+  it('never goes back to an older picture, and counts afresh when the engine does', async () => {
+    const f = fake();
+    const bridge = createCuBridge(f.transport);
+    await bridge.start();
+    const seen: string[] = [];
+    bridge.onPicture((p) => seen.push(p.jpeg));
+    await bridge.watch(true);
+    f.emit(watched(true), picture(5), picture(4), picture(5, 'twice'), picture(1));
+    expect(seen).toEqual(['5']);
+
+    // Picture 1 can be too long to be sent. One from before is still on its way.
+    await bridge.watch(false);
+    await bridge.watch(true);
+    f.emit(picture(6), watched(false), watched(true), picture(2), picture(3));
+    expect(seen).toEqual(['5', '6', '2', '3']);
+
+    await bridge.watch(true);
+    f.emit(picture(2, 'asked again'));
+    // The engine ends and starts again.
+    f.emit(status('offline'), status('ready'), watched(true), picture(2, 'new engine'));
+    expect(seen.slice(4)).toEqual(['asked again', 'new engine']);
+  });
+
+  it('stops a live picture that nobody watches, as after the page was loaded again', async () => {
+    const f = fake(async () => [watched(true)]);
+    const send = vi.fn(async () => {
+      throw new Error('computer use does not respond');
+    });
+    const bridge = createCuBridge({ ...f.transport, send });
+    await bridge.start();
+    await new Promise((done) => setTimeout(done));
+    expect(send.mock.calls).toEqual([[{ t: 'watch', on: false }]]);
+    f.emit(watched(false));
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('says it again when the live picture goes on because the engine did not take the end of it', async () => {
+    const f = fake();
+    let full = true;
+    const send = vi.fn(async (_cmd: AppToPlan6) => {
+      if (full) throw new Error('computer use does not respond');
+    });
+    const bridge = createCuBridge({ ...f.transport, send });
+    await bridge.start();
+    await expect(bridge.watch(false)).rejects.toThrow('respond');
+    f.emit(picture(1));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(send).toHaveBeenCalledTimes(2);
+    full = false;
+    f.emit(picture(2));
+    await Promise.resolve();
+    // This one was on its way.
+    f.emit(picture(3));
+    expect(send.mock.calls.map(([cmd]) => cmd)).toEqual(Array(3).fill({ t: 'watch', on: false }));
+  });
+
+  it('leaves the live picture to the main window', async () => {
+    const f = fake(async () => [watched(true)]);
+    const bridge = createCuBridge(f.transport, { controlsPicture: false });
+    await bridge.start();
+    f.emit(watched(false), watched(true), picture(1));
+    expect(f.sent).toEqual([]);
+  });
+
   it('asks for the live picture when the engine runs at last', async () => {
     const f = fake();
     let running = false;

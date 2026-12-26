@@ -137,23 +137,33 @@ export interface CuBridge {
   resume(): Promise<void>;
   /** Asks for the list of apps, unless it is on its way. */
   askApps(): Promise<void>;
-  /** Starts and stops the live picture. While it is on, it is asked for again when the engine has started again. */
+  /** Starts and stops the live picture. It is said again when the engine does something else, as after a new start. */
   watch(on: boolean): Promise<void>;
   /** The receipt for a picture that is on the screen. */
   drawn(n: number): Promise<void>;
+  /** Only pictures that are newer than the last one. */
   onPicture(cb: (picture: CuPicture) => void): () => void;
   approve(id: string, decision: 'once' | 'deny'): Promise<void>;
   answer(id: string, reply: { text: string } | { outcome: 'done' | 'cant_solve' }): Promise<void>;
 }
 
-export function createCuBridge(transport: CuTransport): CuBridge {
+export interface CuBridgeOptions {
+  /** False in the question windows: only the main window may start and stop the live picture. */
+  controlsPicture?: boolean;
+}
+
+export function createCuBridge(transport: CuTransport, { controlsPicture = true }: CuBridgeOptions = {}): CuBridge {
   let state = createCuState();
   const listeners = new Set<(state: CuState) => void>();
   const eventListeners = new Set<(event: CuEvent) => void>();
   let unlisten: (() => void) | null = null;
   let started = false;
   let generation = 0;
+  /** Somebody looks at the live picture. */
   let watching = false;
+  /** The engine did not take the end of it. */
+  let stopFailed = false;
+  let newest = 0;
 
   function setState(next: CuState): void {
     if (next === state) return;
@@ -162,11 +172,35 @@ export function createCuBridge(transport: CuTransport): CuBridge {
   }
 
   const apply = (event: CuEvent): void => {
+    if (event.t === 'status') {
+      // All pictures from before have arrived now.
+      if (!event.watching) newest = 0;
+      // It fails when the engine has just ended. The first status of the next one brings it here again.
+      if (event.watching !== watching) sayWatchAgain();
+    } else if (event.t === 'picture') {
+      if (stopFailed) sayWatchAgain();
+      if (event.n <= newest) return;
+      newest = event.n;
+    }
     setState(reduceCuEvent(state, event));
     for (const listener of eventListeners) listener(event);
-    // It fails when the engine has just ended. The first status of the next one brings it here again.
-    if (watching && event.t === 'status' && !event.watching) void transport.send({ t: 'watch', on: true }).catch(() => undefined);
   };
+
+  async function sayWatch(): Promise<void> {
+    const on = watching;
+    stopFailed = false;
+    if (on) newest = 0;
+    try {
+      await transport.send({ t: 'watch', on });
+    } catch (e) {
+      stopFailed = !on && !watching;
+      throw e;
+    }
+  }
+
+  function sayWatchAgain(): void {
+    if (controlsPicture) void sayWatch().catch(() => undefined);
+  }
 
   const onEvent: CuBridge['onEvent'] = (listener) => {
     eventListeners.add(listener);
@@ -252,7 +286,7 @@ export function createCuBridge(transport: CuTransport): CuBridge {
 
     async watch(on: boolean): Promise<void> {
       watching = on;
-      await transport.send({ t: 'watch', on });
+      await sayWatch();
     },
 
     drawn: (n) => transport.send({ t: 'drawn', n }),
