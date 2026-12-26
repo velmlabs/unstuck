@@ -42,6 +42,10 @@ jobs:
           node-version: 22
       - name: Install Rust 1.97
         run: rustup toolchain install 1.97.0 --profile minimal && rustup default 1.97.0
+      # The desktop driver links against it, see computer-use/docs/desktop.md.
+      - name: Install libxkbcommon
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q libxkbcommon-dev
       - name: Test
         run: cargo test --locked
       - name: Build
