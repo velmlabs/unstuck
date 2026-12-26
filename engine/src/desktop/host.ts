@@ -998,8 +998,8 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
 
   /**
    * What decides who gets in applies in the order it arrives, before and during `start` too, and never behind a message
-   * that waits for a browser: a removed device or
-   * a stopped agent is out at once, and an old list can't come back. True when that is all.
+   * that waits for a browser: a removed device or a stopped agent is out at once, and an old list can't come back. True
+   * when that is all.
    */
   const applyOnArrival = (msg: AppToSidecar): boolean => {
     switch (msg.t) {
