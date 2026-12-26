@@ -1,0 +1,2 @@
+# bash cannot read it with the line ends of Windows.
+computer-use/android/driver/build.sh text eol=lf

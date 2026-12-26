@@ -202,8 +202,7 @@ struct Tools {
 
 impl Tools {
     fn find(app: &AppHandle) -> Result<Self, String> {
-        // Not always the folder of the app's own program: on a Mac and on Linux the installers put it elsewhere.
-        let folder = app.path().resource_dir().map_err(|e| e.to_string())?;
+        let folder = driver_folder(app)?;
         Ok(Self {
             program: installed_program().ok_or(NO_PROGRAM)?,
             driver: find_driver(&folder, std::env::var_os(DRIVER_VARIABLE)).ok_or(NO_DRIVER)?,
@@ -212,8 +211,25 @@ impl Tools {
     }
 }
 
+/// Not always the folder of the app's own program: on a Mac and on Linux the installers put it elsewhere.
+fn driver_folder<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+    app.path().resource_dir().map_err(|e| e.to_string())
+}
+
 fn find_driver(folder: &Path, named: Option<OsString>) -> Option<PathBuf> {
-    std::path::absolute(find_file(folder, DRIVER, named)?).ok()
+    let driver = std::path::absolute(find_file(folder, DRIVER, named)?).ok()?;
+    Some(plain_path(driver))
+}
+
+/// Without the `\\?\` that Windows can put before a path, which adb may not be able to read.
+fn plain_path(path: PathBuf) -> PathBuf {
+    path.to_str()
+        .and_then(|p| p.strip_prefix(r"\\?\"))
+        .map(|p| match p.strip_prefix(r"UNC\") {
+            Some(share) => format!(r"\\{share}").into(),
+            None => p.into(),
+        })
+        .unwrap_or(path)
 }
 
 /// Writes the settings file of a phone's engine and says how to start it.
@@ -960,6 +976,28 @@ mod tests {
         // The tests run in the folder of Cargo.toml.
         let named = find_driver(&folder.0, Some("Cargo.toml".into())).unwrap();
         assert!(named.is_absolute() && named.ends_with("Cargo.toml"));
+    }
+
+    // On Windows both are the same folder, and on a Mac there is none outside of an installed app.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_folder_of_the_driver_is_not_that_of_the_program() {
+        let app = tauri::test::mock_app();
+        let name = &app.package_info().name;
+        let folder = driver_folder(app.handle()).unwrap();
+        assert_eq!(folder, Path::new("/usr/lib").join(name));
+    }
+
+    #[test]
+    fn the_path_of_the_driver_is_one_that_adb_can_read() {
+        for (path, plain) in [
+            (r"\\?\C:\Unstuck\driver.jar", r"C:\Unstuck\driver.jar"),
+            (r"\\?\UNC\pc\apps\driver.jar", r"\\pc\apps\driver.jar"),
+            (r"C:\Unstuck\driver.jar", r"C:\Unstuck\driver.jar"),
+            ("/usr/lib/Unstuck/driver.jar", "/usr/lib/Unstuck/driver.jar"),
+        ] {
+            assert_eq!(plain_path(path.into()), Path::new(plain));
+        }
     }
 
     fn change(

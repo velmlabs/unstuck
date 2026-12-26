@@ -54,6 +54,9 @@ fn allow_missing_driver() {
     if !is_debug || std::path::Path::new(DRIVER).exists() {
         return;
     }
+    // One from an earlier build, which Tauri put beside the program (target/debug).
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    let _ = std::fs::remove_file(out.join("../../../driver.jar"));
     println!("cargo:warning={DRIVER} is missing, so phones are not part of this build");
     let mut config: serde_json::Value = std::env::var("TAURI_CONFIG")
         .ok()

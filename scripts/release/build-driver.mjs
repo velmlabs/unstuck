@@ -17,8 +17,22 @@ export function isDriver(file) {
   return data.subarray(0, 2).toString('latin1') === 'PK' && data.includes('classes.dex');
 }
 
-/** Builds the driver, unless the one from last time is newer than its sources, and copies it to `out`. */
-export function buildDriver({ out, dir = DRIVER_DIR, javac = 'javac', log = console.log }) {
+/** The program to run build.sh with. On Windows a plain `bash` can be that of WSL, which has other tools and paths. */
+export function findBash(platform = process.platform, gitPath = () => execFileSync('git', ['--exec-path'], { encoding: 'utf8' })) {
+  if (platform !== 'win32') return 'bash';
+  try {
+    // <Git>/mingw64/libexec/git-core
+    const bash = path.join(gitPath().trim(), '../../../bin/bash.exe');
+    if (fs.existsSync(bash)) return bash;
+  } catch {
+    // no Git
+  }
+  throw new Error('The phone driver (driver.jar) needs the bash of Git for Windows to build. Install it from https://gitforwindows.org.');
+}
+
+/** Builds the driver, unless the one from last time is newer than its sources, and copies it to `out`. No older one stays there when it fails. */
+export function buildDriver({ out, dir = DRIVER_DIR, javac = 'javac', bash = findBash, log = console.log }) {
+  fs.rmSync(out, { force: true });
   const jar = path.join(dir, 'bin', 'driver.jar');
   const script = path.join(dir, 'build.sh');
   const sources = fs.readdirSync(path.join(dir, 'src'), { recursive: true }).map((f) => path.join(dir, 'src', f));
@@ -29,12 +43,14 @@ export function buildDriver({ out, dir = DRIVER_DIR, javac = 'javac', log = cons
     } catch {
       throw new Error('The phone driver (driver.jar) needs a JDK 11 or newer to build. Install one, for example from https://adoptium.net, so that `javac` works.');
     }
+    const program = bash();
     // build.sh can end well without having built anything: an older file must not pass for a new one.
     fs.rmSync(jar, { force: true });
     try {
-      execFileSync('bash', [script], { stdio: 'inherit' });
+      // By its name alone: build.sh looks for its folder in the path, and does not expect that of Windows.
+      execFileSync(program, ['build.sh'], { cwd: dir, stdio: 'inherit' });
     } catch (e) {
-      throw new Error(`${script} failed (${e.message}). It needs bash, curl and, the first time, the internet.`);
+      throw new Error(`${script} failed (${e.message}). It needs bash, curl, sha256sum and, the first time, the internet.`);
     }
     if (!isDriver(jar)) throw new Error(`${script} left no usable driver.jar`);
   }

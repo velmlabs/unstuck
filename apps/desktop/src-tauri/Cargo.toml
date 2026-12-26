@@ -36,5 +36,8 @@ sha2 = "0.10"
 aes-gcm = "0.10"
 base64 = "0.22"
 
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 keyring = { version = "3", features = ["windows-native", "sync-secret-service"] }

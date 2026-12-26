@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parse } from 'yaml';
-import { buildDriver, isDriver } from './build-driver.mjs';
+import { buildDriver, findBash, isDriver } from './build-driver.mjs';
 
 const root = path.resolve(import.meta.dirname, '../..');
 const made = [];
@@ -54,6 +54,28 @@ describe('buildDriver', () => {
     expect(() => build({ javac: path.join(dir, 'no-javac') })).toThrow(/JDK 11 or newer/);
     expect(() => build({ javac: 'false' })).toThrow(/JDK 11 or newer/); // a Mac has a javac that only asks for Java
     expect(fs.existsSync(out)).toBe(false);
+  });
+
+  it('leaves no older driver behind when it fails, so that a dev build does not use it', () => {
+    driver('exit 3');
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    fs.writeFileSync(out, JAR);
+    expect(() => build()).toThrow(/build\.sh failed/);
+    expect(fs.existsSync(out)).toBe(false);
+  });
+
+  it('takes the bash of Git on Windows, and says so when there is none', () => {
+    const git = path.join(dir, 'Git/mingw64/libexec/git-core');
+    const find = () => findBash('win32', () => `${git}\n`);
+    expect(find).toThrow(/Git for Windows/);
+    expect(() => findBash('win32', () => execFileSync('false'))).toThrow(/Git for Windows/);
+    const bash = path.join(dir, 'Git/bin/bash.exe');
+    fs.mkdirSync(path.dirname(bash), { recursive: true });
+    fs.writeFileSync(bash, '');
+    expect(find()).toBe(bash);
+    expect(findBash('darwin')).toBe('bash');
+    driver(GOOD);
+    expect(() => build({ bash: () => findBash('win32', () => 'nowhere') })).toThrow(/^The phone driver .*Git for Windows/);
   });
 
   it('never passes off an older or a broken driver as the new one', () => {
