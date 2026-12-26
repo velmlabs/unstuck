@@ -28,6 +28,10 @@ const COMMANDS: &[&str] = &[
     "cu_delete_runs",
     "window_open_cu_approve",
     "window_open_cu_needs_you",
+    "devices_list",
+    "devices_add_agent",
+    "devices_remove",
+    "devices_set_only_keyed",
 ];
 
 fn main() {

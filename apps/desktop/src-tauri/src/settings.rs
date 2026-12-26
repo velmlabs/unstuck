@@ -2,8 +2,8 @@
 //! key/profile pairs). Rust keeps its own copy on disk so they are applied at boot,
 //! before (and without) the webview.
 
-use std::path::PathBuf;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,12 +16,21 @@ pub struct AllowedKey {
     pub profile_id: String,
 }
 
+impl AllowedKey {
+    /// The device this pair is for, if it is for one with a device key.
+    pub fn device_id(&self) -> Option<&str> {
+        self.key_id.strip_prefix("device:")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostSettings {
     pub allow_private: bool,
     pub ask_every_connect: bool,
     pub allowed_keys: Vec<AllowedKey>,
+    /// Refuse agents without a device key. Goes to the engine with the device list, not with `to_command`.
+    pub only_keyed: bool,
 }
 
 impl Default for HostSettings {
@@ -30,6 +39,7 @@ impl Default for HostSettings {
             allow_private: false,
             ask_every_connect: true,
             allowed_keys: Vec::new(),
+            only_keyed: false,
         }
     }
 }
@@ -65,10 +75,14 @@ impl HostSettings {
                 .and_then(|v| v.as_array())
                 .map(|a| dedupe(a.iter().filter_map(parse_allowed_key).collect()))
                 .unwrap_or_default(),
+            // Damaged counts as on, as in the engine.
+            only_keyed: value
+                .get("onlyKeyed")
+                .is_some_and(|v| v.as_bool().unwrap_or(true)),
         }
     }
 
-    /// Strict parse of a `settings` command coming from the main window.
+    /// Strict parse of a `settings` command coming from the main window, which says nothing about `only_keyed`.
     pub fn from_command(cmd: &serde_json::Value) -> Result<Self, String> {
         let allow_private = cmd.get("allowPrivate").and_then(|v| v.as_bool());
         let ask = cmd.get("askEveryConnect").and_then(|v| v.as_bool());
@@ -83,6 +97,7 @@ impl HostSettings {
                     allow_private,
                     ask_every_connect,
                     allowed_keys: dedupe(parsed),
+                    only_keyed: false,
                 })
             }
             _ => Err("invalid settings command".to_string()),
@@ -118,6 +133,25 @@ fn dedupe(keys: Vec<AllowedKey>) -> Vec<AllowedKey> {
     out
 }
 
+/// Written to a new file that then takes the old one's place, so it is never half written.
+pub fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let new = file.with_extension("new");
+    let write = || {
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut out = std::fs::File::create(&new)?;
+        out.write_all(text.as_bytes())?;
+        out.sync_all()?;
+        std::fs::rename(&new, file)
+    };
+    write().inspect_err(|_| {
+        let _ = std::fs::remove_file(&new);
+    })
+}
+
 /// In-memory settings plus the file they persist to (`None` in tests).
 #[derive(Default)]
 pub struct SettingsStore {
@@ -145,33 +179,62 @@ impl SettingsStore {
     }
 
     pub fn set(&self, next: HostSettings) {
-        if let Ok(mut g) = self.current.lock() {
-            *g = next;
-        }
-        self.persist();
+        self.change(|s| *s = next);
+    }
+
+    /// Takes over what the main window sends and returns the result. The switch for device keys has its own command.
+    pub fn set_from_window(&self, next: HostSettings) -> HostSettings {
+        self.change(|s| {
+            *s = HostSettings {
+                only_keyed: s.only_keyed,
+                ..next
+            }
+        })
     }
 
     pub fn allow(&self, key: AllowedKey) {
-        let changed = self
-            .current
-            .lock()
-            .map(|mut g| g.allow(key))
-            .unwrap_or(false);
-        if changed {
-            self.persist();
-        }
+        self.change(|s| {
+            s.allow(key);
+        });
     }
 
-    fn persist(&self) {
-        let path = self.path.lock().ok().and_then(|g| g.clone());
-        if let Some(path) = path {
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            if let Ok(raw) = serde_json::to_string_pretty(&self.get()) {
-                let _ = std::fs::write(path, raw);
-            }
+    /// Drops the "always allow" pairs of a device.
+    pub fn forget_device(&self, id: &str) {
+        self.change(|s| s.allowed_keys.retain(|k| k.device_id() != Some(id)));
+    }
+
+    /// Changes nothing when it cannot be saved: a switch that is off again after a restart must not look on.
+    pub fn set_only_keyed(&self, on: bool) -> Result<(), String> {
+        let mut current = self.lock();
+        let next = HostSettings {
+            only_keyed: on,
+            ..current.clone()
+        };
+        self.save(&next)
+            .map_err(|e| format!("The setting could not be saved: {e}"))?;
+        *current = next;
+        Ok(())
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HostSettings> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Holds the lock until the file is written, so that an older version cannot be written last.
+    fn change(&self, work: impl FnOnce(&mut HostSettings)) -> HostSettings {
+        let mut current = self.lock();
+        let before = current.clone();
+        work(&mut current);
+        if *current != before {
+            let _ = self.save(&current);
         }
+        current.clone()
+    }
+
+    fn save(&self, settings: &HostSettings) -> std::io::Result<()> {
+        let path = self.path.lock().ok().and_then(|g| g.clone());
+        let Some(path) = path else { return Ok(()) };
+        write_atomic(&path, &serde_json::to_string_pretty(settings)?)
     }
 }
 
@@ -243,6 +306,41 @@ mod tests {
         });
         assert!(again.get().allow_private);
         assert!(again.get().allowed_keys.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_keyed_is_off_unless_stored_and_the_window_cannot_change_it() {
+        assert!(!HostSettings::from_stored(&json!({ "allowPrivate": true })).only_keyed);
+        assert!(HostSettings::from_stored(&json!({ "onlyKeyed": true })).only_keyed);
+        // Damaged: the engine reads it the same way.
+        assert!(HostSettings::from_stored(&json!({ "onlyKeyed": "no" })).only_keyed);
+
+        let dir = std::env::temp_dir().join(format!("unstuck-only-keyed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = SettingsStore::default();
+        store.load_from(dir.join(SETTINGS_FILE));
+        store.set_only_keyed(true).unwrap();
+        let cmd = json!({ "t": "settings", "allowPrivate": true, "askEveryConnect": true, "allowedKeys": [] });
+        let next = store.set_from_window(HostSettings::from_command(&cmd).unwrap());
+        assert!(next.only_keyed && next.allow_private);
+
+        let again = SettingsStore::default();
+        again.load_from(dir.join(SETTINGS_FILE));
+        assert_eq!(again.get(), next);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_keyed_stays_as_it_was_when_it_cannot_be_saved() {
+        let dir = std::env::temp_dir().join(format!("unstuck-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A folder with something in it where the file should be.
+        std::fs::create_dir_all(dir.join(SETTINGS_FILE).join("x")).unwrap();
+        let store = SettingsStore::default();
+        store.load_from(dir.join(SETTINGS_FILE));
+        assert!(store.set_only_keyed(true).is_err());
+        assert!(!store.get().only_keyed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

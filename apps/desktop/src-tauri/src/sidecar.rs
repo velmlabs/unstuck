@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
+use crate::devices::{DevicesState, DEVICES_CHANGED};
 use crate::secrets::{SecretsState, StoredSidecarSecrets};
 use crate::settings::{AllowedKey, HostSettings, SettingsStore};
 use crate::windows::{
@@ -81,12 +82,13 @@ pub fn build_spawn_spec() -> SpawnSpec {
     }
 }
 
-/// The `start` command, built only in Rust from the keychain and the saved settings.
+/// The `start` command, built only in Rust from the keychain, the device list and the saved settings.
 pub fn build_start_command(
     secrets: &StoredSidecarSecrets,
     profiles_dir: &str,
     downloads_dir: &str,
     settings: &HostSettings,
+    devices: Vec<serde_json::Value>,
 ) -> serde_json::Value {
     serde_json::json!({
         "t": "start",
@@ -98,6 +100,8 @@ pub fn build_start_command(
         "allowPrivate": settings.allow_private,
         "askEveryConnect": settings.ask_every_connect,
         "allowedKeys": settings.allowed_keys,
+        "devices": devices,
+        "onlyKeyed": settings.only_keyed,
     })
 }
 
@@ -176,6 +180,14 @@ impl SidecarEvent {
             key_id: key_id.to_string(),
             profile_id: profile_id.to_string(),
         })
+    }
+
+    /// The device of a `device_used` event, and when it was used.
+    pub fn device_used(&self) -> Option<(&str, u64)> {
+        if self.event_type() != Some("device_used") {
+            return None;
+        }
+        Some((self.0.get("id")?.as_str()?, self.0.get("at")?.as_u64()?))
     }
 }
 
@@ -340,6 +352,8 @@ impl LastReports {
 #[derive(Default)]
 struct Inner {
     child: Mutex<Option<CommandChild>>,
+    /// Held from reading devices and settings until the engine has them, so that it never gets an older version last.
+    telling: Mutex<()>,
     keepawake: KeepAwakeController,
     stopping: AtomicBool,
     /// True while the spawn loop runs.
@@ -350,6 +364,10 @@ struct Inner {
 }
 
 impl Inner {
+    fn telling(&self) -> MutexGuard<'_, ()> {
+        self.telling.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn write(&self, cmd: &serde_json::Value) -> Result<(), String> {
         let line = encode_json_line(cmd)?;
         let mut guard = self
@@ -407,6 +425,15 @@ impl SidecarManager {
         self.inner.write(&cmd)
     }
 
+    /// Sends what `commands` makes of the devices and settings as they are when it is this call's turn.
+    pub fn send_latest(
+        &self,
+        commands: impl FnOnce() -> Vec<serde_json::Value>,
+    ) -> Result<(), String> {
+        let _telling = self.inner.telling();
+        commands().iter().try_for_each(|cmd| self.inner.write(cmd))
+    }
+
     /// (Re)sends `start` and `settings` built from the keychain and the saved settings.
     /// If the engine is not running, the spawn loop sends them when it starts.
     pub fn snapshot(&self) -> Vec<serde_json::Value> {
@@ -414,9 +441,7 @@ impl SidecarManager {
     }
 
     pub fn start_session(&self, app: &AppHandle) {
-        for cmd in boot_commands(app) {
-            let _ = self.inner.write(&cmd);
-        }
+        let _ = self.send_latest(|| boot_commands(app));
     }
 
     /// Restarts the engine (e.g. after sign-out) so it drops its credentials.
@@ -478,14 +503,18 @@ impl SidecarManager {
                 };
 
                 // Bootstrap from the keychain and the saved settings when signed in.
-                for cmd in boot_commands(&app) {
-                    if let Ok(line) = encode_json_line(&cmd) {
-                        let _ = child.write(line.as_bytes());
+                {
+                    // A change made meanwhile waits until this engine can be told.
+                    let _telling = inner.telling();
+                    for cmd in boot_commands(&app) {
+                        if let Ok(line) = encode_json_line(&cmd) {
+                            let _ = child.write(line.as_bytes());
+                        }
                     }
-                }
 
-                if let Ok(mut slot) = inner.child.lock() {
-                    *slot = Some(child);
+                    if let Ok(mut slot) = inner.child.lock() {
+                        *slot = Some(child);
+                    }
                 }
 
                 let mut parser = JsonLineParser::new();
@@ -570,9 +599,21 @@ fn handle_event(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
     if let (Some(pair), Some(settings)) =
         (ev.always_allowed_pair(), app.try_state::<SettingsStore>())
     {
-        settings.allow(pair);
+        // The device may have been removed since the person answered.
+        if !is_for_a_removed_device(app, &pair) {
+            settings.allow(pair);
+        }
+    }
+    if let (Some((id, at)), Some(devices)) = (ev.device_used(), app.try_state::<DevicesState>()) {
+        devices.mark_used(id, at);
+        let _ = app.emit(DEVICES_CHANGED, ());
     }
     let _ = app.emit(SIDECAR_EVENT_NAME, &ev.0);
+}
+
+fn is_for_a_removed_device(app: &AppHandle, pair: &AllowedKey) -> bool {
+    pair.device_id()
+        .is_some_and(|id| app.state::<DevicesState>().is_gone(id))
 }
 
 /// `start` then `settings`, or nothing when not signed in.
@@ -590,6 +631,10 @@ fn boot_commands(app: &AppHandle) -> Vec<serde_json::Value> {
         .try_state::<SettingsStore>()
         .map(|s| s.get())
         .unwrap_or_default();
+    let devices = app
+        .try_state::<DevicesState>()
+        .map(|d| d.for_engine())
+        .unwrap_or_default();
     let profiles_dir = app_data.join("profiles");
     let downloads_dir = agent_downloads_dir(&app_data);
 
@@ -599,6 +644,7 @@ fn boot_commands(app: &AppHandle) -> Vec<serde_json::Value> {
             &profiles_dir.to_string_lossy(),
             &downloads_dir.to_string_lossy(),
             &settings,
+            devices,
         ),
         settings.to_command(),
     ]
@@ -606,6 +652,7 @@ fn boot_commands(app: &AppHandle) -> Vec<serde_json::Value> {
 
 #[tauri::command]
 pub fn sidecar_send(
+    app: AppHandle,
     window: tauri::Window,
     state: State<'_, SidecarManager>,
     settings: State<'_, SettingsStore>,
@@ -619,9 +666,12 @@ pub fn sidecar_send(
         return Err(format!("message '{t}' is not allowed from this window"));
     }
     if t == "settings" {
-        let next = HostSettings::from_command(&cmd)?;
-        settings.set(next.clone());
-        return state.send(next.to_command());
+        let mut next = HostSettings::from_command(&cmd)?;
+        // The window has its own copy, which can still hold pairs of a device that was removed.
+        next.allowed_keys
+            .retain(|pair| !is_for_a_removed_device(&app, pair));
+        settings.set_from_window(next);
+        return state.send_latest(|| vec![settings.get().to_command()]);
     }
     state.send(cmd)
 }
@@ -795,8 +845,15 @@ mod tests {
                 key_id: "key_1".into(),
                 profile_id: "prof_1".into(),
             }],
+            only_keyed: false,
         };
-        let start_cmd = build_start_command(&secrets, "/tmp/profiles", "/tmp/downloads", &settings);
+        let start_cmd = build_start_command(
+            &secrets,
+            "/tmp/profiles",
+            "/tmp/downloads",
+            &settings,
+            vec![],
+        );
         assert_eq!(start_cmd["allowPrivate"], true);
         assert_eq!(start_cmd["askEveryConnect"], false);
         assert_eq!(
@@ -965,6 +1022,61 @@ mod tests {
                 serde_json::json!({ "t": "status", "state": state }),
             ));
             assert_eq!(last.agent_connected(), connected, "{state}");
+        }
+    }
+
+    #[test]
+    fn the_start_message_carries_devices_and_only_keyed() {
+        let secrets = StoredSidecarSecrets {
+            relay_url: "wss://relay".into(),
+            desktop_token: "t".into(),
+            private_key_jwk: serde_json::json!({}),
+            mode: "cloud".into(),
+            user_session_token: None,
+        };
+        let devices =
+            vec![serde_json::json!({ "id": "ab2c3d4e", "name": "A", "kind": "agent", "key": "k" })];
+        let start = |only_keyed| {
+            let settings = HostSettings {
+                only_keyed,
+                ..HostSettings::default()
+            };
+            build_start_command(&secrets, "/p", "/d", &settings, devices.clone())
+        };
+        assert_eq!(start(true)["devices"], serde_json::json!(devices));
+        assert_eq!(start(true)["onlyKeyed"], true);
+        assert_eq!(start(false)["onlyKeyed"], false);
+    }
+
+    #[test]
+    fn device_used_reads_the_id_and_the_time() {
+        let used = |v| {
+            SidecarEvent(v)
+                .device_used()
+                .map(|(id, at)| (id.to_string(), at))
+        };
+        assert_eq!(
+            used(serde_json::json!({ "t": "device_used", "id": "ab2c3d4e", "at": 5 })),
+            Some(("ab2c3d4e".to_string(), 5))
+        );
+        assert_eq!(
+            used(serde_json::json!({ "t": "device_used", "id": "ab2c3d4e" })),
+            None
+        );
+        assert_eq!(
+            used(serde_json::json!({ "t": "status", "id": "ab2c3d4e", "at": 5 })),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_cannot_send_the_device_list() {
+        for window in [
+            MAIN_WINDOW_LABEL,
+            APPROVE_WINDOW_LABEL,
+            NEEDS_YOU_WINDOW_LABEL,
+        ] {
+            assert!(!allowed_for_window(window, "devices"));
         }
     }
 }

@@ -13,11 +13,17 @@
 //!
 //! Model keys for computer use are a second entry (`KEY_MODEL_KEYS`), because signing in and out replace the first one.
 //!
+//! Each device that may control this computer has an entry of its own (`device-key.<id>`): it outlives a sign-in too,
+//! and Windows holds at most 2,560 bytes per entry. They are cached in `devices.rs`.
+//!
 //! Versions 0.1.0-0.1.2 used one keychain entry per key. Elsewhere than on macOS they are migrated on first read.
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+
+use crate::crypto::{b64url, b64url_decode};
+use crate::devices::{is_device_id, DeviceKind};
 
 pub const SERVICE_NAME: &str = "sh.unstuck.desktop";
 
@@ -86,6 +92,25 @@ pub fn is_model_key_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn device_entry(id: &str) -> Result<String, String> {
+    if is_device_id(id) {
+        Ok(format!("device-key.{id}"))
+    } else {
+        Err("invalid device id".into())
+    }
+}
+
+/// `None` unless it is what `set_device_key` wrote.
+fn parse_device_key(value: &str) -> Option<(DeviceKind, [u8; 32])> {
+    let (kind, key) = value.split_once('.')?;
+    let kind = match kind {
+        "phone" => DeviceKind::Phone,
+        "agent" => DeviceKind::Agent,
+        _ => return None,
+    };
+    Some((kind, b64url_decode(key)?.try_into().ok()?))
 }
 
 pub trait SecretBackend: Send + Sync {
@@ -393,6 +418,25 @@ impl<B: SecretBackend> SecretsStore<B> {
                 eprintln!("unstuck-desktop: the model keys could not be read: {e}");
                 Vec::new()
             })
+    }
+
+    pub fn set_device_key(&self, id: &str, kind: DeviceKind, key: &[u8; 32]) -> Result<(), String> {
+        let kind = match kind {
+            DeviceKind::Phone => "phone",
+            DeviceKind::Agent => "agent",
+        };
+        let value = format!("{kind}.{}", b64url(key));
+        self.backend.set(&self.service, &device_entry(id)?, &value)
+    }
+
+    /// `None` when there is no usable key; an error when the store refused, which says nothing about the key.
+    pub fn device_key(&self, id: &str) -> Result<Option<(DeviceKind, [u8; 32])>, String> {
+        let value = self.backend.get(&self.service, &device_entry(id)?)?;
+        Ok(value.as_deref().and_then(parse_device_key))
+    }
+
+    pub fn delete_device_key(&self, id: &str) -> Result<(), String> {
+        self.backend.delete(&self.service, &device_entry(id)?)
     }
 
     pub fn load_start_secrets(&self) -> Result<Option<StoredSidecarSecrets>, String> {

@@ -1,0 +1,995 @@
+//! The devices that may control this computer: made here, kept here, and told only to the engine on this computer. Each
+//! key is an entry of its own in the secure store (see `secrets.rs`); names and dates are in `devices.json`. A device
+//! counts only when it is in that file and its key is in the store, so either one missing means that it is out.
+//!
+//! They belong to the computer, not to an account: signing in or out leaves them alone.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tauri::{AppHandle, Manager};
+
+use crate::crypto::b64url;
+use crate::secrets::{SecretBackend, SecretsStore, SystemBackend};
+use crate::settings::{write_atomic, SettingsStore};
+use crate::sidecar::SidecarManager;
+
+pub const DEVICES_FILE: &str = "devices.json";
+/// Tells the main window to read the list again. Carries nothing.
+pub const DEVICES_CHANGED: &str = "devices-changed";
+
+const MAX_DEVICES: usize = 32;
+const MAX_NAME_CHARS: usize = 64;
+const ID_CHARS: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+const WORDS_LABEL: &[u8] = b"unstuck-device-words-v1";
+/// The 2,048 words of `protocol/src/device-words.ts`.
+const WORDS: &str = include_str!("../../../../protocol/words/english.txt");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceKind {
+    Phone,
+    Agent,
+}
+
+/// What a window may know of a device.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceView {
+    pub id: String,
+    pub name: String,
+    pub kind: DeviceKind,
+    pub words: String,
+    pub created_at: u64,
+    pub last_used_at: Option<u64>,
+}
+
+/// The only answer that holds a key, and the only time that a window gets one. No `Debug`, so it cannot be printed.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewAgent {
+    pub device: DeviceView,
+    pub line: String,
+}
+
+/// As in `protocol/src/device-keys.ts`. Also keeps anything else out of the names of entries in the secure store.
+pub fn is_device_id(id: &str) -> bool {
+    id.len() == 8 && id.bytes().all(|c| ID_CHARS.contains(&c))
+}
+
+fn new_id() -> String {
+    let mut bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
+        .iter()
+        .map(|b| char::from(ID_CHARS[usize::from(b % 32)]))
+        .collect()
+}
+
+/// Four words for a key: the first 44 bits of a labelled SHA-256, 11 bits a word.
+pub fn device_words(key: &[u8; 32]) -> String {
+    let digest = Sha256::new()
+        .chain_update(WORDS_LABEL)
+        .chain_update(key)
+        .finalize();
+    let bits = digest[..6]
+        .iter()
+        .fold(0u64, |n, byte| n << 8 | u64::from(*byte));
+    let words: Vec<&str> = WORDS.lines().collect();
+    [37, 26, 15, 4]
+        .map(|shift| words[(bits >> shift) as usize % 2048])
+        .join("-")
+}
+
+/// What an agent is configured with.
+fn key_line(id: &str, key: &[u8; 32]) -> String {
+    format!("udk_{id}_{}", b64url(key))
+}
+
+fn clean_name(name: &str) -> Result<String, String> {
+    let printable: String = name.chars().filter(|c| !c.is_control()).collect();
+    let cut: String = printable.trim().chars().take(MAX_NAME_CHARS).collect();
+    match cut.trim_end() {
+        "" => Err("Give this device a name.".into()),
+        name => Ok(name.into()),
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// A device in `devices.json`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Record {
+    id: String,
+    name: String,
+    created_at: u64,
+    last_used_at: Option<u64>,
+}
+
+struct Entry {
+    record: Record,
+    /// `None` when the secure store refused to give it: the device is not used, but not forgotten either.
+    key: Option<(DeviceKind, [u8; 32])>,
+}
+
+impl Entry {
+    fn view(&self) -> Option<DeviceView> {
+        let (kind, key) = self.key.as_ref()?;
+        let Record {
+            id,
+            name,
+            created_at,
+            last_used_at,
+        } = self.record.clone();
+        Some(DeviceView {
+            id,
+            name,
+            kind: *kind,
+            words: device_words(key),
+            created_at,
+            last_used_at,
+        })
+    }
+}
+
+#[derive(Default)]
+struct State {
+    path: Option<PathBuf>,
+    /// Read when first needed, since the secure store may ask the person.
+    entries: Option<Vec<Entry>>,
+}
+
+pub struct DeviceStore<B: SecretBackend = SystemBackend> {
+    secrets: SecretsStore<B>,
+    /// Held during a whole change, so that changes do not overlap. Never held while something is sent to the engine.
+    state: Mutex<State>,
+}
+
+pub type DevicesState = DeviceStore<SystemBackend>;
+
+impl Default for DevicesState {
+    fn default() -> Self {
+        Self::new(SecretsStore::default())
+    }
+}
+
+impl<B: SecretBackend> DeviceStore<B> {
+    pub fn new(secrets: SecretsStore<B>) -> Self {
+        Self {
+            secrets,
+            state: Mutex::default(),
+        }
+    }
+
+    /// Where the names and dates are kept. Reads nothing yet.
+    pub fn load_from(&self, path: PathBuf) {
+        *self.lock() = State {
+            path: Some(path),
+            entries: None,
+        };
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open<'a>(&self, state: &'a mut State) -> Result<(&'a Path, &'a mut Vec<Entry>), String> {
+        let path = state
+            .path
+            .as_deref()
+            .ok_or("The app's data folder could not be found.")?;
+        let entries = match &mut state.entries {
+            Some(entries) => entries,
+            unread => unread.insert(self.load(path)?),
+        };
+        Ok((path, entries))
+    }
+
+    /// An error only when the file is there but cannot be read, so that it is not written over.
+    fn load(&self, path: &Path) -> Result<Vec<Entry>, String> {
+        let unreadable = |e: std::io::Error| format!("The list of devices could not be read: {e}");
+        let raw = match std::fs::read(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            raw => raw.map_err(unreadable)?,
+        };
+        let Ok(records) = serde_json::from_slice::<Vec<Record>>(&raw) else {
+            eprintln!("unstuck-desktop: the list of devices is damaged; it is kept aside");
+            std::fs::rename(path, path.with_extension("broken.json")).map_err(unreadable)?;
+            return Ok(Vec::new());
+        };
+
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut refused = false;
+        for record in records {
+            if !is_device_id(&record.id) || entries.iter().any(|e| e.record.id == record.id) {
+                continue;
+            }
+            // A store that refuses the first key is locked: asking for each one would ask the person each time.
+            let key = if refused {
+                None
+            } else {
+                match self.secrets.device_key(&record.id) {
+                    Ok(None) => continue,
+                    Ok(Some((_, key))) if entries.iter().any(|e| has_key(e, &key)) => continue,
+                    Ok(key) => key,
+                    Err(e) => {
+                        eprintln!("unstuck-desktop: the key of a device could not be read: {e}");
+                        refused = entries.iter().all(|e| e.key.is_none());
+                        None
+                    }
+                }
+            };
+            entries.push(Entry { record, key });
+        }
+        entries.truncate(MAX_DEVICES);
+        Ok(entries)
+    }
+
+    /// Works on the devices; `other` when they cannot be read.
+    fn read<T>(&self, other: T, work: impl FnOnce(&[Entry]) -> T) -> T {
+        match self.open(&mut self.lock()) {
+            Ok((_, entries)) => work(entries),
+            Err(e) => {
+                eprintln!("unstuck-desktop: {e}");
+                other
+            }
+        }
+    }
+
+    /// The key is returned only here.
+    pub fn add(
+        &self,
+        name: &str,
+        kind: DeviceKind,
+        now: u64,
+    ) -> Result<(DeviceView, [u8; 32]), String> {
+        let name = clean_name(name)?;
+        let mut state = self.lock();
+        let (path, entries) = self.open(&mut state)?;
+        if entries.len() >= MAX_DEVICES {
+            return Err(format!(
+                "You can have at most {MAX_DEVICES} devices. Remove one first."
+            ));
+        }
+        let id = std::iter::repeat_with(new_id)
+            .find(|id| entries.iter().all(|e| e.record.id != *id))
+            .expect("there are more ids than devices");
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+
+        let entry = Entry {
+            record: Record {
+                id: id.clone(),
+                name,
+                created_at: now,
+                last_used_at: None,
+            },
+            key: Some((kind, key)),
+        };
+        let view = entry.view().expect("it has a key");
+        entries.push(entry);
+        let saved = self
+            .secrets
+            .set_device_key(&id, kind, &key)
+            .and_then(|()| save(path, entries));
+        if let Err(e) = saved {
+            entries.pop();
+            let _ = self.secrets.delete_device_key(&id);
+            return Err(format!("The device could not be saved: {e}"));
+        }
+        Ok((view, key))
+    }
+
+    /// The devices that are accepted.
+    pub fn list(&self) -> Vec<DeviceView> {
+        self.read(Vec::new(), |entries| {
+            entries.iter().filter_map(Entry::view).collect()
+        })
+    }
+
+    /// The device is out also when this returns an error, which says what is left of it.
+    pub fn remove(&self, id: &str) -> Result<(), String> {
+        if !is_device_id(id) {
+            return Err("There is no such device.".into());
+        }
+        let mut state = self.lock();
+        let deleted = self.secrets.delete_device_key(id);
+        let saved = self.open(&mut state).and_then(|(path, entries)| {
+            entries.retain(|e| e.record.id != id);
+            save(path, entries)
+        });
+        match (deleted, saved) {
+            (Ok(()), Ok(())) => Ok(()),
+            // Without its key it is dropped when the file is read again.
+            (Ok(()), Err(e)) => {
+                eprintln!("unstuck-desktop: the list of devices could not be saved: {e}");
+                Ok(())
+            }
+            // Without its record nothing reads the key again.
+            (Err(e), Ok(())) => Err(format!(
+                "The device can no longer control this computer, but its key could not be deleted from the secure store: {e}"
+            )),
+            (Err(e), Err(_)) => Err(format!(
+                "The device is cut off now, but that could not be saved: after a restart of Unstuck it may be back. {e}"
+            )),
+        }
+    }
+
+    /// `at` comes from the engine.
+    pub fn mark_used(&self, id: &str, at: u64) {
+        let at = at.min(now_ms());
+        let mut state = self.lock();
+        let Ok((path, entries)) = self.open(&mut state) else {
+            return;
+        };
+        let Some(entry) = entries.iter_mut().find(|e| e.record.id == id) else {
+            return;
+        };
+        if entry.record.last_used_at >= Some(at) {
+            return;
+        }
+        entry.record.last_used_at = Some(at);
+        if let Err(e) = save(path, entries) {
+            eprintln!("unstuck-desktop: the last use of a device could not be saved: {e}");
+        }
+    }
+
+    /// `HostDevice[]` of `engine/src/desktop/app-protocol.ts`. Holds the keys: for the engine only.
+    pub fn for_engine(&self) -> Vec<serde_json::Value> {
+        self.read(Vec::new(), |entries| {
+            let host_device = |e: &Entry| {
+                let (kind, key) = e.key.as_ref()?;
+                let Record { id, name, .. } = &e.record;
+                Some(
+                    serde_json::json!({ "id": id, "name": name, "kind": kind, "key": b64url(key) }),
+                )
+            };
+            entries.iter().filter_map(host_device).collect()
+        })
+    }
+
+    /// Whether this device is certainly not in the list. `false` when that cannot be told.
+    pub fn is_gone(&self, id: &str) -> bool {
+        self.read(false, |entries| entries.iter().all(|e| e.record.id != id))
+    }
+}
+
+fn has_key(entry: &Entry, key: &[u8; 32]) -> bool {
+    entry.key.as_ref().is_some_and(|(_, k)| k == key)
+}
+
+fn save(path: &Path, entries: &[Entry]) -> Result<(), String> {
+    let records: Vec<&Record> = entries.iter().map(|e| &e.record).collect();
+    let raw = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
+    write_atomic(path, &raw).map_err(|e| e.to_string())
+}
+
+fn new_agent<B: SecretBackend>(
+    devices: &DeviceStore<B>,
+    name: &str,
+    now: u64,
+) -> Result<NewAgent, String> {
+    let (device, key) = devices.add(name, DeviceKind::Agent, now)?;
+    let line = key_line(&device.id, &key);
+    Ok(NewAgent { device, line })
+}
+
+/// The whole list and the switch, for a running engine.
+fn devices_command<B: SecretBackend>(
+    devices: &DeviceStore<B>,
+    settings: &SettingsStore,
+) -> serde_json::Value {
+    serde_json::json!({
+        "t": "devices",
+        "devices": devices.for_engine(),
+        "onlyKeyed": settings.get().only_keyed,
+    })
+}
+
+/// The list goes first: the engine drops grants for devices that it does not know.
+fn removal_commands<B: SecretBackend>(
+    devices: &DeviceStore<B>,
+    settings: &SettingsStore,
+) -> Vec<serde_json::Value> {
+    vec![
+        devices_command(devices, settings),
+        settings.get().to_command(),
+    ]
+}
+
+/// `tell` passes the new state to the engine, also when something of the device could not be deleted.
+fn remove_device<B: SecretBackend>(
+    devices: &DeviceStore<B>,
+    settings: &SettingsStore,
+    id: &str,
+    tell: impl FnOnce(),
+) -> Result<(), String> {
+    let removed = devices.remove(id);
+    settings.forget_device(id);
+    tell();
+    removed
+}
+
+/// An engine that is not running gets the list when it starts.
+fn tell_engine(app: &AppHandle) {
+    let _ = app.state::<SidecarManager>().send_latest(|| {
+        vec![devices_command(
+            &app.state::<DevicesState>(),
+            &app.state::<SettingsStore>(),
+        )]
+    });
+}
+
+/// The secure store can wait for the person, so this works away from the main thread.
+async fn in_background<T: Send + 'static>(
+    app: AppHandle,
+    work: impl FnOnce(&AppHandle) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || work(&app))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn devices_list(app: AppHandle) -> Result<Vec<DeviceView>, String> {
+    in_background(app, |app| Ok(app.state::<DevicesState>().list())).await
+}
+
+#[tauri::command]
+pub async fn devices_add_agent(app: AppHandle, name: String) -> Result<NewAgent, String> {
+    in_background(app, move |app| {
+        let new = new_agent(&app.state::<DevicesState>(), &name, now_ms())?;
+        tell_engine(app);
+        Ok(new)
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn devices_remove(app: AppHandle, id: String) -> Result<(), String> {
+    in_background(app, move |app| {
+        let devices = app.state::<DevicesState>();
+        let settings = app.state::<SettingsStore>();
+        remove_device(&devices, &settings, &id, || {
+            let _ = app
+                .state::<SidecarManager>()
+                .send_latest(|| removal_commands(&devices, &settings));
+        })
+    })
+    .await
+}
+
+/// Nothing changes when it cannot be saved.
+#[tauri::command]
+pub async fn devices_set_only_keyed(app: AppHandle, on: bool) -> Result<(), String> {
+    in_background(app, move |app| {
+        app.state::<SettingsStore>().set_only_keyed(on)?;
+        tell_engine(app);
+        Ok(())
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secrets::tests::InMemoryBackend;
+    use crate::secrets::{KEY_DESKTOP_TOKEN, KEY_MODE, MODE_CLOUD, SERVICE_NAME};
+    use crate::settings::AllowedKey;
+    use serde_json::json;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A secure store that several `SecretsStore`s share, as the app's do, and that can refuse.
+    #[derive(Default)]
+    struct Fake {
+        inner: InMemoryBackend,
+        no_get: AtomicBool,
+        no_set: AtomicBool,
+        no_delete: AtomicBool,
+        gets: AtomicUsize,
+    }
+
+    fn unless(refused: &AtomicBool) -> Result<(), String> {
+        if refused.load(Ordering::SeqCst) {
+            return Err("refused".into());
+        }
+        Ok(())
+    }
+
+    impl SecretBackend for Arc<Fake> {
+        fn get(&self, service: &str, key: &str) -> Result<Option<String>, String> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            unless(&self.no_get)?;
+            self.inner.get(service, key)
+        }
+        fn set(&self, service: &str, key: &str, value: &str) -> Result<(), String> {
+            unless(&self.no_set)?;
+            self.inner.set(service, key, value)
+        }
+        fn delete(&self, service: &str, key: &str) -> Result<(), String> {
+            unless(&self.no_delete)?;
+            self.inner.delete(service, key)
+        }
+    }
+
+    /// The app's data folder and its secure store; both outlive a "restart".
+    struct Computer {
+        dir: PathBuf,
+        backend: Arc<Fake>,
+    }
+
+    impl Computer {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("unstuck-devices-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            Self {
+                dir,
+                backend: Arc::default(),
+            }
+        }
+
+        fn secrets(&self) -> SecretsStore<Arc<Fake>> {
+            SecretsStore::new(SERVICE_NAME, self.backend.clone())
+        }
+
+        /// The app, started (again).
+        fn start(&self) -> DeviceStore<Arc<Fake>> {
+            let store = DeviceStore::new(self.secrets());
+            store.load_from(self.file());
+            store
+        }
+
+        fn file(&self) -> PathBuf {
+            self.dir.join(DEVICES_FILE)
+        }
+
+        fn stored(&self) -> String {
+            std::fs::read_to_string(self.file()).unwrap()
+        }
+    }
+
+    impl Drop for Computer {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn ids<B: SecretBackend>(store: &DeviceStore<B>) -> Vec<String> {
+        store.list().into_iter().map(|d| d.id).collect()
+    }
+
+    fn grant(key_id: &str) -> AllowedKey {
+        AllowedKey {
+            key_id: key_id.into(),
+            profile_id: "p".into(),
+        }
+    }
+
+    #[test]
+    fn words_and_lines_match_the_protocol_vectors() {
+        let vectors: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../protocol/test/fixtures/device-key-vectors.json"
+        ))
+        .unwrap();
+        let key = |v: &serde_json::Value| -> [u8; 32] {
+            let key = crate::crypto::b64url_decode(v["key"].as_str().unwrap()).unwrap();
+            key.try_into().unwrap()
+        };
+        let words = vectors["words"].as_array().unwrap();
+        assert!(!words.is_empty());
+        for v in words {
+            assert_eq!(device_words(&key(v)), v["words"].as_str().unwrap());
+        }
+        let lines = vectors["lines"].as_array().unwrap();
+        assert!(!lines.is_empty());
+        for v in lines {
+            assert_eq!(
+                key_line(v["id"].as_str().unwrap(), &key(v)),
+                v["line"].as_str().unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn a_device_is_kept_across_a_restart_and_told_to_the_engine() {
+        let computer = Computer::new("restart");
+        let store = computer.start();
+        let (phone, _) = store.add("My phone", DeviceKind::Phone, 1).unwrap();
+        let (agent, key) = store.add("Posting agent", DeviceKind::Agent, 2).unwrap();
+        assert_eq!(agent.words, device_words(&key));
+        assert_eq!((agent.created_at, agent.last_used_at), (2, None));
+
+        let again = computer.start();
+        assert!(again.list() == [phone.clone(), agent.clone()]);
+        let told = again.for_engine();
+        assert_eq!(told.len(), 2);
+        assert_eq!(
+            told[1],
+            json!({ "id": agent.id, "name": "Posting agent", "kind": "agent", "key": b64url(&key) })
+        );
+        assert_eq!(told[0]["kind"], "phone");
+        // The file holds nothing of the key.
+        assert!(!computer.stored().contains(&b64url(&key)));
+        assert!(!computer.stored().contains(&agent.words));
+    }
+
+    #[test]
+    fn thirty_two_devices_fit_one_entry_each() {
+        let computer = Computer::new("limit");
+        let store = computer.start();
+        for i in 0..32 {
+            let (device, _) = store.add(&"n".repeat(64), DeviceKind::Agent, i).unwrap();
+            assert!(is_device_id(&device.id), "{}", device.id);
+        }
+        assert_eq!(
+            store.add("One more", DeviceKind::Agent, 33).unwrap_err(),
+            "You can have at most 32 devices. Remove one first."
+        );
+        let entries = computer.backend.inner.raw_keys();
+        assert_eq!(entries.len(), 32);
+        for entry in entries {
+            let value = computer.backend.inner.get(SERVICE_NAME, &entry).unwrap();
+            assert!(value.unwrap().len() < 1280);
+        }
+        let mut listed = ids(&store);
+        listed.sort();
+        listed.dedup();
+        assert_eq!(listed.len(), 32);
+        assert_eq!(computer.start().list().len(), 32);
+    }
+
+    #[test]
+    fn signing_out_and_in_keeps_the_devices() {
+        let computer = Computer::new("sign-out");
+        let store = computer.start();
+        store.add("Agent", DeviceKind::Agent, 1).unwrap();
+        let before = store.list();
+
+        let secrets = computer.secrets();
+        secrets.set(KEY_DESKTOP_TOKEN, "old account").unwrap();
+        secrets.clear_all().unwrap();
+        assert_eq!(secrets.get(KEY_DESKTOP_TOKEN).unwrap(), None);
+        assert_eq!(computer.backend.inner.raw_keys().len(), 1);
+        assert!(computer.start().list() == before);
+        secrets
+            .replace_all(&[(KEY_DESKTOP_TOKEN, "new account"), (KEY_MODE, MODE_CLOUD)])
+            .unwrap();
+        assert!(computer.start().list() == before);
+        assert!(store.list() == before);
+    }
+
+    #[test]
+    fn an_entry_without_its_key_is_dropped_and_the_rest_kept() {
+        let computer = Computer::new("no-key");
+        let store = computer.start();
+        let mut added = Vec::new();
+        for name in ["a", "b", "c", "d"] {
+            added.push(store.add(name, DeviceKind::Agent, 1).unwrap().0.id);
+        }
+        let entry = |id: &str| format!("device-key.{id}");
+        let backend = &computer.backend.inner;
+        backend.delete(SERVICE_NAME, &entry(&added[0])).unwrap();
+        backend.raw_set(SERVICE_NAME, &entry(&added[1]), "agent.dG9vIHNob3J0");
+        // The key of another device: only the first one keeps it.
+        let third = backend.get(SERVICE_NAME, &entry(&added[2])).unwrap();
+        backend.raw_set(SERVICE_NAME, &entry(&added[3]), &third.unwrap());
+
+        let again = computer.start();
+        assert_eq!(ids(&again), [added[2].clone()]);
+        assert_eq!(again.for_engine().len(), 1);
+        assert!(again.is_gone(&added[0]));
+        assert!(!again.is_gone(&added[2]));
+    }
+
+    #[test]
+    fn a_refused_read_loses_no_device_and_is_not_repeated() {
+        let computer = Computer::new("refused");
+        let store = computer.start();
+        let first = store.add("a", DeviceKind::Agent, 1).unwrap().0.id;
+        let second = store.add("b", DeviceKind::Agent, 1).unwrap().0.id;
+
+        computer.backend.no_get.store(true, Ordering::SeqCst);
+        computer.backend.gets.store(0, Ordering::SeqCst);
+        let refused = computer.start();
+        assert!(refused.list().is_empty());
+        assert!(refused.for_engine().is_empty());
+        assert_eq!(computer.backend.gets.load(Ordering::SeqCst), 1);
+        // Their "always allow" pairs stay as well.
+        assert!(!refused.is_gone(&first));
+        // Saving keeps the ones that could not be read.
+        let third = refused.add("c", DeviceKind::Agent, 2).unwrap().0.id;
+        assert_eq!(ids(&refused), [third.as_str()]);
+
+        computer.backend.no_get.store(false, Ordering::SeqCst);
+        assert_eq!(ids(&computer.start()), [first, second, third]);
+    }
+
+    #[test]
+    fn a_broken_file_is_kept_aside_and_its_keys_are_not_used() {
+        let computer = Computer::new("broken");
+        let old = computer.start().add("a", DeviceKind::Agent, 1).unwrap().0;
+        std::fs::write(computer.file(), b"[{\"id\": \xff").unwrap();
+
+        let store = computer.start();
+        assert!(store.list().is_empty());
+        assert!(store.for_engine().is_empty());
+        assert!(store.is_gone(&old.id));
+        let aside = std::fs::read(computer.dir.join("devices.broken.json")).unwrap();
+        assert_eq!(aside, b"[{\"id\": \xff");
+        let new = store.add("b", DeviceKind::Agent, 2).unwrap().0.id;
+        assert_eq!(ids(&computer.start()), [new]);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_not_written_over() {
+        let computer = Computer::new("unreadable");
+        std::fs::create_dir_all(computer.file()).unwrap();
+        let store = computer.start();
+        assert!(store.list().is_empty());
+        assert!(!store.is_gone("aaaaaaaa"));
+        assert!(store.add("a", DeviceKind::Agent, 1).is_err());
+        assert!(computer.file().is_dir());
+        assert!(computer.backend.inner.raw_keys().is_empty());
+    }
+
+    #[test]
+    fn entries_with_a_bad_or_repeated_id_are_not_used() {
+        let computer = Computer::new("ids");
+        let store = computer.start();
+        let id = store.add("a", DeviceKind::Agent, 1).unwrap().0.id;
+        let mut stored: Vec<serde_json::Value> = serde_json::from_str(&computer.stored()).unwrap();
+        stored.push(stored[0].clone());
+        stored.push(json!({ "id": "../../ab", "name": "x", "createdAt": 1 }));
+        std::fs::write(computer.file(), json!(stored).to_string()).unwrap();
+        assert_eq!(ids(&computer.start()), [id]);
+
+        assert!(is_device_id("ab2c3d4e"));
+        for bad in [
+            "",
+            "ab2c3d4",
+            "ab2c3d4ef",
+            "ab2c3d41",
+            "AB2C3D4E",
+            "../../ab",
+        ] {
+            assert!(!is_device_id(bad), "{bad}");
+            assert!(store.remove(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn names_are_trimmed_and_limited() {
+        let computer = Computer::new("names");
+        let store = computer.start();
+        let name = |given: &str| store.add(given, DeviceKind::Agent, 1).map(|(d, _)| d.name);
+        assert_eq!(name("").unwrap_err(), "Give this device a name.");
+        assert_eq!(name(" \n\u{7} ").unwrap_err(), "Give this device a name.");
+        assert_eq!(name("  Posting\u{0} ag\nent\t").unwrap(), "Posting agent");
+        assert_eq!(name(&"é".repeat(65)).unwrap(), "é".repeat(64));
+        assert_eq!(
+            name(&format!("{} b", "a".repeat(63))).unwrap(),
+            "a".repeat(63)
+        );
+    }
+
+    #[test]
+    fn removing_a_device_drops_its_always_allow_pairs() {
+        let computer = Computer::new("remove");
+        let store = computer.start();
+        let gone = store.add("a", DeviceKind::Agent, 1).unwrap().0.id;
+        let kept = store.add("b", DeviceKind::Agent, 1).unwrap().0.id;
+        let settings = SettingsStore::default();
+        for key_id in [
+            format!("device:{gone}"),
+            format!("device:{kept}"),
+            gone.clone(),
+        ] {
+            settings.allow(grant(&key_id));
+        }
+        settings.set_only_keyed(true).unwrap();
+
+        let told = RefCell::new(Vec::new());
+        remove_device(&store, &settings, &gone, || {
+            *told.borrow_mut() = removal_commands(&store, &settings);
+        })
+        .unwrap();
+
+        assert_eq!(ids(&store), [kept.as_str()]);
+        assert_eq!(ids(&computer.start()), [kept.as_str()]);
+        assert_eq!(
+            computer.backend.inner.raw_keys(),
+            [format!("device-key.{kept}")]
+        );
+        assert_eq!(
+            settings.get().allowed_keys,
+            [grant(&format!("device:{kept}")), grant(&gone)]
+        );
+        // First the list, then the grants.
+        let told = told.into_inner();
+        assert_eq!(told.len(), 2);
+        assert_eq!(told[0]["t"], "devices");
+        assert_eq!(told[0]["devices"].as_array().unwrap().len(), 1);
+        assert_eq!(told[0]["onlyKeyed"], true);
+        assert_eq!(told[1], settings.get().to_command());
+
+        // A second click changes nothing.
+        remove_device(&store, &settings, &gone, || {}).unwrap();
+        assert_eq!(ids(&store), [kept]);
+    }
+
+    #[test]
+    fn a_device_whose_key_cannot_be_deleted_is_out_all_the_same() {
+        let computer = Computer::new("undeletable");
+        let store = computer.start();
+        let id = store.add("a", DeviceKind::Agent, 1).unwrap().0.id;
+        let settings = SettingsStore::default();
+        settings.allow(grant(&format!("device:{id}")));
+        computer.backend.no_delete.store(true, Ordering::SeqCst);
+
+        let told = RefCell::new(Vec::new());
+        let error = remove_device(&store, &settings, &id, || {
+            *told.borrow_mut() = removal_commands(&store, &settings);
+        })
+        .unwrap_err();
+        assert!(error.contains("could not be deleted"), "{error}");
+        assert_eq!(told.borrow()[0]["devices"], json!([]));
+        assert!(settings.get().allowed_keys.is_empty());
+        assert!(store.list().is_empty());
+        // The key is still there after a restart, but nothing uses it.
+        let again = computer.start();
+        assert!(again.list().is_empty() && again.for_engine().is_empty());
+        assert_eq!(computer.backend.inner.raw_keys().len(), 1);
+    }
+
+    #[test]
+    fn a_removal_that_cannot_be_written_down_says_so_only_when_it_matters() {
+        let computer = Computer::new("unsaved-removal");
+        let store = computer.start();
+        let first = store.add("a", DeviceKind::Agent, 1).unwrap().0.id;
+        let second = store.add("b", DeviceKind::Agent, 1).unwrap().0.id;
+        let saved = computer.stored();
+        std::fs::remove_file(computer.file()).unwrap();
+        std::fs::create_dir_all(computer.file().join("in the way")).unwrap();
+
+        // Without its key the first one cannot come back.
+        store.remove(&first).unwrap();
+        computer.backend.no_delete.store(true, Ordering::SeqCst);
+        let error = store.remove(&second).unwrap_err();
+        assert!(error.contains("restart"), "{error}");
+        assert!(store.list().is_empty());
+
+        std::fs::remove_dir_all(computer.file()).unwrap();
+        std::fs::write(computer.file(), saved).unwrap();
+        assert_eq!(ids(&computer.start()), [second]);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_half_device() {
+        let computer = Computer::new("failed-save");
+        let store = computer.start();
+        computer.backend.no_set.store(true, Ordering::SeqCst);
+        assert!(store.add("a", DeviceKind::Agent, 1).is_err());
+        assert!(store.list().is_empty());
+        assert!(computer.start().list().is_empty());
+
+        // The key is saved, the name is not.
+        computer.backend.no_set.store(false, Ordering::SeqCst);
+        std::fs::create_dir_all(computer.file().join("in the way")).unwrap();
+        assert!(store.add("a", DeviceKind::Agent, 1).is_err());
+        assert!(store.list().is_empty());
+        assert_eq!(computer.backend.inner.set_count(), 1);
+        assert!(computer.backend.inner.raw_keys().is_empty());
+    }
+
+    #[test]
+    fn nothing_is_added_before_the_folder_is_known() {
+        let computer = Computer::new("no-folder");
+        let store = DeviceStore::new(computer.secrets());
+        assert!(store.list().is_empty());
+        assert!(store.add("a", DeviceKind::Agent, 1).is_err());
+        assert!(computer.backend.inner.raw_keys().is_empty());
+        store.load_from(computer.file());
+        store.add("a", DeviceKind::Agent, 1).unwrap();
+    }
+
+    #[test]
+    fn the_last_use_never_goes_back_or_into_the_future() {
+        let computer = Computer::new("used");
+        let store = computer.start();
+        let id = store.add("a", DeviceKind::Agent, 1).unwrap().0.id;
+        let used = |store: &DeviceStore<_>| store.list()[0].last_used_at;
+
+        store.mark_used(&id, 1000);
+        assert_eq!(used(&computer.start()), Some(1000));
+        // Nothing new: the file is left alone.
+        std::fs::remove_file(computer.file()).unwrap();
+        store.mark_used(&id, 1000);
+        store.mark_used(&id, 999);
+        store.mark_used("aaaaaaaa", 2000);
+        assert_eq!(used(&store), Some(1000));
+        assert!(!computer.file().exists());
+
+        store.mark_used(&id, u64::MAX);
+        assert!(used(&store).unwrap() <= now_ms());
+        assert_eq!(used(&computer.start()), used(&store));
+    }
+
+    #[test]
+    fn overlapping_changes_all_count() {
+        let computer = Computer::new("overlap");
+        let store = computer.start();
+        let old = store.add("old", DeviceKind::Agent, 1).unwrap().0.id;
+        let gone = store.add("gone", DeviceKind::Agent, 1).unwrap().0.id;
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| store.add("new", DeviceKind::Agent, 1).unwrap());
+            }
+            s.spawn(|| store.remove(&gone).unwrap());
+            s.spawn(|| store.mark_used(&old, 5));
+        });
+        assert_eq!(store.list().len(), 9);
+        let again = computer.start().list();
+        assert!(again == store.list());
+        assert_eq!(again[0].last_used_at, Some(5));
+    }
+
+    #[test]
+    fn only_the_main_window_may_use_the_commands() {
+        let commands = [
+            "devices-list",
+            "devices-add-agent",
+            "devices-remove",
+            "devices-set-only-keyed",
+        ];
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        let mut seen = 0;
+        for file in std::fs::read_dir(folder).unwrap() {
+            let raw = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            let capability: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            let main = capability["windows"] == json!(["main"]);
+            let permissions = capability["permissions"].as_array().unwrap();
+            for command in commands {
+                let allowed = permissions.contains(&json!(format!("allow-{command}")));
+                assert_eq!(allowed, main, "{command} in {}", capability["identifier"]);
+            }
+            seen += usize::from(main);
+        }
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn no_view_or_event_serialises_the_key() {
+        let computer = Computer::new("views");
+        let store = computer.start();
+        let new = new_agent(&store, "Agent", 7).unwrap();
+        let secret = store.for_engine()[0]["key"].as_str().unwrap().to_string();
+        assert_eq!(new.line, format!("udk_{}_{secret}", new.device.id));
+
+        // The answer to adding carries it once, in the line.
+        let answer = serde_json::to_value(&new).unwrap();
+        assert_eq!(answer.as_object().unwrap().len(), 2);
+        assert_eq!(answer.to_string().matches(&secret).count(), 1);
+        assert_eq!(
+            answer["device"],
+            json!({
+                "id": new.device.id, "name": "Agent", "kind": "agent", "words": new.device.words,
+                "createdAt": 7, "lastUsedAt": null,
+            })
+        );
+        let list = serde_json::to_string(&store.list()).unwrap();
+        assert!(!list.contains(&secret));
+        assert_eq!(json!(DEVICES_CHANGED), "devices-changed");
+    }
+}

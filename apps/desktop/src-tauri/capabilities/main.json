@@ -34,6 +34,10 @@
     "allow-cu-has-model-key",
     "allow-cu-delete-runs",
     "allow-window-open-cu-approve",
-    "allow-window-open-cu-needs-you"
+    "allow-window-open-cu-needs-you",
+    "allow-devices-list",
+    "allow-devices-add-agent",
+    "allow-devices-remove",
+    "allow-devices-set-only-keyed"
   ]
 }

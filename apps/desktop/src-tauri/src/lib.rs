@@ -3,6 +3,7 @@ pub mod cloud;
 pub mod computer_use;
 pub mod crypto;
 pub mod cu_settings;
+pub mod devices;
 pub mod install;
 pub mod secrets;
 pub mod settings;
@@ -20,6 +21,7 @@ use tauri_plugin_autostart::MacosLauncher;
 use crate::cloud::HttpClient;
 use crate::computer_use::ComputerUseManager;
 use crate::cu_settings::CuSwitch;
+use crate::devices::{DevicesState, DEVICES_FILE};
 use crate::install::InstallId;
 use crate::secrets::SecretsState;
 use crate::settings::{SettingsStore, SETTINGS_FILE};
@@ -45,6 +47,7 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .manage(SecretsState::default())
         .manage(SettingsStore::default())
+        .manage(DevicesState::default())
         .manage(HttpClient::default())
         .manage(InstallId::default())
         .manage(SidecarManager::new())
@@ -81,6 +84,10 @@ pub fn run() {
             cu_settings::cu_delete_runs,
             windows::window_open_cu_approve,
             windows::window_open_cu_needs_you,
+            devices::devices_list,
+            devices::devices_add_agent,
+            devices::devices_remove,
+            devices::devices_set_only_keyed,
         ])
         .setup(|app| {
             // The updater is only configured when the build had a signing public key
@@ -93,6 +100,10 @@ pub fn run() {
             if let Ok(dir) = app.path().app_config_dir() {
                 app.state::<SettingsStore>()
                     .load_from(dir.join(SETTINGS_FILE));
+            }
+            if let Ok(dir) = app.path().app_data_dir() {
+                app.state::<DevicesState>()
+                    .load_from(dir.join(DEVICES_FILE));
             }
             let sidecar = app.state::<SidecarManager>();
             sidecar.spawn_loop(app.handle().clone());
