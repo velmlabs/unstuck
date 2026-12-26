@@ -77,6 +77,7 @@ async def spawn_engine(
     try:
         # Relay mode is chosen by the engine from its environment (relay spec 5.6).
         env = dict(os.environ)
+        env.pop("UNSTUCK_DEVICE_KEY", None)  # only `desktop connect` uses it, which RemoteBrowser starts itself
         if relay:
             env["UNSTUCK_RELAY_URL"] = relay
         if agent_key:

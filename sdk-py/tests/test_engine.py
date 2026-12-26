@@ -130,6 +130,25 @@ async def test_relay_settings_reach_the_engine_environment(tmp_path):
     await e.wait()
 
 
+async def test_an_inherited_device_key_does_not_reach_the_engine(tmp_path, monkeypatch):
+    monkeypatch.setenv("UNSTUCK_DEVICE_KEY", "udk_example")
+    monkeypatch.setenv("UNSTUCK_AGENT_KEY", "KEY")
+    names = write_engine(
+        tmp_path,
+        """
+        import json, os, sys
+        for line in sys.stdin:
+            m = json.loads(line)
+            v = ",".join(k for k in sorted(os.environ) if k in ("UNSTUCK_AGENT_KEY", "UNSTUCK_DEVICE_KEY"))
+            sys.stdout.write(json.dumps({"id": m["id"], "result": {"engineVersion": v, "protocolVersion": 1}}) + "\\n"); sys.stdout.flush()
+        """,
+    )
+    e = await spawn_engine(names)
+    assert e.engine_version == "UNSTUCK_AGENT_KEY"
+    e.kill()
+    await e.wait()
+
+
 async def test_hello_sends_minor_4_and_reads_capabilities(tmp_path):
     from conftest import GuardEngine
 
