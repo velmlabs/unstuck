@@ -19,7 +19,7 @@ import {
 } from '@velmlabs/unstuck-protocol';
 import { Unstuck, UnstuckConfigError, UnstuckDesktopError, UnstuckError } from '../src/index';
 import { Unstuck as EdgeUnstuck } from '../src/edge';
-import { optionEnv } from '../src/options';
+import { hideDeviceKey, optionEnv } from '../src/options';
 import { InProcessUnstuck } from '../src/in-process';
 
 interface WsSocket {
@@ -505,6 +505,12 @@ describe('a device key', () => {
     check();
     hidden(new InProcessUnstuck(self, { UNSTUCK_DEVICE_KEY: LINE }));
     hidden(new InProcessUnstuck({ ...self, deviceKey: LINE }, {}));
+  });
+
+  it('survives being hidden twice', () => {
+    const twice = hideDeviceKey(hideDeviceKey({ deviceKey: LINE }));
+    expect(twice.deviceKey).toBe(LINE);
+    expect(Object.keys(twice)).toEqual([]);
   });
 
   it('goes into the environment the options describe', () => {
