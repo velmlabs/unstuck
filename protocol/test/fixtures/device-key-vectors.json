@@ -29,5 +29,105 @@
       "key": "__________________________________________8",
       "line": "udk_z7y6x5w4___________________________________________8"
     }
+  ],
+  "handshakes": [
+    {
+      "sessionId": "sess_keyed_vec_0001",
+      "purpose": "browser",
+      "profile": "",
+      "deviceKey": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "desktopPrivateJwk": {
+        "key_ops": [
+          "deriveBits"
+        ],
+        "ext": true,
+        "kty": "EC",
+        "x": "eh89ZGe01ovXGy07GyrUtYp8VXOYm2A_vXXbBHYe8Ys",
+        "y": "70-pS5qoXcl4vUE_XUkDscYir-diy3wUy8BixY309GI",
+        "crv": "P-256",
+        "d": "21ah6mHR_2Kwy-sRRdYi8qj8KFaAmchSjTU5aD7Dy-E"
+      },
+      "desktopPublicKey": "BHofPWRntNaL1xstOxsq1LWKfFVzmJtgP7112wR2HvGL70-pS5qoXcl4vUE_XUkDscYir-diy3wUy8BixY309GI",
+      "desktopEphemeralPrivateJwk": {
+        "key_ops": [
+          "deriveBits"
+        ],
+        "ext": true,
+        "kty": "EC",
+        "x": "ktYBa6uT7-hWMREoHVlt-gKCHdOfqek4TohrsnFUvuY",
+        "y": "j8OvEsuIlNxa7OBYXytL2KX3S0tCdUuSO0NEUZDVc18",
+        "crv": "P-256",
+        "d": "MD9mxLdU6-BpghJAxe2MccEJDspr-CVvN-cp49YKVuE"
+      },
+      "desktopEphemeralPublicKey": "BJLWAWurk-_oVjERKB1ZbfoCgh3Tn6npOE6Ia7JxVL7mj8OvEsuIlNxa7OBYXytL2KX3S0tCdUuSO0NEUZDVc18",
+      "controllerPrivateJwk": {
+        "key_ops": [
+          "deriveBits"
+        ],
+        "ext": true,
+        "kty": "EC",
+        "x": "bePITVuI1qmrCHY2TkcmN23dWWQOqULGGEqpTVAdot8",
+        "y": "EUXhhnq22ED2B2Ds7-LRMMK_l0bAD-_eNI9EMcfNlWA",
+        "crv": "P-256",
+        "d": "j144MMAUC4tNEq4cvXb3qXo3hxb5u9yp6jKh9VON2x4"
+      },
+      "controllerPublicKey": "BG3jyE1biNapqwh2Nk5HJjdt3VlkDqlCxhhKqU1QHaLfEUXhhnq22ED2B2Ds7-LRMMK_l0bAD-_eNI9EMcfNlWA",
+      "hello": "AQSS1gFrq5Pv6FYxESgdWW36AoId05-p6ThOiGuycVS-5o_DrxLLiJTcWuzgWF8rS9il90tLQnVLkjtDRFGQ1XNf",
+      "confirm": "CRxOXqcVzC1raPxeAFWs-R4ew_iMdvvz8SmHG9BqgOXgKtcDjh-icKslBUXfciI",
+      "desktopConfirm": "ba-tzgD7CDl6x1cTYeVzaqNX3kt57PrPDDFg8FNdTZ1EzzxBfbruAFHOkW8",
+      "controllerPlaintext": "hello desktop",
+      "controllerChunk": "s016GJy3DL0RSmXTi45M3y5rplCfKQfwFsdV4n0IDQbAAg",
+      "desktopPlaintext": "hello controller",
+      "desktopChunk": "duEnNDEiUYF1UEEIZWnjdH7jGSExJObNbrTt6n3BZh35tKPcNQ"
+    },
+    {
+      "sessionId": "sess_keyed_vec_0002",
+      "purpose": "computer-use",
+      "profile": "kerja-é",
+      "deviceKey": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA",
+      "desktopPrivateJwk": {
+        "key_ops": [
+          "deriveBits"
+        ],
+        "ext": true,
+        "kty": "EC",
+        "x": "eh89ZGe01ovXGy07GyrUtYp8VXOYm2A_vXXbBHYe8Ys",
+        "y": "70-pS5qoXcl4vUE_XUkDscYir-diy3wUy8BixY309GI",
+        "crv": "P-256",
+        "d": "21ah6mHR_2Kwy-sRRdYi8qj8KFaAmchSjTU5aD7Dy-E"
+      },
+      "desktopPublicKey": "BHofPWRntNaL1xstOxsq1LWKfFVzmJtgP7112wR2HvGL70-pS5qoXcl4vUE_XUkDscYir-diy3wUy8BixY309GI",
+      "desktopEphemeralPrivateJwk": {
+        "key_ops": [
+          "deriveBits"
+        ],
+        "ext": true,
+        "kty": "EC",
+        "x": "ktYBa6uT7-hWMREoHVlt-gKCHdOfqek4TohrsnFUvuY",
+        "y": "j8OvEsuIlNxa7OBYXytL2KX3S0tCdUuSO0NEUZDVc18",
+        "crv": "P-256",
+        "d": "MD9mxLdU6-BpghJAxe2MccEJDspr-CVvN-cp49YKVuE"
+      },
+      "desktopEphemeralPublicKey": "BJLWAWurk-_oVjERKB1ZbfoCgh3Tn6npOE6Ia7JxVL7mj8OvEsuIlNxa7OBYXytL2KX3S0tCdUuSO0NEUZDVc18",
+      "controllerPrivateJwk": {
+        "key_ops": [
+          "deriveBits"
+        ],
+        "ext": true,
+        "kty": "EC",
+        "x": "bePITVuI1qmrCHY2TkcmN23dWWQOqULGGEqpTVAdot8",
+        "y": "EUXhhnq22ED2B2Ds7-LRMMK_l0bAD-_eNI9EMcfNlWA",
+        "crv": "P-256",
+        "d": "j144MMAUC4tNEq4cvXb3qXo3hxb5u9yp6jKh9VON2x4"
+      },
+      "controllerPublicKey": "BG3jyE1biNapqwh2Nk5HJjdt3VlkDqlCxhhKqU1QHaLfEUXhhnq22ED2B2Ds7-LRMMK_l0bAD-_eNI9EMcfNlWA",
+      "hello": "AQSS1gFrq5Pv6FYxESgdWW36AoId05-p6ThOiGuycVS-5o_DrxLLiJTcWuzgWF8rS9il90tLQnVLkjtDRFGQ1XNf",
+      "confirm": "gyckPqa99SPGo1u37ZylV6lYyUIk-BvQ-c9P6RUA5OOzfv8-B9QrbxkrTe6CHIE",
+      "desktopConfirm": "QzMTYgNet-zEM-0Wd42W3mVl7ZWqAy1nF5MWF2x951Nu3p9M0g1q-_tb_Dc",
+      "controllerPlaintext": "hello desktop",
+      "controllerChunk": "eG1uSkYyQzDoS1kfu45xezHYDkQfaauzzBWE251JHub3vQ",
+      "desktopPlaintext": "hello controller",
+      "desktopChunk": "KN5hhas18ksfpYiJF34TIFpeCvMp5jaidNlbd6U4OUl0qGbUUw"
+    }
   ]
 }

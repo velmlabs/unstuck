@@ -29,4 +29,12 @@ export {
   desktopHandshakeInit,
   type DesktopChannel,
 } from './desktop';
+export {
+  createKeyedController,
+  keyedDesktopAccept,
+  type DesktopPurpose,
+  type KeyedContext,
+  type KeyedController,
+  type KeyedDevice,
+} from './desktop-keyed';
 export * from './desktop-relay';

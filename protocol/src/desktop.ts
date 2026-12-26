@@ -37,11 +37,11 @@ async function importPeerPublicKey(encoded: string): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', new Uint8Array(raw), CURVE, false, []);
 }
 
-async function importRawPublicKey(raw: Uint8Array): Promise<CryptoKey> {
+export async function importRawPublicKey(raw: Uint8Array): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', new Uint8Array(raw), CURVE, false, []);
 }
 
-async function ecdh(ownPrivateKey: CryptoKey, peerPublicKey: CryptoKey): Promise<Uint8Array> {
+export async function ecdh(ownPrivateKey: CryptoKey, peerPublicKey: CryptoKey): Promise<Uint8Array> {
   // Workers typings call this field `$public`; DOM and runtime WebCrypto call it `public`.
   return new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: peerPublicKey } as never, ownPrivateKey, 256));
 }
@@ -76,7 +76,7 @@ export function counterNonce(counter: bigint): Uint8Array<ArrayBuffer> {
   return iv;
 }
 
-function createChannel(sendKey: CryptoKey, recvKey: CryptoKey): DesktopChannel {
+export function createChannel(sendKey: CryptoKey, recvKey: CryptoKey): DesktopChannel {
   let sendCounter = 0n;
   let sendMsgIndex = 0;
   let recvCounter = 0n;
@@ -171,7 +171,7 @@ function createChannel(sendKey: CryptoKey, recvKey: CryptoKey): DesktopChannel {
 }
 
 /** Encodes the desktop's clear hello frame (tag byte + raw ephemeral public key). */
-function encodeDesktopHello(rawPublicKey: Uint8Array): Uint8Array {
+export function encodeDesktopHello(rawPublicKey: Uint8Array): Uint8Array {
   const hello = new Uint8Array(DESKTOP_HELLO_BYTES);
   hello[0] = DESKTOP_HELLO_TAG;
   hello.set(rawPublicKey, 1);

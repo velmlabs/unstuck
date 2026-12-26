@@ -1,10 +1,12 @@
 // Writes src/device-words.ts from words/english.txt, and test/fixtures/device-key-vectors.json: the four words and the
-// key lines for fixed keys, which other implementations (Rust, Kotlin) test against.
+// key lines for fixed keys, and whole version 3 handshakes, which other implementations (Rust, Kotlin) test against.
+// The handshakes use the fixed key pairs of desktop-vector.json, so running this again changes nothing.
 //   npx tsx scripts/device-key-vectors.ts
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { b64urlEncode } from '../src/e2e';
+import { b64urlDecode, b64urlEncode } from '../src/e2e';
+import type { KeyedContext } from '../src/desktop-keyed';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const list = fs.readFileSync(path.join(root, 'words/english.txt'), 'utf8').trimEnd().split('\n');
@@ -23,8 +25,9 @@ ${rows.join('\n')}
 ];
 `);
 
-// Imported only now: it reads the list written above.
+// Imported only now: they read the list written above.
 const { deviceWords, formatDeviceKey } = await import('../src/device-keys');
+const { createKeyedController, keyedDesktopAccept } = await import('../src/desktop-keyed');
 const keys: [string, Uint8Array][] = [
   ['aaaaaaaa', new Uint8Array(32)],
   ['ab2c3d4e', Uint8Array.from({ length: 32 }, (_, i) => i + 1)],
@@ -36,6 +39,51 @@ for (const [id, key] of keys) {
   words.push({ key: b64urlEncode(key), words: await deviceWords(key) });
   lines.push({ id, key: b64urlEncode(key), line: formatDeviceKey(id, key) });
 }
+
+const fixed = JSON.parse(fs.readFileSync(path.join(root, 'test/fixtures/desktop-vector.json'), 'utf8'));
+const curve = { name: 'ECDH', namedCurve: 'P-256' } as const;
+const keyPair = async (jwk: JsonWebKey, publicKey: string): Promise<CryptoKeyPair> => ({
+  privateKey: await crypto.subtle.importKey('jwk', jwk, curve, false, ['deriveBits']),
+  publicKey: await crypto.subtle.importKey('raw', new Uint8Array(b64urlDecode(publicKey)!), curve, true, []),
+});
+const contexts: Required<KeyedContext>[] = [
+  { sessionId: 'sess_keyed_vec_0001', purpose: 'browser', profile: '' },
+  { sessionId: 'sess_keyed_vec_0002', purpose: 'computer-use', profile: 'kerja-é' },
+];
+const [id, deviceKey] = keys[1]!;
+const enc = new TextEncoder();
+const handshakes = [];
+for (const ctx of contexts) {
+  const controller = await createKeyedController(await keyPair(fixed.agentPrivateJwk, fixed.agentPublicKey));
+  const desktop = await keyedDesktopAccept({
+    desktopPrivateKey: (await keyPair(fixed.desktopPrivateJwk, fixed.desktopPublicKey)).privateKey,
+    desktopPublicKey: fixed.desktopPublicKey,
+    controllerPublicKey: controller.publicKey,
+    ctx,
+    ephemeral: await keyPair(fixed.desktopEphemeralPrivateJwk, fixed.desktopEphemeralPublicKey),
+  });
+  const agent = await controller.finish({ desktopPublicKey: fixed.desktopPublicKey, hello: desktop.hello, deviceKey, ctx });
+  const found = (await desktop.identify(agent.confirm, [{ id, key: deviceKey }]))!;
+  const controllerPlaintext = 'hello desktop';
+  const desktopPlaintext = 'hello controller';
+  handshakes.push({
+    ...ctx,
+    deviceKey: b64urlEncode(deviceKey),
+    desktopPrivateJwk: fixed.desktopPrivateJwk,
+    desktopPublicKey: fixed.desktopPublicKey,
+    desktopEphemeralPrivateJwk: fixed.desktopEphemeralPrivateJwk,
+    desktopEphemeralPublicKey: fixed.desktopEphemeralPublicKey,
+    controllerPrivateJwk: fixed.agentPrivateJwk,
+    controllerPublicKey: controller.publicKey,
+    hello: b64urlEncode(desktop.hello),
+    confirm: b64urlEncode(agent.confirm),
+    desktopConfirm: b64urlEncode(found.confirm),
+    controllerPlaintext,
+    controllerChunk: b64urlEncode((await agent.channel.seal(enc.encode(controllerPlaintext)))[0]!),
+    desktopPlaintext,
+    desktopChunk: b64urlEncode((await found.channel.seal(enc.encode(desktopPlaintext)))[0]!),
+  });
+}
 const out = path.join(root, 'test/fixtures/device-key-vectors.json');
-fs.writeFileSync(out, JSON.stringify({ words, lines }, null, 2) + '\n');
+fs.writeFileSync(out, JSON.stringify({ words, lines, handshakes }, null, 2) + '\n');
 console.log(`wrote ${out}`);
