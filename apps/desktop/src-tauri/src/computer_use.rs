@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, EventTarget, Manager, State};
 
 use crate::adb::without_console;
+use crate::cu_remote::CuRemote;
 use crate::cu_settings::restart_in_background;
 use crate::devices::now_ms;
 use crate::sidecar::{
@@ -444,8 +445,13 @@ impl CuEngines {
     pub fn start(&self, app: &AppHandle, device: &str, name: &str, spawn: CuSpawn) {
         let (app, device_id, name) = (app.clone(), device.to_string(), name.to_string());
         self.start_with(device, spawn, restart_backoff, move |ev| {
+            let engine = app.state::<CuEngines>().engine(&device_id);
+            // Before the windows: they may answer a question as soon as they have it.
+            if device_id == HERE {
+                app.state::<CuRemote>().engine_said(&engine, ev);
+            }
             tell(&app, &device_id, &name, ev);
-            if app.state::<CuEngines>().engine(&device_id).take_restart() {
+            if engine.take_restart() {
                 restart_in_background(app.clone(), device_id.clone());
             }
         });
@@ -521,6 +527,12 @@ impl CuEngines {
     pub fn reopen(&self) {
         self.closing.store(false, SeqCst);
     }
+}
+
+/// For the end of the app. Other devices are told first, and can start nothing more. Blocks.
+pub fn stop_all(app: &AppHandle, timeout: Duration) {
+    app.state::<CuRemote>().switched(false);
+    app.state::<CuEngines>().stop_all(timeout);
 }
 
 /// Passes on what an engine says, as `{ device, …event }`.
@@ -697,12 +709,16 @@ pub fn cu_send(
     window: tauri::Window,
     engines: State<'_, CuEngines>,
     prompts: State<'_, AuxiliaryPromptState>,
+    remote: State<'_, CuRemote>,
     device: String,
     cmd: Value,
 ) -> Result<(), String> {
     check_command(window.label(), &device, &cmd)?;
     let asked = engines.question(&device);
     check_answer(&prompts, window.label(), &device, &cmd, asked)?;
+    if device == HERE {
+        return remote.from_desktop(&engines.engine(HERE), cmd);
+    }
     engines.send(&device, cmd)
 }
 

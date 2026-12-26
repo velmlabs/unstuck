@@ -9,7 +9,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-use crate::computer_use::CuEngines;
+use crate::computer_use::{self, CuEngines};
 use crate::cu_settings;
 use crate::sidecar::{SidecarManager, QUIT_TIMEOUT};
 
@@ -251,7 +251,7 @@ fn install_and_restart(app: &AppHandle) -> Result<(), String> {
         .change(app, |u| u.take(agent))?;
     let app = app.clone();
     std::thread::spawn(move || {
-        app.state::<CuEngines>().stop_all(QUIT_TIMEOUT);
+        computer_use::stop_all(&app, QUIT_TIMEOUT);
         let sidecar = app.state::<SidecarManager>();
         sidecar.quit_and_wait(QUIT_TIMEOUT);
         // On Windows a successful install ends this process; the installer opens the new version.

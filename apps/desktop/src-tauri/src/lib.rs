@@ -4,6 +4,7 @@ pub mod cloud;
 pub mod computer_use;
 pub mod crypto;
 pub mod cu_devices;
+pub mod cu_remote;
 pub mod cu_settings;
 pub mod devices;
 pub mod install;
@@ -22,6 +23,7 @@ use tauri_plugin_autostart::MacosLauncher;
 
 use crate::cloud::HttpClient;
 use crate::computer_use::CuEngines;
+use crate::cu_remote::CuRemote;
 use crate::cu_settings::CuSwitch;
 use crate::devices::{DevicesState, DEVICES_FILE};
 use crate::install::InstallId;
@@ -55,6 +57,7 @@ pub fn run() {
         .manage(SidecarManager::new())
         .manage(CuEngines::default())
         .manage(CuSwitch::default())
+        .manage(CuRemote::default())
         .manage(TrayManager::new())
         .manage(AuxiliaryPromptState::default())
         .manage(UpdateManager::default())
@@ -117,6 +120,7 @@ pub fn run() {
                 app.state::<DevicesState>()
                     .load_from(dir.join(DEVICES_FILE));
             }
+            cu_remote::run(app.handle().clone());
             let sidecar = app.state::<SidecarManager>();
             sidecar.spawn_loop(app.handle().clone());
             cu_settings::start_in_background(app.handle().clone());
@@ -151,7 +155,7 @@ pub fn run() {
         tauri::RunEvent::Exit => {
             // Covers exits that did not go through the tray's Quit (e.g. Cmd+Q).
             // Computer use first: its agent must leave the mouse and keyboard alone.
-            app.state::<CuEngines>().stop_all(Duration::from_secs(5));
+            computer_use::stop_all(app, Duration::from_secs(5));
             app.state::<SidecarManager>()
                 .quit_and_wait(Duration::from_secs(2));
             updates::install_on_quit(app);

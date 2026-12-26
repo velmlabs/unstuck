@@ -7,6 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
+use crate::cu_remote::{self, CuRemote};
 use crate::devices::{DevicesState, DEVICES_CHANGED};
 use crate::secrets::{SecretsState, StoredSidecarSecrets};
 use crate::settings::{AllowedKey, HostSettings, SettingsStore};
@@ -140,6 +141,10 @@ pub struct SidecarEvent(pub serde_json::Value);
 impl SidecarEvent {
     pub fn event_type(&self) -> Option<&str> {
         self.0.get("t").and_then(|v| v.as_str())
+    }
+
+    pub fn is_computer_use(&self) -> bool {
+        self.event_type().is_some_and(|t| t.starts_with("cu_"))
     }
 
     pub fn status_state(&self) -> Option<&str> {
@@ -578,6 +583,7 @@ impl SidecarManager {
                     *slot = None;
                 }
                 inner.keepawake.set_active(false);
+                app.state::<CuRemote>().sessions_lost();
                 report(
                     &app,
                     &inner,
@@ -624,6 +630,10 @@ fn keep_prompt(prompts: &AuxiliaryPromptState, ev: &SidecarEvent) {
 /// prevention, prompts for the approve / needs-you windows (so their content comes from
 /// the engine, not from another window) and always-allowed pairs.
 fn handle_event(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
+    // These hold what other devices send. No window gets them.
+    if ev.is_computer_use() {
+        return cu_remote::sidecar_said(app, &ev.0);
+    }
     inner.last.record(ev);
     if let Some(active) = ev.should_keep_awake() {
         inner.keepawake.set_active(active);
@@ -752,6 +762,32 @@ mod tests {
         assert_eq!(kept.len(), 2);
         assert!(kept.contains(&serde_json::json!({ "t": "status", "state": "ready" })));
         assert!(kept.contains(&serde_json::json!({ "t": "profiles", "profiles": [] })));
+    }
+
+    #[test]
+    fn no_window_gets_or_sends_a_computer_use_line() {
+        let last = LastReports::default();
+        for t in ["cu_open", "cu_in", "cu_close", "cu_later"] {
+            let ev = SidecarEvent(serde_json::json!({ "t": t, "sessionId": "s", "m": {} }));
+            assert!(ev.is_computer_use());
+            last.record(&ev);
+        }
+        assert!(last.list().is_empty());
+        for t in ["status", "needs_you", "device_used"] {
+            assert!(!SidecarEvent(serde_json::json!({ "t": t })).is_computer_use());
+        }
+        for label in [
+            "main",
+            "approve",
+            "needs-you",
+            "viewer",
+            "cu-approve",
+            "cu-needs-you",
+        ] {
+            for t in ["cu_out", "cu_end", "cu_open", "cu_in", "cu_close"] {
+                assert!(!allowed_for_window(label, t), "{t} from {label}");
+            }
+        }
     }
 
     #[test]

@@ -6,7 +6,7 @@ use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, State, Wry};
 
-use crate::computer_use::CuEngines;
+use crate::computer_use;
 use crate::sidecar::SidecarManager;
 use crate::windows;
 
@@ -159,7 +159,7 @@ pub fn dispatch_menu_action(app: &AppHandle, action: TrayMenuAction) {
             let app = app.clone();
             std::thread::spawn(move || {
                 // Computer use first: its agent must leave the mouse and keyboard alone.
-                app.state::<CuEngines>().stop_all(Duration::from_secs(5));
+                computer_use::stop_all(&app, Duration::from_secs(5));
                 app.state::<SidecarManager>()
                     .quit_and_wait(crate::sidecar::QUIT_TIMEOUT);
                 app.exit(0);

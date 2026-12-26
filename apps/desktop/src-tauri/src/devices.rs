@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 
 use crate::crypto::b64url;
+use crate::cu_remote;
 use crate::secrets::{SecretBackend, SecretsStore, SystemBackend};
 use crate::settings::{write_atomic, SettingsStore};
 use crate::sidecar::SidecarManager;
@@ -517,7 +518,10 @@ pub async fn devices_remove(app: AppHandle, id: String) -> Result<(), String> {
     in_background(app, move |app| {
         let devices = app.state::<DevicesState>();
         let settings = app.state::<SettingsStore>();
-        remove_device(&devices, &settings, &id, || tell_engine(app))
+        remove_device(&devices, &settings, &id, || {
+            cu_remote::device_removed(app, &id);
+            tell_engine(app);
+        })
     })
     .await
 }
