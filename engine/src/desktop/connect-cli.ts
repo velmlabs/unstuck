@@ -5,6 +5,8 @@ import { startLocalDesktopServer } from './server';
 
 export const DESKTOP_USAGE = `Usage: unstuck desktop connect [--desktop <name>] [--profile <name>] [--port <n>] [--json]
                                [--relay <wss://…> --agent-key <key>] [--device-key <key>]
+       unstuck desktop goal "<text>" | status | stop | pause | resume | apps
+                               (computer use; see unstuck desktop goal --help)
 
 Connects to an online Unstuck Desktop and exposes its Chrome browser over a local
 loopback CDP WebSocket endpoint.
@@ -22,7 +24,7 @@ Options:
 Uses UNSTUCK_API_KEY for Unstuck Cloud, or UNSTUCK_RELAY_URL + UNSTUCK_AGENT_KEY for a self-hosted relay.
 `;
 
-const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
+export const STOP_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 
 export interface DesktopCliIO {
   stdout: { write(s: string): unknown };
@@ -30,12 +32,15 @@ export interface DesktopCliIO {
   signals?: { once(sig: string, cb: () => void): unknown; off(sig: string, cb: () => void): unknown };
 }
 
+/** Leaves only the prefix of a device key in `text`. */
+export const hideDeviceKeys = (text: string): string => text.replace(/udk_[\w-]*/g, 'udk_…');
+
 /** Error text on one line (a relay's detail is in it) and without a device key typed into the wrong argument. */
-function errorLine(text: string): string {
-  return text.replace(/udk_[\w-]*/g, 'udk_…').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ');
+export function errorLine(text: string): string {
+  return hideDeviceKeys(text).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ');
 }
 
-function resolveEndpoint(
+export function resolveEndpoint(
   flags: { relay?: string; agentKey?: string },
   env: Record<string, string | undefined>,
 ): { apiBase: string; apiPathPrefix: string; token: string } | { error: string } {

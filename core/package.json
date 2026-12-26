@@ -31,6 +31,7 @@
     ".": "./src/index.ts",
     "./testing": "./src/testing/index.ts",
     "./testing/settle": "./test/settle.ts",
+    "./testing/computer": "./test/desktop/fake-computer.ts",
     "./testing/store": "./test/store-conformance.ts"
   },
   "files": [

@@ -81,7 +81,7 @@ export interface UnstuckOptions {
   /** Key for that relay (or UNSTUCK_AGENT_KEY). With only UNSTUCK_API_KEY set, Unstuck Cloud is used. */
   agentKey?: string;
   /**
-   * Unstuck Desktop device key for remoteBrowser() and remoteBrowserTransport() (or UNSTUCK_DEVICE_KEY). On the Workers
+   * Unstuck Desktop device key for remoteBrowser(), remoteBrowserTransport() and openComputer() (or UNSTUCK_DEVICE_KEY). On the Workers
    * (edge) entry, pass it here: environment variables aren't read there.
    */
   deviceKey?: string;

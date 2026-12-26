@@ -46,3 +46,15 @@ export {
   type DesktopConnectOptions,
   type DesktopConnection,
 } from './desktop/connect';
+export {
+  ComputerError,
+  GOAL_MAY_STILL_RUN,
+  checkGoal,
+  openComputer,
+  type ComputerApp,
+  type ComputerResult,
+  type ComputerStatus,
+  type GoalOptions,
+  type GoalResult,
+  type RemoteComputer,
+} from './desktop/computer';

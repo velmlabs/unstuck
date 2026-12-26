@@ -38,13 +38,15 @@ export interface RemoteBrowserTransport {
 
 export type LocalServerStarter = (bridge: DesktopBridge) => Promise<{ wsEndpoint: string; close(): Promise<void> }>;
 
-function resolveDesktopEndpoint(
+/** `call` is what the caller used, for the error. */
+export function resolveDesktopEndpoint(
   merged: Record<string, string | undefined>,
+  call = 'remoteBrowser()',
 ): { apiBase: string; apiPathPrefix: string; token: string } {
   if (merged.UNSTUCK_RELAY_URL) {
     const token = merged.UNSTUCK_AGENT_KEY;
     if (!token) {
-      throw new UnstuckConfigError('remoteBrowser() with a self-hosted relay needs agentKey (or UNSTUCK_AGENT_KEY)');
+      throw new UnstuckConfigError(`${call} with a self-hosted relay needs agentKey (or UNSTUCK_AGENT_KEY)`);
     }
     const apiBase = merged.UNSTUCK_RELAY_URL.replace(/^ws(s?):\/\//i, 'http$1://').replace(/\/+$/, '');
     return { apiBase, apiPathPrefix: '/v1/desktops', token };
@@ -53,11 +55,20 @@ function resolveDesktopEndpoint(
   const token = merged.UNSTUCK_API_KEY;
   if (!token) {
     throw new UnstuckConfigError(
-      'remoteBrowser() needs apiKey (or UNSTUCK_API_KEY) for Unstuck Cloud, or relay + agentKey for a self-hosted relay',
+      `${call} needs apiKey (or UNSTUCK_API_KEY) for Unstuck Cloud, or relay + agentKey for a self-hosted relay`,
     );
   }
   const apiBase = (merged.UNSTUCK_CLOUD_API || CLOUD_API_URL).replace(/\/+$/, '');
   return { apiBase, apiPathPrefix: '/api/v1/desktops', token };
+}
+
+/** The device key, if any; one that is set but empty or broken throws. */
+export function resolveDeviceKey(opts: Pick<UnstuckOptions, 'deviceKey'>, merged: Record<string, string | undefined>): string | undefined {
+  const device = readDeviceKey(undefined, merged);
+  if ('error' in device) {
+    throw new UnstuckConfigError(opts.deviceKey === undefined ? device.error : device.error.replace('UNSTUCK_DEVICE_KEY', 'deviceKey'));
+  }
+  return device.key;
 }
 
 async function openDesktopBridge(
@@ -67,14 +78,11 @@ async function openDesktopBridge(
 ): Promise<DesktopBridge> {
   const merged = { ...env, ...optionEnv(opts) };
   const endpoint = resolveDesktopEndpoint(merged);
-  const device = readDeviceKey(undefined, merged);
-  if ('error' in device) {
-    throw new UnstuckConfigError(opts.deviceKey === undefined ? device.error : device.error.replace('UNSTUCK_DEVICE_KEY', 'deviceKey'));
-  }
+  const deviceKey = resolveDeviceKey(opts, merged);
   try {
     return await connectDesktopBridge({
       ...endpoint,
-      ...(device.key !== undefined ? { deviceKey: device.key } : {}),
+      ...(deviceKey !== undefined ? { deviceKey } : {}),
       ...(callOpts?.desktop !== undefined ? { desktop: callOpts.desktop } : {}),
       ...(callOpts?.profile !== undefined ? { profile: callOpts.profile } : {}),
       ...(opts.fetch ? { fetch: opts.fetch } : {}),

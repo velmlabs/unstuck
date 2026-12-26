@@ -7,6 +7,7 @@ import { InProcessUnstuck } from './in-process';
 import { createWrap } from './browser/wrap';
 import type { WrapOptions, Wrapped } from './browser/options';
 import { openRemoteBrowserTransport, type RemoteBrowser, type RemoteBrowserOptions, type RemoteBrowserTransport } from './desktop';
+import { connectComputer, type ComputerOptions, type RemoteComputer } from './computer';
 import { UnstuckConfigError } from './errors';
 import { hideDeviceKey, validateOptions, type AskOptions, type TakeoverOptions, type UnstuckOptions } from './options';
 
@@ -19,6 +20,22 @@ export type { StoredCookie, SiteSession, HumanCheck, RescueStatus, DesktopError 
 export { siteOf } from '@velmlabs/unstuck-core';
 export { PageClosedError } from './attach';
 export type { TakeoverResult, TakeoverStatus, AskResult, AskAnswer } from '@velmlabs/unstuck-protocol';
+
+export {
+  ComputerError,
+  type ComputerApp,
+  type ComputerOptions,
+  type ComputerResult,
+  type ComputerStatus,
+  type GoalOptions,
+  type GoalResult,
+  type RemoteComputer,
+} from './computer';
+
+/** Connects to computer use on an online Unstuck Desktop, to give it a goal. The environment isn't read here. */
+export function openComputer(o?: ComputerOptions): Promise<RemoteComputer> {
+  return connectComputer(o, {});
+}
 
 export class Unstuck {
   private readonly opts: UnstuckOptions;
