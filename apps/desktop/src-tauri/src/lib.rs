@@ -69,6 +69,10 @@ pub fn run() {
             updates::update_status,
             updates::update_check,
             updates::update_install,
+            computer_use::cu_send,
+            computer_use::cu_snapshot,
+            windows::window_open_cu_approve,
+            windows::window_open_cu_needs_you,
         ])
         .setup(|app| {
             // The updater is only configured when the build had a signing public key

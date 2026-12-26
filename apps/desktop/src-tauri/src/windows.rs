@@ -6,6 +6,8 @@ use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const APPROVE_WINDOW_LABEL: &str = "approve";
 pub const NEEDS_YOU_WINDOW_LABEL: &str = "needs-you";
+pub const CU_APPROVE_WINDOW_LABEL: &str = "cu-approve";
+pub const CU_NEEDS_YOU_WINDOW_LABEL: &str = "cu-needs-you";
 pub const VIEWER_WINDOW_LABEL: &str = "viewer";
 pub const VIEWER_ALLOWED_HOST: &str = "view.unstuck.sh";
 
@@ -13,6 +15,8 @@ pub const VIEWER_ALLOWED_HOST: &str = "view.unstuck.sh";
 struct AuxiliaryPrompts {
     approve: Option<Value>,
     needs_you: Option<Value>,
+    cu_approve: Option<Value>,
+    cu_needs_you: Option<Value>,
 }
 
 #[derive(Default)]
@@ -26,6 +30,8 @@ impl AuxiliaryPromptState {
             match label {
                 APPROVE_WINDOW_LABEL => guard.approve = prompt,
                 NEEDS_YOU_WINDOW_LABEL => guard.needs_you = prompt,
+                CU_APPROVE_WINDOW_LABEL => guard.cu_approve = prompt,
+                CU_NEEDS_YOU_WINDOW_LABEL => guard.cu_needs_you = prompt,
                 _ => {}
             }
         }
@@ -35,12 +41,22 @@ impl AuxiliaryPromptState {
         self.inner.lock().ok().and_then(|guard| match label {
             APPROVE_WINDOW_LABEL => guard.approve.clone(),
             NEEDS_YOU_WINDOW_LABEL => guard.needs_you.clone(),
+            CU_APPROVE_WINDOW_LABEL => guard.cu_approve.clone(),
+            CU_NEEDS_YOU_WINDOW_LABEL => guard.cu_needs_you.clone(),
             _ => None,
         })
     }
 
     pub fn clear(&self, label: &str) {
         self.set(label, None);
+    }
+
+    /// A computer-use question stays until its engine says `closed`: the person can open the window again, and the
+    /// next question may have arrived before the window of the last one was closed.
+    fn window_closed(&self, label: &str) {
+        if label != CU_APPROVE_WINDOW_LABEL && label != CU_NEEDS_YOU_WINDOW_LABEL {
+            self.clear(label);
+        }
     }
 }
 
@@ -76,6 +92,32 @@ pub fn needs_you_window_spec() -> AuxiliaryWindowSpec {
         url_path: "index.html?window=needs-you",
         width: 420.0,
         height: 150.0,
+        always_on_top: true,
+        resizable: false,
+        decorations: true,
+    }
+}
+
+pub fn cu_approve_window_spec() -> AuxiliaryWindowSpec {
+    AuxiliaryWindowSpec {
+        label: CU_APPROVE_WINDOW_LABEL,
+        title: "Approve computer use — Unstuck",
+        url_path: "index.html?window=cu-approve",
+        width: 560.0,
+        height: 620.0,
+        always_on_top: true,
+        resizable: true,
+        decorations: true,
+    }
+}
+
+pub fn cu_needs_you_window_spec() -> AuxiliaryWindowSpec {
+    AuxiliaryWindowSpec {
+        label: CU_NEEDS_YOU_WINDOW_LABEL,
+        title: "Computer use needs you — Unstuck",
+        url_path: "index.html?window=cu-needs-you",
+        width: 440.0,
+        height: 300.0,
         always_on_top: true,
         resizable: false,
         decorations: true,
@@ -150,9 +192,31 @@ pub fn window_open_needs_you(app: AppHandle) -> Result<(), String> {
     open_auxiliary_window(&app, &needs_you_window_spec())
 }
 
+/// Shows the question that computer use asks before it acts. Its content comes from its engine, as above.
+#[tauri::command]
+pub fn window_open_cu_approve(app: AppHandle) -> Result<(), String> {
+    open_auxiliary_window(&app, &cu_approve_window_spec())
+}
+
+#[tauri::command]
+pub fn window_open_cu_needs_you(app: AppHandle) -> Result<(), String> {
+    open_auxiliary_window(&app, &cu_needs_you_window_spec())
+}
+
+/// The windows that show one prompt.
+fn is_auxiliary(label: &str) -> bool {
+    matches!(
+        label,
+        APPROVE_WINDOW_LABEL
+            | NEEDS_YOU_WINDOW_LABEL
+            | CU_APPROVE_WINDOW_LABEL
+            | CU_NEEDS_YOU_WINDOW_LABEL
+    )
+}
+
 /// A window may read only its own prompt.
 pub fn prompt_label_allowed(caller: &str, label: &str) -> bool {
-    (label == APPROVE_WINDOW_LABEL || label == NEEDS_YOU_WINDOW_LABEL) && caller == label
+    is_auxiliary(label) && caller == label
 }
 
 #[tauri::command]
@@ -217,10 +281,10 @@ pub fn window_close_auxiliary(
     state: State<'_, AuxiliaryPromptState>,
     label: String,
 ) -> Result<(), String> {
-    if label != APPROVE_WINDOW_LABEL && label != NEEDS_YOU_WINDOW_LABEL {
+    if !is_auxiliary(&label) {
         return Err(format!("unsupported auxiliary window label: {label}"));
     }
-    state.clear(&label);
+    state.window_closed(&label);
     close_auxiliary_window(&app, &label);
     Ok(())
 }
@@ -252,6 +316,66 @@ mod tests {
         assert!(!prompt_label_allowed("needs-you", "approve"));
         assert!(!prompt_label_allowed("viewer", "viewer"));
         assert!(!prompt_label_allowed("main", "main"));
+    }
+
+    #[test]
+    fn computer_use_specs_are_always_on_top() {
+        let approve = cu_approve_window_spec();
+        assert_eq!(approve.label, "cu-approve");
+        assert_eq!(approve.url_path, "index.html?window=cu-approve");
+        assert_eq!((approve.width, approve.height), (560.0, 620.0));
+        assert!(approve.always_on_top);
+        assert!(approve.resizable);
+
+        let needs_you = cu_needs_you_window_spec();
+        assert_eq!(needs_you.label, "cu-needs-you");
+        assert_eq!(needs_you.url_path, "index.html?window=cu-needs-you");
+        assert_eq!((needs_you.width, needs_you.height), (440.0, 300.0));
+        assert!(needs_you.always_on_top);
+    }
+
+    #[test]
+    fn computer_use_windows_read_only_their_own_prompt() {
+        let labels = [
+            "main",
+            "approve",
+            "needs-you",
+            "viewer",
+            "cu-approve",
+            "cu-needs-you",
+        ];
+        for own in ["cu-approve", "cu-needs-you"] {
+            for other in labels {
+                assert_eq!(prompt_label_allowed(other, own), other == own, "{other}");
+                assert_eq!(prompt_label_allowed(own, other), other == own, "{other}");
+            }
+        }
+    }
+
+    #[test]
+    fn only_auxiliary_windows_can_be_closed() {
+        for label in ["approve", "needs-you", "cu-approve", "cu-needs-you"] {
+            assert!(is_auxiliary(label), "{label}");
+        }
+        for label in ["main", "viewer", "other"] {
+            assert!(!is_auxiliary(label), "{label}");
+        }
+    }
+
+    #[test]
+    fn closing_a_computer_use_window_keeps_its_open_question() {
+        let state = AuxiliaryPromptState::default();
+        for label in ["approve", "needs-you", "cu-approve", "cu-needs-you"] {
+            state.set(label, Some(serde_json::json!({ "from": label })));
+        }
+        for label in ["approve", "needs-you", "cu-approve", "cu-needs-you"] {
+            assert_eq!(state.get(label).unwrap()["from"], label);
+            state.window_closed(label);
+        }
+        assert_eq!(state.get("approve"), None);
+        assert_eq!(state.get("needs-you"), None);
+        assert!(state.get("cu-approve").is_some());
+        assert!(state.get("cu-needs-you").is_some());
     }
 
     #[test]

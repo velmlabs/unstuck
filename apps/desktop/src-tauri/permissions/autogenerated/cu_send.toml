@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-send"
+description = "Enables the cu_send command without any pre-configured scope."
+commands.allow = ["cu_send"]
+
+[[permission]]
+identifier = "deny-cu-send"
+description = "Denies the cu_send command without any pre-configured scope."
+commands.deny = ["cu_send"]

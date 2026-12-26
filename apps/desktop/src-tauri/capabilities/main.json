@@ -25,6 +25,10 @@
     "allow-window-open-approve",
     "allow-window-open-needs-you",
     "allow-window-open-viewer",
-    "allow-window-close-auxiliary"
+    "allow-window-close-auxiliary",
+    "allow-cu-send",
+    "allow-cu-snapshot",
+    "allow-window-open-cu-approve",
+    "allow-window-open-cu-needs-you"
   ]
 }

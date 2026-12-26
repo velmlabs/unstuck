@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "cu-approve",
+  "description": "Computer-use approve window: reads its prompt and sends only `approve` (enforced in cu_send).",
+  "windows": ["cu-approve"],
+  "permissions": ["core:default", "allow-cu-send", "allow-window-get-prompt", "allow-window-close-auxiliary"]
+}

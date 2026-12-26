@@ -11,10 +11,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::sidecar::{
     encode_json_line, exit_detail, remember_stderr, restart_backoff, JsonLineParser, QUIT_TIMEOUT,
+};
+use crate::windows::{
+    AuxiliaryPromptState, CU_APPROVE_WINDOW_LABEL, CU_NEEDS_YOU_WINDOW_LABEL, MAIN_WINDOW_LABEL,
 };
 
 /// Every message from the engine goes to all windows under this name.
@@ -213,6 +216,9 @@ impl ComputerUseManager {
     /// earlier call is stopped first, which can block for some seconds.
     pub fn start(&self, app: AppHandle, spawn: CuSpawn) {
         self.start_with(spawn, restart_backoff, move |ev| {
+            if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
+                keep_prompt(&prompts, ev);
+            }
             let _ = app.emit(CU_EVENT_NAME, ev);
         });
     }
@@ -266,6 +272,62 @@ impl ComputerUseManager {
     pub fn is_running(&self) -> bool {
         lock(&self.run).as_ref().is_some_and(|r| r.is_running())
     }
+}
+
+/// Keeps the open question for the window that shows it, so that its content comes from the engine and not from
+/// another window.
+fn keep_prompt(prompts: &AuxiliaryPromptState, ev: &Value) {
+    match ev["t"].as_str() {
+        Some("approve_request") => prompts.set(CU_APPROVE_WINDOW_LABEL, Some(ev.clone())),
+        Some("needs_you") => prompts.set(CU_NEEDS_YOU_WINDOW_LABEL, Some(ev.clone())),
+        Some("closed") => {
+            for label in [CU_APPROVE_WINDOW_LABEL, CU_NEEDS_YOU_WINDOW_LABEL] {
+                if prompts.get(label).is_some_and(|q| q["id"] == ev["id"]) {
+                    prompts.clear(label);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Which messages each window may send to the engine. `quit` never comes from a window: Rust owns the engine's
+/// lifecycle.
+pub fn cu_allowed_for_window(label: &str, t: &str) -> bool {
+    match label {
+        MAIN_WINDOW_LABEL => matches!(t, "goal" | "stop_agent" | "pause" | "resume" | "apps"),
+        CU_APPROVE_WINDOW_LABEL => t == "approve",
+        CU_NEEDS_YOU_WINDOW_LABEL => t == "needs_you_answer",
+        _ => false,
+    }
+}
+
+fn check_command(label: &str, cmd: &Value) -> Result<(), String> {
+    let t = cmd["t"].as_str().ok_or("missing message type")?;
+    if !cu_allowed_for_window(label, t) {
+        return Err(format!("message '{t}' is not allowed from this window"));
+    }
+    // There is no "always": every action is asked for on its own.
+    if t == "approve" && !matches!(cmd["decision"].as_str(), Some("once" | "deny")) {
+        return Err("decision must be 'once' or 'deny'".to_string());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn cu_send(
+    window: tauri::Window,
+    manager: State<'_, ComputerUseManager>,
+    cmd: Value,
+) -> Result<(), String> {
+    check_command(window.label(), &cmd)?;
+    manager.send(cmd)
+}
+
+/// What the engine said last, for a window that started listening after it was sent.
+#[tauri::command]
+pub fn cu_snapshot(manager: State<'_, ComputerUseManager>) -> Vec<Value> {
+    manager.snapshot()
 }
 
 fn keep_running(
@@ -546,6 +608,106 @@ mod tests {
         );
         assert_eq!(reports.list(), vec![status("offline")]);
         assert!(!reports.goal_under_way());
+    }
+
+    const WINDOWS: [&str; 7] = [
+        "main",
+        "approve",
+        "needs-you",
+        "viewer",
+        "cu-approve",
+        "cu-needs-you",
+        "other",
+    ];
+
+    #[test]
+    fn each_window_may_send_only_its_own_messages() {
+        for (t, sender) in [
+            ("goal", "main"),
+            ("stop_agent", "main"),
+            ("pause", "main"),
+            ("resume", "main"),
+            ("apps", "main"),
+            ("approve", "cu-approve"),
+            ("needs_you_answer", "cu-needs-you"),
+        ] {
+            for label in WINDOWS {
+                assert_eq!(
+                    cu_allowed_for_window(label, t),
+                    label == sender,
+                    "{t} from {label}"
+                );
+            }
+        }
+        for t in [
+            "quit",
+            "watch",
+            "drawn",
+            "takeover",
+            "mouse",
+            "wheel",
+            "key",
+            "text",
+            "from_a_later_version",
+            "",
+        ] {
+            for label in WINDOWS {
+                assert!(!cu_allowed_for_window(label, t), "{t} from {label}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_message_is_checked_before_it_is_sent() {
+        for decision in ["once", "deny"] {
+            let cmd = json!({ "t": "approve", "id": "1", "decision": decision });
+            assert_eq!(check_command("cu-approve", &cmd), Ok(()));
+            assert!(check_command("main", &cmd).is_err());
+        }
+        for decision in [json!("always"), json!("Once"), json!(["once"]), Value::Null] {
+            let cmd = json!({ "t": "approve", "id": "1", "decision": decision });
+            assert!(check_command("cu-approve", &cmd).is_err(), "{cmd}");
+        }
+        assert!(check_command("cu-approve", &json!({ "t": "approve", "id": "1" })).is_err());
+
+        assert_eq!(check_command("main", &json!({ "t": "apps" })), Ok(()));
+        assert!(check_command("main", &json!({ "t": "quit" })).is_err());
+        for untyped in [json!({}), json!({ "t": 1 }), json!("goal"), Value::Null] {
+            assert!(check_command("main", &untyped).is_err(), "{untyped}");
+        }
+    }
+
+    #[test]
+    fn a_window_that_opens_late_finds_its_question() {
+        let prompts = AuxiliaryPromptState::default();
+        let help = json!({ "t": "needs_you", "id": "2", "kind": "question", "text": "Which?", "seconds": 600 });
+        keep_prompt(&prompts, &question("1"));
+        keep_prompt(&prompts, &status("needs_you"));
+        assert_eq!(prompts.get("cu-approve"), Some(question("1")));
+        assert_eq!(prompts.get("cu-needs-you"), None);
+
+        // A late `closed` of an earlier question leaves the open one alone.
+        keep_prompt(
+            &prompts,
+            &json!({ "t": "closed", "id": "0", "how": "answered" }),
+        );
+        assert_eq!(prompts.get("cu-approve"), Some(question("1")));
+        keep_prompt(
+            &prompts,
+            &json!({ "t": "closed", "id": "1", "how": "answered" }),
+        );
+        assert_eq!(prompts.get("cu-approve"), None);
+
+        keep_prompt(&prompts, &help);
+        assert_eq!(prompts.get("cu-needs-you"), Some(help));
+        keep_prompt(
+            &prompts,
+            &json!({ "t": "closed", "id": "2", "how": "timed_out" }),
+        );
+        assert_eq!(prompts.get("cu-needs-you"), None);
+        // The windows of the other engine have questions of their own.
+        assert_eq!(prompts.get("approve"), None);
+        assert_eq!(prompts.get("needs-you"), None);
     }
 
     /// A manager whose events arrive in a channel instead of in windows, without pauses before a restart.

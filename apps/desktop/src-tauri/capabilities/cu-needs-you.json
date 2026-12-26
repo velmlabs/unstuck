@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "cu-needs-you",
+  "description": "Computer-use needs-you window: reads its prompt and sends only `needs_you_answer` (enforced in cu_send).",
+  "windows": ["cu-needs-you"],
+  "permissions": ["core:default", "allow-cu-send", "allow-window-get-prompt", "allow-window-close-auxiliary"]
+}

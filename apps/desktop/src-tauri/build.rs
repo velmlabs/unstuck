@@ -19,6 +19,10 @@ const COMMANDS: &[&str] = &[
     "update_status",
     "update_check",
     "update_install",
+    "cu_send",
+    "cu_snapshot",
+    "window_open_cu_approve",
+    "window_open_cu_needs_you",
 ];
 
 fn main() {
