@@ -255,20 +255,23 @@ fn change(
     manager: &ComputerUseManager,
     keys: impl FnOnce() -> Vec<(String, String)>,
     start: impl FnOnce(CuSpawn),
+    stop: impl FnOnce(),
 ) -> Result<(), String> {
     if !next.enabled {
-        manager.stop(QUIT_TIMEOUT);
         let checked = next.check();
-        if checked.is_ok() {
-            return save(next, data_dir);
-        }
-        // It still has to be off after a restart.
-        let stored = CuSettings {
-            enabled: false,
-            ..load(data_dir)
+        let saved = if checked.is_ok() {
+            save(next, data_dir)
+        } else {
+            // It still has to be off after a restart.
+            let stored = CuSettings {
+                enabled: false,
+                ..load(data_dir)
+            };
+            save(&stored, data_dir)
         };
-        save(&stored, data_dir)?;
-        return checked;
+        // After saving, since it can take seconds, but also when saving failed.
+        stop();
+        return saved.and(checked);
     }
     no_goal_under_way(manager)?;
     let program = program.ok_or(NO_PROGRAM)?;
@@ -319,6 +322,7 @@ fn change_in_app(app: &AppHandle, next: &CuSettings) -> Result<(), String> {
         &manager,
         || app.state::<SecretsState>().model_key_env(),
         |spawn| manager.start(app.clone(), spawn),
+        || manager.stop(QUIT_TIMEOUT),
     )
 }
 
@@ -350,9 +354,10 @@ async fn alone_in_background<T: Send + 'static>(
         .map_err(|e| e.to_string())?
 }
 
+/// Waits for a change that is under way, so that no screen starts from settings that are about to be old.
 #[tauri::command]
-pub fn cu_get_settings(app: AppHandle) -> Result<CuSettings, String> {
-    Ok(load(&data_dir(&app)?))
+pub async fn cu_get_settings(app: AppHandle) -> Result<CuSettings, String> {
+    alone_in_background(app, |app| Ok(load(&data_dir(app)?))).await
 }
 
 #[tauri::command]
@@ -582,7 +587,8 @@ mod tests {
         assert_eq!(find(Some(&folder.0)), None);
     }
 
-    /// Changes the settings and returns the answer and how the engine was started, if it was.
+    /// Changes the settings and returns the answer and how the engine was started, if it was. When it is stopped
+    /// instead, the file has to say already that it is off: a screen that opens meanwhile reads it.
     fn try_change(
         next: &CuSettings,
         dir: &Path,
@@ -590,10 +596,27 @@ mod tests {
         manager: &ComputerUseManager,
     ) -> (Result<(), String>, Option<CuSpawn>) {
         let started = RefCell::new(None);
+        let saved_when_stopped = RefCell::new(None);
         let keys = || vec![("CLOUDFLARE_API_TOKEN".to_string(), "sk-secret".to_string())];
-        let result = change(next, dir, program.map(PathBuf::from), manager, keys, |s| {
-            started.replace(Some(s));
-        });
+        let result = change(
+            next,
+            dir,
+            program.map(PathBuf::from),
+            manager,
+            keys,
+            |s| {
+                started.replace(Some(s));
+            },
+            || {
+                saved_when_stopped.replace(Some(load(dir)));
+            },
+        );
+        let saved_when_stopped = saved_when_stopped.into_inner();
+        assert_eq!(saved_when_stopped.is_some(), !next.enabled, "stopped");
+        if let Some(saved) = saved_when_stopped {
+            assert!(!saved.enabled, "stopped before it was saved as off");
+            assert_eq!(saved, load(dir));
+        }
         (result, started.into_inner())
     }
 
@@ -657,6 +680,17 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert!(started.is_none());
         assert_eq!(load(&folder.0), off);
+    }
+
+    #[test]
+    fn it_is_stopped_even_when_that_cannot_be_saved() {
+        let folder = Folder::new("unsaved");
+        // A file where the folder should be.
+        let dir = folder.0.join("file");
+        std::fs::write(&dir, "").unwrap();
+        let manager = ComputerUseManager::new();
+        let (result, _) = try_change(&CuSettings::default(), &dir, None, &manager);
+        assert!(result.is_err());
     }
 
     #[test]
