@@ -327,6 +327,33 @@ describe('stop, pause, resume, apps and status', () => {
     expect(e.message).toBe('A person paused this at the desktop. Only they can let it go on.');
   });
 
+  it('says nothing about a person when the goal is not shown as its own', async () => {
+    const { computer } = await start({
+      onOpen: (s) => s.tell({ t: 'status', state: 'busy', paused: false, goal: null }),
+      on: (m, s) => (m.t === 'resume' && s.tell({ t: 'refused', what: 'resume', id: m.id, error: 'not_yours' }), true),
+    });
+    const goal = error(computer.goal('One'));
+    const e = await error(computer.resume());
+    expect(e.code).toBe('not_yours');
+    expect(e.message).toMatch(/not started with this device key/);
+    computer.close();
+    await goal;
+  });
+
+  it('a confirmed resume leaves nothing of the pauses before it', async () => {
+    const { desktop, computer } = await start({
+      onOpen: (s) => s.tell(OWN),
+      // Only the last state is told, as when both were done before anybody looked.
+      on: (m, s) => (m.t === 'resume' && s.tell(OWN), true),
+    });
+    const pause = error(computer.pause());
+    await computer.resume();
+    await computer.resume();
+    expect(desktop.received.map((m) => m.t)).toEqual(['pause', 'resume']);
+    computer.close();
+    await pause;
+  });
+
   it('stop with two unanswered goals names the older one', async () => {
     const { desktop, computer } = await start({ on: () => true });
     const goals = [error(computer.goal('One')), error(computer.goal('Two'))];

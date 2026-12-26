@@ -189,7 +189,10 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
   /** Throws when `m` refuses what was asked. */
   const checkRefusal = (m: DesktopMessage, what: ControllerMessage['t'], id?: string) => {
     if (m.t === 'refused' && m.what === what && (m.id === undefined || m.id === id)) {
-      throw new ComputerError(m.error, what === 'resume' && m.error === 'not_yours' ? PAUSED_BY_PERSON : REFUSALS[m.error]);
+      // The desktop also says it of a goal that is not one's own.
+      const isMine = status?.goal?.mine === true && status.goal.id === id;
+      const byPerson = what === 'resume' && m.error === 'not_yours' && isMine;
+      throw new ComputerError(m.error, byPerson ? PAUSED_BY_PERSON : REFUSALS[m.error]);
     }
   };
 
@@ -256,6 +259,9 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
     send({ device: THIS_COMPUTER, t, id });
     try {
       await done;
+      // The desktop did it after everything that was sent before, and says nothing more about that.
+      const at = unconfirmed.indexOf(asked);
+      if (!paused) unconfirmed = unconfirmed.filter((u, i) => i > at || u.id !== id);
     } catch (e) {
       const silent = (e as ComputerError).code === 'desktop_offline';
       // The desktop tells its status only when it changes, so silence is also the answer to what was so already.
