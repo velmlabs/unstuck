@@ -38,3 +38,4 @@ export {
   type KeyedDevice,
 } from './desktop-keyed';
 export * from './desktop-relay';
+export * from './computer-use';

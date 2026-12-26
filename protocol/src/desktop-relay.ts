@@ -78,7 +78,9 @@ export type DesktopPlaintext =
   | { k: 'cdp'; m: object }
   | { k: 'rpc'; m: object }
   | { k: 'event'; name: 'human_check'; check: HumanCheck; viewerUrl?: string }
-  | { k: 'gate'; state: 'waiting' | 'open' };
+  | { k: 'gate'; state: 'waiting' | 'open' }
+  /** Computer use. `m` is checked by parseControllerMessage or parseDesktopMessage, not here. */
+  | { k: 'cu'; m: object };
 export type DesktopChannelMessage = DesktopPlaintext;
 
 const strict = { additionalProperties: false } as const;
@@ -187,6 +189,7 @@ const DesktopPlaintextSchema = Type.Union([
     strict,
   ),
   Type.Object({ k: Type.Literal('gate'), state: Type.Union([Type.Literal('waiting'), Type.Literal('open')]) }, strict),
+  Type.Object({ k: Type.Literal('cu'), m: JsonObjectSchema }, strict),
 ]);
 
 function parse<T>(schema: Parameters<typeof Value.Check>[0], raw: string): T | null {
