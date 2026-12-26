@@ -88,7 +88,7 @@ Open the printed link, solve the check, tap **Done**. `takeover()` returns `reso
 **Run your agent's browser where your accounts live.** Your agent runs on a server; your logins, your region and a real Chrome are on your own computer. Unstuck Desktop lends that computer's Chrome to your own agents, from anywhere, with Unstuck built in.
 
 <p align="center">
-  <img src="docs/assets/desktop-how-it-works.svg" alt="How Unstuck Desktop works: 1. your agent, anywhere, calls remoteBrowser(); 2. the Unstuck relay carries its browser commands end-to-end encrypted; 3. Unstuck Desktop drives an isolated Chrome profile on your computer, with your logins and region; 4. when a check appears you solve it on the desktop or your phone" width="900">
+  <img src="docs/assets/desktop-how-it-works.svg" alt="How Unstuck Desktop works: 1. your agent, anywhere, calls remoteBrowser(); 2. the Unstuck relay passes its browser commands along, encrypted; 3. Unstuck Desktop drives an isolated Chrome profile on your computer, with your logins and region; 4. when a check appears you solve it on the desktop or your phone" width="900">
   <img src="docs/assets/desktop-overview.png" alt="Unstuck Desktop's Overview: the agent tiktok-bot is connected to the Agent profile on seller.tiktokshop.com, with a Stop agent button, 3 browser profiles, 131 takeovers in the last 30 days, recent activity and a quick-connect snippet" width="900">
 </p>
 
@@ -101,7 +101,7 @@ const browser = await chromium.connectOverCDP(rb.wsEndpoint); // Playwright, Pup
 - **Unstuck built in:** every tab is guarded. When a CAPTCHA or a sign-in approval appears, the agent waits, the Desktop window pops up and your phone gets the alert; solve it on whichever is closer.
 - **Browser profiles:** separate Chrome profiles for separate jobs. Log in once in the app, and agents pick a profile by name.
 - **You stay in charge:** approve each agent the first time it connects (per key and profile), watch it work, stop it from the tray.
-- **Locked down:** agents see only their profile. No local files, no `localhost` or home network (unless you allow it), downloads kept in the app's own folder, and the connection is end-to-end encrypted through the relay.
+- **Locked down:** agents see only their profile. No local files, no `localhost` or home network (unless you allow it), downloads kept in the app's own folder. The connection is encrypted between your agent and the desktop; a relay that only passes data along cannot read it. Give an agent a [device key](https://unstuck.sh/docs/desktop/#device-keys), and Unstuck Cloud cannot read, change or start its connection; it still sees your account, times, sizes and which desktop.
 - **Your Unstuck in one window:** takeover history, API keys, devices and billing, without the web dashboard.
 - **Cloud or self-hosted:** sign in with your Unstuck account, or pair with your own relay (`unstuck-relay desktop add`).
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 300" width="980" height="300" role="img" aria-labelledby="t d">
   <title id="t">How Unstuck Desktop works</title>
-  <desc id="d">1. Your agent runs anywhere and calls remoteBrowser(). 2. The Unstuck relay carries its browser commands, end-to-end encrypted. 3. Unstuck Desktop drives an isolated Chrome profile on your own computer, with your logins and your home connection. 4. When a CAPTCHA or a sign-in approval appears, the agent waits and you solve it on the desktop or your phone.</desc>
+  <desc id="d">1. Your agent runs anywhere and calls remoteBrowser(). 2. The Unstuck relay passes its browser commands along, encrypted. 3. Unstuck Desktop drives an isolated Chrome profile on your own computer, with your logins and your home connection. 4. When a CAPTCHA or a sign-in approval appears, the agent waits and you solve it on the desktop or your phone.</desc>
   <style>
     .card { fill: #ffffff; stroke: #d0d7de; }
     .surface { fill: #f6f8fa; }
@@ -68,7 +68,7 @@
     <path d="M78 30 V24 a8 8 0 0 1 16 0 V30" fill="none" stroke="#22c55e" stroke-width="3.5"/>
     <circle cx="86" cy="41" r="3" fill="#ffffff"/>
     <text class="ink small" x="86" y="70" text-anchor="middle" font-weight="600">Unstuck relay</text>
-    <text class="muted tiny" x="86" y="85" text-anchor="middle">end-to-end encrypted</text>
+    <text class="muted tiny" x="86" y="85" text-anchor="middle">encrypted traffic</text>
   </g>
 
   <!-- arrow 2 → 3 -->
@@ -134,7 +134,7 @@
     <text class="muted sub" x="110" y="270" text-anchor="middle">one call: remoteBrowser()</text>
 
     <text class="ink step" x="358" y="250" text-anchor="middle">2. Encrypted relay</text>
-    <text class="muted sub" x="358" y="270" text-anchor="middle">it can't read the traffic</text>
+    <text class="muted sub" x="358" y="270" text-anchor="middle">passes the data along</text>
 
     <text class="ink step" x="624" y="250" text-anchor="middle">3. Chrome on your computer</text>
     <text class="muted sub" x="624" y="270" text-anchor="middle">your logins, your region</text>

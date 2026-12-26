@@ -19,6 +19,12 @@ Tauri 2 desktop app (`sh.unstuck.desktop`) that hosts the `unstuck-engine deskto
   agent is connected. `sidecar_send` accepts only: settings/profile/open/stop messages from the main window, `approve`
   from the approve window, `needs_you_answer` from the needs-you window. "Always allow" grants are key id + profile id
   pairs.
+- **Device keys (`src-tauri/src/devices.rs`)**: the agents that may control this computer. Each key is made in Rust,
+  kept as its own entry in the secrets store and shown to the main window once, as the line `udk_<key id>_<key>`; names
+  and dates are in `devices.json`. The engine gets the list over its standard input, never in `argv`. With a key, a
+  relay cannot read, change or start the connection; without one, it is encrypted, and a relay that only passes data
+  along cannot read it. A key counts only in this app: removing a computer or an API key in the web dashboard does not
+  remove it. The list belongs to the computer, so signing in or out leaves it alone.
 - **Lifecycle**: closing the main window hides it to the tray; Quit asks the engine to quit, waits up to 5 s, then
   kills it.
 - **Secrets (`src-tauri/src/secrets.rs`)**: OS keychain (service `sh.unstuck.desktop`) on Windows and Linux; on macOS

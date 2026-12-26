@@ -16,7 +16,7 @@ Put it behind HTTPS (any reverse proxy; with Caddy, `reverse_proxy 127.0.0.1:878
 UNSTUCK_RELAY_URL=wss://relay.example.com UNSTUCK_AGENT_KEY=change-me python my_agent.py
 ```
 
-When you upgrade, update your relay before your engines: approvals and questions need a relay at least as new as the engine.
+When you upgrade, update your relay before your engines: approvals, questions and device keys need a relay at least as new as the engine.
 
 ## Run with Node
 
@@ -64,7 +64,9 @@ docker exec unstuck-relay node relay.mjs desktop remove "Work Mac"
 
 Pairing codes are stored as HMAC-SHA-256 hashes with a random per-store salt, and desktop tokens as SHA-256 hashes, in `$UNSTUCK_DATA_DIR/desktops.json`. The CLI and the running relay share that file safely (every change is made under `desktops.json.lock`). `desktop remove` also disconnects the desktop and its agent from a running relay within about 5 seconds.
 
-Agents authenticate with `Authorization: Bearer <key>` against `GET /v1/desktops` and `POST /v1/desktops/:id/connect`; these routes and `POST /v1/desktop/pair` share the per-IP limit on failed authentications (10 a minute) with takeover agent keys. The connect secret works for one session: an agent that drops can re-attach with it within the 30-second grace period. The session's takeover credential is sent to the desktop only, and is valid from the moment the desktop accepts until the session closes.
+Agents authenticate with `Authorization: Bearer <key>` against `GET /v1/desktops` and `POST /v1/desktops/:id/connect`; these routes and `POST /v1/desktop/pair` share the per-IP limit on failed authentications (10 a minute) with takeover agent keys. The connect secret works for one session: an agent that drops can re-attach with it within the 30-second grace period. The session's takeover credential is sent to the desktop only, and is valid from the moment the desktop accepts (with a device key: lets the agent in) until the session closes.
+
+The connection between an agent and a desktop is encrypted; a relay that only passes data along cannot read it. With a [device key](https://unstuck.sh/docs/desktop/#device-keys), made on the desktop and copied to the agent, a relay cannot read, change or start the connection either. It still sees times, sizes, which desktop, which agent key and which browser profile. Device keys need a relay version that has them (relay protocol `unstuck-desktop.2`); with an older one the agent stops with "this desktop (or relay) is too old for device keys". Agents without a device key work with either.
 
 Embedders can end a desktop's connections with `relay.closeDesktop(desktopId, 'agent' | 'all', error)`. Each forwarded direction is limited to 64 MiB per 10 seconds; `desktop_usage` events report forwarded bytes every 64 MiB and at close (sum those; `desktop_session_closed` carries the same bytes as totals).
 
