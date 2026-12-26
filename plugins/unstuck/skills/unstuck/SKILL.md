@@ -173,6 +173,7 @@ page.setDefaultTimeout(10 * 60_000);
 - **Cloudflare Workers:** use `unstuck.remoteBrowserTransport({ desktop, profile })` and pass `{ transport }` to `puppeteer.connect({ transport })`.
 - **Shell / agent-browser:** run `unstuck desktop connect --json` and pass its `wsEndpoint` to `agent-browser --cdp <ws>`.
 - Always raise the page timeout (`page.setDefaultTimeout(10 * 60_000)`) so human checks have time to finish, and listen to `rb.on('human_check', ...)` if you want notifications when a check appears.
+- If `UNSTUCK_DEVICE_KEY` is set, the connection uses that device key. Never unset it to get around an error: report the error to the user instead.
 - Guide: https://unstuck.sh/docs/desktop/
 
 ## Cloudflare Workers
