@@ -74,9 +74,14 @@ pub fn validate_value(key: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether this can be the name of an environment variable with a model key.
+pub const MODEL_KEY_NAME_RULE: &str =
+    "The name of a model key must look like MODEL_API_KEY and end in _KEY or _TOKEN.";
+
+/// Whether this can be the name of an environment variable with a model key. The ending keeps out names that change how
+/// a program runs, such as PATH or LD_PRELOAD.
 pub fn is_model_key_name(name: &str) -> bool {
     name.len() <= MAX_MODEL_KEY_NAME
+        && (name.ends_with("_KEY") || name.ends_with("_TOKEN"))
         && name.starts_with(|c: char| c.is_ascii_uppercase())
         && name
             .chars()
@@ -356,7 +361,7 @@ impl<B: SecretBackend> SecretsStore<B> {
     /// The errors repeat neither the name nor the value: a key may have been put in the wrong field.
     pub fn set_model_key(&self, name: &str, value: &str) -> Result<(), String> {
         if !is_model_key_name(name) {
-            return Err("The name of a model key must look like MODEL_API_KEY.".into());
+            return Err(MODEL_KEY_NAME_RULE.into());
         }
         if value.is_empty()
             || value.len() > MAX_MODEL_KEY_VALUE
@@ -854,51 +859,75 @@ pub(crate) mod tests {
     #[test]
     fn model_keys_are_read_once_and_a_new_value_takes_the_place_of_the_old_one() {
         let store = SecretsStore::new(SERVICE_NAME, InMemoryBackend::default());
-        assert!(!store.has_model_key("A"));
+        assert!(!store.has_model_key("A_KEY"));
         assert!(store.model_key_env().is_empty());
-        store.set_model_key("A", "1").unwrap();
-        store.set_model_key("B_2", "2").unwrap();
-        store.set_model_key("A", "3").unwrap();
+        store.set_model_key("A_KEY", "1").unwrap();
+        store.set_model_key("B_2_TOKEN", "2").unwrap();
+        store.set_model_key("A_KEY", "3").unwrap();
         let mut env = store.model_key_env();
         env.sort();
         assert_eq!(
             env,
-            [("A".into(), "3".into()), ("B_2".into(), "2".into())] as [(String, String); 2]
+            [
+                ("A_KEY".into(), "3".into()),
+                ("B_2_TOKEN".into(), "2".into())
+            ] as [(String, String); 2]
         );
-        assert!(store.has_model_key("A") && !store.has_model_key("C"));
+        assert!(store.has_model_key("A_KEY") && !store.has_model_key("C_KEY"));
         assert_eq!(store.backend.get_count(), 1);
     }
 
     #[test]
     fn a_model_key_needs_a_proper_name_and_value() {
         let store = SecretsStore::new(SERVICE_NAME, InMemoryBackend::default());
-        let long = "A".repeat(65);
-        for name in ["", "a", "1A", "_A", "A-B", "A=B", "A B", "\u{c9}", &long] {
+        let long = format!("{}_KEY", "A".repeat(61));
+        for name in [
+            "",
+            "a_KEY",
+            "1A_KEY",
+            "_KEY",
+            "A-B_KEY",
+            "A=B_KEY",
+            "A B_KEY",
+            "\u{c9}_KEY",
+            "A_KEY\n",
+            "A_KEY_2",
+            "MONKEY",
+            // These would change how the engine or its helper runs.
+            "PATH",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "HOME",
+            &long,
+        ] {
             let error = store.set_model_key(name, "sk-secret").unwrap_err();
             assert!(!error.contains("sk-secret"), "{error}");
             assert!(!store.has_model_key(name));
         }
         let long = "x".repeat(513);
         for value in ["", "a\nb", "a\r", "a\0", "a\tb", "caf\u{e9}", &long] {
-            let error = store.set_model_key("A", value).unwrap_err();
+            let error = store.set_model_key("A_KEY", value).unwrap_err();
             assert!(value.is_empty() || !error.contains(value), "{error}");
         }
         assert_eq!(store.backend.set_count(), 0);
 
-        store
-            .set_model_key(&"A".repeat(64), &"x".repeat(512))
-            .unwrap();
+        let longest = format!("{}_KEY", "A".repeat(60));
+        store.set_model_key(&longest, &"x".repeat(512)).unwrap();
+        store.set_model_key("CLOUDFLARE_API_TOKEN", "x").unwrap();
         // The sign-in and the model keys do not mix.
-        assert!(store.get(&"A".repeat(64)).is_err());
+        assert!(store.get(&longest).is_err());
         assert!(!store.has_model_key(KEY_DESKTOP_TOKEN));
     }
 
     #[test]
     fn names_that_do_not_belong_in_the_model_keys_are_ignored() {
         let backend = InMemoryBackend::default();
-        backend.raw_set(SERVICE_NAME, KEY_MODEL_KEYS, r#"{"A":"1","bad name":"2"}"#);
+        backend.raw_set(SERVICE_NAME, KEY_MODEL_KEYS, r#"{"A_KEY":"1","PATH":"2"}"#);
         let store = SecretsStore::new(SERVICE_NAME, backend);
-        assert_eq!(store.model_key_env(), [("A".to_string(), "1".to_string())]);
+        assert_eq!(
+            store.model_key_env(),
+            [("A_KEY".to_string(), "1".to_string())]
+        );
     }
 
     #[test]
@@ -909,11 +938,11 @@ pub(crate) mod tests {
         };
         backend
             .inner
-            .raw_set(SERVICE_NAME, KEY_MODEL_KEYS, r#"{"A":"1"}"#);
+            .raw_set(SERVICE_NAME, KEY_MODEL_KEYS, r#"{"A_KEY":"1"}"#);
         let store = SecretsStore::new(SERVICE_NAME, backend);
-        assert!(!store.has_model_key("A"));
+        assert!(!store.has_model_key("A_KEY"));
         assert!(store.model_key_env().is_empty());
-        assert!(store.set_model_key("B", "2").is_err());
+        assert!(store.set_model_key("B_KEY", "2").is_err());
         assert_eq!(store.backend.inner.set_count(), 0);
         assert_eq!(store.backend.prompts.load(Ordering::SeqCst), 1);
     }

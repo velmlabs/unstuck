@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::computer_use::{ComputerUseManager, CuSpawn};
-use crate::secrets::{is_model_key_name, SecretsState};
+use crate::secrets::{is_model_key_name, SecretsState, MODEL_KEY_NAME_RULE};
 use crate::sidecar::QUIT_TIMEOUT;
 
 const SETTINGS_FILE: &str = "computer-use.json";
@@ -21,6 +21,10 @@ const QUIET: u32 = 5;
 /// This app, as a person or the system may call it (its program is `unstuck-desktop`). In here the agent could answer
 /// its own questions.
 const OWN_NAMES: [&str; 3] = ["Unstuck", "Unstuck Desktop", "unstuck-desktop"];
+
+/// Stands in the engine's settings while no app is ticked: the engine refuses an empty list, but has to run to say
+/// which apps there are. It compares whole names, so this allows nothing.
+const NO_APP_PLACEHOLDER: &str = "(no app ticked yet)";
 
 const GOAL_UNDER_WAY: &str = "Stop the current task first.";
 const NO_PROGRAM: &str = "Computer use is not part of this build yet.";
@@ -95,7 +99,8 @@ impl CuSettings {
     fn check(&self) -> Result<(), String> {
         for app in &self.apps {
             // `*` stands for all apps, this one too.
-            if app == "*" || OWN_NAMES.iter().any(|own| own.eq_ignore_ascii_case(app)) {
+            let mut refused = OWN_NAMES.iter().chain(&["*", NO_APP_PLACEHOLDER]);
+            if refused.any(|name| name.eq_ignore_ascii_case(app)) {
                 return Err(format!("The agent may not use \"{app}\"."));
             }
         }
@@ -111,7 +116,7 @@ impl CuSettings {
         for model in [&self.planner, &self.quick] {
             // Does not repeat what was given: it could be a key in the wrong field.
             if !is_model_key_name(&model.key_env) {
-                return Err("The name of a model key must look like MODEL_API_KEY.".into());
+                return Err(MODEL_KEY_NAME_RULE.into());
             }
         }
         Ok(())
@@ -186,6 +191,12 @@ pub fn write_plan6_toml(
         return Err(format!("Computer use does not work on {platform}."));
     }
     settings.check()?;
+    let none = [NO_APP_PLACEHOLDER.to_string()];
+    let apps = if settings.apps.is_empty() {
+        &none[..]
+    } else {
+        &settings.apps
+    };
     let runs = runs_dir(data_dir);
     let toml = toml::to_string(&EngineSettings {
         runs: text(&runs)?,
@@ -200,7 +211,7 @@ pub fn write_plan6_toml(
             ..settings.quick.clone()
         },
         rules: EngineRules {
-            apps: &settings.apps,
+            apps,
             max_steps: settings.max_steps,
             max_dollars: settings.max_dollars,
         },
@@ -468,9 +479,25 @@ mod tests {
             .filter_map(|a| a.as_str())
             .collect();
         assert_eq!(listed, apps);
+        assert!(!listed.contains(&NO_APP_PLACEHOLDER));
 
         let none = written(&on(&[]), &folder.0);
-        assert_eq!(none["rules"]["apps"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            none["rules"]["apps"],
+            toml::Value::from(vec!["(no app ticked yet)"])
+        );
+    }
+
+    #[test]
+    fn without_a_ticked_app_the_app_itself_keeps_an_empty_list() {
+        let folder = Folder::new("none");
+        let manager = ComputerUseManager::new();
+        let (result, started) = try_change(&on(&[]), &folder.0, Some("plan6"), &manager);
+        assert_eq!(result, Ok(()));
+        assert!(started.is_some());
+        assert!(load(&folder.0).apps.is_empty());
+        let kept = std::fs::read_to_string(folder.0.join(SETTINGS_FILE)).unwrap();
+        assert!(!kept.contains(NO_APP_PLACEHOLDER));
     }
 
     #[test]
@@ -500,11 +527,13 @@ mod tests {
             "UNSTUCK DESKTOP",
             "unstuck-desktop",
             "*",
+            NO_APP_PLACEHOLDER,
+            "(No App Ticked Yet)",
         ] {
             let error = refused(&|s| s.apps.push(own.into()));
             assert!(error.contains(own), "{error}");
         }
-        for name in ["", "sk-live-123", "lower"] {
+        for name in ["", "sk-live-123", "lower", "PATH"] {
             // Perhaps a key, put in the wrong field: it must not reach the file or a message.
             for error in [
                 refused(&|s| s.planner.key_env = name.into()),
