@@ -234,6 +234,7 @@ describe('connectDesktopBridge', () => {
     });
 
     expect(bridge.desktop).toEqual({ id: 'dsk_1', name: 'Work Mac' });
+    expect(bridge).toMatchObject({ keyed: false, words: null });
     expect(h.requests).toHaveLength(2);
     expect(h.requests[0]!.url).toBe('https://unstuck.sh/api/v1/desktops');
     expect((h.requests[0]!.init?.headers as Record<string, string>).authorization).toBe('Bearer uk_secret');

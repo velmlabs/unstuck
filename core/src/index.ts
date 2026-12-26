@@ -39,3 +39,9 @@ export {
   type DesktopBridgeOptions,
   type DesktopBridge,
 } from './desktop/bridge';
+export {
+  openDesktopConnection,
+  type DesktopBridgeErrorCode,
+  type DesktopConnectOptions,
+  type DesktopConnection,
+} from './desktop/connect';

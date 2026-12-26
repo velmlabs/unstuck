@@ -1,4 +1,5 @@
-import type { DesktopError, HumanCheck, RescueOutcome, RescueStatus } from '@velmlabs/unstuck-protocol';
+import type { DesktopBridgeErrorCode } from '@velmlabs/unstuck-core';
+import type { HumanCheck, RescueOutcome, RescueStatus } from '@velmlabs/unstuck-protocol';
 
 /** Base error class for Unstuck SDK errors. */
 export class UnstuckError extends Error {
@@ -52,7 +53,7 @@ export const ENGINE_TOO_OLD_FOR_DESKTOP = "this engine can't connect to Unstuck 
 /** Connecting to or using an Unstuck Desktop failed (see `code`). */
 export class UnstuckDesktopError extends UnstuckError {
   constructor(
-    readonly code: DesktopError,
+    readonly code: DesktopBridgeErrorCode,
     message: string,
     readonly detail?: string,
   ) {

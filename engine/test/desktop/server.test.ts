@@ -17,6 +17,8 @@ function createFakeBridge() {
 
   const bridge: DesktopBridge = {
     desktop: { id: 'dsk_1', name: 'Work Mac' },
+    keyed: false,
+    words: null,
     sendCdp(msg) {
       sent.push(msg);
     },
@@ -166,6 +168,8 @@ describe('startLocalDesktopServer: local hijack protection', () => {
     upstream.on('message', (d) => listeners.forEach((h) => h(d.toString())));
     const bridge: DesktopBridge = {
       desktop: { id: 'dsk_real', name: 'Real' },
+      keyed: false,
+      words: null,
       sendCdp: (m) => upstream.send(m),
       onCdpMessage(h) {
         listeners.add(h);
