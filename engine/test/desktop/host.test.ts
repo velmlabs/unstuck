@@ -1243,6 +1243,10 @@ describe('runDesktopHost', () => {
       expect(h.launches).toEqual([{ mode: 'controlled', restoreTabs: false, headless: undefined }]);
 
       h.sendApp({ t: 'open_agent_browser' });
+      // Stop overtakes what waits, so first see that the click was handled.
+      const before = h.out.length;
+      h.sendApp({ t: 'profile_list' });
+      await vi.waitFor(() => expect(h.out.slice(before)).toContainEqual(expect.objectContaining({ t: 'profiles' })));
       h.sendApp({ t: 'stop_agent' });
       await vi.waitFor(() => expect(h.out).toContainEqual({ t: 'activity', at: 1700000000000, text: 'Agent stopped' }));
       expect(h.launches).toHaveLength(1);

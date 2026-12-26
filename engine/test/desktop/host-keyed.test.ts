@@ -564,6 +564,62 @@ describe('the device list changes', () => {
     h.app({ t: 'stop_agent' });
   });
 
+  it('Stop does not wait behind a slow message, whatever the agent is doing', async () => {
+    const hanging = () => new Promise<never>(() => {});
+    // 'starting': Chrome does not start either, since browsers are opened one at a time.
+    for (const stage of ['asking', 'starting', 'connected']) {
+      const h = await host({ start: stage === 'asking' ? {} : { allowedKeys: ALWAYS }, deps: { launchOrdinary: hanging } });
+      quits.pop();
+      const slow = async () => {
+        h.app({ t: 'profile_create', name: 'Work' });
+        h.app({ t: 'open_agent_browser', profileId: 'work' });
+        await h.settle();
+      };
+      if (stage !== 'connected') await slow();
+      const agent = await keyedAgent(h);
+      await agent.join();
+      if (stage === 'asking') await h.told({ t: 'approve_request', sessionId: agent.sessionId });
+      if (stage === 'connected') {
+        expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+        await slow();
+      }
+      await h.settle();
+      h.app({ t: 'stop_agent' });
+      await agent.ended('desktop_stopped');
+      if (stage === 'asking') expect(h.toApp()).toContainEqual({ t: 'approval_closed', sessionId: agent.sessionId });
+      else await h.told({ t: 'activity', text: 'Agent stopped' });
+      expect(h.texts().filter((m) => m.t === 'end')).toHaveLength(1);
+    }
+  });
+
+  it('Stop while Chrome starts ends that agent also once Chrome is there; the next one gets in', async () => {
+    let ready!: () => void;
+    const h = await host({ start: { allowedKeys: ALWAYS }, deps: {
+      launchChrome: () => new Promise((r) => {
+        ready = () => r({ cdp: { onClose: () => {} }, pid: 1, close: async () => {} } as unknown as LaunchedDesktopChrome);
+      }),
+    } });
+    const agent = await keyedAgent(h);
+    await agent.join();
+    await vi.waitFor(() => expect(ready).toBeDefined());
+    h.app({ t: 'stop_agent' });
+    await agent.ended('desktop_stopped');
+    ready();
+    await h.settle();
+    expect(h.texts()).not.toContainEqual({ t: 'admitted', sessionId: agent.sessionId });
+    expect(h.guards).toEqual([]);
+
+    const next = await keyedAgent(h);
+    await next.join();
+    expect(await next.read()).toEqual({ k: 'gate', state: 'open' });
+  });
+
+  it('Stop before start, or right behind it, does nothing and the desktop still works', async () => {
+    const h = await host({ before: [{ t: 'stop_agent' }], then: [{ t: 'stop_agent' }] });
+    expect(h.toApp().filter((m) => m.t === 'activity' || m.t === 'error')).toEqual([]);
+    await (await keyedAgent(h)).join();
+  });
+
   it('a damaged entry counts as removed; the rest of the list applies', async () => {
     const h = await host({ start: { devices: [{ ...second, kind: 'fridge' }, posting], allowedKeys: ALWAYS } });
     const agent = await keyedAgent(h);
@@ -619,6 +675,16 @@ describe('the device list changes', () => {
     const agent = await keyedAgent(h);
     await agent.join();
     expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+  });
+
+  it('the list and then the settings again bring back what was always allowed while the list was empty', async () => {
+    const h = await host({ start: { devices: [], allowedKeys: ALWAYS } });
+    h.app(devices([posting]));
+    h.app({ t: 'settings', allowPrivate: false, askEveryConnect: false, allowedKeys: ALWAYS });
+    const agent = await keyedAgent(h);
+    await agent.join();
+    expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+    expect(isAsked(h)).toBe(false);
   });
 
   it('only keyed: an unkeyed agent is refused with desktop_denied and the reason', async () => {

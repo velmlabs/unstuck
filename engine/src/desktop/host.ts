@@ -986,9 +986,20 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     applyAllowedKeys(msg.allowedKeys);
   };
 
+  /** The person's emergency stop: ends the agent, whether it is connected or still on its way in. */
+  const stopAgent = (): void => {
+    const stopped = () => emit({ t: 'activity', at: now(), text: 'Agent stopped' });
+    endConfirming('desktop_stopped');
+    const pending = clearPendingApproval();
+    if (pending) turnAway(pending.agent, 'desktop_stopped');
+    if (cancelStartingSession(true)) stopped();
+    if (activeSession) void stopActiveSession('desktop_stopped', true).then(stopped);
+  };
+
   /**
    * What decides who gets in applies in the order it arrives, before and during `start` too, and never behind a message
-   * that waits for a browser: a removed device is out at once, and an old list can't come back. True when that is all.
+   * that waits for a browser: a removed device or
+   * a stopped agent is out at once, and an old list can't come back. True when that is all.
    */
   const applyOnArrival = (msg: AppToSidecar): boolean => {
     switch (msg.t) {
@@ -1006,6 +1017,9 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
         return true;
       case 'approve':
         answerApproval(msg);
+        return true;
+      case 'stop_agent':
+        stopAgent();
         return true;
       default:
         return false;
@@ -1047,22 +1061,6 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     if (!registry) return;
 
     switch (msg.t) {
-      case 'stop_agent': {
-        endConfirming('desktop_stopped');
-        const pending = clearPendingApproval();
-        if (pending) {
-          turnAway(pending.agent, 'desktop_stopped');
-        }
-        if (cancelStartingSession(true)) {
-          emit({ t: 'activity', at: now(), text: 'Agent stopped' });
-        }
-        if (activeSession) {
-          await stopActiveSession('desktop_stopped', true);
-          emit({ t: 'activity', at: now(), text: 'Agent stopped' });
-        }
-        return;
-      }
-
       case 'open_agent_browser': {
         const profile = registry.resolveProfile(msg.profileId);
         if (!profile) {
