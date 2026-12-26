@@ -154,17 +154,15 @@ async function keyedAgent(h: Host, extra: Record<string, unknown> = {}) {
   const channel = nextSession++;
   const sessionId = `s${channel}`;
   const controller = await createKeyedController();
-  const from = h.frames().length;
   h.relay({
     t: 'agent', sessionId, keyId: 'key_evil', keyName: 'Evil', keyHint: 'evil', credential: 'cred',
     agentPublicKey: controller.publicKey, keyed: true, purpose: 'browser', channel, ...extra,
   });
-  let read = from;
+  let read = 0;
+  const mine = () => h.frames().map((f) => untagFrame(f)!).filter((f) => f.channel === channel);
   const next = async (): Promise<Uint8Array> => {
-    await vi.waitFor(() => expect(h.frames().length).toBeGreaterThan(read));
-    const frame = untagFrame(h.frames()[read++]!)!;
-    expect(frame.channel).toBe(channel);
-    return frame.chunk;
+    await vi.waitFor(() => expect(mine().length).toBeGreaterThan(read));
+    return mine()[read++]!.chunk;
   };
   let open!: DesktopChannel;
   const agent = {
@@ -174,7 +172,7 @@ async function keyedAgent(h: Host, extra: Record<string, unknown> = {}) {
       await h.sent({ t: 'accept', sessionId });
       const profile = typeof extra.profile === 'string' ? { profile: extra.profile } : {};
       const done = await controller.finish({
-        desktopPublicKey: desktop.publicKey, hello: await next(), deviceKey: key, ctx: { sessionId, purpose: 'browser', ...profile },
+        desktopPublicKey: desktop.publicKey, hello: await next(), deviceKey: key, ctx: { sessionId, purpose: extra.purpose === 'computer-use' ? 'computer-use' : 'browser', ...profile },
       });
       open = done.channel;
       h.binary(channel, done.confirm);
@@ -186,12 +184,20 @@ async function keyedAgent(h: Host, extra: Record<string, unknown> = {}) {
       expect(await checkDesktop(await next())).toBe(true);
       expect(await agent.read()).toEqual({ k: 'gate', state: 'waiting' });
     },
+    /** The same for computer use: nobody is asked, so there is no waiting. */
+    async enter(key: Uint8Array = KEY) {
+      const { checkDesktop } = await agent.confirm(key);
+      expect(await checkDesktop(await next())).toBe(true);
+      expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+      await h.told({ t: 'cu_open', sessionId });
+    },
     async read() {
       return JSON.parse(dec.decode((await open.open(await next())) as Uint8Array));
     },
     async write(msg: object) {
       for (const chunk of await open.seal(enc.encode(JSON.stringify(msg)))) h.binary(channel, chunk);
     },
+    writeBad: () => h.binary(channel, new Uint8Array(40)),
     ended: (error: string) => h.sent({ t: 'end', sessionId, error }),
   };
   return agent;
@@ -257,13 +263,6 @@ describe('the relay protocol', () => {
     const h = await host({ version: '' });
     await unkeyedAgent(h, { keyed: true, channel: undefined });
     await h.told({ t: 'approve_request', keyed: false, keyName: 'Claude' });
-  });
-
-  it('computer use is refused with desktop_too_old for now', async () => {
-    const h = await host();
-    const { sessionId } = await keyedAgent(h, { purpose: 'computer-use' });
-    await h.sent({ t: 'refuse', sessionId, error: 'desktop_too_old' });
-    expect(h.texts()).toHaveLength(1);
   });
 });
 
@@ -886,6 +885,163 @@ describe('what the relay sends', () => {
     h.relay({ t: 'agent_gone', sessionId: agent.sessionId, reason: 'Evil text' });
     await h.told({ t: 'activity', text: 'Posting agent disconnected' });
     expect(h.output()).not.toContain('Evil');
+  });
+});
+
+describe('computer use', () => {
+  const forCu = { purpose: 'computer-use' };
+  const goal = { k: 'cu', m: { t: 'goal', text: 'post it' } };
+  const ends = (h: Host) => h.texts().filter((m) => m.t === 'end');
+  const statuses = (h: Host) => h.toApp().filter((m) => m.t === 'status');
+  const works = async (h: Host, agent: Awaited<ReturnType<typeof keyedAgent>>, n: number) => {
+    await agent.write({ k: 'cu', m: { n } });
+    await h.told({ t: 'cu_in', sessionId: agent.sessionId, m: { n } });
+    h.app({ t: 'cu_out', sessionId: agent.sessionId, m: { back: n } });
+    expect(await agent.read()).toEqual({ k: 'cu', m: { back: n } });
+  };
+
+  it('a keyed computer-use connection is admitted without asking the person', async () => {
+    const h = await host({ start: { askEveryConnect: true, onlyKeyed: true } });
+    const agent = await keyedAgent(h, forCu);
+    await agent.enter();
+    const { sessionId } = agent;
+    expect(h.texts()).toEqual([{ t: 'accept', sessionId }, { t: 'admitted', sessionId }]);
+    expect(h.toApp().filter((m) => m.t !== 'profiles')).toEqual([
+      { t: 'status', state: 'ready' },
+      { t: 'device_used', id: posting.id, at: NOW },
+      { t: 'cu_open', sessionId, deviceId: posting.id, kind: 'agent', name: 'Posting agent' },
+    ]);
+    await works(h, agent, 1);
+    h.app({ t: 'cu_end', sessionId, error: 'desktop_denied' });
+    await agent.ended('desktop_denied');
+    await h.told({ t: 'cu_close', sessionId });
+    expect(h.output()).not.toMatch(/evil/i);
+    expect(statuses(h)).toHaveLength(1);
+  });
+
+  it('without a device key it is refused, whatever the switch says and on an old relay too', async () => {
+    for (const [version, onlyKeyed] of [[DESKTOP_SUBPROTOCOL_2, false], [DESKTOP_SUBPROTOCOL_2, true], [DESKTOP_SUBPROTOCOL, false]] as const) {
+      const h = await host({ version, start: { onlyKeyed } });
+      const { sessionId } = await unkeyedAgent(h, { ...forCu, keyed: version === DESKTOP_SUBPROTOCOL });
+      await h.sent({ t: 'refuse', sessionId, error: 'desktop_denied', detail: 'computer use needs a device key' });
+      expect(h.texts()).toHaveLength(1);
+      expect(isAsked(h)).toBe(false);
+    }
+  });
+
+  it('a browser command on a computer-use connection is not run', async () => {
+    const createProxy = vi.fn();
+    const h = await host({ start: { allowedKeys: ALWAYS }, deps: { createProxy } });
+    const agent = await keyedAgent(h, forCu);
+    await agent.enter();
+    await agent.write(cdp);
+    await agent.ended('desktop_stopped');
+    expect(h.launchChrome).not.toHaveBeenCalled();
+    expect(createProxy).not.toHaveBeenCalled();
+    expect(h.output()).not.toContain('Page.navigate');
+  });
+
+  it('a computer-use message on a browser connection does not reach the app', async () => {
+    const h = await host({ start: { allowedKeys: ALWAYS } });
+    const agent = await keyedAgent(h);
+    await agent.join();
+    expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+    await agent.write(goal);
+    await agent.write(cdp);
+    await vi.waitFor(() => expect(h.fromAgent).toHaveBeenCalledWith(cdp.m));
+    expect(h.toApp().some((m) => m.t === 'cu_in')).toBe(false);
+  });
+
+  it('a browser session and computer use do not disturb each other, and Stop ends only the browser agent', async () => {
+    const h = await host({ start: { devices: [posting, second], allowedKeys: ALWAYS } });
+    const cu = await keyedAgent(h, forCu);
+    await cu.enter(OTHER_KEY);
+    const browser = await keyedAgent(h);
+    await browser.join();
+    expect(await browser.read()).toEqual({ k: 'gate', state: 'open' });
+    await h.told({ t: 'status', state: 'agent' });
+    await works(h, cu, 1);
+
+    const late = await keyedAgent(h, forCu);
+    await late.enter(OTHER_KEY);
+    await late.writeBad();
+    await late.ended('desktop_stopped');
+    expect(statuses(h).map((m) => m.state)).toEqual(['ready', 'agent']);
+    await browser.write(cdp);
+    await vi.waitFor(() => expect(h.fromAgent).toHaveBeenCalledWith(cdp.m));
+
+    h.app({ t: 'stop_agent' });
+    await browser.ended('desktop_stopped');
+    await works(h, cu, 2);
+    expect(ends(h)).toHaveLength(2);
+  });
+
+  it('removing a device, or giving its id another key, ends its session; a new name does not', async () => {
+    for (const list of [[second], [{ ...posting, key: b64urlEncode(new Uint8Array(32).fill(3)) }, second]]) {
+      const h = await host({ start: { devices: [posting, second] } });
+      const agent = await keyedAgent(h, forCu);
+      await agent.enter();
+      const other = await keyedAgent(h, forCu);
+      await other.enter(OTHER_KEY);
+      h.app({ t: 'devices', devices: [{ ...posting, name: 'Renamed' }, second], onlyKeyed: false });
+      await works(h, agent, 1);
+      h.app({ t: 'devices', devices: list, onlyKeyed: false });
+      await agent.ended('desktop_stopped');
+      await h.told({ t: 'cu_close', sessionId: agent.sessionId });
+      await works(h, other, 2);
+    }
+  });
+
+  it('losing the relay closes every session', async () => {
+    const h = await host();
+    const [a, c] = [await keyedAgent(h, forCu), await keyedAgent(h, forCu)];
+    await Promise.all([a.enter(), c.enter()]);
+    const lost = h.sock();
+    lost.closed(1006, '');
+    for (const { sessionId } of [a, c]) await h.told({ t: 'cu_close', sessionId });
+    h.app({ t: 'cu_out', sessionId: a.sessionId, m: {} });
+    await h.settle();
+    expect(ends(h)).toEqual([]);
+
+    await vi.waitFor(() => expect(h.sock()).not.toBe(lost), 3000);
+    h.sock().open();
+    await (await keyedAgent(h, forCu)).enter();
+    expect(ends(h)).toEqual([]);
+  });
+
+  it('quitting tells the relay, and the other side leaving closes only its session', async () => {
+    const h = await host();
+    const left = await keyedAgent(h, forCu);
+    await left.enter();
+    const stays = await keyedAgent(h, forCu);
+    await stays.enter();
+    h.relay({ t: 'agent_gone', sessionId: left.sessionId, reason: 'Evil text' });
+    await h.told({ t: 'cu_close', sessionId: left.sessionId });
+    await works(h, stays, 1);
+    await quits.pop()!();
+    expect(ends(h)).toEqual([{ t: 'end', sessionId: stays.sessionId, error: 'desktop_stopped' }]);
+    expect(h.output()).not.toContain('Evil');
+  });
+
+  it('a channel number that is in use is refused, and its session goes on', async () => {
+    const h = await host({ start: { allowedKeys: ALWAYS } });
+    const cu = await keyedAgent(h, forCu);
+    await cu.enter();
+    const browser = await keyedAgent(h);
+    await browser.join();
+    expect(await browser.read()).toEqual({ k: 'gate', state: 'open' });
+    for (const [channel, purpose] of [[cu.channel, 'browser'], [cu.channel, 'computer-use'], [browser.channel, 'computer-use']]) {
+      const { sessionId } = await keyedAgent(h, { channel, purpose });
+      await h.sent({ t: 'refuse', sessionId, error: 'desktop_denied', detail: 'channel number already used' });
+    }
+    await works(h, cu, 1);
+    await browser.write(cdp);
+    await vi.waitFor(() => expect(h.fromAgent).toHaveBeenCalledWith(cdp.m));
+  });
+
+  it('messages for the app\'s sessions do nothing before there is a relay', async () => {
+    const h = await host({ before: [{ t: 'cu_out', sessionId: 's', m: {} }, { t: 'cu_end', sessionId: 's', error: 'desktop_stopped' }] });
+    await (await keyedAgent(h, forCu)).enter();
   });
 });
 

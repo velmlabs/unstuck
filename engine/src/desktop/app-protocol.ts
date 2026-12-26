@@ -86,6 +86,9 @@ export type AppToSidecar =
    * gives an empty list and no `onlyKeyed`, which means that the switch stays as it is.
    */
   | { t: 'devices'; devices: HostDevice[]; onlyKeyed?: boolean }
+  /** A computer-use message for a session that `cu_open` named. Ignored when that session is over. */
+  | { t: 'cu_out'; sessionId: string; m: object }
+  | { t: 'cu_end'; sessionId: string; error: DesktopError }
   | { t: 'quit' };
 
 export type SidecarToApp =
@@ -105,6 +108,12 @@ export type SidecarToApp =
     }
   /** An agent proved that it holds this device's key. */
   | { t: 'device_used'; id: string; at: number }
+  /** A device is connected for computer use. Name and kind come from the device list. */
+  | { t: 'cu_open'; sessionId: string; deviceId: string; kind: DeviceKind; name: string }
+  /** A message from it, unread: the app decides what the device may send. */
+  | { t: 'cu_in'; sessionId: string; m: object }
+  /** Comes once for every `cu_open`, also after `cu_end`. */
+  | { t: 'cu_close'; sessionId: string }
   /** The request is over: answered (in any window), timed out, or the agent left. */
   | { t: 'approval_closed'; sessionId: string }
   | { t: 'needs_you'; site: string; kind: CheckKind }
@@ -128,13 +137,21 @@ function isAllowedKeys(v: unknown): v is AllowedKey[] {
   return Array.isArray(v) && v.every((x) => isObj(x) && isNonEmptyString(x.keyId) && isNonEmptyString(x.profileId));
 }
 
+function isDeviceKind(v: unknown): v is DeviceKind {
+  return v === 'phone' || v === 'agent';
+}
+
+function isDesktopError(v: unknown): v is DesktopError {
+  return (DESKTOP_ERRORS as readonly unknown[]).includes(v);
+}
+
 function isDevice(v: unknown): v is HostDevice {
   return (
     isObj(v) &&
     typeof v.id === 'string' &&
     DEVICE_KEY_ID_RE.test(v.id) &&
     typeof v.name === 'string' &&
-    (v.kind === 'phone' || v.kind === 'agent') &&
+    isDeviceKind(v.kind) &&
     typeof v.key === 'string'
   );
 }
@@ -269,6 +286,14 @@ export function parseAppToSidecar(raw: string, warn: (text: string) => void = ()
       if (typeof v.onlyKeyed !== 'boolean' || !Array.isArray(v.devices)) return { t: 'devices', devices: readDevices(null, warn) };
       return { t: 'devices', devices: readDevices(v.devices, warn), onlyKeyed: v.onlyKeyed };
 
+    case 'cu_out':
+      if (!isNonEmptyString(v.sessionId) || !isObj(v.m)) return null;
+      return { t: 'cu_out', sessionId: v.sessionId, m: v.m };
+
+    case 'cu_end':
+      if (!isNonEmptyString(v.sessionId) || !isDesktopError(v.error)) return null;
+      return { t: 'cu_end', sessionId: v.sessionId, error: v.error };
+
     default:
       return null;
   }
@@ -315,6 +340,14 @@ export function parseSidecarToApp(raw: string): SidecarToApp | null {
       if (!isNonEmptyString(v.id) || typeof v.at !== 'number') return null;
       return v as SidecarToApp;
 
+    case 'cu_open':
+      if (!isNonEmptyString(v.sessionId) || !isNonEmptyString(v.deviceId) || !isDeviceKind(v.kind) || typeof v.name !== 'string') return null;
+      return v as SidecarToApp;
+
+    case 'cu_in':
+      return isNonEmptyString(v.sessionId) && isObj(v.m) ? (v as SidecarToApp) : null;
+
+    case 'cu_close':
     case 'approval_closed':
       return isNonEmptyString(v.sessionId) ? (v as SidecarToApp) : null;
 

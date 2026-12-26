@@ -44,6 +44,7 @@ import {
   type OrdinaryChrome,
 } from './chrome';
 import { clearProfileSiteByPath, inspectProfileSites } from './cookies';
+import { CuSessions, type CuDevice } from './cu-sessions';
 import { attachDesktopGuard, type AttachDesktopGuardOptions, type DesktopGuard } from './guard';
 import { KeyedAttempt, sameDevice } from './keyed-attempt';
 import { createProfileRegistry, type ProfileEntry, type ProfileRegistry } from './profiles';
@@ -57,6 +58,7 @@ const AUTH_REVOKED_CODES = new Set([4401, 4403]);
 /** "Always allow" for a device is stored under this and its id. A key id that a relay sends never counts as one. */
 const DEVICE_KEY_ID_PREFIX = 'device:';
 const ONLY_KEYED = 'this desktop only accepts agents with a device key';
+const CU_NEEDS_KEY = 'computer use needs a device key';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -163,9 +165,7 @@ function defaultConnectSocket(url: string, protocols: string[]): HostSocket {
 
 type AgentRequest = Extract<RelayToHost, { t: 'agent' }>;
 
-interface Device extends KeyedDevice {
-  name: string;
-}
+type Device = KeyedDevice & CuDevice;
 
 /** An encrypted channel on the relay socket it was made on. */
 interface Link {
@@ -263,6 +263,8 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
 
   let socket: HostSocket | null = null;
   let relayVersion: DesktopProtocolVersion = 1;
+  /** Computer use, for the socket above. Independent of the four below, which are about the browser. */
+  let cuSessions: CuSessions | null = null;
   // At most one of these four is set: one agent at a time.
   let confirming: Confirming | null = null;
   let pendingApproval: PendingApproval | null = null;
@@ -291,9 +293,9 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
   };
 
   /** The number that tags this agent's frames, or undefined on a version 1 relay, which has no tags. */
-  const tagOf = (req: AgentRequest): number | undefined => (relayVersion === 2 ? req.channel : undefined);
+  const tagOf = (req: Pick<AgentRequest, 'channel'>): number | undefined => (relayVersion === 2 ? req.channel : undefined);
 
-  const sendChunk = (sock: HostSocket, req: AgentRequest, chunk: Uint8Array): void => {
+  const sendChunk = (sock: HostSocket, req: Pick<AgentRequest, 'channel'>, chunk: Uint8Array): void => {
     if (socket !== sock || !wsOpen) return;
     const tag = tagOf(req);
     sock.send(tag === undefined ? chunk : tagFrame(tag, chunk));
@@ -646,6 +648,10 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     return true;
   };
 
+  /** The request of the agent that uses the browser or is on its way to it. */
+  const browserRequest = (): AgentRequest | undefined =>
+    confirming?.req ?? (pendingApproval ?? startingSession ?? activeSession)?.agent.req;
+
   const handleAgentRequest = (req: AgentRequest): void => {
     // An agent key is single-use: the same one again is a recorded `agent` frame replayed by the relay.
     if (seenAgentKeys.has(req.agentPublicKey)) {
@@ -666,18 +672,27 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       return;
     }
 
+    const keyed = relayVersion === 2 && req.keyed === true;
+    const forComputerUse = req.purpose === 'computer-use';
     // Before the busy check: trying again later would not help.
-    if (req.purpose === 'computer-use') {
-      sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_too_old' });
+    if (forComputerUse && !keyed) {
+      sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: CU_NEEDS_KEY });
       return;
     }
-    const keyed = relayVersion === 2 && req.keyed === true;
     if (onlyKeyed && !keyed) {
       sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: ONLY_KEYED });
       return;
     }
     if (relayVersion === 2 && req.channel === undefined) {
       sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: 'no channel number' });
+      return;
+    }
+    if (req.channel !== undefined && (cuSessions!.has(req.channel) || (forComputerUse && browserRequest()?.channel === req.channel))) {
+      sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: 'channel number already used' });
+      return;
+    }
+    if (forComputerUse) {
+      void cuSessions!.connect({ ...req, channel: req.channel! });
       return;
     }
 
@@ -797,9 +812,9 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
   const applyDevices = (list: HostDevice[], only: boolean): void => {
     onlyKeyed = only;
     const before = devices;
-    devices = list.flatMap(({ id, name, key: encoded }) => {
+    devices = list.flatMap(({ id, name, kind, key: encoded }) => {
       const key = b64urlDecode(encoded);
-      if (key?.length === 32) return [{ id, name, key }];
+      if (key?.length === 32) return [{ id, name, kind, key }];
       log(`device ${id} is skipped: its key is damaged`);
       return [];
     });
@@ -809,6 +824,10 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     for (const { id } of before.filter(removed)) {
       for (const k of allowedKeys) if (k.startsWith(allowedKeyOf(DEVICE_KEY_ID_PREFIX + id, ''))) allowedKeys.delete(k);
     }
+
+    // An id that got another key is another device, so it does not keep its sessions.
+    const gone = new Set(before.filter(removed).map((d) => d.id));
+    cuSessions?.removeDevices(new Set(devices.map((d) => d.id).filter((id) => !gone.has(id))));
 
     const waiting = pendingApproval?.agent ?? startingSession?.agent;
     if (removed(confirming?.device ?? waiting?.keyed?.device)) endWaiting('desktop_stopped');
@@ -825,6 +844,10 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     const tagged = relayVersion === 2 ? untagFrame(frame) : { channel: undefined, chunk: frame };
     if (!tagged) return;
     const { chunk } = tagged;
+    if (tagged.channel !== undefined && cuSessions?.has(tagged.channel)) {
+      cuSessions.frame(tagged.channel, chunk);
+      return;
+    }
     const isFor = (req: AgentRequest | undefined) => req !== undefined && tagOf(req) === tagged.channel;
 
     const session = activeSession;
@@ -869,6 +892,17 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     const url = hostSocketUrl(relayUrl);
     const sock = connectSocket(url, [DESKTOP_SUBPROTOCOL_2, DESKTOP_SUBPROTOCOL, `${DESKTOP_TOKEN_PREFIX}${desktopToken}`]);
     socket = sock;
+    cuSessions = new CuSessions({
+      privateKey: privateKey!,
+      publicKey,
+      devices: () => devices,
+      toRelay: (msg) => {
+        if (socket === sock) sendRelay(msg);
+      },
+      sendChunk: (channel, chunk) => sendChunk(sock, { channel }, chunk),
+      toApp: emit,
+      now,
+    });
 
     sock.onOpen(() => {
       wsOpen = true;
@@ -889,6 +923,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       } else if (parsed.t === 'agent') {
         handleAgentRequest(parsed);
       } else if (parsed.t === 'agent_gone') {
+        cuSessions?.gone(parsed.sessionId);
         if (confirming?.req.sessionId === parsed.sessionId) {
           clearConfirming();
         } else if (pendingApproval?.agent.req.sessionId === parsed.sessionId) {
@@ -908,6 +943,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       if (socket !== sock) return;
       socket = null;
       wsOpen = false;
+      void cuSessions?.closeAll();
       clearConfirming();
       clearPendingApproval();
       cancelStartingSession(false);
@@ -942,7 +978,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       endConfirming('desktop_stopped');
       clearPendingApproval();
       cancelStartingSession(true);
-      await stopActiveSession('desktop_stopped', true);
+      await Promise.all([stopActiveSession('desktop_stopped', true), cuSessions?.closeAll()]);
       if (socket) {
         const s = socket;
         socket = null;
@@ -986,7 +1022,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     applyAllowedKeys(msg.allowedKeys);
   };
 
-  /** The person's emergency stop: ends the agent, whether it is connected or still on its way in. */
+  /** The person's emergency stop: ends the browser agent, whether it is connected or still on its way in. */
   const stopAgent = (): void => {
     const stopped = () => emit({ t: 'activity', at: now(), text: 'Agent stopped' });
     endConfirming('desktop_stopped');
@@ -1020,6 +1056,12 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
         return true;
       case 'stop_agent':
         stopAgent();
+        return true;
+      case 'cu_out':
+        cuSessions?.out(msg.sessionId, msg.m);
+        return true;
+      case 'cu_end':
+        cuSessions?.end(msg.sessionId, msg.error);
         return true;
       default:
         return false;
