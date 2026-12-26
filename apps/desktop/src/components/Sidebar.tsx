@@ -185,8 +185,8 @@ export function Sidebar({
 
       <div className="sidebar-footer">
         <div className="sidebar-status-card">
-          <div className="between">
-            <span className="row" style={{ gap: 7, fontSize: 12.5, fontWeight: 600 }}>
+          <div className="sidebar-status-head">
+            <span className="sidebar-status-name" title={computerName}>
               <span className={`status-dot status-dot-${status}`} aria-hidden="true" />
               <span>{computerName}</span>
             </span>

@@ -91,15 +91,15 @@ export function Overview({
       {/* KPI Metric Strip */}
       <div className="kpi-grid">
         <div className="kpi-card">
-          <span className="kpi-label">Host status</span>
-          <div className="kpi-value" style={{ fontSize: 18 }}>
-            {statusLabel(status)}
+          <div className="kpi-head">
+            <span className="kpi-label">Host status</span>
           </div>
+          <div className="kpi-value kpi-value-text">{statusLabel(status)}</div>
           <span className="kpi-sub">{agent ? `${agent.keyed === true ? agent.keyName : 'Agent'} active` : 'Waiting for agent'}</span>
         </div>
 
         <div className="kpi-card">
-          <div className="between">
+          <div className="kpi-head">
             <span className="kpi-label">Browser profiles</span>
             {onNavigate ? (
               <button type="button" className="btn btn-ghost btn-sm" onClick={() => onNavigate('browsers')}>
@@ -113,7 +113,7 @@ export function Overview({
 
         {mode === 'cloud' ? (
           <div className="kpi-card">
-            <div className="between">
+            <div className="kpi-head">
               <span className="kpi-label">Live inbox</span>
               {onNavigate ? (
                 <button type="button" className="btn btn-ghost btn-sm" onClick={() => onNavigate('inbox')}>
@@ -130,7 +130,7 @@ export function Overview({
 
         {mode === 'cloud' && stats ? (
           <div className="kpi-card">
-            <div className="between">
+            <div className="kpi-head">
               <span className="kpi-label">Last {stats.days} days</span>
               {onNavigate ? (
                 <button type="button" className="btn btn-ghost btn-sm" onClick={() => onNavigate('history')}>
@@ -146,82 +146,48 @@ export function Overview({
         ) : null}
       </div>
 
-      {/* Main 2-column command-center grid */}
+      {/* Two equal cards, then activity across the full width */}
       <div className="overview-grid">
-        <div className="stack">
-          <section className="card stack">
-            <div className="card-header" style={{ marginBottom: 0 }}>
-              <div>
-                <h2 className="card-title">Live session monitor</h2>
-                <p className="card-subtitle">Real-time agent connection on {computerName}</p>
-              </div>
-              {agent ? (
-                <button type="button" className="btn btn-danger btn-sm" onClick={() => void onStopAgent()}>
-                  Stop agent
-                </button>
-              ) : null}
+        <section className="card stack">
+          <div className="card-header" style={{ marginBottom: 0 }}>
+            <div>
+              <h2 className="card-title">Live session monitor</h2>
+              <p className="card-subtitle">Real-time agent connection on {computerName}</p>
             </div>
-
             {agent ? (
-              <div className="stack" style={{ gap: 8 }}>
-                <div className="between">
-                  <div>
-                    <strong><AgentName agent={agent} /></strong>
-                    <div className="muted" style={{ fontSize: 12 }}>
-                      Profile: <strong>{agent.profileName}</strong>
-                      {agent.site ? ` · ${agent.site}` : ''}
-                    </div>
-                  </div>
-                  <span className="row">
-                    <KeyBadge keyed={agent.keyed} />
-                    <span className="badge badge-agent">Connected</span>
-                  </span>
-                </div>
-                {agent.tabs && agent.tabs.length > 0 ? (
-                  <div className="muted" style={{ fontSize: 12 }}>
-                    {agent.tabs.length} open tab{agent.tabs.length === 1 ? '' : 's'}
-                  </div>
-                ) : null}
-              </div>
-            ) : (
-              <div className="muted" style={{ fontSize: 13 }}>
-                No agent connected. Start an agent with the snippet on the right to see live tabs, site activity, and approval prompts here.
-              </div>
-            )}
-          </section>
+              <button type="button" className="btn btn-danger btn-sm" onClick={() => void onStopAgent()}>
+                Stop agent
+              </button>
+            ) : null}
+          </div>
 
-          <section className="card stack">
-            <div className="card-header" style={{ marginBottom: 0 }}>
-              <div>
-                <h2 className="card-title">Recent local activity</h2>
-                <p className="card-subtitle">Latest browser &amp; agent events on this machine</p>
+          {agent ? (
+            <div className="stack" style={{ gap: 8 }}>
+              <div className="between">
+                <div>
+                  <strong><AgentName agent={agent} /></strong>
+                  <div className="muted" style={{ fontSize: 12 }}>
+                    Profile: <strong>{agent.profileName}</strong>
+                    {agent.site ? ` · ${agent.site}` : ''}
+                  </div>
+                </div>
+                <span className="row">
+                  <KeyBadge keyed={agent.keyed} />
+                  <span className="badge badge-agent">Connected</span>
+                </span>
               </div>
-              {onNavigate ? (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  onClick={() => onNavigate(mode === 'cloud' ? 'history' : 'activity')}
-                >
-                  View all
-                </button>
+              {agent.tabs && agent.tabs.length > 0 ? (
+                <div className="muted" style={{ fontSize: 12 }}>
+                  {agent.tabs.length} open tab{agent.tabs.length === 1 ? '' : 's'}
+                </div>
               ) : null}
             </div>
-            {recentLocal.length === 0 ? (
-              <div className="muted" style={{ fontSize: 13 }}>
-                No local activity recorded yet.
-              </div>
-            ) : (
-              <ul className="timeline">
-                {recentLocal.map((entry, idx) => (
-                  <li key={`${entry.at}-${idx}`} className="timeline-item">
-                    <span>{entry.text}</span>
-                    <span className="timeline-time">{new Date(entry.at).toLocaleTimeString()}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </section>
-        </div>
+          ) : (
+            <div className="muted" style={{ fontSize: 13 }}>
+              No agent connected. Start an agent with the snippet on the right to see live tabs, site activity, and approval prompts here.
+            </div>
+          )}
+        </section>
 
         <section className="card stack">
           <div className="card-header" style={{ marginBottom: 0 }}>
@@ -254,6 +220,38 @@ export function Overview({
             </button>
           </div>
           <pre className="code-block">{snippetTab === 'js' ? snippet.js : snippet.cli}</pre>
+        </section>
+
+        <section className="card stack overview-wide">
+          <div className="card-header" style={{ marginBottom: 0 }}>
+            <div>
+              <h2 className="card-title">Recent local activity</h2>
+              <p className="card-subtitle">Latest browser &amp; agent events on this machine</p>
+            </div>
+            {onNavigate ? (
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => onNavigate(mode === 'cloud' ? 'history' : 'activity')}
+              >
+                View all
+              </button>
+            ) : null}
+          </div>
+          {recentLocal.length === 0 ? (
+            <div className="muted" style={{ fontSize: 13 }}>
+              No local activity recorded yet.
+            </div>
+          ) : (
+            <ul className="timeline">
+              {recentLocal.map((entry, idx) => (
+                <li key={`${entry.at}-${idx}`} className="timeline-item">
+                  <span>{entry.text}</span>
+                  <span className="timeline-time">{new Date(entry.at).toLocaleTimeString()}</span>
+                </li>
+              ))}
+            </ul>
+          )}
         </section>
       </div>
     </div>
