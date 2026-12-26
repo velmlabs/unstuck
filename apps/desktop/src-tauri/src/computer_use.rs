@@ -59,6 +59,8 @@ struct Kept {
     question: Option<Value>,
     device_error: Option<Value>,
     settings_error: Option<Value>,
+    /// Why the program ended by itself or could not start, until it runs again.
+    failure: Option<Value>,
     goal_under_way: bool,
 }
 
@@ -74,6 +76,7 @@ impl CuReports {
                     _ => {}
                 }
                 kept.status = Some(ev.clone());
+                kept.failure = None;
             }
             Some("approve_request" | "needs_you") => kept.question = Some(ev.clone()),
             Some("closed") if kept.question.as_ref().is_some_and(|q| q["id"] == ev["id"]) => {
@@ -82,7 +85,10 @@ impl CuReports {
             Some("result") => kept.goal_under_way = false,
             Some("error") => match ev["error"].as_str() {
                 Some("device") => kept.device_error = Some(ev.clone()),
-                Some("settings") => kept.settings_error = Some(ev.clone()),
+                Some("settings") => {
+                    kept.settings_error = Some(ev.clone());
+                    kept.failure = None;
+                }
                 _ => {}
             },
             _ => {}
@@ -97,6 +103,7 @@ impl CuReports {
             &kept.question,
             &kept.device_error,
             &kept.settings_error,
+            &kept.failure,
         ]
         .into_iter()
         .flatten()
@@ -125,6 +132,16 @@ impl CuReports {
             }
         }
         closed.into_iter().chain(kept.status.clone()).collect()
+    }
+
+    /// Unlike a `failed` from the program itself, which is about one goal, this is kept for windows that open late.
+    fn program_failed(&self, error: &Value) {
+        lock(&self.0).failure = Some(error.clone());
+    }
+
+    /// The program is meant to be off, so it does not matter any more why it did not run.
+    fn stopped(&self) {
+        lock(&self.0).failure = None;
     }
 
     fn clear(&self) {
@@ -252,6 +269,7 @@ impl ComputerUseManager {
         let run = lock(&self.run).clone();
         if let Some(run) = run {
             run.stop(timeout);
+            self.reports.stopped();
             *lock(&self.run) = None;
         }
     }
@@ -347,10 +365,18 @@ fn keep_running(
         reports.record(ev);
         emit(ev);
     };
+    let failed = |what: &str, detail: &str| {
+        let detail = without_keys(detail, &spawn.env);
+        eprintln!("unstuck-desktop: computer use {what}: {detail}");
+        let error = json!({ "t": "error", "error": "failed", "detail": detail });
+        reports.program_failed(&error);
+        emit(&error);
+    };
     let mut attempt: u32 = 0;
     while !run.stopping() {
         match start_program(run, spawn) {
-            Err(e) => eprintln!("unstuck-desktop: computer use could not start: {e}"),
+            Err(_) if run.stopping() => return,
+            Err(e) => failed("could not start", &e.to_string()),
             Ok(output) => {
                 // `stop` may have come before there was a program to say it to.
                 if run.stopping() {
@@ -369,12 +395,21 @@ fn keep_running(
                     return;
                 }
                 let detail = exit_detail(code, exit.and_then(signal), &last_stderr);
-                eprintln!("unstuck-desktop: computer use ended: {detail}");
+                failed("ended", &detail);
             }
         }
         run.wait(pause(attempt), |p| p.stopping);
         attempt = attempt.saturating_add(1);
     }
+}
+
+/// The last words of a program can quote what it was given, such as a header with a key in it.
+fn without_keys(detail: &str, env: &[(String, String)]) -> String {
+    env.iter()
+        .filter(|(_, key)| !key.is_empty())
+        .fold(detail.to_string(), |detail, (_, key)| {
+            detail.replace(key, "(hidden)")
+        })
 }
 
 enum Output {
@@ -531,6 +566,10 @@ mod tests {
         json!({ "t": "error", "error": "device", "detail": detail })
     }
 
+    fn failed(detail: &str) -> Value {
+        json!({ "t": "error", "error": "failed", "detail": detail })
+    }
+
     #[test]
     fn reports_keep_the_newest_status() {
         let reports = CuReports::default();
@@ -577,6 +616,25 @@ mod tests {
         // `ready` means that the device was reached.
         reports.record(&status("ready"));
         assert_eq!(reports.list(), vec![status("ready")]);
+    }
+
+    #[test]
+    fn a_failure_of_the_program_is_kept_until_it_speaks_again() {
+        let reports = CuReports::default();
+        reports.record(&status("agent"));
+        reports.program_ended();
+        reports.program_failed(&failed("first"));
+        reports.program_failed(&failed("second"));
+        assert_eq!(reports.list(), vec![status("offline"), failed("second")]);
+        // Any status comes from a program that has started.
+        reports.record(&status("offline"));
+        assert_eq!(reports.list(), vec![status("offline")]);
+
+        // It did start, and says what is wrong. A page shows only the last error.
+        let settings = json!({ "t": "error", "error": "settings", "detail": "x" });
+        reports.program_failed(&failed("third"));
+        reports.record(&settings);
+        assert_eq!(reports.list(), vec![status("offline"), settings]);
     }
 
     #[test]
@@ -771,6 +829,14 @@ mod tests {
             self.wait(state, |ev| ev["t"] == "status" && ev["state"] == state)
         }
 
+        /// The errors among the events that have arrived and not been looked at.
+        fn errors(&self) -> Vec<Value> {
+            self.events
+                .try_iter()
+                .filter(|ev| ev["t"] == "error")
+                .collect()
+        }
+
         fn goal(&self, goal: &str) {
             self.manager
                 .send(json!({ "t": "goal", "goal": goal }))
@@ -839,12 +905,83 @@ mod tests {
         rig.goal("crash");
         rig.wait_state("agent");
         assert_eq!(rig.wait_state("offline")["goal"], Value::Null);
-        rig.wait_state("ready");
+        // Right after it, so that the page shows why the goal has no result.
+        assert_eq!(
+            rig.wait("event", |_| true),
+            failed("exit code 1: plan6: made up failure")
+        );
+        let ready = rig.wait("event", |_| true);
+        assert_eq!(ready["state"], "ready");
+        // A window that opens now has nothing to worry about.
+        assert_eq!(rig.manager.snapshot(), vec![ready]);
         // The first pause, since the program had been working: `restart_backoff(0)` in the app.
         assert_eq!(rig.pauses.try_iter().collect::<Vec<_>>(), vec![0]);
         assert!(!rig.manager.goal_under_way());
         rig.goal("models");
+        assert_eq!(rig.wait_type("error")["error"], "models");
         rig.wait_type("result");
+        rig.manager.stop(PATIENCE);
+        assert!(rig.errors().is_empty());
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_is_reported_once_for_each_attempt() {
+        let manager = ComputerUseManager::new();
+        let (event_tx, events) = channel();
+        let (pause_tx, pauses) = channel();
+        manager.start_with(
+            CuSpawn {
+                program: "/no/such/program".into(),
+                args: vec![],
+                env: vec![],
+            },
+            move |attempt| {
+                let _ = pause_tx.send(attempt);
+                Duration::from_secs(600)
+            },
+            move |ev| {
+                let _ = event_tx.send(ev.clone());
+            },
+        );
+        assert_eq!(pauses.recv_timeout(PATIENCE), Ok(0));
+        let events: Vec<_> = events.try_iter().collect();
+        assert_eq!(events.len(), 1, "{events:?}");
+        let detail = events[0]["detail"].as_str().expect("detail");
+        assert!(!detail.is_empty());
+        assert_eq!(events[0], failed(detail));
+        // It is still true for a window that opens now, but not once it is meant to be off.
+        assert_eq!(manager.snapshot(), events);
+        manager.stop(PATIENCE);
+        assert!(manager.snapshot().is_empty());
+    }
+
+    #[test]
+    fn a_failure_does_not_show_a_model_key() {
+        if !has_node() {
+            return;
+        }
+        let mut leaky = spawn(&[
+            "-e",
+            "console.error(`bad header: Bearer ${process.env.SOME_API_KEY}`); process.exit(1)",
+        ]);
+        leaky.env = vec![
+            ("SOME_API_KEY".into(), "sk-secret".into()),
+            ("EMPTY_API_KEY".into(), String::new()),
+        ];
+        let manager = ComputerUseManager::new();
+        let (tx, events) = channel();
+        manager.start_with(
+            leaky,
+            |_| Duration::from_secs(600),
+            move |ev| {
+                let _ = tx.send(ev.clone());
+            },
+        );
+        assert_eq!(
+            events.recv_timeout(PATIENCE),
+            Ok(failed("exit code 1: bad header: Bearer (hidden)"))
+        );
+        manager.stop(PATIENCE);
     }
 
     #[test]
@@ -943,6 +1080,7 @@ mod tests {
         assert!(!rig.manager.goal_under_way());
         assert_eq!(rig.wait_type("closed")["id"], asked["id"]);
         rig.wait_state("offline");
+        assert!(rig.errors().is_empty(), "it was meant to end");
         assert_eq!(rig.pauses.try_iter().count(), 0, "it must not start again");
         assert!(rig.manager.send(json!({ "t": "apps" })).is_err());
         rig.manager.stop(Duration::from_secs(5));
@@ -979,6 +1117,7 @@ mod tests {
         rig.manager.stop(Duration::from_millis(200));
         assert!(begun.elapsed() < Duration::from_secs(5));
         assert!(!rig.manager.is_running());
+        assert!(rig.errors().is_empty(), "it was meant to be killed");
     }
 
     #[test]
