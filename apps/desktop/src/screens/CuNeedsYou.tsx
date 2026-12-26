@@ -17,7 +17,7 @@ export function CuNeedsYou({ hub, windows }: CuNeedsYouProps) {
 function Question({ bridge, deviceName, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-needs-you'>, 'serial' | 'device'>) {
   const heading = useRef<HTMLHeadingElement>(null);
   const [text, setText] = useState('');
-  const { sent, error, answer } = useCuAnswer();
+  const { ready, sent, error, answer } = useCuAnswer();
   const disabled = sent || ended !== null;
 
   // Not on a button or the text box: the window can appear while the person types somewhere else.
@@ -48,15 +48,15 @@ function Question({ bridge, deviceName, question, ended }: { bridge: CuBridge } 
       ) : null}
       <div className="between">
         {question.kind === 'question' ? (
-          <button type="button" className="btn btn-primary" disabled={disabled || !text.trim()} onClick={() => reply({ text: text.trim() })}>
+          <button type="button" className="btn btn-primary" disabled={!ready || disabled || !text.trim()} onClick={() => reply({ text: text.trim() })}>
             Send
           </button>
         ) : (
           <div className="row">
-            <button type="button" className="btn btn-primary" disabled={disabled} onClick={() => reply({ outcome: 'done' })}>
+            <button type="button" className="btn btn-primary" disabled={!ready || disabled} onClick={() => reply({ outcome: 'done' })}>
               Done
             </button>
-            <button type="button" className="btn" disabled={disabled} onClick={() => reply({ outcome: 'cant_solve' })}>
+            <button type="button" className="btn" disabled={!ready || disabled} onClick={() => reply({ outcome: 'cant_solve' })}>
               I can&apos;t
             </button>
           </div>

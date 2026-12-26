@@ -569,7 +569,7 @@ export function App({
       bridge={cuHere}
       settingsApi={cuSettings}
       onShowQuestion={() => {
-        if (cuQuestion) void cuWindows?.open(windowOfQuestion(cuQuestion));
+        if (cuQuestion) void cuWindows?.open(windowOfQuestion(cuQuestion), HERE);
       }}
     />
   ) : null;

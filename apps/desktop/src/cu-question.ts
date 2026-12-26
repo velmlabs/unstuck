@@ -6,7 +6,8 @@ import { isPlan6Event, type Plan6Closed, type Plan6ToApp } from './plan6';
 export type CuWindowLabel = 'cu-approve' | 'cu-needs-you';
 
 export interface CuWindows {
-  open(label: CuWindowLabel): Promise<void>;
+  /** With a device, the window shows the question of that one, before others that came first. */
+  open(label: CuWindowLabel, device?: string): Promise<void>;
   close(label: CuWindowLabel): Promise<void>;
   /** The question Rust keeps for the window, or null. Rejects when it can't be read. */
   getPrompt(label: CuWindowLabel): Promise<unknown>;
@@ -36,6 +37,8 @@ const HOW_IT_ENDED: Record<Plan6Closed, string> = {
 interface Asked<L extends CuWindowLabel> {
   device: string;
   deviceName: string;
+  /** In milliseconds since 1970. The question may have waited behind another one since. */
+  askedAt: number;
   question: Questions[L];
 }
 
@@ -49,9 +52,9 @@ export interface ShownQuestion<L extends CuWindowLabel> extends Asked<L> {
 /** What Rust keeps for the window: the event of the engine, with the device it is from. */
 function readPrompt<L extends CuWindowLabel>(label: L, prompt: unknown): Asked<L> | null {
   if (!isPlan6Event(prompt) || prompt.t !== QUESTION_TYPE[label]) return null;
-  const { device, deviceName } = prompt as { device?: unknown; deviceName?: unknown };
-  if (typeof device !== 'string' || typeof deviceName !== 'string') return null;
-  return { device, deviceName, question: prompt as Questions[L] };
+  const { device, deviceName, askedAt } = prompt as { device?: unknown; deviceName?: unknown; askedAt?: unknown };
+  if (typeof device !== 'string' || typeof deviceName !== 'string' || typeof askedAt !== 'number') return null;
+  return { device, deviceName, askedAt, question: prompt as Questions[L] };
 }
 
 /**
@@ -63,7 +66,8 @@ export function useCuQuestion<L extends CuWindowLabel>(label: L, hub: CuHub, win
 
   useEffect(() => {
     let current: ShownQuestion<L> | null = null;
-    let lastClosed: { device: string; id: string } | null = null;
+    /** The last question of each device that was closed. */
+    const lastClosed = new Map<string, string>();
     let closing: ReturnType<typeof setTimeout> | undefined;
     let gone = false;
 
@@ -81,7 +85,7 @@ export function useCuQuestion<L extends CuWindowLabel>(label: L, hub: CuHub, win
       if (gone) return;
       const asked = readPrompt(label, prompt);
       // Not one that was closed while it was read.
-      if (asked && !(lastClosed && isSame(asked, lastClosed.device, lastClosed.id))) {
+      if (asked && lastClosed.get(asked.device) !== asked.question.id) {
         if (!current || current.ended || !isSame(current, asked.device, asked.question.id)) {
           show({ ...asked, serial: (current?.serial ?? 0) + 1, ended: null });
         }
@@ -93,10 +97,10 @@ export function useCuQuestion<L extends CuWindowLabel>(label: L, hub: CuHub, win
     const off = hub.onEvent(({ device, event }) => {
       if (event.t === QUESTION_TYPE[label]) {
         clearTimeout(closing);
-        if (lastClosed?.device === device) lastClosed = null;
+        lastClosed.delete(device);
         void look();
       } else if (event.t === 'closed') {
-        lastClosed = { device, id: event.id };
+        lastClosed.set(device, event.id);
         if (!current || !isSame(current, device, event.id)) return;
         show({ ...current, ended: HOW_IT_ENDED[event.how] });
         closing = setTimeout(() => void look(), event.how === 'answered' ? 0 : SHOW_END_MS);
@@ -113,12 +117,22 @@ export function useCuQuestion<L extends CuWindowLabel>(label: L, hub: CuHub, win
   return shown;
 }
 
-/** Sends one answer at a time, and says why when it could not be sent. */
+/** The window can appear, or change its question, under a click meant for something else. Too soon to be an answer. */
+const ANSWER_AFTER_MS = 800;
+
+/** Sends one answer at a time, not at once after the question appeared, and says why when it could not be sent. */
 export function useCuAnswer() {
+  const [ready, setReady] = useState(false);
   const [sent, setSent] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  useEffect(() => {
+    const timer = setTimeout(() => setReady(true), ANSWER_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, []);
+
   async function answer(send: () => Promise<void>): Promise<void> {
+    if (!ready || sent) return;
     setSent(true);
     setError(null);
     try {
@@ -129,5 +143,5 @@ export function useCuAnswer() {
     }
   }
 
-  return { sent, error, answer };
+  return { ready, sent, error, answer };
 }

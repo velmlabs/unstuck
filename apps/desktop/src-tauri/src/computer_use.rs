@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, EventTarget, Manager, State};
 
 use crate::adb::without_console;
+use crate::devices::now_ms;
 use crate::sidecar::{
     encode_json_line, exit_detail, remember_stderr, restart_backoff, JsonLineParser, QUIT_TIMEOUT,
 };
@@ -75,6 +76,10 @@ struct Kept {
     /// Why the program ended by itself or could not start, until it runs again.
     failure: Option<Value>,
     goal_under_way: bool,
+    /// A goal was sent and the engine has not said anything about it yet.
+    goal_sent: bool,
+    /// The engine is about to be started again, so it gets no goal.
+    restarting: bool,
 }
 
 impl CuReports {
@@ -95,8 +100,13 @@ impl CuReports {
             Some("closed") if kept.question.as_ref().is_some_and(|q| q["id"] == ev["id"]) => {
                 kept.question = None;
             }
-            Some("result") => kept.goal_under_way = false,
+            Some("result") => {
+                kept.goal_under_way = false;
+                kept.goal_sent = false;
+            }
             Some("error") => match ev["error"].as_str() {
+                // The only answers to a goal that no result follows.
+                Some("busy" | "bad_message") => kept.goal_sent = false,
                 Some("device") => kept.device_error = Some(ev.clone()),
                 Some("settings") => {
                     kept.settings_error = Some(ev.clone());
@@ -125,7 +135,8 @@ impl CuReports {
     }
 
     pub fn goal_under_way(&self) -> bool {
-        lock(&self.0).goal_under_way
+        let kept = lock(&self.0);
+        kept.goal_under_way || kept.goal_sent
     }
 
     /// The program is gone, and with it its goal and its question. Returns what the windows have to be told, in the
@@ -133,6 +144,7 @@ impl CuReports {
     fn program_ended(&self) -> Vec<Value> {
         let mut kept = lock(&self.0);
         kept.goal_under_way = false;
+        kept.goal_sent = false;
         let closed = kept
             .question
             .take()
@@ -154,7 +166,33 @@ impl CuReports {
 
     /// The program is meant to be off, so it does not matter any more why it did not run.
     fn stopped(&self) {
-        lock(&self.0).failure = None;
+        let mut kept = lock(&self.0);
+        kept.failure = None;
+        kept.restarting = false;
+    }
+
+    /// Before it is sent, since the answer can be quick.
+    fn goal_sent(&self) -> Result<(), String> {
+        let mut kept = lock(&self.0);
+        if kept.restarting {
+            return Err("computer use is starting again; try it once more".into());
+        }
+        kept.goal_sent = true;
+        Ok(())
+    }
+
+    fn goal_not_sent(&self) {
+        lock(&self.0).goal_sent = false;
+    }
+
+    fn begin_restart(&self) -> bool {
+        let mut kept = lock(&self.0);
+        kept.restarting = !(kept.goal_under_way || kept.goal_sent);
+        kept.restarting
+    }
+
+    fn go_on(&self) {
+        lock(&self.0).restarting = false;
     }
 
     fn clear(&self) {
@@ -245,13 +283,28 @@ impl ComputerUseManager {
     /// Starts the engine, and starts it again when it ends by itself, except for wrong settings. An engine from an
     /// earlier call is stopped first, which can block for some seconds. The caller gives the pause before each restart
     /// and the receiver of the events.
-    pub(crate) fn start_with(
+    #[cfg(test)]
+    fn start_with(
         &self,
         spawn: CuSpawn,
         pause: impl Fn(u32) -> Duration + Send + 'static,
         emit: impl Fn(&Value) + Send + 'static,
     ) {
+        self.start_if(|| true, spawn, pause, emit);
+    }
+
+    /// `may_start` is asked once nothing else can start or stop the engine any more.
+    fn start_if(
+        &self,
+        may_start: impl Fn() -> bool,
+        spawn: CuSpawn,
+        pause: impl Fn(u32) -> Duration + Send + 'static,
+        emit: impl Fn(&Value) + Send + 'static,
+    ) {
         let _changing = lock(&self.changing);
+        if !may_start() {
+            return;
+        }
         self.stop_run(QUIT_TIMEOUT);
         self.reports.clear();
         let run = Arc::new(Run::default());
@@ -280,11 +333,26 @@ impl ComputerUseManager {
 
     pub fn send(&self, cmd: Value) -> Result<(), String> {
         let run = lock(&self.run).clone();
-        run.ok_or(NOT_RUNNING)?.send(&cmd)
+        let run = run.ok_or(NOT_RUNNING)?;
+        if cmd["t"] != "goal" {
+            return run.send(&cmd);
+        }
+        self.reports.goal_sent()?;
+        run.send(&cmd).inspect_err(|_| self.reports.goal_not_sent())
     }
 
     pub fn snapshot(&self) -> Vec<Value> {
         self.reports.list()
+    }
+
+    /// False while a goal is under way. Otherwise no goal is taken any more until the engine is started again, stopped,
+    /// or told to `go_on`.
+    pub fn begin_restart(&self) -> bool {
+        self.reports.begin_restart()
+    }
+
+    pub fn go_on(&self) {
+        self.reports.go_on();
     }
 
     pub fn goal_under_way(&self) -> bool {
@@ -342,9 +410,8 @@ impl CuEngines {
         pause: impl Fn(u32) -> Duration + Send + 'static,
         emit: impl Fn(&Value) + Send + 'static,
     ) {
-        if !self.closing.load(SeqCst) {
-            self.engine(device).start_with(spawn, pause, emit);
-        }
+        let may_start = || !self.closing.load(SeqCst);
+        self.engine(device).start_if(may_start, spawn, pause, emit);
     }
 
     /// Says why an engine could not even be started, when nobody waits for the answer.
@@ -443,6 +510,8 @@ fn keep_prompt(prompts: &AuxiliaryPromptState, name: &str, ev: &Value) {
     };
     let mut question = ev.clone();
     question["deviceName"] = name.into();
+    // It may have to wait, and its time runs all the same.
+    question["askedAt"] = now_ms().into();
     prompts.ask(label, question);
 }
 
@@ -987,6 +1056,13 @@ mod tests {
                 &of_device(device, ev),
             );
         };
+        let before = now_ms();
+        let shown = |label: &str| {
+            let mut question = prompts.get(label)?;
+            let asked_at = question.as_object_mut().unwrap().remove("askedAt").unwrap();
+            assert!((before..=now_ms()).contains(&asked_at.as_u64().unwrap()));
+            Some(question)
+        };
         let kept = |device: &str, ev: &Value| {
             let mut kept = of_device(device, ev);
             kept["deviceName"] = json!(format!("Name of {device}"));
@@ -996,24 +1072,24 @@ mod tests {
         let help = json!({ "t": "needs_you", "id": "2", "kind": "question", "text": "Which?", "seconds": 600 });
         keep("here", &question("1"));
         keep("here", &status("needs_you"));
-        assert_eq!(prompts.get("cu-approve"), kept("here", &question("1")));
-        assert_eq!(prompts.get("cu-needs-you"), None);
+        assert_eq!(shown("cu-approve"), kept("here", &question("1")));
+        assert_eq!(shown("cu-needs-you"), None);
 
         // A late `closed` of an earlier question, or of another device, leaves the open one alone.
         keep("here", &closed("0"));
         keep("phone-1", &closed("1"));
-        assert_eq!(prompts.get("cu-approve"), kept("here", &question("1")));
+        assert_eq!(shown("cu-approve"), kept("here", &question("1")));
         keep("phone-1", &question("1"));
-        assert_eq!(prompts.get("cu-approve"), kept("here", &question("1")));
+        assert_eq!(shown("cu-approve"), kept("here", &question("1")));
         keep("here", &closed("1"));
-        assert_eq!(prompts.get("cu-approve"), kept("phone-1", &question("1")));
+        assert_eq!(shown("cu-approve"), kept("phone-1", &question("1")));
         keep("phone-1", &closed("1"));
-        assert_eq!(prompts.get("cu-approve"), None);
+        assert_eq!(shown("cu-approve"), None);
 
         keep("here", &help);
-        assert_eq!(prompts.get("cu-needs-you"), kept("here", &help));
+        assert_eq!(shown("cu-needs-you"), kept("here", &help));
         keep("here", &closed("2"));
-        assert_eq!(prompts.get("cu-needs-you"), None);
+        assert_eq!(shown("cu-needs-you"), None);
         // The windows of the other engine have questions of their own.
         assert_eq!(prompts.get("approve"), None);
         assert_eq!(prompts.get("needs-you"), None);
@@ -1483,6 +1559,72 @@ mod tests {
             .map(|folder| folder.join(if cfg!(windows) { "node.exe" } else { "node" }))
             .find(|node| node.is_file())
             .expect("node")
+    }
+
+    #[test]
+    fn a_goal_counts_from_when_it_is_sent() {
+        if !has_node() {
+            return;
+        }
+        let rig = Rig::start(&[
+            "-e",
+            "console.log('{\"t\":\"up\"}'); setInterval(() => {}, 1000)",
+        ]);
+        rig.wait_type("up");
+        rig.goal("x");
+        assert!(rig.manager.goal_under_way());
+        assert!(!rig.manager.begin_restart());
+        // The engine did not take it, and no result will come.
+        for error in ["busy", "bad_message"] {
+            rig.goal("x");
+            rig.manager
+                .record(&json!({ "t": "error", "error": error, "detail": "x" }));
+            assert!(!rig.manager.goal_under_way(), "{error}");
+        }
+        // Not when that is about something else than the goal under way.
+        rig.manager.record(&status("agent"));
+        rig.manager
+            .record(&json!({ "t": "error", "error": "busy", "detail": "x" }));
+        assert!(rig.manager.goal_under_way());
+        rig.manager.record(&json!({ "t": "result", "ok": true }));
+
+        assert!(rig.manager.begin_restart());
+        let goal = json!({ "t": "goal", "goal": "too late" });
+        assert!(rig.manager.send(goal.clone()).is_err());
+        assert!(!rig.manager.goal_under_way());
+        assert_eq!(rig.manager.send(json!({ "t": "apps" })), Ok(()));
+        rig.manager.go_on();
+        assert_eq!(rig.manager.send(goal), Ok(()));
+        rig.manager.stop(Duration::from_millis(100));
+        assert!(!rig.manager.goal_under_way());
+    }
+
+    #[test]
+    fn a_start_that_waited_for_its_turn_sees_that_the_app_ends() {
+        let engines = CuEngines::default();
+        let engine = engines.engine("here");
+        let (tx, tried) = channel();
+        thread::scope(|scope| {
+            let turn = lock(&engine.changing);
+            scope.spawn(|| {
+                engines.start_with(
+                    "here",
+                    CuSpawn {
+                        program: "/no/such/program".into(),
+                        ..spawn(&[])
+                    },
+                    |_| Duration::from_secs(600),
+                    move |ev| {
+                        let _ = tx.send(ev.clone());
+                    },
+                );
+            });
+            thread::sleep(Duration::from_millis(100));
+            engines.closing.store(true, SeqCst);
+            drop(turn);
+        });
+        assert!(tried.recv_timeout(Duration::from_millis(500)).is_err());
+        engine.stop(PATIENCE);
     }
 
     /// Two devices with the stand-in, and their events as the windows get them.

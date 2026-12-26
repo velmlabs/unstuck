@@ -6,6 +6,8 @@ use tauri::{
     AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
+use crate::computer_use::CU_EVENT_NAME;
+
 pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const APPROVE_WINDOW_LABEL: &str = "approve";
 pub const NEEDS_YOU_WINDOW_LABEL: &str = "needs-you";
@@ -51,6 +53,15 @@ impl AuxiliaryPromptState {
             Some(own) => *own = question,
             None => line.push(question),
         }
+    }
+
+    /// Puts the question of a device before the others. Returns it when another one was first.
+    pub fn put_first(&self, label: &str, device: &str) -> Option<Value> {
+        let mut prompts = self.prompts();
+        let line = prompts.get_mut(label)?;
+        let at = line.iter().position(|q| q["device"] == device)?;
+        line[..=at].rotate_right(1);
+        (at > 0).then(|| line[0].clone())
     }
 
     /// That question is over, whether it was shown or still waiting. Ids count only together with their device.
@@ -305,14 +316,28 @@ pub fn window_open_needs_you(app: AppHandle) -> Result<(), String> {
 }
 
 /// Shows the question that computer use asks before it acts. Its content comes from its engine, as above.
+/// With a device, it shows the question of that one, before others that came first.
 #[tauri::command]
-pub fn window_open_cu_approve(app: AppHandle) -> Result<(), String> {
-    open_auxiliary_window(&app, &cu_approve_window_spec())
+pub fn window_open_cu_approve(app: AppHandle, device: Option<String>) -> Result<(), String> {
+    open_question_window(&app, &cu_approve_window_spec(), device)
 }
 
 #[tauri::command]
-pub fn window_open_cu_needs_you(app: AppHandle) -> Result<(), String> {
-    open_auxiliary_window(&app, &cu_needs_you_window_spec())
+pub fn window_open_cu_needs_you(app: AppHandle, device: Option<String>) -> Result<(), String> {
+    open_question_window(&app, &cu_needs_you_window_spec(), device)
+}
+
+fn open_question_window(
+    app: &AppHandle,
+    spec: &AuxiliaryWindowSpec,
+    device: Option<String>,
+) -> Result<(), String> {
+    let prompts = app.state::<AuxiliaryPromptState>();
+    if let Some(question) = device.and_then(|device| prompts.put_first(spec.label, &device)) {
+        // An open window reads its question again when it hears of one.
+        let _ = app.emit_to(spec.label, CU_EVENT_NAME, question);
+    }
+    open_auxiliary_window(app, spec)
 }
 
 /// The windows that show one prompt.
@@ -523,6 +548,24 @@ mod tests {
         state.ask(label, question("phone-1", "1"));
         state.ask(label, question("phone-2", "1"));
         assert_eq!(state.get(label), Some(question("here", "1")));
+
+        assert_eq!(state.put_first(label, "here"), None);
+        assert_eq!(state.put_first(label, "phone-9"), None);
+        assert_eq!(state.put_first("other", "here"), None);
+        assert_eq!(
+            state.put_first(label, "phone-2"),
+            Some(question("phone-2", "1"))
+        );
+        assert_eq!(state.get(label), Some(question("phone-2", "1")));
+        assert_eq!(
+            state.put_first(label, "phone-1"),
+            Some(question("phone-1", "1"))
+        );
+        // The others keep their order.
+        over("phone-1", "1");
+        assert_eq!(state.get(label), Some(question("phone-2", "1")));
+        assert!(state.put_first(label, "here").is_some());
+        state.ask(label, question("phone-1", "1"));
 
         over("phone-9", "1");
         over("here", "2");

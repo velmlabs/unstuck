@@ -42,7 +42,8 @@ pub fn is_serial(serial: &str) -> bool {
         && serial.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// The first `adb` in: the app's own folder, the SDK that the environment names, the path, the usual folder of the SDK.
+/// The first `adb` in: the app's own folder, the SDK that the environment names, the path, the usual folder of the
+/// SDK, and on a Mac those of Homebrew.
 pub fn find() -> Option<PathBuf> {
     let own = std::env::current_exe().ok();
     find_in(Places {
@@ -52,6 +53,11 @@ pub fn find() -> Option<PathBuf> {
             .into(),
         path: std::env::var_os("PATH"),
         usual: usual_sdk(),
+        more: if cfg!(target_os = "macos") {
+            vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into()]
+        } else {
+            vec![]
+        },
     })
 }
 
@@ -72,6 +78,8 @@ struct Places {
     sdks: Vec<Option<OsString>>,
     path: Option<OsString>,
     usual: Option<PathBuf>,
+    /// Folders of programs that a Mac does not have in the path of an app opened from the Finder.
+    more: Vec<PathBuf>,
 }
 
 fn find_in(places: Places) -> Option<PathBuf> {
@@ -84,6 +92,7 @@ fn find_in(places: Places) -> Option<PathBuf> {
         .chain(sdks.map(tools))
         .chain(std::env::split_paths(&path))
         .chain(places.usual.map(tools))
+        .chain(places.more)
         // A relative folder would depend on where the app was started.
         .filter(|folder| folder.is_absolute())
         .map(|folder| folder.join(PROGRAM))
@@ -322,11 +331,18 @@ mod tests {
                 // A relative folder would depend on where the app was started.
                 path: Some(std::env::join_paths(["".into(), "bin".into(), at("bin")]).unwrap()),
                 usual: Some(at("usual")),
+                more: vec![at("brew")],
             })
         };
         assert_eq!(look(), None);
         // From the last place to the first: each one goes before those that were there already.
-        for place in ["usual/platform-tools", "bin", "home/platform-tools", "own"] {
+        for place in [
+            "brew",
+            "usual/platform-tools",
+            "bin",
+            "home/platform-tools",
+            "own",
+        ] {
             let adb = folder.adb(place);
             assert_eq!(look(), Some(adb), "{place}");
         }

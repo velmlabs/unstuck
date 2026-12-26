@@ -7,9 +7,6 @@ export interface CuApproveProps {
   windows: CuWindows;
 }
 
-/** The window can appear, or change its question, under a click meant for something else. Too soon to be an answer. */
-const ALLOW_AFTER_MS = 800;
-
 /** The window that asks before the agent does something on this computer. */
 export function CuApprove({ hub, windows }: CuApproveProps) {
   const shown = useCuQuestion('cu-approve', hub, windows);
@@ -25,36 +22,28 @@ function pictureSource(picture: string | undefined): string | null {
   return null;
 }
 
-function useSecondsLeft(seconds: number): number {
-  const [end] = useState(() => Date.now() + seconds * 1000);
-  const [left, setLeft] = useState(seconds);
+function useSecondsLeft(askedAt: number, seconds: number): number {
+  const end = askedAt + seconds * 1000;
+  const [now, setNow] = useState(Date.now);
   useEffect(() => {
-    const timer = setInterval(() => setLeft(Math.max(0, Math.ceil((end - Date.now()) / 1000))), 1000);
+    const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [end]);
-  return left;
+  }, []);
+  return Math.max(0, Math.ceil((end - now) / 1000));
 }
 
-function Question({ bridge, deviceName, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-approve'>, 'serial' | 'device'>) {
+function Question({ bridge, deviceName, askedAt, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-approve'>, 'serial' | 'device'>) {
   const heading = useRef<HTMLHeadingElement>(null);
-  const left = useSecondsLeft(question.seconds);
-  const [canAllow, setCanAllow] = useState(false);
-  const { sent, error, answer } = useCuAnswer();
+  const left = useSecondsLeft(askedAt, question.seconds);
+  const { ready, sent, error, answer } = useCuAnswer();
   const over = ended ?? (left <= 0 ? 'Time is up.' : null);
+  const disabled = !ready || sent || over !== null;
   const picture = pictureSource(question.picture);
 
   // A key pressed for something else must not allow anything, so the focus starts away from the buttons.
   useEffect(() => heading.current?.focus(), []);
 
-  useEffect(() => {
-    const timer = setTimeout(() => setCanAllow(true), ALLOW_AFTER_MS);
-    return () => clearTimeout(timer);
-  }, []);
-
-  const decide = (decision: 'once' | 'deny') => {
-    if (decision === 'once' && !canAllow) return;
-    void answer(() => bridge.approve(question.id, decision));
-  };
+  const decide = (decision: 'once' | 'deny') => void answer(() => bridge.approve(question.id, decision));
 
   return (
     <div className="cu-question">
@@ -73,10 +62,10 @@ function Question({ bridge, deviceName, question, ended }: { bridge: CuBridge } 
       ) : null}
       <div className="between">
         <div className="row">
-          <button type="button" className="btn btn-primary" disabled={!canAllow || sent || over !== null} onClick={() => decide('once')}>
+          <button type="button" className="btn btn-primary" disabled={disabled} onClick={() => decide('once')}>
             Allow once
           </button>
-          <button type="button" className="btn" disabled={sent || over !== null} onClick={() => decide('deny')}>
+          <button type="button" className="btn" disabled={disabled} onClick={() => decide('deny')}>
             Don&apos;t allow
           </button>
         </div>

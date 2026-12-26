@@ -131,6 +131,7 @@ const kept = (device: string, question: Plan6ToApp) => ({
   ...question,
   device,
   deviceName: device === 'here' ? 'This computer' : `Name of ${device}`,
+  askedAt: Date.now(),
 });
 
 /** The app in one of its windows, with the engine and Rust's kept question played by the test. */
@@ -329,7 +330,8 @@ describe('Computer use screen', () => {
     expect(app.windows.open.mock.calls).toEqual([['cu-approve']]);
     expect(container.textContent).toContain('Allow it to tap "Send a"?');
     await click('Show question');
-    expect(app.windows.open.mock.calls).toEqual([['cu-approve'], ['cu-approve']]);
+    // That of this computer, also when another one was first.
+    expect(app.windows.open.mock.calls).toEqual([['cu-approve'], ['cu-approve', 'here']]);
 
     await app.emit(closed('a'));
     expect(button('Show question')).toBeUndefined();
@@ -797,7 +799,7 @@ describe('createCuSettingsApi', () => {
 });
 
 /** Past the moment in which a click may still be meant for something else. */
-const readyToAllow = () => wait(800);
+const readyToAnswer = () => wait(800);
 
 describe('Computer use approval window', () => {
   it('shows what is asked as text, with the picture', async () => {
@@ -835,7 +837,7 @@ describe('Computer use approval window', () => {
   ] as const)('%s sends %s once and closes when the engine has it', async (label, decision) => {
     vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: kept('here', approval('a')) });
-    await readyToAllow();
+    await readyToAnswer();
     await click(label);
     expect(app.sent).toEqual([{ t: 'approve', id: 'a', decision }]);
     expect(button('Allow once')!.disabled).toBe(true);
@@ -870,28 +872,87 @@ describe('Computer use approval window', () => {
   it('takes no click on "Allow once" right after another question took the place of an answered one', async () => {
     vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: kept('here', approval('a')) });
-    await readyToAllow();
+    await readyToAnswer();
     await click('Allow once');
     await app.emit(closed('a'), approval('b'));
     expect(container.querySelector('h1')!.textContent).toBe('Allow it to tap "Send b"?');
     await click('Allow once');
     await callAllow();
     expect(app.sent).toEqual([{ t: 'approve', id: 'a', decision: 'once' }]);
-    await readyToAllow();
+    await readyToAnswer();
     await click('Allow once');
     expect(app.sent.slice(1)).toEqual([{ t: 'approve', id: 'b', decision: 'once' }]);
   });
 
-  it('takes "Don\'t allow" at once', async () => {
+  it('takes no second click on "Don\'t allow" for the question of the next device', async () => {
+    vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: kept('here', approval('a')) });
     await click("Don't allow");
-    expect(app.sent).toEqual([{ t: 'approve', id: 'a', decision: 'deny' }]);
+    expect(app.sent).toEqual([]);
+    await readyToAnswer();
+    await click("Don't allow");
+    app.windows.getPrompt.mockImplementation(async () => kept('phone-1', approval('b')));
+    await app.emit(closed('a'));
+    await wait(0);
+    expect(container.querySelector('h1')!.textContent).toContain('Send b');
+    await click("Don't allow");
+    expect(button("Don't allow")!.disabled).toBe(true);
+    expect(app.sentTo).toEqual(['here']);
+    await readyToAnswer();
+    await click("Don't allow");
+    expect(app.sentTo).toEqual(['here', 'phone-1']);
+  });
+
+  it('counts from when it was asked, also when it waited or the window is opened again', async () => {
+    vi.useFakeTimers();
+    const first = kept('here', approval('a'));
+    const waited = kept('phone-1', approval('a', { text: 'Waited' }));
+    const app = await open('cu-approve', { prompt: first });
+    await wait(30_000);
+    app.windows.getPrompt.mockImplementation(async () => waited);
+    await app.emit(closed('a'));
+    await wait(0);
+    expect(container.querySelector('h1')!.textContent).toBe('Waited');
+    expect(container.textContent).toContain('1:00 left');
+    act(() => root!.unmount());
+
+    await wait(20_000);
+    await open('cu-approve', { prompt: waited });
+    expect(container.textContent).toContain('0:40 left');
+    act(() => root!.unmount());
+    await wait(40_000);
+    await open('cu-approve', { prompt: waited });
+    expect(container.textContent).toContain('Time is up.');
+    await readyToAnswer();
+    expect(button("Don't allow")!.disabled).toBe(true);
+  });
+
+  it('shows another question when Rust puts that one first, and comes back to the first', async () => {
+    vi.useFakeTimers();
+    const app = await open('cu-approve', { prompt: kept('here', approval('a')) });
+    await app.emitFrom('phone-1', approval('b'));
+    expect(container.querySelector('h1')!.textContent).toContain('Send b');
+    app.windows.getPrompt.mockImplementation(async () => kept('here', approval('a')));
+    await app.emitFrom('phone-1', closed('b'));
+    await wait(0);
+    expect(container.querySelector('h1')!.textContent).toContain('Send a');
+    expect(app.windows.close).not.toHaveBeenCalled();
+  });
+
+  it('remembers for each device which question was closed while another was read', async () => {
+    const app = await open('cu-approve', { prompt: kept('here', approval('x')) });
+    let reply: (v: unknown) => void = () => undefined;
+    app.windows.getPrompt.mockReturnValueOnce(new Promise((r) => (reply = r)));
+    await app.emitFrom('phone-1', approval('b'), closed('b'));
+    await app.emitFrom('phone-2', closed('b'));
+    await act(async () => reply(kept('phone-1', approval('b'))));
+    expect(container.querySelector('h1')!.textContent).toContain('Send x');
   });
 
   it('lets the person try again when the answer could not be sent', async () => {
     vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: kept('here', approval('a')) });
-    await readyToAllow();
+    await readyToAnswer();
     app.transport.send.mockRejectedValueOnce('computer use is not running');
     await click('Allow once');
     expect(container.querySelector('[role="alert"]')!.textContent).toContain('computer use is not running');
@@ -917,7 +978,7 @@ describe('Computer use approval window', () => {
   ] as const)('says how a question ended that was %s, then closes', async (how, words) => {
     vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: kept('here', approval('a')) });
-    await readyToAllow();
+    await readyToAnswer();
     await app.emit(closed('other', how));
     expect(button('Allow once')!.disabled).toBe(false);
     await app.emit(closed('a', how));
@@ -932,7 +993,7 @@ describe('Computer use approval window', () => {
   it('stays open and shows a second question that arrives while it shows the first', async () => {
     vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: kept('here', approval('a')) });
-    await readyToAllow();
+    await readyToAnswer();
     button('Allow once')!.focus();
     // The next question comes before the window of the closed one has gone.
     await app.emit(closed('a', 'cancelled'), approval('b'));
@@ -949,7 +1010,7 @@ describe('Computer use approval window', () => {
     vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: kept('here', approval('a')) });
     await app.emit(approval('b'), closed('a'));
-    await readyToAllow();
+    await readyToAnswer();
     expect(container.querySelector('h1')!.textContent).toBe('Allow it to tap "Send b"?');
     expect(button('Allow once')!.disabled).toBe(false);
     expect(app.windows.close).not.toHaveBeenCalled();
@@ -958,10 +1019,10 @@ describe('Computer use approval window', () => {
   it('shows a new question under the id of one that ended, as after a restart of the engine', async () => {
     vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: kept('here', approval('a')) });
-    await readyToAllow();
+    await readyToAnswer();
     await click('Allow once');
     await app.emit(closed('a', 'cancelled'), approval('a', { text: 'Again?' }));
-    await readyToAllow();
+    await readyToAnswer();
     expect(container.querySelector('h1')!.textContent).toBe('Again?');
     expect(button('Allow once')!.disabled).toBe(false);
   });
@@ -1004,13 +1065,14 @@ describe('Computer use question windows with several devices', () => {
     vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: kept('phone-1', approval('a')) });
     expect(container.textContent).toContain('Name of phone-1');
-    await readyToAllow();
+    await readyToAnswer();
     await click('Allow once');
     expect(app.sentTo).toEqual(['phone-1']);
 
     act(() => root!.unmount());
     const other = await open('cu-needs-you', { prompt: kept('phone-2', need('t', 'takeover')) });
     expect(container.textContent).toContain('Name of phone-2');
+    await readyToAnswer();
     await click('Done');
     expect(other.sentTo).toEqual(['phone-2']);
   });
@@ -1018,7 +1080,7 @@ describe('Computer use question windows with several devices', () => {
   it('show the question that waited once the first is over, even with the same id', async () => {
     vi.useFakeTimers();
     const app = await open('cu-approve', { prompt: kept('here', approval('a')) });
-    await readyToAllow();
+    await readyToAnswer();
     app.windows.getPrompt.mockImplementation(async () => kept('here', approval('a')));
     await app.emitFrom('phone-1', approval('a', { text: 'Second' }));
     expect(container.textContent).toContain('This computer');
@@ -1033,12 +1095,15 @@ describe('Computer use question windows with several devices', () => {
     expect(container.textContent).toContain('Name of phone-1');
     expect(button('Allow once')!.disabled).toBe(true);
     expect(app.windows.close).not.toHaveBeenCalled();
-    await readyToAllow();
+    await readyToAnswer();
     await click('Allow once');
     expect(app.sentTo).toEqual(['phone-1']);
   });
 
-  it('take nothing without a device', async () => {
+  it('take nothing without a device or a time', async () => {
+    const early = await open('cu-approve', { prompt: { ...kept('here', approval('a')), askedAt: undefined } });
+    expect(early.windows.close).toHaveBeenCalledTimes(1);
+    act(() => root!.unmount());
     const app = await open('cu-approve', { prompt: approval('a') });
     expect(container.textContent).toContain('No open question.');
     expect(app.windows.close).toHaveBeenCalledTimes(1);
@@ -1075,31 +1140,42 @@ describe('createCuDevicesApi', () => {
 
 describe('Computer use needs-you window', () => {
   it('sends the written answer to a question', async () => {
+    vi.useFakeTimers();
     const app = await open('cu-needs-you', { prompt: kept('here', need('q', 'question')) });
     expect(container.querySelector('h1')!.textContent).toBe('Help with q?');
     expect(button('Done')).toBeUndefined();
     expect(button('Send')!.disabled).toBe(true);
     await type('textarea', ' Meeting ');
+    expect(button('Send')!.disabled).toBe(true);
+    await readyToAnswer();
     await click('Send');
     expect(app.sent).toEqual([{ t: 'needs_you_answer', id: 'q', text: 'Meeting' }]);
     expect(container.querySelector('textarea')!.disabled).toBe(true);
     await app.emit(closed('q'));
-    await vi.waitFor(() => expect(app.windows.close.mock.calls).toEqual([['cu-needs-you']]));
+    await wait(0);
+    expect(app.windows.close.mock.calls).toEqual([['cu-needs-you']]);
   });
 
   it.each([
     ['Done', 'done'],
     ["I can't", 'cant_solve'],
   ] as const)('%s ends a takeover with %s', async (label, outcome) => {
+    vi.useFakeTimers();
     const app = await open('cu-needs-you', { prompt: kept('here', need('t', 'takeover')) });
     expect(container.querySelector('textarea')).toBeNull();
+    // Perhaps the second click of a double click on the question before.
+    await click(label);
+    expect(app.sent).toEqual([]);
+    await readyToAnswer();
     await click(label);
     expect(app.sent).toEqual([{ t: 'needs_you_answer', id: 't', outcome }]);
     expect(button(label)!.disabled).toBe(true);
   });
 
   it('says how it ended and why an answer was not sent', async () => {
+    vi.useFakeTimers();
     const app = await open('cu-needs-you', { prompt: kept('here', need('t', 'takeover')) });
+    await readyToAnswer();
     app.transport.send.mockRejectedValueOnce(new Error('gone'));
     await click('Done');
     expect(container.querySelector('[role="alert"]')!.textContent).toContain('gone');

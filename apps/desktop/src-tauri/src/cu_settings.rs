@@ -1,6 +1,7 @@
-//! Settings of computer use on this computer, the models that all devices share, and the switch that starts and stops its engine. The app keeps them in a file of its own
-//! and writes the engine's settings file (`plan6.toml`) from it. Model keys are in neither: these files hold only the
-//! names of the environment variables that carry them (see `secrets.rs`).
+//! Settings of computer use on this computer, the models that all devices share, and the switch that starts and stops
+//! the engine here. The app keeps them in a file of its own and writes the engine's settings file (`plan6.toml`) from
+//! it. Model keys are in neither: these files hold only the names of the environment variables that carry them (see
+//! `secrets.rs`).
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,7 @@ const OWN_NAMES: [&str; 3] = ["Unstuck", "Unstuck Desktop", "unstuck-desktop"];
 const NO_APP_PLACEHOLDER: &str = "(no app ticked yet)";
 
 pub(crate) const GOAL_UNDER_WAY: &str = "Stop the current task first.";
+pub(crate) const STILL_OLD: &str = "A task is under way here, so this device goes on with the models and keys from before. Switch it off and on again after the task.";
 pub(crate) const NO_PROGRAM: &str = "Computer use is not part of this build yet.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,14 +136,44 @@ pub(crate) fn load(data_dir: &Path) -> CuSettings {
 
 fn save(settings: &CuSettings, data_dir: &Path) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    write(&data_dir.join(SETTINGS_FILE), &raw)
+    let file = data_dir.join(SETTINGS_FILE);
+    if let Ok(old) = std::fs::read(&file) {
+        if serde_json::from_slice::<CuSettings>(&old).is_err() {
+            keep_aside(&file, &old).map_err(unsaved)?;
+        }
+    }
+    write(&file, &raw)
+}
+
+/// Keeps a copy of a file that could not be understood in full, once, before it is written over.
+pub(crate) fn keep_aside(file: &Path, raw: &[u8]) -> std::io::Result<()> {
+    for n in 1.. {
+        let aside = file.with_extension(match n {
+            1 => "broken.json".to_string(),
+            n => format!("broken-{n}.json"),
+        });
+        match std::fs::read(&aside) {
+            Ok(kept) if kept == raw => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("unstuck-desktop: a settings file is damaged; it is kept aside");
+                return std::fs::write(aside, raw);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn write(file: &Path, text: &str) -> Result<(), String> {
     file.parent()
         .map_or(Ok(()), std::fs::create_dir_all)
         .and_then(|()| std::fs::write(file, text))
-        .map_err(|e| format!("The settings could not be saved: {e}"))
+        .map_err(unsaved)
+}
+
+fn unsaved(e: std::io::Error) -> String {
+    format!("The settings could not be saved: {e}")
 }
 
 /// The folder of a device's engine. `device` has to be from the list of devices, not from a window.
@@ -299,7 +331,7 @@ pub(crate) fn installed_program() -> Option<PathBuf> {
     cu_program(std::env::current_exe().ok()?.parent()?)
 }
 
-fn no_goal(under_way: bool) -> Result<(), String> {
+pub(crate) fn no_goal(under_way: bool) -> Result<(), String> {
     if under_way {
         return Err(GOAL_UNDER_WAY.into());
     }
@@ -336,15 +368,17 @@ fn change(
     no_goal(manager.goal_under_way())?;
     let program = program.ok_or(NO_PROGRAM)?;
     let file = write_plan6_toml(next, data_dir, std::env::consts::OS)?;
-    let args = vec!["--config".into(), text(&file)?.into(), "host".into()];
-    save(next, data_dir)?;
-    start(CuSpawn {
+    let spawn = CuSpawn {
         program,
-        args,
+        args: vec!["--config".into(), text(&file)?.into(), "host".into()],
         env: keys(),
         path: None,
         serial: None,
-    });
+    };
+    // Reading the keys can take a while.
+    no_goal(!manager.begin_restart())?;
+    save(next, data_dir).inspect_err(|_| manager.go_on())?;
+    start(spawn);
     Ok(())
 }
 
@@ -375,9 +409,19 @@ fn change_shared(
     changed
 }
 
+/// What to say when an engine could not be started again after a change that is for all devices. It must not go on with
+/// the service and key from before, except with a goal under way, which goes on to its result. Blocks.
+pub(crate) fn not_restarted(manager: &ComputerUseManager, error: String) -> String {
+    if !manager.begin_restart() {
+        return STILL_OLD.into();
+    }
+    manager.stop(QUIT_TIMEOUT);
+    error
+}
+
 /// Deletes the engine's logs and pictures. Stops the engine, which has files open there. Blocks.
 fn delete_runs(engine_dir: &Path, manager: &ComputerUseManager) -> Result<(), String> {
-    no_goal(manager.goal_under_way())?;
+    no_goal(!manager.begin_restart())?;
     manager.stop(QUIT_TIMEOUT);
     match std::fs::remove_dir_all(runs_dir(engine_dir)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -432,6 +476,7 @@ fn start_if_on(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     change_in_app(app, &settings)
+        .map_err(|e| not_restarted(&app.state::<CuEngines>().engine(HERE), e))
 }
 
 /// For when the app starts, or goes on after all. Returns at once.
@@ -440,6 +485,9 @@ pub fn start_in_background(app: AppHandle) {
         app.state::<CuSwitch>().alone(|| {
             if let Err(e) = start_if_on(&app) {
                 eprintln!("unstuck-desktop: computer use was not started: {e}");
+            }
+            if let Ok(data_dir) = data_dir(&app) {
+                cu_devices::tidy(&data_dir);
             }
             cu_devices::start_phones(&app);
         });
@@ -769,6 +817,57 @@ mod tests {
         let (result, started) = try_change(&on(&["Unstuck"]), &folder.0, Some("plan6"), &manager);
         assert!(result.is_err() && started.is_none());
         assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_damaged_file_is_kept_aside_before_it_is_written_over() {
+        let folder = Folder::new("damaged");
+        let file = folder.0.join(SETTINGS_FILE);
+        let aside = |name: &str| std::fs::read_to_string(folder.0.join(name)).ok();
+        save(&on(&["Notes"]), &folder.0).unwrap();
+        save(&on(&["TextEdit"]), &folder.0).unwrap();
+        assert_eq!(aside("computer-use.broken.json"), None);
+
+        std::fs::write(&file, "[1").unwrap();
+        assert_eq!(load(&folder.0), CuSettings::default());
+        save(&on(&[]), &folder.0).unwrap();
+        assert_eq!(aside("computer-use.broken.json").as_deref(), Some("[1"));
+        assert_eq!(load(&folder.0), on(&[]));
+        // The same damage again needs no second copy; another one does not take the place of the first.
+        for (damage, copies) in [("[1", 1), ("[2", 2)] {
+            std::fs::write(&file, damage).unwrap();
+            save(&on(&[]), &folder.0).unwrap();
+            assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 1 + copies);
+        }
+        assert_eq!(aside("computer-use.broken.json").as_deref(), Some("[1"));
+        assert_eq!(aside("computer-use.broken-2.json").as_deref(), Some("[2"));
+    }
+
+    #[test]
+    fn a_goal_that_came_meanwhile_is_not_ended_by_a_restart() {
+        let folder = Folder::new("meanwhile");
+        let manager = ComputerUseManager::new();
+        let set = |keys: &dyn Fn()| {
+            change(
+                &on(&["TextEdit"]),
+                &folder.0,
+                Some("plan6".into()),
+                &manager,
+                || {
+                    keys();
+                    vec![]
+                },
+                |_| panic!("started"),
+                || panic!("stopped"),
+            )
+        };
+        // The system may ask the person before it gives the keys, and that takes its time.
+        let goal = || manager.record(&json!({ "t": "status", "state": "agent" }));
+        assert_eq!(set(&goal), Err(GOAL_UNDER_WAY.into()));
+        assert_eq!(load(&folder.0), CuSettings::default());
+        assert_eq!(not_restarted(&manager, "why".into()), STILL_OLD);
+        manager.record(&json!({ "t": "result", "ok": true }));
+        assert_eq!(not_restarted(&manager, "why".into()), "why");
     }
 
     #[test]

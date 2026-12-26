@@ -13,13 +13,13 @@ export interface CuDevice {
   enabled: boolean;
 }
 
-export interface FoundPhone {
-  /** Only for `addPhone`. */
-  serial: string;
+/** The serial is only for `addPhone`: a phone that is added already comes without it. */
+export type FoundPhone = FoundPhoneInfo & ({ added: false; serial: string } | { added: true });
+
+interface FoundPhoneInfo {
   model: string;
   /** `unauthorized`: the person has to tap "Allow" on the phone. */
   state: 'ready' | 'unauthorized' | 'offline';
-  added: boolean;
 }
 
 export interface CuDevicesApi {

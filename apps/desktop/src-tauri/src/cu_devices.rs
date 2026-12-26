@@ -8,13 +8,15 @@ use std::path::{Path, PathBuf};
 
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
 use crate::adb::{self, PhoneState};
-use crate::computer_use::{CuEngines, CuSpawn, HERE};
+use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
 use crate::cu_settings::{
     self, alone_in_background, change_in_app, data_dir, engine_dir, find_file, installed_program,
-    text, write_engine_settings, CuSettings, Target, GOAL_UNDER_WAY, NO_PROGRAM,
+    keep_aside, no_goal, not_restarted, text, write_engine_settings, CuSettings, Target,
+    NO_PROGRAM,
 };
 use crate::devices::clean_name;
 use crate::secrets::SecretsState;
@@ -58,11 +60,14 @@ struct Phone {
     serial: String,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Serialize)]
 struct Phones {
     /// The person agreed that text and pictures of a phone's screen go to the model service. Asked once for all phones.
     consent: bool,
     phones: Vec<Phone>,
+    /// The file was there and nothing in it was left out.
+    #[serde(skip)]
+    complete: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -82,8 +87,11 @@ pub struct Device {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FoundPhone {
-    #[serde(flatten)]
-    pub phone: adb::Phone,
+    /// Only while it is needed, to add the phone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    pub model: String,
+    pub state: PhoneState,
     pub added: bool,
 }
 
@@ -107,7 +115,8 @@ fn new_id() -> String {
 }
 
 impl Phones {
-    /// An error only when the file is there but cannot be read, so that it is not written over.
+    /// An error only when the file is there but cannot be read, so that it is not written over. What cannot be
+    /// understood is left out, and a copy of the file is kept aside.
     fn load(data_dir: &Path) -> Result<Self, String> {
         let path = data_dir.join(PHONES_FILE);
         let unreadable = |e: std::io::Error| format!("The list of phones could not be read: {e}");
@@ -115,23 +124,28 @@ impl Phones {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             raw => raw.map_err(unreadable)?,
         };
-        let Ok(read) = serde_json::from_slice::<Self>(&raw) else {
-            eprintln!("unstuck-desktop: the list of phones is damaged; it is kept aside");
-            std::fs::rename(&path, path.with_extension("broken.json")).map_err(unreadable)?;
-            return Ok(Self::default());
-        };
+        let read: Value = serde_json::from_slice(&raw).unwrap_or_default();
+        let (consent, phones) = (read["consent"].as_bool(), read["phones"].as_array());
         let mut list = Self {
-            consent: read.consent,
+            consent: consent.unwrap_or_default(),
             phones: Vec::new(),
+            complete: consent.is_some() && phones.is_some(),
         };
-        for phone in read.phones {
-            if is_phone_id(&phone.settings.id)
-                && adb::is_serial(&phone.serial)
-                && list.get(&phone.settings.id).is_none()
-                && !list.has_serial(&phone.serial)
-            {
-                list.phones.push(phone);
+        for phone in phones.into_iter().flatten() {
+            match Phone::deserialize(phone) {
+                Ok(phone)
+                    if is_phone_id(&phone.settings.id)
+                        && adb::is_serial(&phone.serial)
+                        && list.get(&phone.settings.id).is_none()
+                        && !list.has_serial(&phone.serial) =>
+                {
+                    list.phones.push(phone);
+                }
+                _ => list.complete = false,
             }
+        }
+        if !list.complete {
+            keep_aside(&path, &raw).map_err(unreadable)?;
         }
         Ok(list)
     }
@@ -250,9 +264,14 @@ fn found(data_dir: &Path, adb: Option<&Path>) -> Result<FoundPhones, String> {
     Ok(FoundPhones {
         adb: adb.is_some(),
         phones: phones
-            .map(|phone| FoundPhone {
-                added: list.has_serial(&phone.serial),
-                phone,
+            .map(|phone| {
+                let added = list.has_serial(&phone.serial);
+                FoundPhone {
+                    serial: (!added).then_some(phone.serial),
+                    model: phone.model,
+                    state: phone.state,
+                    added,
+                }
             })
             .collect(),
     })
@@ -322,7 +341,7 @@ fn add(
 fn change_phone(
     data_dir: &Path,
     next: DeviceSettings,
-    goal_under_way: bool,
+    manager: &ComputerUseManager,
     prepare: impl FnOnce(&Phone) -> Result<CuSpawn, String>,
     start: impl FnOnce(&Phone, CuSpawn),
     stop: impl FnOnce(),
@@ -346,13 +365,12 @@ fn change_phone(
         stop();
         return saved.and(checked.map(|_| ()));
     }
-    if goal_under_way {
-        return Err(GOAL_UNDER_WAY.into());
-    }
+    no_goal(manager.goal_under_way())?;
     phone.settings = checked?;
     let phone = phone.clone();
     let spawn = prepare(&phone)?;
-    list.save(data_dir)?;
+    no_goal(!manager.begin_restart())?;
+    list.save(data_dir).inspect_err(|_| manager.go_on())?;
     start(&phone, spawn);
     Ok(())
 }
@@ -383,6 +401,51 @@ pub(crate) fn check_known(data_dir: &Path, id: &str) -> Result<(), String> {
     Err(NO_DEVICE.into())
 }
 
+/// Starts the engines (again) of all phones that are switched on. `say` gets why one was not.
+fn restart_phones(
+    data_dir: &Path,
+    engines: &CuEngines,
+    prepare: impl Fn(&Phone) -> Result<CuSpawn, String>,
+    start: impl Fn(&Phone, CuSpawn),
+    say: impl Fn(&Phone, &str),
+) -> Result<(), String> {
+    let phones = Phones::load(data_dir)?.phones;
+    for phone in phones.iter().filter(|p| p.settings.enabled) {
+        let manager = engines.engine(&phone.settings.id);
+        let restarted = prepare(phone).and_then(|spawn| {
+            // It may have got a goal while the others were started.
+            no_goal(!manager.begin_restart())?;
+            start(phone, spawn);
+            Ok(())
+        });
+        if let Err(e) = restarted {
+            say(phone, &not_restarted(&manager, e));
+        }
+    }
+    Ok(())
+}
+
+/// Deletes the folders of phones that are in no list any more, such as after a crash.
+pub(crate) fn tidy(data_dir: &Path) {
+    let aside = data_dir.join(PHONES_FILE).with_extension("broken.json");
+    // The folders may belong to phones that were lost with a damaged list.
+    let list = match Phones::load(data_dir) {
+        Ok(list) if list.complete && !aside.exists() => list,
+        _ => return,
+    };
+    let folders = std::fs::read_dir(engine_dir(data_dir, HERE)).into_iter();
+    for folder in folders.flatten().flatten() {
+        let is_dir = folder.file_type().is_ok_and(|t| t.is_dir());
+        let name = folder.file_name();
+        let left = |id: &str| is_phone_id(id) && list.get(id).is_none();
+        if is_dir && name.to_str().is_some_and(left) {
+            if let Err(e) = std::fs::remove_dir_all(folder.path()) {
+                eprintln!("unstuck-desktop: the folder of a phone could not be deleted: {e}");
+            }
+        }
+    }
+}
+
 /// `phone_spawn` with what this computer has.
 fn prepare_in_app(app: &AppHandle, data_dir: &Path, phone: &Phone) -> Result<CuSpawn, String> {
     phone_spawn(
@@ -399,29 +462,31 @@ fn start_in_app(app: &AppHandle, phone: &Phone, spawn: CuSpawn) {
     app.state::<CuEngines>().start(app, id, name, spawn);
 }
 
-fn start_phone(app: &AppHandle, data_dir: &Path, phone: &Phone) -> Result<(), String> {
+pub(crate) fn start_phone_if_on(app: &AppHandle, id: &str) -> Result<(), String> {
+    let data_dir = data_dir(app)?;
+    let mut list = Phones::load(&data_dir)?;
+    let phone = list.get_mut(id)?;
     if phone.settings.enabled {
-        let spawn = prepare_in_app(app, data_dir, phone)?;
+        let spawn = prepare_in_app(app, &data_dir, phone)?;
         start_in_app(app, phone, spawn);
     }
     Ok(())
 }
 
-pub(crate) fn start_phone_if_on(app: &AppHandle, id: &str) -> Result<(), String> {
-    let data_dir = data_dir(app)?;
-    start_phone(app, &data_dir, Phones::load(&data_dir)?.get_mut(id)?)
-}
-
 /// Starts the engines (again) of all phones that are switched on. One that cannot be started says why on its page.
 pub(crate) fn start_phones(app: &AppHandle) {
+    let engines = app.state::<CuEngines>();
     let started = data_dir(app).and_then(|data_dir| {
-        for phone in Phones::load(&data_dir)?.phones {
-            if let Err(e) = start_phone(app, &data_dir, &phone) {
+        restart_phones(
+            &data_dir,
+            &engines,
+            |phone| prepare_in_app(app, &data_dir, phone),
+            |phone, spawn| start_in_app(app, phone, spawn),
+            |phone, why| {
                 let DeviceSettings { id, name, .. } = &phone.settings;
-                app.state::<CuEngines>().not_started(app, id, name, &e);
-            }
-        }
-        Ok(())
+                engines.not_started(app, id, name, why);
+            },
+        )
     });
     if let Err(e) = started {
         eprintln!("unstuck-desktop: the phones were not started: {e}");
@@ -458,14 +523,22 @@ pub async fn cu_give_phone_consent(app: AppHandle) -> Result<(), String> {
 /// Returns the id of the new device. Its engine is started.
 #[tauri::command]
 pub async fn cu_add_phone(app: AppHandle, serial: String, name: String) -> Result<String, String> {
+    // Not `alone` either.
+    let phones =
+        tauri::async_runtime::spawn_blocking(|| Ok(adb::list(&adb::find().ok_or(NO_ADB)?)))
+            .await
+            .map_err(|e| e.to_string())?;
+    // Only what the person can have chosen from: adb would connect to any address.
+    let is_chosen = |p: &adb::Phone| p.serial == serial && p.state == PhoneState::Ready;
+    if !phones
+        .map_err(|e: &str| e.to_string())?
+        .iter()
+        .any(is_chosen)
+    {
+        return Err(NOT_READY.into());
+    }
     alone_in_background(app, move |app| {
         let data_dir = data_dir(app)?;
-        // Only what the person can have chosen from: adb would connect to any address.
-        let adb = adb::find().ok_or(NO_ADB)?;
-        let listed = adb::list(&adb).into_iter().find(|p| p.serial == serial);
-        if !listed.is_some_and(|p| p.state == PhoneState::Ready) {
-            return Err(NOT_READY.into());
-        }
         add(
             &data_dir,
             &serial,
@@ -490,7 +563,7 @@ pub async fn cu_change_device(app: AppHandle, device: DeviceSettings) -> Result<
         change_phone(
             &data_dir,
             device,
-            engine.goal_under_way(),
+            &engine,
             |phone| prepare_in_app(app, &data_dir, phone),
             |phone, spawn| start_in_app(app, phone, spawn),
             || engine.stop(QUIT_TIMEOUT),
@@ -513,8 +586,8 @@ pub async fn cu_remove_device(app: AppHandle, id: String) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::computer_use::ComputerUseManager;
-    use serde_json::{json, Value};
+    use crate::cu_settings::{GOAL_UNDER_WAY, STILL_OLD};
+    use serde_json::json;
     use std::cell::{Cell, RefCell};
     use std::sync::mpsc::{channel, Receiver};
     use std::time::Duration;
@@ -679,39 +752,97 @@ mod tests {
     }
 
     #[test]
-    fn a_damaged_list_is_kept_aside_and_wrong_phones_are_left_out() {
-        let folder = Folder::agreed("damaged");
+    fn a_bad_entry_loses_neither_the_others_nor_the_consent() {
+        let folder = Folder::agreed("bad entry");
         let id = folder.add("A", "Phone").unwrap();
         let file = folder.0.join(PHONES_FILE);
         let good: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        let mut list = good.clone();
-        let phones = list["phones"].as_array_mut().unwrap();
-        for (id, serial) in [
-            ("../../elsewhere", "B"),
-            ("here", "C"),
-            ("phone-0123456G", "D"),
-            ("phone-01234567", "-s"),
-            ("phone-01234567", "A"),
-            (id.as_str(), "E"),
+        let first = &good["phones"][0];
+        let with = |field: &str, value: Value| {
+            let mut phone = first.clone();
+            phone["id"] = json!("phone-01234567");
+            phone["serial"] = json!("B");
+            phone[field] = value;
+            phone
+        };
+        let aside = |name: &str| std::fs::read(folder.0.join(name)).ok();
+        for bad in [
+            json!("text"),
+            with("id", json!("../../elsewhere")),
+            with("id", json!("here")),
+            with("id", json!("phone-0123456G")),
+            with("id", json!(id)),
+            with("serial", json!("-s")),
+            with("serial", json!("A")),
+            with("max_steps", json!("many")),
         ] {
-            let mut phone = phones[0].clone();
-            phone["id"] = json!(id);
-            phone["serial"] = json!(serial);
-            phones.push(phone);
+            let _ = std::fs::remove_file(folder.0.join("computer-use-phones.broken.json"));
+            let raw = json!({ "consent": true, "phones": [bad, first] }).to_string();
+            std::fs::write(&file, &raw).unwrap();
+            let read = Phones::load(&folder.0).unwrap();
+            assert!(!read.complete, "{bad}");
+            // The one that is there twice is the first of the two.
+            assert_eq!(read.phones.len(), 1, "{bad}");
+            assert!(read.consent);
+            Phones::load(&folder.0).unwrap();
+            assert_eq!(aside("computer-use-phones.broken.json"), Some(raw.into()));
+            assert_eq!(aside("computer-use-phones.broken-2.json"), None, "once");
         }
-        std::fs::write(&file, list.to_string()).unwrap();
-        let read = Phones::load(&folder.0).unwrap();
-        assert_eq!(serde_json::to_value(read).unwrap(), good);
+        let _ = std::fs::remove_file(folder.0.join("computer-use-phones.broken.json"));
+        std::fs::write(&file, good.to_string()).unwrap();
+        assert!(Phones::load(&folder.0).unwrap().complete);
+        assert_eq!(aside("computer-use-phones.broken.json"), None);
 
-        std::fs::write(&file, "[1").unwrap();
-        let read = Phones::load(&folder.0).unwrap();
-        assert!(read.phones.is_empty() && !read.consent);
-        assert!(folder.0.join("computer-use-phones.broken.json").is_file());
+        for raw in ["[1", "[]", r#"{"consent":"yes"}"#] {
+            std::fs::write(&file, raw).unwrap();
+            let read = Phones::load(&folder.0).unwrap();
+            assert!(read.phones.is_empty() && !read.consent && !read.complete);
+        }
+        assert_eq!(aside("computer-use-phones.broken.json"), Some("[1".into()));
 
         // What cannot be read is not written over.
         let _ = std::fs::remove_file(&file);
         std::fs::create_dir(&file).unwrap();
         assert!(agree(&folder.0).is_err());
+    }
+
+    #[test]
+    fn folders_of_no_phone_are_deleted_only_when_the_list_was_read_in_full() {
+        let folder = Folder::agreed("tidy");
+        let id = folder.add("A", "Phone").unwrap();
+        let orphan = folder.of("phone-01234567");
+        let others = ["runs", "phone-of-mine"].map(|name| folder.of(name));
+        std::fs::create_dir_all(orphan.join("runs")).unwrap();
+        others.iter().for_each(|o| std::fs::create_dir(o).unwrap());
+        let file = folder.0.join(PHONES_FILE);
+        let good = std::fs::read_to_string(&file).unwrap();
+
+        let mut bad: Value = serde_json::from_str(&good).unwrap();
+        bad["phones"][0]["max_steps"] = json!("many");
+        let bad = bad.to_string();
+        for damaged in [Some(bad.as_str()), Some("[1"), None] {
+            match damaged {
+                Some(raw) => std::fs::write(&file, raw).unwrap(),
+                None => std::fs::remove_file(&file).unwrap(),
+            }
+            tidy(&folder.0);
+            assert!(orphan.exists() && folder.of(&id).exists(), "{damaged:?}");
+        }
+        // Written anew after the damage: the folders may belong to what was lost.
+        std::fs::write(&file, &good).unwrap();
+        tidy(&folder.0);
+        assert!(orphan.exists());
+
+        for name in [
+            "computer-use-phones.broken.json",
+            "computer-use-phones.broken-2.json",
+        ] {
+            std::fs::remove_file(folder.0.join(name)).unwrap();
+        }
+        tidy(&folder.0);
+        assert!(!orphan.exists());
+        assert!(folder.of(&id).join("plan6.toml").exists());
+        assert!(others.iter().all(|o| o.exists()));
     }
 
     #[test]
@@ -736,7 +867,7 @@ mod tests {
         change_phone(
             &folder.0,
             next.clone(),
-            false,
+            &ComputerUseManager::new(),
             |p| folder.prepare(p),
             |_, spawn| {
                 started.replace(Some(spawn));
@@ -818,10 +949,14 @@ mod tests {
         goal_under_way: bool,
     ) -> (Result<(), String>, bool, bool) {
         let (started, stopped) = (Cell::new(false), Cell::new(false));
+        let manager = ComputerUseManager::new();
+        if goal_under_way {
+            manager.record(&json!({ "t": "status", "state": "agent" }));
+        }
         let changed = change_phone(
             &folder.0,
             next.clone(),
-            goal_under_way,
+            &manager,
             |p| folder.prepare(p),
             |_, _| started.set(true),
             || {
@@ -876,7 +1011,7 @@ mod tests {
             let changed = change_phone(
                 &folder.0,
                 next,
-                false,
+                &ComputerUseManager::new(),
                 |_| panic!(),
                 |_, _| panic!(),
                 || panic!(),
@@ -925,7 +1060,7 @@ mod tests {
         assert_eq!(
             look(Some(&adb)),
             json!({ "adb": true, "phones": [
-                { "serial": "A", "model": "Pixel 7", "state": "ready", "added": true },
+                { "model": "Pixel 7", "state": "ready", "added": true },
                 { "serial": "B", "model": "Phone", "state": "unauthorized", "added": false },
             ] })
         );
@@ -993,6 +1128,70 @@ mod tests {
         let left: Vec<_> = list(&folder.0).unwrap();
         assert_eq!(left[1].settings.id, kept);
         assert_eq!(left.len(), 2);
+    }
+
+    #[test]
+    fn a_shared_restart_stops_what_it_cannot_start_and_leaves_a_goal_alone() {
+        if !has_node() {
+            return;
+        }
+        let folder = Folder::agreed("restart all");
+        let engines = CuEngines::default();
+        let (tx, events) = channel();
+        let start = |phone: &Phone, mut spawn: CuSpawn| {
+            spawn.program = "node".into();
+            spawn.args.insert(0, FAKE.into());
+            spawn.path = None;
+            let (id, tx) = (phone.settings.id.clone(), tx.clone());
+            engines.start_with(
+                &phone.settings.id,
+                spawn,
+                |_| Duration::ZERO,
+                move |ev| {
+                    let _ = tx.send((id.clone(), ev.clone()));
+                },
+            );
+        };
+        let ids = ["fails", "works", "restarts"].map(|name| {
+            let id = add(&folder.0, name, name, |p| folder.prepare(p), start).unwrap();
+            events.recv_timeout(PATIENCE).expect("ready");
+            id
+        });
+        let said = RefCell::new(vec![]);
+        restart_phones(
+            &folder.0,
+            &engines,
+            |phone| match phone.serial.as_str() {
+                "fails" => Err("why".into()),
+                "works" => {
+                    // While the keys are read. The engine has not said anything about it yet.
+                    let goal = json!({ "t": "goal", "goal": "x" });
+                    engines.send(&phone.settings.id, goal).unwrap();
+                    folder.prepare(phone)
+                }
+                _ => folder.prepare(phone),
+            },
+            |phone, spawn| {
+                assert_eq!(phone.serial, "restarts");
+                start(phone, spawn);
+            },
+            |phone, why| {
+                let running = engines.engine(&phone.settings.id).is_running();
+                said.borrow_mut()
+                    .push((phone.serial.clone(), why.to_string(), running));
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            said.into_inner(),
+            [
+                ("fails".to_string(), "why".to_string(), false),
+                ("works".to_string(), STILL_OLD.to_string(), true),
+            ]
+        );
+        assert!(engines.engine(&ids[1]).goal_under_way());
+        while events.recv_timeout(PATIENCE).expect("question").1["t"] != "approve_request" {}
+        engines.stop_all(PATIENCE);
     }
 
     #[test]

@@ -87,8 +87,8 @@ if (rootEl) {
           cuSettings={cuSettings}
           controlDevices={controlDevices}
           cuWindows={{
-            open: async (label) => {
-              await invoke(label === 'cu-approve' ? 'window_open_cu_approve' : 'window_open_cu_needs_you').catch(() => undefined);
+            open: async (label, device) => {
+              await invoke(label === 'cu-approve' ? 'window_open_cu_approve' : 'window_open_cu_needs_you', { device }).catch(() => undefined);
             },
             close: async (label) => {
               await invoke('window_close_auxiliary', { label }).catch(() => undefined);
