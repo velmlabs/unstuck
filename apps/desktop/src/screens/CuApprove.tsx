@@ -23,6 +23,9 @@ function pictureSource(picture: string | undefined): string | null {
   return null;
 }
 
+/** The engine calls itself plan6, a name that the person has not seen anywhere else. */
+const inOurWords = (text: string) => text.replace(/^Allow plan6 to /, 'Allow the agent to ');
+
 function useSecondsLeft(askedAt: number, seconds: number): number {
   const end = askedAt + seconds * 1000;
   const [now, setNow] = useState(Date.now);
@@ -53,7 +56,7 @@ function Question({ bridge, deviceName, startedBy, askedAt, question, ended }: {
         <StartedBy name={startedBy} />
       </div>
       <h1 ref={heading} tabIndex={-1}>
-        {question.text}
+        {inOurWords(question.text)}
       </h1>
       <div className="cu-question-body stack" tabIndex={0} role="group" aria-label="Details">
         {picture ? <img src={picture} alt="The screen the agent sees" /> : null}

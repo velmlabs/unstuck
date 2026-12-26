@@ -5,6 +5,7 @@
 //   "ask"         asks a question first             "help"       needs the person on the device
 //   "unsure"      ends without having seen it done  "models"     no key for the model
 //   "permission"  the device can't be reached       "crash"      ends by itself, with a reason on stderr
+//   "late"        plans, does a step and asks only after a stop
 //   anything else: plans, asks for approval, finishes
 import { createInterface } from 'node:readline';
 
@@ -47,7 +48,10 @@ async function goal(text) {
   if (has('models')) { error('models', 'CLOUDFLARE_API_TOKEN is not set'); result(false, 'CLOUDFLARE_API_TOKEN is not set'); return status({ state: 'ready' }); }
   activity(`Goal: ${text}`);
   try {
-    await step(); activity('Planned 2 steps');
+    // The model answers only after a stop, and the engine goes on with that until it looks at the stop.
+    if (has('late')) await new Promise((stop) => { resume = stop; });
+    await (has('late') ? wait() : step()); activity('Planned 2 steps');
+    if (has('late')) { activity('Did: open notes'); await Promise.all([ask({ t: 'approve_request', text: 'Allow plan6 to tap "Send"?', details: '' }), wait().then(() => open?.end('cancelled', null))]); throw new Error('stopped'); }
     await step(); if (has('crash')) { console.error('plan6: made up failure'); process.exit(1); }
     activity('Did: open notes');
     if (has('ask')) { const a = await ask({ t: 'needs_you', kind: 'question', text: 'Which note do you mean?' }); if (stopped || a === null) throw new Error('stopped'); activity(`Your answer: ${a}`); }

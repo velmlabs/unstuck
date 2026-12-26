@@ -10,7 +10,7 @@ export interface CuSettingsError {
   detail: string;
 }
 
-/** Rust adds this to a status with a goal and to a question. A name is the one in the list of devices on this computer. */
+/** Rust adds this to a status with a goal, to a question and to a result. A name is the one in the list of devices on this computer. */
 export type CuOwner = { kind: 'desktop' } | { kind: 'device'; name: string };
 
 export type CuEvent = (Plan6ToApp & { owner?: CuOwner }) | CuSettingsError;

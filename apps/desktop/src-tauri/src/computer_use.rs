@@ -448,9 +448,13 @@ impl CuEngines {
             let engine = app.state::<CuEngines>().engine(&device_id);
             // Before the windows: they may answer a question as soon as they have it.
             if device_id == HERE {
-                app.state::<CuRemote>().engine_said(&engine, ev);
+                let remote = app.state::<CuRemote>();
+                let shown = remote.with_owner(ev);
+                remote.engine_said(&engine, ev);
+                tell(&app, &device_id, &name, &shown);
+            } else {
+                tell(&app, &device_id, &name, ev);
             }
-            tell(&app, &device_id, &name, ev);
             if engine.take_restart() {
                 restart_in_background(app.clone(), device_id.clone());
             }

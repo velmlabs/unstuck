@@ -1,5 +1,5 @@
 //! Counts the goals that another device starts here through Unstuck Cloud. A run is reserved before the engine gets the
-//! goal, is charged at its first step, and is given back when it ends without one. All that Unstuck Cloud is told is a
+//! goal, is charged at its first step, and is given back when it ends or is stopped without one. All that Unstuck Cloud is told is a
 //! random id: nothing about the goal. With a relay of one's own, and for goals typed on this computer, nothing is sent.
 
 use std::future::Future;
@@ -70,6 +70,8 @@ pub struct RunMeter<A: RunApi> {
 }
 
 const RUNS: &str = "/api/v1/desktop/runs";
+/// Says nothing about the run or the account.
+const GIVEN_UP: &str = "unstuck-desktop: a report about a run did not reach Unstuck Cloud";
 
 impl CloudRuns {
     async fn post(&self, path: &str, body: Option<&Value>) -> Result<u16, String> {
@@ -149,7 +151,7 @@ impl<A: RunApi> RunMeter<A> {
         }
     }
 
-    /// For everything the engine says from when it gets the goal.
+    /// For everything the engine says from when it gets the goal until somebody asks for a stop.
     pub fn engine_said(&mut self, ev: &Value) {
         if ev["t"] == "status" && ev["state"] == "agent" {
             self.at_work = true;
@@ -165,7 +167,7 @@ impl<A: RunApi> RunMeter<A> {
         }
         let (api, id, times) = (Arc::clone(&self.api), self.id.clone(), self.times);
         self.started = Some(spawn(async move {
-            insist(times, || api.started(&id)).await;
+            tell_cloud(times, || api.started(&id)).await;
         }));
     }
 
@@ -175,34 +177,43 @@ impl<A: RunApi> RunMeter<A> {
             if let Some(started) = self.started {
                 let _ = started.await;
             }
-            insist(self.times, || self.api.ended(&self.id)).await;
+            tell_cloud(self.times, || self.api.ended(&self.id)).await;
         });
     }
 }
 
-/// Tries up to three times.
-async fn insist<F: Future<Output = Result<(), String>>>(times: Times, report: impl Fn() -> F) {
+/// Tries up to three times. Whether it arrived.
+async fn insist<F: Future<Output = Result<(), String>>>(
+    times: Times,
+    report: impl Fn() -> F,
+) -> bool {
     let mut pauses = times.pauses.into_iter();
     loop {
         let answer = tokio::time::timeout(times.limit, report()).await;
         if matches!(answer, Ok(Ok(()))) {
-            return;
+            return true;
         }
         let Some(pause) = pauses.next() else {
-            return;
+            return false;
         };
         tokio::time::sleep(pause).await;
     }
 }
 
-/// Whether the engine has done something for the goal, or asks a person about it. It begins by repeating the goal; the
-/// other two lines say that it cannot get on.
+async fn tell_cloud<F: Future<Output = Result<(), String>>>(times: Times, report: impl Fn() -> F) {
+    if !insist(times, report).await {
+        eprintln!("{GIVEN_UP}");
+    }
+}
+
+/// What a run costs its credit for: the engine has made its plan, has done something, or asks or calls a person. Any
+/// other line does not count, also one of a later engine.
 fn is_step(ev: &Value) -> bool {
     match ev["t"].as_str() {
         Some("approve_request" | "needs_you") => true,
         Some("activity") => {
             let text = ev["text"].as_str().unwrap_or_default();
-            !["Goal: ", "Waiting: ", "Stopped: "]
+            ["Planned ", "Did: ", "Asks you: ", "Needs you: "]
                 .iter()
                 .any(|line| text.starts_with(line))
         }
@@ -498,6 +509,8 @@ mod tests {
         for first in [
             step("Planned 2 steps"),
             step("Did: open notes"),
+            step("Asks you: tap \"Send\""),
+            step("Needs you: sign in"),
             question,
             help,
         ] {
@@ -510,7 +523,14 @@ mod tests {
             run.engine_said(&status("agent"));
             // Nothing was done yet.
             run.engine_said(&step("Goal: Share the note"));
-            run.engine_said(&step("Waiting: no answer; trying again in 5 s"));
+            for text in [
+                "Waiting: no answer; trying again in 5 s",
+                "Not done: tap \"Send\"",
+                "The decision model failed: no answer",
+                "Something that a later engine says",
+            ] {
+                run.engine_said(&step(text));
+            }
             quiet(&called);
             run.engine_said(&first);
             assert_eq!(next(&called), "started");
@@ -520,6 +540,65 @@ mod tests {
             run.ended();
             assert_eq!(next(&called), "ended");
             quiet(&called);
+        }
+    }
+
+    #[test]
+    fn nothing_that_comes_after_a_stop_is_charged() {
+        if !has_node() {
+            return;
+        }
+        type Stop = fn(&Live);
+        let stops: [Stop; 4] = [
+            |live| live.send("a", with_id("stop", "goal-0001")),
+            |live| live.send("p", with_id("stop", "goal-0001")),
+            |live| live.desktop(json!({ "t": "stop_agent" })).unwrap(),
+            |live| live.remove(AGENT),
+        ];
+        for stop in stops {
+            let cloud = Cloud::working();
+            let live = live(&cloud, &signed_in(MODE_CLOUD));
+            // The engine makes its plan, does a step and asks after the stop has reached it.
+            live.goal("a", "goal-0001", "late");
+            live.wait("p", json!({ "t": "activity", "text": "Goal: late" }));
+            let run = cloud.reserved();
+            stop(&live);
+            live.wait("p", json!({ "t": "activity", "text": "Planned 2 steps" }));
+            live.wait("p", json!({ "t": "question" }));
+            live.wait("p", json!({ "t": "result", "cancelled": true }));
+            cloud.told(&run, "ended");
+            cloud.quiet();
+        }
+
+        // Switched off, which ends the goal at once.
+        let cloud = Cloud::working();
+        let live = live(&cloud, &signed_in(MODE_CLOUD));
+        live.goal("a", "goal-0001", "late");
+        live.wait("p", json!({ "t": "activity", "text": "Goal: late" }));
+        let run = cloud.reserved();
+        live.switch_off();
+        live.engine_says(&step("Planned 2 steps"));
+        cloud.told(&run, "ended");
+        cloud.quiet();
+    }
+
+    #[test]
+    fn who_is_signed_in_nowhere_starts_nothing_from_outside() {
+        let store = Store::new("test", InMemoryBackend::default());
+        let run = reserve(&store, &client(), "http://127.0.0.1:1", SHORT);
+        assert_eq!(run.err(), Some(RunRefusal::Unreachable));
+        store.set(KEY_DESKTOP_TOKEN, "paired-long-ago").unwrap();
+        let run = reserve(&store, &client(), "http://127.0.0.1:1", SHORT);
+        assert!(matches!(run, Ok(None)));
+    }
+
+    #[test]
+    fn a_report_that_is_given_up_is_known() {
+        for (failures, arrives) in [(0, true), (2, true), (3, false)] {
+            let (mut fake, _called) = Fake::new();
+            fake.failures = Mutex::new(failures);
+            let done = block_on(insist(SHORT, || fake.started("x")));
+            assert_eq!(done, arrives, "{failures}");
         }
     }
 

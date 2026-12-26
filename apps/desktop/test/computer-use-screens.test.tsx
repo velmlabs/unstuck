@@ -579,6 +579,29 @@ describe('A goal from another device', () => {
     expect(label()!.textContent).toBe('Started by Posting agent');
   });
 
+  it('a result keeps its own name when the next goal has begun already', async () => {
+    const app = await openScreen();
+    await app.emit({ ...status('agent', { goal: 'x' }), ...from('Posting agent') });
+    await app.emit({ ...status('ready', { goal: 'Write a note' }), ...from('Research agent') }, { ...result(), ...from('Posting agent') });
+    expect(container.querySelector('.device-result .started-by')!.textContent).toBe('Started by Posting agent');
+    expect(label()!.textContent).toBe('Started by Research agent');
+    await app.emit({ ...result(), ...here });
+    expect(container.querySelector('.device-result .started-by')).toBeNull();
+  });
+
+  it('the approval window says "the agent" for the name that the engine gives itself', async () => {
+    for (const [text, shown] of [
+      ['Allow plan6 to tap "Send"?', 'Allow the agent to tap "Send"?'],
+      ['Allow plan6 to type "Allow plan6 to go"?', 'Allow the agent to type "Allow plan6 to go"?'],
+      ['May I? Allow plan6 to tap "Send"?', 'May I? Allow plan6 to tap "Send"?'],
+      ['Allow plan60 to tap?', 'Allow plan60 to tap?'],
+    ]) {
+      await open('cu-approve', { prompt: kept('here', { ...approval('a'), text } as Plan6ToApp) });
+      expect(container.querySelector('h1')!.textContent).toBe(shown);
+      act(() => root!.unmount());
+    }
+  });
+
   it('begins with an empty page: what is left of the goal before is not of this one', async () => {
     const app = await openScreen();
     const line = (text: string): Plan6ToApp => ({ t: 'activity', at: 1, text });

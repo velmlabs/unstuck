@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { LivePicture, type LiveBadge } from '../components/LivePicture';
 import { StartedBy } from '../components/StartedBy';
-import type { CuBridge, CuState } from '../computer-use';
+import { startedBy, type CuBridge, type CuState } from '../computer-use';
 import { changeDevice, deviceLabel, isNameTaken, NAME_TAKEN, phoneSettingsApi, type CuDevice, type CuDevicesApi } from '../cu-devices';
 import type { CuSettingsApi } from '../cu-settings';
 import { ANSWER_AFTER_MS } from '../cu-question';
@@ -492,7 +492,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
             ))}
           </div>
         ) : null}
-        {result ? <Result result={result} startedBy={state.startedBy} /> : null}
+        {result ? <Result result={result} startedBy={resultStartedBy(state)} /> : null}
         <Activity lines={activity} />
       </>
     );
@@ -724,6 +724,12 @@ function SettingsButton({ onClick }: { onClick?: () => void }) {
 
 // Most goals cost less than a cent.
 const DOLLARS = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
+
+/** Who started the goal of the result: another goal can have begun since. */
+const resultStartedBy = (state: CuState): string | null => {
+  const owner = state.result && startedBy(state.result);
+  return owner === undefined ? state.startedBy : owner;
+};
 
 function Result({ result, startedBy }: { result: NonNullable<CuState['result']>; startedBy: string | null }) {
   const seconds = Math.round(result.seconds);

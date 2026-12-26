@@ -17,7 +17,8 @@ use crate::sidecar::MAX_LINE_BYTES;
 
 /// The only device a message can name today.
 const THIS_COMPUTER: &str = "this-computer";
-/// The relay drops a connection that is silent for 600 s. With the `TICK` of `cu_link.rs` this stays under 240 s.
+/// The relay drops a connection that is silent for 600 s, and has room for one connection to this computer. So only a
+/// session whose own goal is under way hears its status again. With the `TICK` of `cu_link.rs` that is within 240 s.
 const STATUS_EVERY: u64 = 200_000;
 /// The relay says only after this time that a device is gone, because it could come back. Whatever was sent to it
 /// meanwhile did not arrive. A device that left right after a message left more than this before the relay says so.
@@ -192,6 +193,7 @@ struct Running {
     answered: bool,
     /// The engine could not be told to stop, so it has to be told again.
     stop_again: bool,
+    stop_asked: bool,
     /// The engine has said that it works on it.
     shown: bool,
 }
@@ -414,6 +416,10 @@ impl RemoteControl {
     }
 
     fn begin(&mut self, goal: Goal, kind: DeviceKind, sent: bool) {
+        if let Owner::Device(device) = &goal.owner {
+            let own = self.sessions.values_mut().filter(|s| s.device == *device);
+            own.for_each(|s| s.ending = None);
+        }
         self.running = Some(Running {
             goal,
             kind,
@@ -422,6 +428,7 @@ impl RemoteControl {
             hidden: vec![],
             answered: false,
             stop_again: false,
+            stop_asked: false,
             shown: false,
         });
     }
@@ -448,6 +455,9 @@ impl RemoteControl {
     fn stop(&mut self) -> Vec<Effect> {
         if self.running.as_ref().is_some_and(|r| !r.sent) {
             return self.end_goal(cancelled("It was stopped before it started."));
+        }
+        if let Some(running) = &mut self.running {
+            running.stop_asked = true;
         }
         vec![Effect::ToEngine(json!({ "t": "stop_agent" }))]
     }
@@ -863,6 +873,18 @@ impl RemoteControl {
             .filter(|goal| goal.owner != Owner::Desktop)
     }
 
+    /// Somebody wants the goal under way to end, also when the engine could not be told yet.
+    pub fn stop_asked(&self) -> bool {
+        self.running.as_ref().is_some_and(|r| r.stop_asked)
+    }
+
+    /// Whether the goal under way is one that the computer has to stay awake for: it works, or a person has to do
+    /// something. The pause of an agent can last for ever.
+    pub fn keeps_awake(&self) -> bool {
+        self.running.is_some()
+            && (self.question.is_some() || !self.paused || self.pause != Some(PausedBy::Agent))
+    }
+
     /// The devices that have a connection.
     pub fn connected(&self) -> BTreeSet<String> {
         self.sessions.values().map(|s| s.device.clone()).collect()
@@ -902,10 +924,14 @@ impl RemoteControl {
 
     /// The person stops whatever is under way. The engine is told as well, by the caller.
     pub fn local_stop(&mut self) -> Vec<Effect> {
-        if self.running.as_ref().is_some_and(|r| !r.sent) {
-            return self.stop();
+        match &mut self.running {
+            Some(running) if running.sent => {
+                running.stop_asked = true;
+                vec![]
+            }
+            Some(_) => self.stop(),
+            None => vec![],
         }
-        vec![]
     }
 
     /// The person pauses or goes on, on this computer. Returns what `not_paused_here` needs when that was not sent.
@@ -1007,7 +1033,9 @@ impl RemoteControl {
     pub fn tick(&mut self, now: u64) -> Vec<Effect> {
         self.now = self.now.max(now);
         for session in self.sessions.values_mut() {
-            if self.now - session.told_at >= STATUS_EVERY {
+            let running = self.running.as_ref();
+            let own = running.is_some_and(|r| r.is_of(&session.device));
+            if own && self.now - session.told_at >= STATUS_EVERY {
                 session.told = Value::Null;
             }
         }
@@ -1302,6 +1330,7 @@ pub(crate) mod tests {
         let messages = effects.iter().filter_map(|e| match e {
             Effect::ToSession { session, m } => {
                 assert!(is_desktop_message(m), "{m}");
+                assert!(is_known(m), "{m}");
                 (session == to).then(|| m.clone())
             }
             _ => None,
@@ -1393,14 +1422,27 @@ pub(crate) mod tests {
         json!({ "t": "error", "error": error, "detail": "x" })
     }
 
+    /// Whether this version of the other side has a sentence for what it says.
+    fn is_known(m: &Value) -> bool {
+        const STATES: &str = "off offline ready working waiting busy";
+        const ERRORS: &str =
+            "busy off not_yours unknown_device no_credits cloud_unreachable too_late bad_message";
+        let is_in = |list: &str, word: &Value| list.split(' ').any(|known| *word == known);
+        (m["t"] != "status" || is_in(STATES, &m["state"]))
+            && (m["t"] != "refused" || is_in(ERRORS, &m["error"]))
+    }
+
     /// `DesktopSchema` of `protocol/src/computer-use.ts`.
     fn is_desktop_message(m: &Value) -> bool {
         let text = |v: &Value, name: &str| v[name].is_string();
         let maybe_text = |v: &Value, name: &str| v.get(name).is_none_or(Value::is_string);
         let one_of =
             |name: &str, known: &[&str]| m[name].as_str().is_some_and(|v| known.contains(&v));
-        let device = m["device"].as_str().unwrap_or_default().chars().count();
-        (1..=128).contains(&device)
+        // A newer desktop can have more states and errors.
+        let short = |v: &Value, name: &str| {
+            (1..=128).contains(&v[name].as_str().unwrap_or_default().chars().count())
+        };
+        short(m, "device")
             && match m["t"].as_str() {
                 Some("status") => {
                     let goal = m.get("goal").is_some_and(|goal| {
@@ -1409,8 +1451,7 @@ pub(crate) mod tests {
                                 && goal["mine"].is_boolean()
                                 && maybe_text(goal, "text"))
                     });
-                    let states = ["off", "offline", "ready", "working", "waiting", "busy"];
-                    one_of("state", &states) && m["paused"].is_boolean() && goal
+                    short(m, "state") && m["paused"].is_boolean() && goal
                 }
                 Some("activity") => text(m, "goal") && m["at"].is_number() && text(m, "text"),
                 Some("result") => {
@@ -1444,17 +1485,7 @@ pub(crate) mod tests {
                     let what = [
                         "goal", "stop", "pause", "resume", "apps", "approve", "answer",
                     ];
-                    let errors = [
-                        "busy",
-                        "off",
-                        "not_yours",
-                        "unknown_device",
-                        "no_credits",
-                        "cloud_unreachable",
-                        "too_late",
-                        "bad_message",
-                    ];
-                    one_of("what", &what) && maybe_text(m, "id") && one_of("error", &errors)
+                    one_of("what", &what) && maybe_text(m, "id") && short(m, "error")
                 }
                 _ => false,
             }
@@ -2044,6 +2075,17 @@ pub(crate) mod tests {
                 1
             );
         }
+        // With a new goal the last one is old news.
+        let mut c = rig();
+        start(&mut c, "a", "goal-0001");
+        c.engine_event(&result(true, "Done."));
+        start(&mut c, "a", "goal-0002");
+        c.closed("a");
+        assert_eq!(
+            said(&c.opened("a2", AGENT, DeviceKind::Agent), "a2").len(),
+            1
+        );
+
         let mut c = rig();
         start(&mut c, "a", "goal-0001");
         c.goal_refused("goal-0001", "off");
@@ -2187,14 +2229,64 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn every_session_hears_something_before_the_relay_gives_up() {
-        let mut c = rig();
-        assert_eq!(c.tick(STATUS_EVERY - 1), vec![]);
-        let effects = c.tick(STATUS_EVERY);
-        for session in ["a", "b", "p"] {
-            assert_eq!(said(&effects, session), [status("ready", Value::Null)]);
+    fn knows_that_a_stop_was_asked_for() {
+        let stop = json!({ "t": "stop_agent" });
+        let stops: [fn(&mut RemoteControl); 4] = [
+            |c| drop(c.incoming("a", &with_id("stop", "goal-0001"))),
+            |c| drop(c.incoming("p", &with_id("stop", "goal-0001"))),
+            |c| drop(c.local_stop()),
+            |c| drop(c.device_removed(AGENT)),
+        ];
+        for ask in stops {
+            let mut c = rig();
+            assert!(!c.stop_asked());
+            start(&mut c, "a", "goal-0001");
+            // Not that of a goal which is not its own.
+            c.incoming("b", &with_id("stop", "goal-0001"));
+            c.device_removed(OTHER);
+            assert!(!c.stop_asked());
+            ask(&mut c);
+            assert!(c.stop_asked());
+            // Also when it could not be sent yet.
+            c.not_sent(&stop);
+            assert!(c.stop_asked());
+            c.engine_event(&result(false, "stopped"));
+            assert!(!c.stop_asked());
+            start(&mut c, "p", "goal-0002");
+            assert!(!c.stop_asked());
         }
-        assert_eq!(c.tick(STATUS_EVERY + 1), vec![]);
+    }
+
+    #[test]
+    fn only_a_session_with_a_goal_of_its_own_is_kept_from_the_relays_limit() {
+        let mut c = rig();
+        // Without a goal the relay ends the connection, so that others get in.
+        assert_eq!(c.tick(STATUS_EVERY), vec![]);
+        assert_eq!(c.tick(10 * STATUS_EVERY), vec![]);
+
+        let began = 10 * STATUS_EVERY;
+        start(&mut c, "a", "goal-0001");
+        assert_eq!(c.tick(began + STATUS_EVERY - 1), vec![]);
+        let own = json!({ "id": "goal-0001", "mine": true, "text": "Share the note" });
+        let effects = c.tick(began + STATUS_EVERY);
+        assert_eq!(said(&effects, "a"), [status("working", own.clone())]);
+        assert_eq!(effects.len(), 1, "not to the others");
+        assert_eq!(c.tick(began + STATUS_EVERY + 1), vec![]);
+
+        // While it waits for a person, and while it is paused.
+        c.engine_event(&approval("q1"));
+        let effects = c.tick(began + 3 * STATUS_EVERY);
+        assert_eq!(said(&effects, "a"), [status("waiting", own.clone())]);
+        c.engine_event(&closed("q1", "answered"));
+        let mut paused = engine_status("agent", "Share the note".into());
+        paused["paused"] = true.into();
+        c.engine_event(&paused);
+        let effects = c.tick(began + 5 * STATUS_EVERY);
+        assert_eq!(said(&effects, "a")[0]["paused"], true);
+        assert_eq!(effects.len(), 1);
+
+        c.engine_event(&result(true, "Done."));
+        assert_eq!(c.tick(began + 9 * STATUS_EVERY), vec![]);
         assert!(STATUS_EVERY + crate::cu_link::TICK.as_millis() as u64 <= 240_000);
     }
 

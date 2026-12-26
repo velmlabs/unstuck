@@ -439,16 +439,20 @@ impl<B: SecretBackend> SecretsStore<B> {
         self.backend.delete(&self.service, &device_entry(id)?)
     }
 
-    /// The desktop token when this computer is signed in to Unstuck Cloud, `None` when it is not. Both are looked at in
+    /// The desktop token when this computer is signed in to Unstuck Cloud, `None` when it has a relay of one's own, and
+    /// an error when it is signed in nowhere. Both are looked at in
     /// one go, so that the token of another relay is never taken for one of Cloud.
     pub fn cloud_desktop_token(&self) -> Result<Option<String>, String> {
         let mut guard = self.cache.lock().expect("lock poisoned");
         let map = self.ensure_loaded(&mut guard)?;
-        if map.get(KEY_MODE).map(String::as_str) != Some(MODE_CLOUD) {
-            return Ok(None);
+        let present = |key: &str| map.get(key).filter(|v| !v.is_empty());
+        let token = present(KEY_DESKTOP_TOKEN);
+        match present(KEY_MODE).map(String::as_str) {
+            Some(MODE_CLOUD) => token.cloned().map(Some).ok_or("not signed in".into()),
+            // Before there were modes, a token was that of a relay of one's own.
+            None if token.is_none() => Err("not signed in".into()),
+            _ => Ok(None),
         }
-        let token = map.get(KEY_DESKTOP_TOKEN).filter(|t| !t.is_empty());
-        token.cloned().map(Some).ok_or("not signed in".into())
     }
 
     pub fn load_start_secrets(&self) -> Result<Option<StoredSidecarSecrets>, String> {
@@ -538,20 +542,28 @@ pub(crate) mod tests {
     }
 
     /// As in the app, but without a look at what this computer has stored.
-    pub fn signed_out() -> SecretsState {
+    pub fn with_own_relay() -> SecretsState {
         let store = SecretsState::default();
-        *store.cache.lock().unwrap() = Some(Ok(HashMap::new()));
+        let stored = HashMap::from([(KEY_MODE.into(), MODE_SELF_HOSTED.into())]);
+        *store.cache.lock().unwrap() = Some(Ok(stored));
         store
     }
 
     #[test]
     fn the_token_for_cloud_is_never_that_of_another_relay() {
         let store = SecretsStore::new(SERVICE_NAME, InMemoryBackend::default());
-        assert_eq!(store.cloud_desktop_token(), Ok(None));
+        // Signed out: nobody knows whether it costs something.
+        assert!(store.cloud_desktop_token().is_err());
+        store.set(KEY_DESKTOP_TOKEN, "").unwrap();
+        assert!(store.cloud_desktop_token().is_err());
+        // Paired with a relay of one's own before there was a mode.
         store.set(KEY_DESKTOP_TOKEN, "usdt_1").unwrap();
         assert_eq!(store.cloud_desktop_token(), Ok(None));
         store.set(KEY_MODE, MODE_SELF_HOSTED).unwrap();
         assert_eq!(store.cloud_desktop_token(), Ok(None));
+        store.set(KEY_DESKTOP_TOKEN, "").unwrap();
+        assert_eq!(store.cloud_desktop_token(), Ok(None));
+        store.set(KEY_DESKTOP_TOKEN, "usdt_1").unwrap();
         store.set(KEY_MODE, MODE_CLOUD).unwrap();
         assert_eq!(store.cloud_desktop_token(), Ok(Some("usdt_1".into())));
         store.delete(KEY_DESKTOP_TOKEN).unwrap();
