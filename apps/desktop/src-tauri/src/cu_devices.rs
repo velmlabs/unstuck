@@ -35,6 +35,7 @@ const NO_ADB: &str =
     "Unstuck needs adb to reach a phone. Install the Android SDK Platform-Tools first.";
 const NO_CONSENT: &str =
     "Agree first that text and pictures of the phone's screen are sent to the model service.";
+const NAME_TAKEN: &str = "Another device has this name. Choose another one.";
 const NOT_READY: &str = "This phone is not connected, or it has not allowed this computer yet.";
 
 /// What the person can change about a device.
@@ -167,6 +168,16 @@ impl Phones {
 
     fn has_serial(&self, serial: &str) -> bool {
         self.phones.iter().any(|p| p.serial == serial)
+    }
+
+    /// Two devices with one name would look the same in a question. `id` is that of the device that wants it.
+    fn check_name_is_free(&self, name: &str, id: &str) -> Result<(), String> {
+        let others = self.phones.iter().filter(|p| p.settings.id != id);
+        let mut names = others.map(|p| p.settings.name.as_str()).chain([HERE_NAME]);
+        if names.any(|other| other.to_lowercase() == name.to_lowercase()) {
+            return Err(NAME_TAKEN.into());
+        }
+        Ok(())
     }
 }
 
@@ -308,6 +319,7 @@ fn add(
     let id = std::iter::repeat_with(new_id)
         .find(|id| list.get(id).is_none())
         .expect("there are more ids than phones");
+    list.check_name_is_free(&name, &id)?;
     let CuSettings {
         apps,
         max_steps,
@@ -347,14 +359,18 @@ fn change_phone(
     stop: impl FnOnce(),
 ) -> Result<(), String> {
     let mut list = Phones::load(data_dir)?;
-    let phone = list.get_mut(&next.id)?;
+    let before = list.get_mut(&next.id)?.settings.name.clone();
     let checked = clean_name(&next.name).and_then(|name| {
+        if name != before {
+            list.check_name_is_free(&name, &next.id)?;
+        }
         let next = DeviceSettings {
             name,
             ..next.clone()
         };
         with_models(&next, data_dir).check().map(|()| next)
     });
+    let phone = list.get_mut(&next.id)?;
     if !next.enabled {
         match &checked {
             Ok(next) => phone.settings = next.clone(),
@@ -1024,6 +1040,35 @@ mod tests {
             assert_eq!(check_known(&folder.0, unknown).is_ok(), unknown == "here");
         }
         assert_eq!(check_known(&folder.0, &id), Ok(()));
+    }
+
+    #[test]
+    fn each_device_has_a_name_of_its_own() {
+        let folder = Folder::agreed("names");
+        let taken = Err(NAME_TAKEN.to_string());
+        let a = folder.add("A", "Pixel 7").unwrap();
+        assert_eq!(folder.add("B", " pixel 7 "), taken);
+        assert_eq!(folder.add("B", "this COMPUTER"), taken);
+        let b = folder.add("B", "Pixel 7 2").unwrap();
+
+        let named = |id: &str, name: &str| DeviceSettings {
+            name: name.into(),
+            ..folder.settings(id)
+        };
+        let set = |next: &DeviceSettings| change(&folder, next, false).0;
+        assert_eq!(set(&named(&b, "PIXEL 7")).map(|_| String::new()), taken);
+        assert_eq!(set(&named(&a, "PIXEL 7")), Ok(()), "its own");
+
+        // Two phones from before can share a name: everything else about them can still be changed.
+        let mut list = Phones::load(&folder.0).unwrap();
+        list.get_mut(&b).unwrap().settings.name = "Pixel 7".into();
+        list.save(&folder.0).unwrap();
+        let steps = DeviceSettings {
+            max_steps: 5,
+            ..folder.settings(&b)
+        };
+        assert_eq!(set(&steps), Ok(()));
+        assert_eq!(folder.settings(&b), steps);
     }
 
     #[test]

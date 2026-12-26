@@ -51,16 +51,25 @@ export function useCuSettings(api: CuSettingsApi) {
   return { settings, error, busy, refused, change, clearError: () => setError(null) };
 }
 
-export function CuSwitch({ on, disabled, onChange }: { on: boolean; disabled: boolean; onChange: (on: boolean) => void }) {
+interface CuSwitchProps {
+  /** For a phone, not for this computer. */
+  phone: boolean;
+  on: boolean;
+  disabled: boolean;
+  onChange: (on: boolean) => void;
+}
+
+export function CuSwitch({ phone, on, disabled, onChange }: CuSwitchProps) {
   return (
     <label className="row">
       <input type="checkbox" role="switch" checked={on} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
-      <strong>Switch on computer use</strong>
+      <strong>{phone ? 'Use this phone' : 'Switch on computer use'}</strong>
     </label>
   );
 }
 
 export interface CuSettingsProps {
+  phone: boolean;
   settings: Settings;
   api: CuSettingsApi;
   state: CuState;
@@ -71,7 +80,7 @@ export interface CuSettingsProps {
   onChange: (work: () => Promise<void>) => Promise<boolean>;
 }
 
-export function CuSettings({ settings, api, state, goalUnderWay, busy, onChange }: CuSettingsProps) {
+export function CuSettings({ phone, settings, api, state, goalUnderWay, busy, onChange }: CuSettingsProps) {
   const locked = goalUnderWay || busy;
   const save = (next: Partial<Settings>) => onChange(() => api.set({ ...settings, ...next }));
   const { planner, quick } = settings;
@@ -85,11 +94,14 @@ export function CuSettings({ settings, api, state, goalUnderWay, busy, onChange 
       ) : null}
 
       <section className="card stack">
-        <CuSwitch on={settings.enabled} disabled={locked} onChange={(enabled) => void save({ enabled })} />
+        <CuSwitch phone={phone} on={settings.enabled} disabled={locked} onChange={(enabled) => void save({ enabled })} />
       </section>
 
       <section className="card stack">
-        <h2 style={{ margin: 0, fontSize: 15 }}>Models</h2>
+        <div>
+          <h2 style={{ margin: 0, fontSize: 15 }}>Models</h2>
+          <p className="card-subtitle">All your devices share these.</p>
+        </div>
         <Model title="Planning" model={planner} disabled={locked} onSave={(url) => save({ planner: { ...planner, url } })} />
         <ModelKey name={planner.key_env} api={api} disabled={locked} onChange={onChange} />
         <Model title="Quick decisions" model={quick} disabled={locked} onSave={(url) => save({ quick: { ...quick, url } })} />
@@ -235,7 +247,7 @@ function Apps({ state, ticked, disabled, onTick }: AppsProps) {
   const apps = offeredApps(state.apps, ticked);
   let missing = 'No apps to show.';
   if (state.appsAsked) missing = 'Looking for apps…';
-  else if (state.status?.state !== 'ready') missing = 'The apps show here once computer use is running.';
+  else if (state.status?.state !== 'ready') missing = 'The apps show here once the device is ready.';
   return (
     <section className="card stack" aria-label="Apps">
       <h2 style={{ margin: 0, fontSize: 15 }}>Apps the agent may use</h2>
@@ -330,7 +342,7 @@ function Logs({ api, disabled, onChange }: { api: CuSettingsApi; disabled: boole
     <section className="card stack">
       <h2 style={{ margin: 0, fontSize: 15 }}>Where logs are kept</h2>
       <p className="muted" style={{ margin: 0 }}>
-        The logs of each goal and pictures of your screen stay in this folder until you delete them.
+        The logs of each goal and pictures of the screen stay in this folder until you delete them.
       </p>
       <code className="cu-text">{folder}</code>
       <div className="row">

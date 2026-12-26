@@ -5,7 +5,6 @@ import type { AuthMode } from './auth';
 export type HubTab =
   | 'overview'
   | 'browsers'
-  | 'computer-use'
   | 'history'
   | 'activity'
   | 'keys'
@@ -138,7 +137,6 @@ export interface TabDescriptor {
 const CLOUD_TABS: TabDescriptor[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'browsers', label: 'Browsers & Sessions' },
-  { id: 'computer-use', label: 'Computer use' },
   { id: 'inbox', label: 'Inbox' },
   { id: 'devices', label: 'Devices' },
   { id: 'history', label: 'History' },
@@ -150,7 +148,6 @@ const CLOUD_TABS: TabDescriptor[] = [
 const SELF_HOSTED_TABS: TabDescriptor[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'browsers', label: 'Browsers & Sessions' },
-  { id: 'computer-use', label: 'Computer use' },
   { id: 'devices', label: 'Devices' },
   { id: 'activity', label: 'Activity' },
   { id: 'settings', label: 'Settings' },

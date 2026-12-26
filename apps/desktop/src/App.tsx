@@ -9,7 +9,7 @@ import type {
   SidecarStatusState,
 } from './bridge';
 import { createCloudApi, type CloudApi, type CloudTransport } from './cloud-api';
-import { createCuState, HERE, type CuHub, type CuOpenQuestion } from './computer-use';
+import type { CuHub, CuOpenQuestion } from './computer-use';
 import { EngineError } from './components/EngineError';
 import { AgentName } from './components/AgentName';
 import { KeyBadge } from './components/KeyBadge';
@@ -18,16 +18,17 @@ import { UpdateBanner } from './components/UpdateBanner';
 import { cancelTakeover } from './cancel';
 import type { ControlDevicesApi } from './control-devices';
 import { windowOfQuestion, type CuWindowLabel, type CuWindows } from './cu-question';
+import type { CuDevicesApi } from './cu-devices';
 import type { CuSettingsApi } from './cu-settings';
 import { createInboxPoller, validateViewerUrl, type InboxFetch, type InboxPoller, type InboxState } from './inbox';
 import { isMac } from './platform';
 import { Approve } from './screens/Approve';
 import { Billing } from './screens/Billing';
 import { Browsers } from './screens/Browsers';
-import { ComputerUse } from './screens/ComputerUse';
 import { CuApprove } from './screens/CuApprove';
 import { CuNeedsYou } from './screens/CuNeedsYou';
 import { Devices } from './screens/Devices';
+import { LiveDevices } from './screens/LiveDevices';
 import { SetupGuide } from './screens/SetupGuide';
 import { History } from './screens/History';
 import { Inbox } from './screens/Inbox';
@@ -55,7 +56,6 @@ import type { UpdateStatus, Updates } from './updates';
 const TAB_TITLES: Record<HubTab, string> = {
   overview: 'Overview',
   browsers: 'Browsers & Sessions',
-  'computer-use': 'Computer use',
   inbox: 'Live Inbox',
   devices: 'Devices',
   history: 'History',
@@ -66,7 +66,7 @@ const TAB_TITLES: Record<HubTab, string> = {
 };
 
 /** The tabs that work without an account. */
-const SIGNED_OUT_TABS: readonly HubTab[] = ['browsers', 'computer-use', 'devices', 'settings'];
+const SIGNED_OUT_TABS: readonly HubTab[] = ['browsers', 'devices', 'settings'];
 
 export type WindowKind = 'main' | 'approve' | 'needs-you' | 'cu-approve' | 'cu-needs-you';
 
@@ -106,12 +106,11 @@ export interface AppProps {
   computerUse?: CuHub;
   cuWindows?: CuWindows;
   cuSettings?: CuSettingsApi;
+  cuDevices?: CuDevicesApi;
   /** The devices that may control this computer. */
   controlDevices?: ControlDevicesApi;
 }
 
-const EMPTY_CU_STATE = createCuState();
-const noCuState = () => EMPTY_CU_STATE;
 const NO_CU_QUESTIONS: readonly CuOpenQuestion[] = [];
 const noCuQuestions = () => NO_CU_QUESTIONS;
 const noCuUpdates = () => () => undefined;
@@ -155,6 +154,7 @@ export function App({
   computerUse,
   cuWindows,
   cuSettings,
+  cuDevices,
   controlDevices,
 }: AppProps) {
   const settingsStore = useMemo(() => providedStore ?? createBrowserSettingsStore(), [providedStore]);
@@ -174,8 +174,6 @@ export function App({
   const [initialApprove, setInitialApprove] = useState<PendingApproval | null>(null);
   const [initialNeedsYou, setInitialNeedsYou] = useState<NeedsYouPrompt | null>(null);
   const [inboxState, setInboxState] = useState<InboxState>(EMPTY_INBOX_STATE);
-  const cuHere = computerUse?.device(HERE);
-  const cuState = useSyncExternalStore(cuHere?.subscribe ?? noCuUpdates, cuHere?.getState ?? noCuState);
   const cuQuestions = useSyncExternalStore(computerUse?.subscribe ?? noCuUpdates, computerUse?.questions ?? noCuQuestions);
   const inboxPollerRef = useRef<InboxPoller | null>(null);
   const pendingPkceRef = useRef<PkceSession | null>(null);
@@ -316,7 +314,6 @@ export function App({
   }, [windowKind, windows, sidecarState.needsYou]);
 
   // The windows of computer use open here and close themselves: only they know whether another question came.
-  const cuQuestion = cuState.question;
   const seenCuQuestionsRef = useRef(NO_CU_QUESTIONS);
   useEffect(() => {
     if (windowKind !== 'main' || !cuWindows) return;
@@ -563,14 +560,13 @@ export function App({
     return <Question hub={computerUse} windows={cuWindows} />;
   }
 
-  const computerUseScreen = cuHere && cuSettings ? (
-    <ComputerUse
-      state={cuState}
-      bridge={cuHere}
+  const liveDevices = computerUse && cuSettings && cuDevices ? (
+    <LiveDevices
+      hub={computerUse}
       settingsApi={cuSettings}
-      onShowQuestion={() => {
-        if (cuQuestion) void cuWindows?.open(windowOfQuestion(cuQuestion), HERE);
-      }}
+      devicesApi={cuDevices}
+      onShowQuestion={({ device, question }) => void cuWindows?.open(windowOfQuestion(question), device)}
+      onOpenLink={(url) => void openExternal?.(url)}
     />
   ) : null;
 
@@ -736,8 +732,6 @@ export function App({
                   onOpenBrowser={(profileId) => bridge.openAgentBrowser(profileId)}
                   onStopAgent={() => bridge.stopAgent()}
                 />
-              ) : activeTab === 'computer-use' ? (
-                computerUseScreen
               ) : activeTab === 'devices' ? (
                 <Devices
                   key="signed-out"
@@ -745,6 +739,7 @@ export function App({
                   onCopy={copyText}
                   controlDevices={controlDevices}
                   onControlRemoved={forgetDevice}
+                  live={liveDevices}
                 />
               ) : activeTab === 'settings' ? (
                 <Settings
@@ -909,8 +904,6 @@ export function App({
           />
         ) : null}
 
-        {activeTab === 'computer-use' ? computerUseScreen : null}
-
         {activeTab === 'inbox' && session.mode === 'cloud' ? (
           <Inbox
             items={inboxState.items}
@@ -952,6 +945,7 @@ export function App({
             currentDesktopId={session.desktopId}
             controlDevices={controlDevices}
             onControlRemoved={forgetDevice}
+            live={liveDevices}
           />
         ) : null}
 

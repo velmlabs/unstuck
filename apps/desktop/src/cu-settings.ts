@@ -30,11 +30,11 @@ export interface CuSettingsApi {
   setKey(name: string, value: string): Promise<void>;
   /** Deletes the logs and pictures of all goals. */
   deleteRuns(): Promise<void>;
-  /** Where they are. */
-  runsFolder(): Promise<string>;
+  /** Where they are. Without a phone's id: those of this computer. */
+  runsFolder(phone?: string): Promise<string>;
 }
 
-export function createCuSettingsApi(invoke: TauriIpcDeps['invoke'], runsFolder: () => Promise<string>): CuSettingsApi {
+export function createCuSettingsApi(invoke: TauriIpcDeps['invoke'], runsFolder: CuSettingsApi['runsFolder']): CuSettingsApi {
   return {
     get: () => invoke<CuSettings>('cu_get_settings'),
     set: (next) => invoke<void>('cu_set_settings', { next }),

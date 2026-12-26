@@ -1,0 +1,523 @@
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { LivePicture } from '../components/LivePicture';
+import type { CuBridge, CuState } from '../computer-use';
+import { changeDevice, deviceLabel, isNameTaken, NAME_TAKEN, phoneSettingsApi, type CuDevice, type CuDevicesApi } from '../cu-devices';
+import type { CuSettingsApi } from '../cu-settings';
+import { isMac } from '../platform';
+import { CuSettings, CuSwitch, useCuSettings, type CuSettingsProps } from './CuSettings';
+import { DeviceBadge } from './LiveDevices';
+
+export interface DeviceViewProps {
+  device: CuDevice;
+  otherNames: string[];
+  bridge: CuBridge;
+  /** Of this computer, with the models that all devices share. */
+  settingsApi: CuSettingsApi;
+  devicesApi: CuDevicesApi;
+  /** Shows the window of the open question again. */
+  onShowQuestion: (question: NonNullable<CuState['question']>) => void;
+  /** Something about the device may have changed. */
+  onChanged: () => Promise<void>;
+  onRemoved: () => void;
+}
+
+/** Kept while Unstuck is open. */
+const SHOW_PICTURE = 'cu-show-picture';
+
+/** They only need an app to write in, or none. */
+const READY_MADE_GOALS = [
+  'Write a note that says hello and save it',
+  'Write a shopping list with five things and save it',
+  'Tell me what is on the screen',
+];
+
+/** One device: what is on its screen, what it does, and its settings. */
+export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi, onShowQuestion, onChanged, onRemoved }: DeviceViewProps) {
+  const state = useSyncExternalStore(bridge.subscribe, bridge.getState);
+  const isPhone = device.kind === 'phone';
+  const api = useMemo(
+    () => (isPhone ? phoneSettingsApi(device.id, settingsApi, devicesApi) : settingsApi),
+    [isPhone, device.id, settingsApi, devicesApi],
+  );
+  const store = useCuSettings(api);
+  const { settings, error: settingsError, busy } = store;
+  const [view, setView] = useState<'goal' | 'settings'>('goal');
+  const [goal, setGoal] = useState('');
+  const [showPicture, setShowPicture] = useState(() => sessionStorage.getItem(SHOW_PICTURE) === 'yes');
+  const [sendError, setSendError] = useState<string | null>(null);
+  const { status, question, activity, result, error } = state;
+  // A `ready` from before can still arrive after a goal was sent, so the status alone doesn't tell.
+  const underWay = state.goalSent || Boolean(status?.goal);
+  const enabled = settings?.enabled ?? device.enabled;
+  const isOff = !enabled && !underWay;
+  const inSettings = view === 'settings' && settings !== null && !isOff;
+  const isReady = status?.state === 'ready';
+  const isLive = status !== null && status.state !== 'offline';
+  // The engine of a phone that is only unplugged goes on looking for it.
+  const isUnplugged = isPhone && status?.state === 'offline' && !underWay && (!error || error.error === 'device');
+  const canWrite = !underWay && !busy && Boolean(settings?.apps.length);
+  const canStart = canWrite && isReady && !state.appsAsked && goal.trim() !== '';
+
+  // At each start of the engine as well. Not during a goal: the engine does one thing at a time.
+  const wantsApps = inSettings && isReady && !underWay;
+  useEffect(() => {
+    if (wantsApps) void send(() => bridge.askApps());
+  }, [wantsApps, bridge]);
+
+  async function change(work: () => Promise<void>): Promise<boolean> {
+    const ok = await store.change(work);
+    await onChanged();
+    return ok;
+  }
+
+  function show(next: typeof view) {
+    store.clearError();
+    setSendError(null);
+    setView(next);
+  }
+  const openSettings = settings && !inSettings && !isOff ? () => show('settings') : undefined;
+
+  async function send(action: () => Promise<void>): Promise<boolean> {
+    setSendError(null);
+    try {
+      await action();
+      return true;
+    } catch (err) {
+      setSendError(err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }
+
+  async function switchOn() {
+    if (settings && (await change(() => api.set({ ...settings, enabled: true })))) {
+      setView(settings.apps.length > 0 || isPhone ? 'goal' : 'settings');
+    }
+  }
+
+  function switchPicture(on: boolean) {
+    sessionStorage.setItem(SHOW_PICTURE, on ? 'yes' : 'no');
+    setShowPicture(on);
+  }
+
+  async function handleStart(e: FormEvent) {
+    e.preventDefault();
+    if (canStart && (await send(() => bridge.sendGoal(goal.trim())))) setGoal('');
+  }
+
+  /** Enter starts, as in a box of one line. */
+  function handleKey(e: KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing) return;
+    void handleStart(e);
+  }
+
+  const notices = (
+    <>
+      {sendError ? <Alert>{sendError}</Alert> : null}
+      {settingsError ? <Alert>{settingsError}</Alert> : null}
+      {error && !isUnplugged ? <CuError error={error} phone={isPhone} onOpenSettings={openSettings} /> : null}
+      {question ? (
+        <div className="connect-banner" role="status">
+          <span className="cu-text">
+            <strong>The agent asks you:</strong> {question.text}
+          </span>
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => onShowQuestion(question)}>
+            Show question
+          </button>
+        </div>
+      ) : null}
+    </>
+  );
+
+  if (inSettings) {
+    return (
+      <div className="stack device-settings">
+        <div className="card stack">
+          <div className="between">
+            <h2 className="device-title">Settings of {device.name}</h2>
+            <button type="button" className="btn btn-sm" autoFocus onClick={() => show('goal')}>
+              Back
+            </button>
+          </div>
+          {notices}
+        </div>
+        {isPhone ? (
+          <PhoneName
+            name={device.name}
+            otherNames={otherNames}
+            disabled={underWay || busy}
+            onSave={(name) => change(() => changeDevice(devicesApi, device.id, { name }))}
+          />
+        ) : null}
+        <CuSettings
+          key={store.refused}
+          phone={isPhone}
+          settings={settings}
+          api={api}
+          state={state}
+          goalUnderWay={underWay}
+          busy={busy}
+          onChange={change}
+        />
+        {isPhone ? (
+          <RemovePhone
+            name={device.name}
+            busy={busy}
+            onRemove={async () => {
+              if (await change(() => devicesApi.remove(device.id))) onRemoved();
+            }}
+          />
+        ) : null}
+      </div>
+    );
+  }
+
+  let screen: ReactNode = null;
+  if (isPhone) {
+    screen = isOff ? (
+      <div className="live-picture phone-frame">
+        <span className="live-picture-note">Off</span>
+      </div>
+    ) : (
+      <LivePicture source={bridge} live={isLive} phone label={device.name} />
+    );
+  } else if (!isOff) {
+    screen = (
+      <>
+        <label className="row">
+          <input type="checkbox" role="switch" checked={showPicture} onChange={(e) => switchPicture(e.target.checked)} />
+          Show live picture
+        </label>
+        {showPicture ? <LivePicture source={bridge} live={isLive} viewOnly label={device.name} /> : null}
+      </>
+    );
+  }
+
+  let work: ReactNode;
+  if (isOff) {
+    work = isPhone ? (
+      <>
+        <span>This phone is off. The agent can&apos;t see or use it.</span>
+        <CuSwitch phone on={false} disabled={busy || !settings} onChange={() => void switchOn()} />
+      </>
+    ) : (
+      <FirstRun disabled={busy || !settings} onSwitchOn={switchOn} />
+    );
+  } else if (!settings && !settingsError && !underWay) {
+    work = <p className="muted">Loading…</p>;
+  } else {
+    work = (
+      <>
+        {isUnplugged ? (
+          <div className="muted">
+            This phone is not connected. Check its cable and unlock it. It comes back by itself.
+            {error?.detail ? <code className="error-detail">{error.detail}</code> : null}
+          </div>
+        ) : null}
+        {!isLive && !underWay && !isUnplugged ? (
+          <div className="between">
+            <span className="muted">
+              {isPhone ? 'This phone' : 'Computer use'} is not {status ? 'ready' : 'running'}. It can take a moment to start.
+            </span>
+            {settings ? (
+              <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void change(() => api.set(settings))}>
+                Start it again
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {settings?.apps.length === 0 ? <span>Tick an app in Settings first.</span> : null}
+        <form className="stack" onSubmit={(e) => void handleStart(e)}>
+          <textarea
+            className="input device-goal"
+            rows={2}
+            aria-label="Goal"
+            placeholder={underWay ? 'Starting…' : 'What should the agent do?'}
+            value={underWay ? (status?.goal ?? '') : goal}
+            readOnly={underWay}
+            disabled={!underWay && !canWrite}
+            onChange={(e) => setGoal(e.target.value)}
+            onKeyDown={handleKey}
+          />
+          <div className="between">
+            {openSettings ? (
+              <button type="button" className="btn" onClick={openSettings}>
+                Settings
+              </button>
+            ) : (
+              <span />
+            )}
+            <div className="row">
+              {underWay ? (
+                <>
+                  {status?.paused ? (
+                    <button type="button" className="btn" onClick={() => void send(() => bridge.resume())}>
+                      Resume
+                    </button>
+                  ) : (
+                    <button type="button" className="btn" onClick={() => void send(() => bridge.pause())}>
+                      Pause
+                    </button>
+                  )}
+                  <button type="button" className="btn btn-danger" onClick={() => void send(() => bridge.stop())}>
+                    Stop
+                  </button>
+                </>
+              ) : (
+                <button type="submit" className="btn btn-primary" disabled={!canStart}>
+                  Start
+                </button>
+              )}
+            </div>
+          </div>
+        </form>
+        {goal === '' && !underWay && isLive && settings?.apps.length ? (
+          <div className="ready-goals" role="group" aria-label="Ready-made goals">
+            {READY_MADE_GOALS.map((text) => (
+              <button key={text} type="button" className="btn btn-sm" disabled={!canWrite} onClick={() => setGoal(text)}>
+                {text}
+              </button>
+            ))}
+          </div>
+        ) : null}
+        {result ? <Result result={result} /> : null}
+        <Activity lines={activity} />
+      </>
+    );
+  }
+
+  return (
+    <section className={`card device-view${isPhone ? ' device-view-phone' : ''}`} aria-label={device.name}>
+      <div className="device-view-head">
+        <h2 className="device-title">{device.name}</h2>
+        <DeviceBadge label={deviceLabel(enabled, state)} />
+      </div>
+      {screen ? <div className="device-view-screen stack">{screen}</div> : null}
+      <div className="device-view-work stack">
+        {notices}
+        {work}
+      </div>
+    </section>
+  );
+}
+
+function Alert({ children }: { children: ReactNode }) {
+  return (
+    <div className="error-banner" role="alert">
+      {children}
+    </div>
+  );
+}
+
+function FirstRun({ disabled, onSwitchOn }: { disabled: boolean; onSwitchOn: () => Promise<void> }) {
+  return (
+    <>
+      <p style={{ margin: 0 }}>
+        An agent works in the apps on this computer for you. You give it a goal, see what it does, and can pause or stop it at
+        any time. It asks you before it does anything that others will see.
+      </p>
+      <strong>Text and pictures of your screen are sent to the model service you choose.</strong>
+      <CuSwitch phone={false} on={false} disabled={disabled} onChange={() => void onSwitchOn()} />
+      <p className="muted" style={{ margin: 0 }}>
+        After that you add your model keys and tick the apps that the agent may use. Some copies of Unstuck come without the
+        program that computer use needs. It can&apos;t be switched on there.
+      </p>
+    </>
+  );
+}
+
+/** Stays at the newest line, unless the person scrolled up. */
+function Activity({ lines }: { lines: CuState['activity'] }) {
+  const box = useRef<HTMLDivElement>(null);
+  const atEnd = useRef(true);
+  useEffect(() => {
+    const el = box.current!;
+    if (atEnd.current) el.scrollTop = el.scrollHeight;
+  }, [lines]);
+
+  return (
+    <div
+      className="device-activity"
+      ref={box}
+      tabIndex={0}
+      role="group"
+      aria-label="Activity"
+      onScroll={({ currentTarget: el }) => {
+        atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 20;
+      }}
+    >
+      {lines.length === 0 ? <span className="muted">What the agent does shows here.</span> : null}
+      <ol className="timeline">
+        {lines.map((line, i) => (
+          <li key={`${line.at}-${i}`} className="timeline-item">
+            <span className="timeline-time">{new Date(line.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+            <span className="cu-text">{line.text}</span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+interface PhoneNameProps {
+  name: string;
+  otherNames: string[];
+  disabled: boolean;
+  onSave: (name: string) => ReturnType<CuSettingsProps['onChange']>;
+}
+
+function PhoneName({ name: stored, otherNames, disabled, onSave }: PhoneNameProps) {
+  const [name, setName] = useState(stored);
+  const isTaken = isNameTaken(name, otherNames);
+  return (
+    <form
+      className="card stack"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void onSave(name.trim());
+      }}
+    >
+      <h2 style={{ margin: 0, fontSize: 15 }}>Name</h2>
+      <div className="row">
+        <input
+          className="input"
+          style={{ flex: 1 }}
+          aria-label="Name of the phone"
+          maxLength={64}
+          value={name}
+          disabled={disabled}
+          onChange={(e) => setName(e.target.value)}
+        />
+        <button type="submit" className="btn" disabled={disabled || isTaken || !name.trim()}>
+          Save name
+        </button>
+      </div>
+      {isTaken ? <span role="alert">{NAME_TAKEN}</span> : null}
+    </form>
+  );
+}
+
+function RemovePhone({ name, busy, onRemove }: { name: string; busy: boolean; onRemove: () => Promise<void> }) {
+  const [asking, setAsking] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+
+  function keep() {
+    setAsking(false);
+    button.current?.focus();
+  }
+
+  return (
+    <section className="card between">
+      <span className="muted">The agent can no longer use this phone. You can add it again later.</span>
+      <button type="button" className="btn btn-danger" ref={button} disabled={busy} onClick={() => setAsking(true)}>
+        Remove this phone
+      </button>
+      {asking ? (
+        <div className="modal-backdrop" onKeyDown={(e) => (e.key === 'Escape' ? keep() : undefined)}>
+          <div className="card stack modal-card" role="dialog" aria-modal="true" aria-labelledby="remove-phone-title">
+            <h2 id="remove-phone-title" className="cu-text" style={{ margin: 0 }}>
+              Remove {name}?
+            </h2>
+            <p className="muted" style={{ margin: 0 }}>
+              Its activity and pictures on this computer are deleted, and a task that is under way ends. Your apps and data on the
+              phone stay.
+            </p>
+            <div className="row" style={{ justifyContent: 'flex-end' }}>
+              <button type="button" className="btn" autoFocus onClick={keep}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                onClick={() => {
+                  setAsking(false);
+                  void onRemove();
+                }}
+              >
+                Remove
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function SettingsButton({ onClick }: { onClick?: () => void }) {
+  return onClick ? (
+    <button type="button" className="btn btn-sm" onClick={onClick}>
+      Open settings
+    </button>
+  ) : null;
+}
+
+// Most goals cost less than a cent.
+const DOLLARS = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
+
+function Result({ result }: { result: NonNullable<CuState['result']> }) {
+  const seconds = Math.round(result.seconds);
+  let title = 'Not done';
+  if (result.cancelled) title = 'Stopped.';
+  else if (result.ok) title = result.confirmed ? 'Done' : 'The agent thinks it is done but could not see the result.';
+  return (
+    <section className="device-result" role="status" data-testid="cu-result">
+      <strong>{title}</strong>
+      {result.cancelled ? null : <span className="cu-text">{result.text}</span>}
+      <span className="muted tabular">
+        {seconds} {seconds === 1 ? 'second' : 'seconds'} · {DOLLARS.format(result.dollars)}
+      </span>
+    </section>
+  );
+}
+
+interface CuErrorProps {
+  error: NonNullable<CuState['error']>;
+  phone: boolean;
+  onOpenSettings?: () => void;
+}
+
+function CuError({ error, phone, onOpenSettings }: CuErrorProps) {
+  let message: ReactNode;
+  switch (error.error) {
+    case 'device':
+      if (phone) {
+        message = <strong>The phone can&apos;t be reached.</strong>;
+        break;
+      }
+      message = isMac() ? (
+        <>
+          <strong>macOS must let Unstuck see and control this computer.</strong> Open System Settings yourself and allow Unstuck
+          in both places, then quit Unstuck and open it again:
+          <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+            <li>System Settings › Privacy &amp; Security › Accessibility</li>
+            <li>System Settings › Privacy &amp; Security › Screen Recording</li>
+          </ul>
+        </>
+      ) : (
+        <strong>The agent can&apos;t see or control this computer.</strong>
+      );
+      break;
+    case 'models':
+      message = (
+        <>
+          <strong>Add a model key.</strong> <SettingsButton onClick={onOpenSettings} />
+        </>
+      );
+      break;
+    case 'settings':
+      message = (
+        <>
+          <strong>{phone ? 'This phone' : 'Computer use'} can&apos;t start.</strong> Correct its settings. <SettingsButton onClick={onOpenSettings} />
+        </>
+      );
+      break;
+    default:
+      message = <strong>Something went wrong.</strong>;
+  }
+  return (
+    <Alert>
+      {message}
+      {error.detail ? <code className="error-detail">{error.detail}</code> : null}
+    </Alert>
+  );
+}

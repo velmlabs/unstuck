@@ -1,6 +1,8 @@
 // The devices that computer use can work on, kept by Rust (src-tauri/src/cu_devices.rs). What they say comes through
 // `createCuHub` under the same id.
 import type { TauriIpcDeps } from './bridge';
+import type { CuState } from './computer-use';
+import type { CuSettingsApi } from './cu-settings';
 
 export interface CuDevice {
   /** `here`, or `phone-` and 8 hex digits. */
@@ -52,4 +54,70 @@ export function createCuDevicesApi(invoke: TauriIpcDeps['invoke']): CuDevicesApi
     deleteRuns: (device) => invoke<void>('cu_delete_runs', { device }),
     remove: (id) => invoke<void>('cu_remove_device', { id }),
   };
+}
+
+/** Changes some of what Rust keeps about a device now. */
+export async function changeDevice(devices: CuDevicesApi, id: string, next: Partial<CuDevice>): Promise<void> {
+  await devices.change({ ...(await findDevice(devices, id)), ...next });
+}
+
+async function findDevice(devices: CuDevicesApi, id: string): Promise<CuDevice> {
+  const device = (await devices.list()).find((d) => d.id === id);
+  if (!device) throw new Error('There is no such device.');
+  return device;
+}
+
+/** The settings of a phone in the form of those of this computer: its own apps and limits, and the shared models. */
+export function phoneSettingsApi(id: string, shared: CuSettingsApi, devices: CuDevicesApi): CuSettingsApi {
+  return {
+    ...shared,
+    async get() {
+      const [settings, { enabled, apps, max_steps, max_dollars }] = await Promise.all([shared.get(), findDevice(devices, id)]);
+      return { ...settings, enabled, apps, max_steps, max_dollars };
+    },
+    async set({ planner, quick, enabled, apps, max_steps, max_dollars }) {
+      const settings = await shared.get();
+      if (JSON.stringify([planner, quick]) !== JSON.stringify([settings.planner, settings.quick])) {
+        // The phones that are on start again with them.
+        await shared.set({ ...settings, planner, quick });
+      } else {
+        await changeDevice(devices, id, { enabled, apps, max_steps, max_dollars });
+      }
+    },
+    deleteRuns: () => devices.deleteRuns(id),
+    runsFolder: () => shared.runsFolder(id),
+  };
+}
+
+export type CuDeviceLabel = 'Ready' | 'Working' | 'Needs you' | 'Paused' | 'Off' | 'Not connected';
+
+/** The state of a device in words. */
+export function deviceLabel(enabled: boolean, { status, question, goalSent }: CuState): CuDeviceLabel {
+  if (question) return 'Needs you';
+  if (!enabled && !goalSent && !status?.goal) return 'Off';
+  if (!status || status.state === 'offline') return 'Not connected';
+  if (status.paused) return 'Paused';
+  if (status.state === 'needs_you') return 'Needs you';
+  return status.state === 'agent' || goalSent ? 'Working' : 'Ready';
+}
+
+/** The device to show first: one that needs the person, else one with a goal, else the last one, else the first. */
+export function deviceToOpen(devices: CuDevice[], labelOf: (device: CuDevice) => CuDeviceLabel, last: string | null): string | undefined {
+  const withLabel = (...labels: CuDeviceLabel[]) => devices.find((d) => labels.includes(labelOf(d)));
+  const device = withLabel('Needs you') ?? withLabel('Working', 'Paused') ?? devices.find((d) => d.id === last) ?? devices[0];
+  return device?.id;
+}
+
+/** Rust checks this too. */
+export function isNameTaken(name: string, others: string[]): boolean {
+  return others.some((other) => other.toLowerCase() === name.trim().toLowerCase());
+}
+
+export const NAME_TAKEN = 'Another device has this name. Choose another one.';
+
+/** The model, with a number when another device has that name. */
+export function suggestName(model: string, others: string[]): string {
+  let name = model;
+  for (let n = 2; isNameTaken(name, others); n += 1) name = `${model} ${n}`;
+  return name;
 }

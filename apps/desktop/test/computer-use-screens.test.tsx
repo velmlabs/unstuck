@@ -5,11 +5,12 @@ import { App, type WindowKind } from '../src/App';
 import type { StoredAuthSession } from '../src/auth';
 import { createSidecarBridge, type SidecarTransport } from '../src/bridge';
 import { createCuHub, type CuDeviceEvent, type CuEvent, type CuHubTransport } from '../src/computer-use';
-import { createCuDevicesApi, type CuDevice } from '../src/cu-devices';
+import { createCuDevicesApi, type CuDevice, type CuDevicesApi, type FoundPhone } from '../src/cu-devices';
 import type { CuWindows } from '../src/cu-question';
 import { createCuSettingsApi, type CuSettings, type CuSettingsApi } from '../src/cu-settings';
 import type { AppToPlan6, Plan6State, Plan6ToApp } from '../src/plan6';
 import { createBrowserSettingsStore, DEFAULT_LOCAL_SETTINGS } from '../src/state';
+import { WindowSeenContext, type WindowSeen } from '../src/window';
 import { createFakeAuth } from './fake-auth';
 
 (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -78,8 +79,45 @@ function fakeSettings(first: Partial<CuSettings>) {
     hasKey: vi.fn(async (name: string) => rust.keys.has(name)),
     setKey: vi.fn(async (name: string, value: string) => void rust.keys.set(name, value)),
     deleteRuns: vi.fn(async () => undefined),
-    runsFolder: vi.fn(async () => '/data/sh.unstuck.desktop/computer-use/runs'),
+    runsFolder: vi.fn(async (device?: string) => `/data/sh.unstuck.desktop/computer-use/${device ? `${device}/` : ''}runs`),
   } satisfies CuSettingsApi;
+  return { rust, api };
+}
+
+const phone = (id: string, more: Partial<CuDevice> = {}): CuDevice => ({
+  id,
+  kind: 'phone',
+  name: `Name of ${id}`,
+  apps: ['Photos'],
+  max_steps: 60,
+  max_dollars: 0.25,
+  enabled: true,
+  ...more,
+});
+
+/** The devices as Rust keeps them. This computer is what `settings` says. */
+function fakeDevices(settings: ReturnType<typeof fakeSettings>['rust'], phones: CuDevice[]) {
+  const rust = { phones, consent: true, adb: true, found: [] as FoundPhone[] };
+  const api = {
+    list: vi.fn(async () => {
+      const { apps, max_steps, max_dollars, enabled } = settings.settings;
+      return structuredClone<CuDevice[]>([
+        { id: 'here', kind: 'here', name: 'This computer', apps, max_steps, max_dollars, enabled },
+        ...rust.phones,
+      ]);
+    }),
+    findPhones: vi.fn(async () => structuredClone({ adb: rust.adb, phones: rust.found })),
+    phoneConsent: vi.fn(async () => rust.consent),
+    givePhoneConsent: vi.fn(async () => void (rust.consent = true)),
+    addPhone: vi.fn(async (_serial: string, name: string) => {
+      const id = `phone-${rust.phones.length + 1}`;
+      rust.phones = [...rust.phones, phone(id, { name, apps: [] })];
+      return id;
+    }),
+    change: vi.fn(async (next: CuDevice) => void (rust.phones = rust.phones.map((p) => (p.id === next.id ? next : p)))),
+    deleteRuns: vi.fn(async (_id: string) => undefined),
+    remove: vi.fn(async (id: string) => void (rust.phones = rust.phones.filter((p) => p.id !== id))),
+  } satisfies CuDevicesApi;
   return { rust, api };
 }
 
@@ -105,8 +143,9 @@ async function render(el: ReactElement): Promise<void> {
   await act(async () => root!.render(el));
 }
 
+/** On the page rather than in the sidebar, which has a "Settings" too. */
 const button = (label: string): HTMLButtonElement | undefined =>
-  [...container.querySelectorAll('button')].find((b) => b.textContent?.trim() === label);
+  [...(container.querySelector('.hub-content') ?? container).querySelectorAll('button')].find((b) => b.textContent?.trim() === label);
 
 async function click(label: string): Promise<void> {
   const el = button(label);
@@ -135,7 +174,7 @@ const kept = (device: string, question: Plan6ToApp) => ({
 });
 
 /** The app in one of its windows, with the engine and Rust's kept question played by the test. */
-async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?: boolean; settings?: Partial<CuSettings>; prepare?: (settings: ReturnType<typeof fakeSettings>) => void } = {}) {
+async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?: boolean; settings?: Partial<CuSettings>; phones?: CuDevice[]; windowSeen?: WindowSeen; prepare?: (settings: ReturnType<typeof fakeSettings>) => void } = {}) {
   const sent: AppToPlan6[] = [];
   /** The device of each command in `sent`. */
   const sentTo: string[] = [];
@@ -160,13 +199,15 @@ async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?
   } satisfies CuWindows;
   const settings = fakeSettings(opts.settings ?? { enabled: true, apps: ['Notes'] });
   opts.prepare?.(settings);
+  const devices = fakeDevices(settings.rust, opts.phones ?? []);
+  const openExternal = vi.fn(async () => undefined);
   const auth = createFakeAuth();
   if (!opts.signedOut) {
     auth.status.mockResolvedValue({ mode: 'self-hosted', relayUrl: 'https://relay.example' } as StoredAuthSession);
   }
   const store = createBrowserSettingsStore({ getItem: () => null, setItem: () => undefined } as unknown as Storage);
   store.load = () => ({ ...DEFAULT_LOCAL_SETTINGS, firstRunDone: true });
-  await render(
+  const app = (
     <App
       bridge={createSidecarBridge(silentSidecar)}
       auth={auth}
@@ -174,9 +215,12 @@ async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?
       computerUse={hub}
       cuWindows={windows}
       cuSettings={settings.api}
+      cuDevices={devices.api}
+      openExternal={openExternal}
       windowKind={windowKind}
-    />,
+    />
   );
+  await render(opts.windowSeen ? <WindowSeenContext.Provider value={opts.windowSeen}>{app}</WindowSeenContext.Provider> : app);
   const emitFrom = (device: string, ...events: CuEvent[]) =>
     act(async () => {
       for (const event of events) {
@@ -193,51 +237,67 @@ async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?
     windows,
     rust,
     settings,
+    devices,
+    openExternal,
+    hub,
     /** Like Rust: the kept question changes before the windows hear of it. */
     emit: (...events: CuEvent[]) => emitFrom('here', ...events),
     emitFrom,
   };
 }
 
-const goalBox = () => container.querySelector<HTMLInputElement>('input[aria-label="Goal"]')!;
+const goalBox = () => container.querySelector<HTMLTextAreaElement>('[aria-label="Goal"]')!;
+/** The box can't be written in. */
+const isLocked = () => goalBox().disabled || goalBox().readOnly;
+const goTo = (tab: string) =>
+  act(async () => [...container.querySelectorAll<HTMLButtonElement>('.nav-btn')].find((b) => b.textContent === tab)!.click());
 
 async function openScreen(opts: Parameters<typeof open>[1] = {}) {
   const app = await open('main', opts);
-  await act(async () => [...container.querySelectorAll<HTMLButtonElement>('.nav-btn')].find((b) => b.textContent === 'Computer use')!.click());
+  await goTo('Devices');
   return app;
 }
 
-describe('Computer use screen', () => {
+/** That of the chosen device. */
+const title = () => container.querySelector('.device-pane h2')!.textContent;
+
+describe('This computer on the Devices page', () => {
   it('sends a goal only when the engine is ready and there is one', async () => {
     const app = await openScreen();
     expect(container.textContent).toContain('This computer');
     expect(container.textContent).toContain('Computer use is not running.');
-    await type('input[aria-label="Goal"]', 'share the note');
+    await type('[aria-label="Goal"]', 'share the note');
     expect(button('Start')!.disabled).toBe(true);
     await app.emit(status('offline'));
     expect(button('Start')!.disabled).toBe(true);
     await app.emit(status('ready'));
-    await type('input[aria-label="Goal"]', '   ');
+    await type('[aria-label="Goal"]', '   ');
     expect(button('Start')!.disabled).toBe(true);
     // Enter in the box goes through the form, which a disabled button does not stop everywhere.
-    await act(async () => void container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
+    const press = (init: KeyboardEventInit) =>
+      act(async () => void goalBox().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init })));
+    await press({});
     expect(app.sent).toEqual([]);
     expect(button('Stop')).toBeUndefined();
 
-    await type('input[aria-label="Goal"]', ' share the note ');
-    await click('Start');
+    await type('[aria-label="Goal"]', ' share the note ');
+    await press({ shiftKey: true });
+    await press({ isComposing: true });
+    expect(app.sent).toEqual([]);
+    await press({});
     expect(app.sent).toEqual([{ t: 'goal', goal: 'share the note' }]);
     expect(goalBox().value).toBe('');
+    expect(goalBox().placeholder).toBe('Starting…');
     // Under way from the moment it is sent, before any status says so.
-    expect(goalBox().disabled).toBe(true);
+    expect(isLocked()).toBe(true);
     expect(button('Stop')).toBeDefined();
   });
 
   it('shows Stop and Pause during a goal, and Resume while paused', async () => {
     const app = await openScreen();
     await app.emit(status('agent', { goal: 'share the note' }));
-    expect(goalBox().disabled).toBe(true);
-    expect(container.textContent).toContain('share the note');
+    expect(isLocked()).toBe(true);
+    expect(goalBox().value).toBe('share the note');
     await click('Pause');
     await app.emit(status('agent', { goal: 'share the note', paused: true }));
     expect(button('Pause')).toBeUndefined();
@@ -246,14 +306,14 @@ describe('Computer use screen', () => {
     expect(app.sent).toEqual([{ t: 'pause' }, { t: 'resume' }, { t: 'stop_agent' }]);
     await app.emit(result(), status('ready'));
     expect(button('Stop')).toBeUndefined();
-    expect(goalBox().disabled).toBe(false);
+    expect(isLocked()).toBe(false);
   });
 
   it('says why something could not be sent and keeps the goal in the box', async () => {
     const app = await openScreen();
     await app.emit(status('ready'));
     app.transport.send.mockRejectedValueOnce('computer use is not running');
-    await type('input[aria-label="Goal"]', 'share');
+    await type('[aria-label="Goal"]', 'share');
     await click('Start');
     expect(container.querySelector('[role="alert"]')!.textContent).toContain('computer use is not running');
     expect(goalBox().value).toBe('share');
@@ -269,10 +329,8 @@ describe('Computer use screen', () => {
     const at = Date.UTC(2026, 0, 2, 3, 4, 5);
     await app.emit({ t: 'activity', at, text: 'Planned 4 steps' }, { t: 'activity', at: at + 1000, text: HTML });
     const lines = [...container.querySelectorAll('.timeline-item')].map((li) => li.textContent);
-    expect(lines).toEqual([
-      `Planned 4 steps${new Date(at).toLocaleTimeString()}`,
-      `${HTML}${new Date(at + 1000).toLocaleTimeString()}`,
-    ]);
+    const time = new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    expect(lines).toEqual([`${time}Planned 4 steps`, `${time}${HTML}`]);
     expect(container.querySelector('.timeline b, .timeline img')).toBeNull();
   });
 
@@ -348,7 +406,7 @@ describe('Computer use screen', () => {
     await app.emitFrom('phone-1', approval('a'));
     await app.emit(approval('a'));
     expect(app.windows.open.mock.calls).toEqual([['cu-approve'], ['cu-approve']]);
-    // This page is about this computer.
+    // The page shows one device.
     expect(container.textContent!.match(/The agent asks you/g)).toHaveLength(1);
     await app.emit(closed('a'), need('n', 'takeover'));
     expect(app.windows.open).toHaveBeenCalledWith('cu-needs-you');
@@ -362,21 +420,8 @@ describe('Computer use screen', () => {
     expect(app.windows.open).toHaveBeenCalledTimes(1);
   });
 
-  it('shows only this computer', async () => {
-    const app = await openScreen();
-    await app.emit(status('ready'));
-    await app.emitFrom('phone-1', status('agent', { goal: 'on the phone' }), { t: 'activity', at: 1, text: 'phone line' }, result());
-    expect(container.textContent).not.toContain('phone');
-    expect(container.querySelector('[data-testid="cu-result"]')).toBeNull();
-    await type('input[aria-label="Goal"]', 'share');
-    await click('Start');
-    expect(app.sentTo).toEqual(['here']);
-  });
-
   it('shows the live picture only when asked to, and while the page is open', async () => {
     const app = await openScreen();
-    const go = (tab: string) =>
-      act(async () => [...container.querySelectorAll<HTMLButtonElement>('.nav-btn')].find((b) => b.textContent === tab)!.click());
     const on = { t: 'watch', on: true };
     const off = { t: 'watch', on: false };
     await app.emit(status('ready'));
@@ -400,14 +445,14 @@ describe('Computer use screen', () => {
 
     // The choice stays when the person comes back.
     app.sent.length = 0;
-    await go('Settings');
+    await goTo('Settings');
     expect(app.sent).toEqual([off]);
-    await go('Computer use');
+    await goTo('Devices');
     expect(app.sent).toEqual([off, on]);
     await tick('Show live picture');
     expect(app.sent).toEqual([off, on, off]);
-    await go('Settings');
-    await go('Computer use');
+    await goTo('Settings');
+    await goTo('Devices');
     expect(box('Show live picture')!.checked).toBe(false);
     expect(app.sent).toHaveLength(3);
   });
@@ -415,7 +460,7 @@ describe('Computer use screen', () => {
   it('can be used, and stopped, without an account', async () => {
     const app = await openScreen({ signedOut: true });
     await app.emit(status('agent', { goal: 'share' }));
-    expect(container.querySelector('.topbar-title')!.textContent).toContain('Computer use');
+    expect(container.querySelector('.topbar-title')!.textContent).toContain('Devices');
     await click('Stop');
     expect(app.sent).toEqual([{ t: 'stop_agent' }]);
   });
@@ -437,7 +482,7 @@ const PRIVACY = 'Text and pictures of your screen are sent to the model service 
 async function openSettings(opts: Parameters<typeof open>[1] = {}) {
   const app = await openScreen(opts);
   await app.emit(status('ready'));
-  await click('Open settings');
+  await click('Settings');
   return app;
 }
 
@@ -458,7 +503,7 @@ describe('Computer use before it is switched on', () => {
     const app = await openScreen({ settings: {} });
     await tick('Switch on computer use');
     expect(app.settings.api.set.mock.calls).toEqual([[{ ...OFF, enabled: true }]]);
-    expect(container.querySelector('h1')!.textContent).toBe('Settings of computer use');
+    expect(title()).toBe('Settings of This computer');
     expect(app.sent).toEqual([]);
     await app.emit(status('ready'));
     expect(app.sent).toEqual([{ t: 'apps' }]);
@@ -492,18 +537,22 @@ describe('Computer use goal box', () => {
   it('stays disabled until an app is ticked, and says so', async () => {
     const app = await openScreen({ settings: { enabled: true } });
     await app.emit(status('ready'));
-    expect(goalBox().disabled).toBe(true);
+    expect(isLocked()).toBe(true);
     expect(container.textContent).toContain('Tick an app in Settings first.');
-    await click('Open settings');
+    await click('Settings');
     await app.emit(apps('Notes'));
     await tick('Notes');
     await click('Back');
-    expect(goalBox().disabled).toBe(false);
+    expect(isLocked()).toBe(false);
     expect(container.textContent).not.toContain('Tick an app');
   });
 
   it('offers three ready-made goals while it is empty, and leaves starting to the person', async () => {
     const app = await openScreen();
+    await app.emit(status('ready'));
+    expect(container.querySelectorAll('[aria-label="Ready-made goals"] button')).toHaveLength(3);
+    await app.emit(status('offline'));
+    expect(container.querySelector('[aria-label="Ready-made goals"]')).toBeNull();
     await app.emit(status('ready'));
     const ready = () => [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Ready-made goals"] button')];
     expect(ready()).toHaveLength(3);
@@ -534,7 +583,7 @@ describe('Computer use goal box', () => {
   it('waits for the list of apps, because the engine does one thing at a time', async () => {
     const app = await openSettings();
     await click('Back');
-    await type('input[aria-label="Goal"]', 'share');
+    await type('[aria-label="Goal"]', 'share');
     expect(button('Start')!.disabled).toBe(true);
     await app.emit(apps('Notes'));
     expect(button('Start')!.disabled).toBe(false);
@@ -544,7 +593,7 @@ describe('Computer use goal box', () => {
     const app = await openScreen();
     await app.emit({ t: 'error', error, detail: 'wrong' });
     await act(async () => container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
-    expect(container.querySelector('h1')!.textContent).toBe('Settings of computer use');
+    expect(title()).toBe('Settings of This computer');
     expect(container.querySelector('[role="alert"] button')).toBeNull();
   });
 });
@@ -674,12 +723,12 @@ describe('Computer use settings', () => {
 
   it('asks for the apps again after each start of the engine, one question at a time', async () => {
     const app = await openScreen({ settings: { enabled: true } });
-    await click('Open settings');
-    expect(container.textContent).toContain('once computer use is running');
+    await click('Settings');
+    expect(container.textContent).toContain('once the device is ready');
     expect(app.sent).toEqual([]);
     await app.emit(status('ready'));
     await click('Back');
-    await click('Open settings');
+    await click('Settings');
     expect(app.sent).toEqual([{ t: 'apps' }]);
     await app.emit(apps());
     expect(container.textContent).toContain('No apps to show.');
@@ -692,7 +741,7 @@ describe('Computer use settings', () => {
     const app = await openScreen();
     await app.emit(status('ready'));
     app.transport.send.mockRejectedValueOnce('computer use is not running');
-    await click('Open settings');
+    await click('Settings');
     expect(alertText()).toBe('computer use is not running');
     expect(container.textContent).not.toContain('Looking for apps…');
   });
@@ -762,7 +811,7 @@ describe('Computer use settings', () => {
     const app = await openSettings();
     await app.emit(apps('Notes'), status('agent', { goal: 'x' }));
     expect(container.textContent).toContain('Stop the current task first.');
-    const controls = [...container.querySelectorAll<HTMLInputElement | HTMLButtonElement>('.hub-content input, .hub-content button')];
+    const controls = [...container.querySelectorAll<HTMLInputElement | HTMLButtonElement>('.device-settings input, .device-settings button')];
     expect(controls.filter((c) => !c.disabled).map((c) => c.textContent)).toEqual(['Back']);
   });
 
@@ -795,6 +844,455 @@ describe('createCuSettingsApi', () => {
       ['cu_set_model_key', { name: 'A_KEY', value: 'v' }],
       ['cu_delete_runs'],
     ]);
+  });
+});
+
+const cards = () => [...container.querySelectorAll<HTMLButtonElement>('.device-card')];
+const cardOf = (name: string) => cards().find((c) => c.querySelector('strong')!.textContent === name)!;
+/** Name, line below it and state of each device. */
+const listed = () => cards().map((c) => ['strong', 'small', '.badge'].map((part) => c.querySelector(part)!.textContent));
+const choose = (name: string) => act(async () => cardOf(name).click());
+const phoneStatus = (state: Plan6State, more: Partial<Status> = {}) => status(state, { device: 'android', ...more });
+const picture = (n: number, more: { w?: number; h?: number; jpeg?: string } = {}): Plan6ToApp => ({ t: 'picture', n, w: 720, h: 1280, jpeg: '/9j/4AAQ', ...more });
+const screenImage = () => container.querySelector<HTMLImageElement>('.live-picture img');
+const loaded = () => act(async () => void screenImage()!.dispatchEvent(new Event('load')));
+const watched = (app: Awaited<ReturnType<typeof open>>) =>
+  app.sent.flatMap((cmd, i) => (cmd.t === 'watch' ? [`${app.sentTo[i]} ${cmd.on ? 'on' : 'off'}`] : []));
+
+const A = phone('phone-a', { name: 'Brand A', apps: ['Photos', 'Notes'] });
+const B = phone('phone-b', { name: 'Brand B', apps: [] });
+
+describe('Devices page', () => {
+  it('has a card for each device with its kind, apps and state', async () => {
+    const app = await openScreen({ phones: [A, B, phone('phone-c', { name: 'C', enabled: false })] });
+    expect(listed()).toEqual([
+      ['This computer', 'Computer · 1 app allowed', 'Not connected'],
+      ['Brand A', 'Phone · 2 apps allowed', 'Not connected'],
+      ['Brand B', 'Phone · no apps allowed', 'Not connected'],
+      ['C', 'Phone · 1 app allowed', 'Off'],
+    ]);
+    await app.emit(status('ready'));
+    const state = (name: string) => cardOf(name).querySelector('.badge')!.textContent;
+    expect(listed()[0]).toEqual(['This computer', 'macOS · 1 app allowed', 'Ready']);
+    await app.emitFrom('phone-a', phoneStatus('agent', { goal: 'x' }));
+    expect(state('Brand A')).toBe('Working');
+    await app.emitFrom('phone-a', phoneStatus('agent', { goal: 'x', paused: true }));
+    expect(state('Brand A')).toBe('Paused');
+    // The question comes before the status that goes with it.
+    await app.emitFrom('phone-a', approval('q'));
+    expect(state('Brand A')).toBe('Needs you');
+    await app.emitFrom('phone-a', closed('q'), result(), phoneStatus('offline'));
+    expect(state('Brand A')).toBe('Not connected');
+    expect(state('Brand B')).toBe('Not connected');
+    expect(state('This computer')).toBe('Ready');
+  });
+
+  it('has no page for computer use any more', async () => {
+    await openScreen();
+    expect([...container.querySelectorAll('.nav-btn')].map((b) => b.textContent)).not.toContain('Computer use');
+    expect(container.querySelectorAll('h1')).toHaveLength(1);
+  });
+
+  it.each([
+    ['needs the person', 'Brand B', approval('q')],
+    ['works', 'Brand B', phoneStatus('agent', { goal: 'x' })],
+    ['is paused', 'Brand B', phoneStatus('agent', { goal: 'x', paused: true })],
+  ] as const)('opens on the device that %s', async (_what, name, event) => {
+    const app = await open('main', { phones: [A, B] });
+    await app.emitFrom('phone-a', phoneStatus('ready'));
+    await app.emitFrom('phone-b', event as CuEvent);
+    await goTo('Devices');
+    expect(title()).toBe(name);
+    expect(cardOf(name).getAttribute('aria-current')).toBe('true');
+    expect(cards().filter((c) => c.hasAttribute('aria-current'))).toHaveLength(1);
+  });
+
+  it('opens on the one that needs the person rather than one that works, else on the last chosen, else on the first', async () => {
+    const app = await openScreen({ phones: [A, B] });
+    expect(title()).toBe('This computer');
+    await choose('Brand B');
+    await goTo('Settings');
+    await goTo('Devices');
+    expect(title()).toBe('Brand B');
+    await goTo('Settings');
+    await app.emit(status('agent', { goal: 'x' }));
+    await app.emitFrom('phone-a', approval('q'));
+    await goTo('Devices');
+    expect(title()).toBe('Brand A');
+    // It stays there: nothing that happens elsewhere takes the page away from the person.
+    await app.emitFrom('phone-a', closed('q'));
+    expect(title()).toBe('Brand A');
+  });
+
+  it('keeps two phones that work at the same time apart', async () => {
+    const app = await openScreen({ phones: [A, B] });
+    await app.emitFrom('phone-a', phoneStatus('agent', { goal: 'goal of A' }), { t: 'activity', at: 1, text: 'line of A' }, approval('q', { text: 'question of A' }));
+    await app.emitFrom('phone-b', phoneStatus('agent', { goal: 'goal of B' }), { t: 'activity', at: 1, text: 'line of B' }, approval('q', { text: 'question of B' }));
+    const pane = () => container.querySelector('.device-pane')!.textContent;
+    for (const [name, own, other] of [['Brand A', 'A', 'B'], ['Brand B', 'B', 'A'], ['Brand A', 'A', 'B']] as const) {
+      await choose(name);
+      expect(goalBox().value).toBe(`goal of ${own}`);
+      expect(pane()).toContain(`line of ${own}`);
+      expect(pane()).toContain(`question of ${own}`);
+      expect(pane()).not.toContain(`of ${other}`);
+    }
+    await app.emitFrom('phone-b', picture(1));
+    expect(screenImage()).toBeNull();
+    await app.emitFrom('phone-a', picture(1));
+    expect(screenImage()!.alt).toBe('Brand A');
+
+    app.sent.length = app.sentTo.length = 0;
+    await click('Show question');
+    expect(app.windows.open).toHaveBeenLastCalledWith('cu-approve', 'phone-a');
+    await click('Pause');
+    await click('Stop');
+    expect(app.sent).toEqual([{ t: 'pause' }, { t: 'stop_agent' }]);
+    expect(app.sentTo).toEqual(['phone-a', 'phone-a']);
+    // The question of B is not closed by that of A, although they have the same id.
+    await app.emitFrom('phone-a', closed('q'), result({ text: 'result of A' }), phoneStatus('ready'));
+    expect(button('Show question')).toBeUndefined();
+    await choose('Brand B');
+    expect(pane()).toContain('question of B');
+    expect(pane()).not.toContain('result of A');
+  });
+
+  it('shows the picture of the chosen phone only, at once', async () => {
+    const app = await openScreen({ phones: [A, B] });
+    await app.emitFrom('phone-a', phoneStatus('ready'));
+    expect(watched(app)).toEqual([]);
+    await choose('Brand A');
+    expect(watched(app)).toEqual(['phone-a on']);
+    expect(box('Show live picture')).toBeUndefined();
+    await choose('Brand B');
+    expect(watched(app)).toEqual(['phone-a on', 'phone-a off', 'phone-b on']);
+    await click('Settings');
+    expect(watched(app).at(-1)).toBe('phone-b off');
+    await click('Back');
+    await goTo('Settings');
+    expect(watched(app).slice(-2)).toEqual(['phone-b on', 'phone-b off']);
+  });
+
+  it('puts the picture in a frame of its own shape, upright or sideways', async () => {
+    const app = await openScreen({ phones: [A] });
+    await choose('Brand A');
+    await app.emitFrom('phone-a', phoneStatus('ready', { watching: true }), picture(1));
+    const frame = () => container.querySelector<HTMLElement>('.phone-frame')!;
+    expect([frame().style.getPropertyValue('--w'), frame().style.getPropertyValue('--h')]).toEqual(['720', '1280']);
+    expect(frame().className).not.toContain('wide');
+    expect(container.textContent).not.toContain('Live');
+    await loaded();
+    expect(container.querySelector('.live-badge')!.textContent).toBe('Live');
+    await app.emitFrom('phone-a', picture(2, { w: 1280, h: 720 }));
+    expect([frame().style.getPropertyValue('--w'), frame().style.getPropertyValue('--h')]).toEqual(['1280', '720']);
+    expect(frame().className).toContain('live-picture-wide');
+  });
+
+  it('does not show the last picture of an unplugged phone as live, and comes back by itself', async () => {
+    vi.useFakeTimers();
+    const app = await openScreen({ phones: [A] });
+    await choose('Brand A');
+    await app.emitFrom('phone-a', phoneStatus('ready', { watching: true }), picture(1));
+    await loaded();
+    await app.emitFrom('phone-a', phoneStatus('offline', { watching: true }));
+    const frame = () => container.querySelector('.live-picture')!;
+    expect(frame().className).toContain('live-picture-old');
+    expect(frame().textContent).toBe('Not connected');
+    expect(container.querySelector('.device-pane')!.textContent).toContain('It comes back by itself.');
+    expect(button('Start it again')).toBeUndefined();
+    expect(button('Start')!.disabled).toBe(true);
+    app.sent.length = app.sentTo.length = 0;
+    await wait(3000);
+    expect(watched(app)).toEqual(['phone-a on']);
+    await app.emitFrom('phone-a', phoneStatus('ready', { watching: true }), picture(1));
+    await loaded();
+    expect(frame().className).not.toContain('live-picture-old');
+    expect(frame().textContent).toBe('Live');
+  });
+
+  it('stops the picture while the window is hidden', async () => {
+    let seen = true;
+    const listeners = new Set<() => void>();
+    const windowSeen = { get: () => seen, subscribe: (cb: () => void) => (listeners.add(cb), () => void listeners.delete(cb)) };
+    const app = await openScreen({ phones: [A], windowSeen });
+    await choose('Brand A');
+    const show = (value: boolean) => act(async () => ((seen = value), listeners.forEach((cb) => cb())));
+    await show(false);
+    expect(watched(app)).toEqual(['phone-a on', 'phone-a off']);
+    await show(true);
+    expect(watched(app)).toEqual(['phone-a on', 'phone-a off', 'phone-a on']);
+  });
+
+  it('gives a goal to the chosen phone', async () => {
+    const app = await openScreen({ phones: [A] });
+    await choose('Brand A');
+    await app.emitFrom('phone-a', phoneStatus('ready'));
+    await type('[aria-label="Goal"]', 'share');
+    await click('Start');
+    expect(app.sent.at(-1)).toEqual({ t: 'goal', goal: 'share' });
+    expect(app.sentTo.at(-1)).toBe('phone-a');
+    expect(cardOf('Brand A').textContent).toContain('Working');
+  });
+
+  it('says when a phone has not started, and starts it again', async () => {
+    const app = await openScreen({ phones: [A] });
+    await choose('Brand A');
+    expect(container.querySelector('.device-pane')!.textContent).toContain('This phone is not running.');
+    await click('Start it again');
+    expect(app.devices.api.change).toHaveBeenLastCalledWith(A);
+    await app.emitFrom('phone-a', phoneStatus('offline'), { t: 'error', error: 'failed', detail: 'no adb' });
+    expect(button('Start it again')).toBeDefined();
+    // One message for a phone that is gone, with the reason of the engine.
+    await app.emitFrom('phone-a', { t: 'error', error: 'device', detail: 'no answer' });
+    expect(alertText()).toBeNull();
+    expect(container.querySelector('.device-view-work')!.textContent).toContain('It comes back by itself.no answer');
+    expect(button('Start it again')).toBeUndefined();
+    // It can also get lost during a goal.
+    await app.emitFrom('phone-a', phoneStatus('ready'), { t: 'error', error: 'device', detail: 'lost' });
+    expect(alertText()).toBe("The phone can't be reached.lost");
+  });
+
+  it('switches a phone off and on, without a picture in between', async () => {
+    const app = await openScreen({ phones: [A] });
+    await choose('Brand A');
+    await click('Settings');
+    await tick('Use this phone');
+    expect(app.devices.rust.phones[0]).toEqual({ ...A, enabled: false });
+    expect(title()).toBe('Brand A');
+    expect(cardOf('Brand A').textContent).toContain('Off');
+    expect(container.textContent).toContain('This phone is off.');
+    expect(container.querySelector('.phone-frame')!.textContent).toBe('Off');
+    expect(goalBox()).toBeNull();
+    app.sent.length = app.sentTo.length = 0;
+    await tick('Use this phone');
+    expect(app.devices.rust.phones[0]).toEqual(A);
+    expect(watched(app)).toEqual(['phone-a on']);
+    expect(app.settings.api.set).not.toHaveBeenCalled();
+  });
+
+  it('keeps the apps and limits of a phone to itself, and shares the models', async () => {
+    const app = await openScreen({ phones: [A, B] });
+    await choose('Brand A');
+    await app.emitFrom('phone-a', phoneStatus('ready'));
+    await click('Settings');
+    expect(title()).toBe('Settings of Brand A');
+    expect(container.textContent).toContain('All your devices share these.');
+    expect(container.textContent).toContain('/computer-use/phone-a/runs');
+    await app.emitFrom('phone-a', { t: 'apps', apps: [{ name: 'Photos', allowed: true, commands: false }] });
+    await tick('Photos');
+    await type('input[aria-label="Most steps for each goal"]', '20');
+    await click('Save limits');
+    expect(app.devices.rust.phones).toEqual([{ ...A, apps: ['Notes'], max_steps: 20 }, B]);
+    expect(cardOf('Brand A').textContent).toContain('1 app allowed');
+    expect(app.settings.api.set).not.toHaveBeenCalled();
+
+    await type('input[aria-label="Cloudflare account ID"]', 'f'.repeat(32));
+    app.devices.api.change.mockClear();
+    await click('Save account ID');
+    expect(app.settings.rust.settings).toMatchObject({ enabled: true, apps: ['Notes'], max_steps: 60 });
+    expect(app.settings.rust.settings.planner.url).toContain('f'.repeat(32));
+    expect(app.devices.api.change).not.toHaveBeenCalled();
+
+    await click('Delete logs and pictures');
+    await click('Delete');
+    expect(app.devices.api.deleteRuns.mock.calls).toEqual([['phone-a']]);
+    expect(app.settings.api.deleteRuns).not.toHaveBeenCalled();
+  });
+
+  it('renames a phone, but not to a name that another device has', async () => {
+    const app = await openScreen({ phones: [A, B] });
+    await choose('Brand A');
+    await click('Settings');
+    const field = 'input[aria-label="Name of the phone"]';
+    expect(container.querySelector<HTMLInputElement>(field)!.value).toBe('Brand A');
+    for (const taken of [' brand b ', 'THIS COMPUTER']) {
+      await type(field, taken);
+      expect(alertText()).toContain('Another device has this name.');
+      expect(button('Save name')!.disabled).toBe(true);
+    }
+    await type(field, ' ');
+    expect(button('Save name')!.disabled).toBe(true);
+    await type(field, ' BRAND A ');
+    expect(alertText()).toBeNull();
+    await click('Save name');
+    expect(app.devices.rust.phones[0]).toEqual({ ...A, name: 'BRAND A' });
+    expect(title()).toBe('Settings of BRAND A');
+  });
+
+  it('removes a phone after a question that says what is deleted', async () => {
+    const app = await openScreen({ phones: [A, B] });
+    await choose('Brand A');
+    await click('Settings');
+    const dialog = () => container.querySelector('[role="dialog"]');
+    await click('Remove this phone');
+    expect(dialog()!.textContent).toContain('Remove Brand A?');
+    expect(dialog()!.textContent).toContain('activity and pictures on this computer are deleted');
+    expect(dialog()!.textContent).toContain('apps and data on the phone stay');
+    expect(document.activeElement!.textContent).toBe('Cancel');
+    await click('Cancel');
+    await click('Remove this phone');
+    await act(async () => void document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+    expect(dialog()).toBeNull();
+    expect(app.devices.api.remove).not.toHaveBeenCalled();
+
+    app.devices.api.remove.mockRejectedValueOnce('Not everything could be deleted: in use');
+    await click('Remove this phone');
+    await click('Remove');
+    expect(alertText()).toContain('Not everything could be deleted: in use');
+    expect(title()).toBe('Settings of Brand A');
+    await click('Remove this phone');
+    await click('Remove');
+    expect(app.devices.api.remove.mock.calls).toEqual([['phone-a'], ['phone-a']]);
+    expect(listed().map(([name]) => name)).toEqual(['This computer', 'Brand B']);
+    expect(title()).toBe('This computer');
+    expect(document.activeElement).toBe(container.querySelector('.device-pane'));
+  });
+
+  it('offers no removal for this computer', async () => {
+    await openSettings();
+    expect(button('Remove this phone')).toBeUndefined();
+    expect(container.querySelector('input[aria-label="Name of the phone"]')).toBeNull();
+  });
+
+  it('says why the devices could not be read', async () => {
+    const app = await open('main');
+    app.devices.api.list.mockRejectedValue('The list of phones could not be read: denied');
+    await goTo('Devices');
+    expect(alertText()).toContain('could not be read: denied');
+  });
+
+  it('stays at the newest activity, unless the person scrolled up', async () => {
+    const app = await openScreen();
+    await app.emit({ t: 'activity', at: 1, text: 'one' });
+    const list = container.querySelector<HTMLElement>('.device-activity')!;
+    let top = 0;
+    Object.defineProperties(list, {
+      scrollHeight: { get: () => 1000 },
+      clientHeight: { get: () => 200 },
+      scrollTop: { get: () => top, set: (v: number) => (top = v) },
+    });
+    await app.emit({ t: 'activity', at: 2, text: 'two' });
+    expect(top).toBe(1000);
+    top = 100;
+    await act(async () => void list.dispatchEvent(new Event('scroll', { bubbles: true })));
+    await app.emit({ t: 'activity', at: 3, text: 'three' });
+    expect(top).toBe(100);
+  });
+});
+
+describe('Add a phone', () => {
+  const found = (serial: string, more: Partial<FoundPhone> = {}) => ({ serial, model: 'Pixel 7', state: 'ready', added: false, ...more }) as FoundPhone;
+  const ADDED: FoundPhone = { model: 'Pixel 6', state: 'ready', added: true };
+  const rows = () => [...container.querySelectorAll('.found-phone')];
+  const nameOf = (i: number) => rows()[i]!.querySelector('input')!;
+  const addButton = (i: number) => rows()[i]!.querySelector('button')!;
+
+  async function openAdd(setUp: (rust: ReturnType<typeof fakeDevices>['rust']) => void, phones: CuDevice[] = []) {
+    const app = await openScreen({ phones });
+    setUp(app.devices.rust);
+    await click('+ Add a phone');
+    return app;
+  }
+
+  it('explains the three steps, and asks once before anything is sent to a model', async () => {
+    const app = await openAdd((rust) => {
+      rust.consent = false;
+      rust.found = [found('SER1')];
+    });
+    expect(title()).toBe('Add a phone');
+    const steps = [...container.querySelectorAll('.device-pane ol li')].map((li) => li.textContent);
+    expect(steps).toHaveLength(3);
+    expect(steps[0]).toContain('USB debugging');
+    expect(steps[1]).toContain('cable');
+    expect(steps[2]).toContain('Allow');
+    expect(container.textContent).toContain("Text and pictures of the phone's screen are sent to the model service you choose.");
+    expect(addButton(0).disabled).toBe(true);
+    app.devices.api.givePhoneConsent.mockRejectedValueOnce('disk full');
+    await tick('I agree');
+    expect(alertText()).toContain('disk full');
+    expect(addButton(0).disabled).toBe(true);
+    await tick('I agree');
+    expect(box('I agree')).toBeUndefined();
+    expect(addButton(0).disabled).toBe(false);
+    expect(container.innerHTML).not.toContain('SER1');
+  });
+
+  it('says what each phone still needs', async () => {
+    await openAdd((rust) => {
+      rust.found = [found('1', { state: 'unauthorized', model: 'Phone' }), found('2', { state: 'offline' }), ADDED, found('4')];
+    });
+    expect(rows().map((r) => r.querySelector('.muted')!.textContent)).toEqual([
+      'Tap Allow on the phone.',
+      'Not ready. Unplug it and connect it again.',
+      'Added already',
+      'Ready to add',
+    ]);
+    expect(rows().map((r) => r.querySelector('button') !== null)).toEqual([false, false, false, true]);
+  });
+
+  it('looks every 2 seconds while it is open, one look at a time, and keeps what was typed', async () => {
+    vi.useFakeTimers();
+    const app = await openAdd((rust) => void (rust.found = []));
+    const { findPhones } = app.devices.api;
+    expect(container.textContent).toContain('No phone found yet.');
+    expect(findPhones).toHaveBeenCalledTimes(1);
+    app.devices.rust.found = [found('1')];
+    await wait(2000);
+    expect(rows()).toHaveLength(1);
+    await type('.found-phone input', 'My phone');
+    let answer: () => void = () => undefined;
+    findPhones.mockReturnValueOnce(new Promise((r) => (answer = () => r({ adb: true, phones: [found('0'), found('1')] }))));
+    await wait(5000);
+    expect(findPhones).toHaveBeenCalledTimes(3);
+    await act(async () => answer());
+    expect([nameOf(0).value, nameOf(1).value]).toEqual(['Pixel 7', 'My phone']);
+    findPhones.mockRejectedValueOnce('no list');
+    await wait(2000);
+    expect(alertText()).toContain('no list');
+    await wait(2000);
+    expect(alertText()).toBeNull();
+    const calls = findPhones.mock.calls.length;
+    await click('Cancel');
+    expect(title()).toBe('This computer');
+    await wait(6000);
+    expect(findPhones).toHaveBeenCalledTimes(calls);
+  });
+
+  it('says where to get adb, and opens the page of Google', async () => {
+    const app = await openAdd((rust) => void (rust.adb = false));
+    expect(container.textContent).toContain('https://developer.android.com/tools/releases/platform-tools');
+    expect(container.textContent).not.toContain('No phone found yet.');
+    await click('Open the page');
+    expect(app.openExternal.mock.calls).toEqual([['https://developer.android.com/tools/releases/platform-tools']]);
+  });
+
+  it.each([
+    ['Macintosh', 'Library/Android/sdk'],
+    ['Windows NT 10.0', '%LOCALAPPDATA%\\Android\\Sdk'],
+    ['X11; Linux', '~/Android/Sdk'],
+  ])('names the folder for adb on %s', async (system, folder) => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(`Mozilla/5.0 (${system})`);
+    await openAdd((rust) => void (rust.adb = false));
+    expect(container.textContent).toContain(folder);
+  });
+
+  it('adds the phone under its model, a number when that is taken, and shows its screen', async () => {
+    const app = await openAdd((rust) => void (rust.found = [found('SER1')]), [phone('phone-a', { name: 'pixel 7' })]);
+    expect(nameOf(0).value).toBe('Pixel 7 2');
+    await type('.found-phone input', 'PIXEL 7');
+    expect(rows()[0]!.textContent).toContain('Another device has this name.');
+    expect(addButton(0).disabled).toBe(true);
+    await type('.found-phone input', '');
+    expect(addButton(0).disabled).toBe(true);
+    await type('.found-phone input', ' Mine ');
+    app.devices.api.addPhone.mockRejectedValueOnce('This phone is not connected');
+    await click('Add');
+    expect(alertText()).toContain('This phone is not connected');
+    await click('Add');
+    expect(app.devices.api.addPhone).toHaveBeenLastCalledWith('SER1', 'Mine');
+    expect(title()).toBe('Mine');
+    expect(document.activeElement).toBe(container.querySelector('.device-pane'));
+    expect(container.textContent).toContain('Tick an app in Settings first.');
+    expect(watched(app)).toEqual(['phone-2 on']);
   });
 });
 

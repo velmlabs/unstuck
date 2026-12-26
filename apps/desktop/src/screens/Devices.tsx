@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import type { CloudApi, CloudDeviceInfo, CloudPairingCode } from '../cloud-api';
 import { ControlDevices } from '../components/ControlDevices';
 import type { ControlDevicesApi } from '../control-devices';
@@ -15,6 +15,8 @@ export interface DevicesProps extends Omit<AccountDevicesProps, 'cloudApi'> {
   cloudApi: CloudApi | null;
   controlDevices?: ControlDevicesApi;
   onControlRemoved?: (id: string) => void;
+  /** The devices that the agent on this computer can work on. */
+  live?: ReactNode;
 }
 
 /** Names for the systems a desktop reports (Node's platform names). */
@@ -56,14 +58,12 @@ function deviceStatusSummary(device: CloudDeviceInfo): { label: string; badgeCla
   return { label: 'No channels enabled', badgeClass: 'badge-offline' };
 }
 
-export function Devices({ cloudApi, onCopy, currentDesktopId, controlDevices, onControlRemoved = () => {} }: DevicesProps) {
+export function Devices({ cloudApi, onCopy, currentDesktopId, controlDevices, onControlRemoved = () => {}, live }: DevicesProps) {
   return (
     <div className="stack">
-      {cloudApi ? (
-        <AccountDevices cloudApi={cloudApi} onCopy={onCopy} currentDesktopId={currentDesktopId} />
-      ) : (
-        <h1 style={{ margin: 0 }}>Devices</h1>
-      )}
+      <h1 className="visually-hidden">Devices</h1>
+      {live}
+      {cloudApi ? <AccountDevices cloudApi={cloudApi} onCopy={onCopy} currentDesktopId={currentDesktopId} /> : null}
       {controlDevices ? <ControlDevices devices={controlDevices} onCopy={onCopy} onRemoved={onControlRemoved} /> : null}
     </div>
   );
@@ -157,13 +157,6 @@ function AccountDevices({ cloudApi, onCopy, currentDesktopId }: AccountDevicesPr
 
   return (
     <div className="stack">
-      <div className="between">
-        <h1 style={{ margin: 0 }}>Devices</h1>
-        <button type="button" className="btn btn-primary" disabled={pairingBusy} onClick={() => void handlePairPhone()}>
-          {pairingBusy ? 'Creating code…' : 'Pair a phone'}
-        </button>
-      </div>
-
       {error ? (
         <div className="error-banner" role="alert">
           {error}
@@ -176,7 +169,18 @@ function AccountDevices({ cloudApi, onCopy, currentDesktopId }: AccountDevicesPr
         </div>
       ) : null}
 
-      <section className="card">
+      <section className="card" aria-labelledby="account-devices-title">
+        <div className="card-header">
+          <div>
+            <h2 id="account-devices-title" className="card-title">
+              Devices in your account
+            </h2>
+            <p className="card-subtitle">Phones that get alerts, and computers that are signed in.</p>
+          </div>
+          <button type="button" className="btn" disabled={pairingBusy} onClick={() => void handlePairPhone()}>
+            {pairingBusy ? 'Creating code…' : 'Pair a phone'}
+          </button>
+        </div>
         {devices.length === 0 ? (
           <p className="muted" style={{ margin: 0 }}>
             No devices paired yet. Pair a phone to receive alerts on the go.

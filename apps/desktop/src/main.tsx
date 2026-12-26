@@ -12,6 +12,7 @@ import { createTauriAuth } from './auth';
 import { createTauriCloudTransport } from './cloud-api';
 import { createCuHub, createCuTransport } from './computer-use';
 import { createControlDevicesApi } from './control-devices';
+import { createCuDevicesApi } from './cu-devices';
 import { createCuSettingsApi } from './cu-settings';
 import { createTauriInboxFetch } from './inbox';
 import { createSidecarBridge, createTauriTransport, type NeedsYouPrompt, type PendingApproval } from './bridge';
@@ -39,8 +40,9 @@ const updates = createTauriUpdates({ invoke, listen });
 const computerUse = createCuHub(createCuTransport(windowIpc), { controlsPicture: windowKind === 'main' });
 const computerUseListening = computerUse.start().catch(() => undefined);
 
-// The same folder as `runs_dir` in cu_settings.rs.
-const cuSettings = createCuSettingsApi(invoke, async () => join(await appDataDir(), 'computer-use', 'runs'));
+// The same folders as `engine_dir` and `runs_dir` in cu_settings.rs.
+const cuSettings = createCuSettingsApi(invoke, async (phone) => join(await appDataDir(), 'computer-use', ...(phone ? [phone] : []), 'runs'));
+const cuDevices = createCuDevicesApi(invoke);
 
 const controlDevices = createControlDevicesApi({ invoke, listen });
 
@@ -85,6 +87,7 @@ if (rootEl) {
           }}
           computerUse={computerUse}
           cuSettings={cuSettings}
+          cuDevices={cuDevices}
           controlDevices={controlDevices}
           cuWindows={{
             open: async (label, device) => {

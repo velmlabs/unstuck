@@ -23,6 +23,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   container.remove();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -149,7 +150,31 @@ describe('LivePicture', () => {
     await happens('load');
     expect(isOld()).toBe(false);
     expect(container.querySelector('[role="status"]')).toBeNull();
+    expect(container.querySelector('.live-badge')!.textContent).toBe('Live');
     expect(f.watched()).toEqual([true]);
+  });
+
+  it('dims a picture that no other follows, before the device says that it is offline', async () => {
+    vi.useFakeTimers();
+    const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    const f = fakeSource();
+    await show(f.source);
+    await f.send(1);
+    await happens('load');
+    // A screen on which nothing moves is sent again every 5 seconds.
+    for (const n of [2, 3, 4]) {
+      await wait(6000);
+      await f.send(n);
+      await happens('load');
+    }
+    await wait(14_000);
+    expect(isOld()).toBe(false);
+    await wait(1000);
+    expect(isOld()).toBe(true);
+    expect(container.textContent).toContain('Waiting for the picture…');
+    await f.send(5);
+    await happens('load');
+    expect(isOld()).toBe(false);
   });
 
   it('dims the last picture after the window was hidden, until the next one is shown', async () => {

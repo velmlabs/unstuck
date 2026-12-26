@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { CuBridge, CuPicture } from '../computer-use';
 import { useWindowSeen } from '../window';
 
@@ -10,12 +10,17 @@ export interface LivePictureProps {
   /** False when the device is offline. */
   live: boolean;
   viewOnly?: boolean;
+  /** Puts the frame of a phone around it, in the shape of the picture. */
+  phone?: boolean;
   /** The name of the device. */
   label: string;
 }
 
+/** The engine sends a picture that stays the same every 5 seconds. It can take 40 to notice that a phone is gone. */
+const TOO_OLD_MS = 15_000;
+
 /** Shows what is on the screen of a device. The device sends pictures only while this is on the screen. */
-export function LivePicture({ source, live, viewOnly, label }: LivePictureProps) {
+export function LivePicture({ source, live, viewOnly, phone, label }: LivePictureProps) {
   const seen = useWindowSeen();
   const [picture, setPicture] = useState<CuPicture | null>(null);
   /** The picture on the screen is from now, not from before the pictures stopped. */
@@ -53,18 +58,30 @@ export function LivePicture({ source, live, viewOnly, label }: LivePictureProps)
     if (img.current) img.current.onload = null;
   }, [seen, live]);
 
+  useEffect(() => {
+    if (!picture) return;
+    const timer = setTimeout(() => setFresh(false), TOO_OLD_MS);
+    return () => clearTimeout(timer);
+  }, [picture]);
+
   let note: string | null = null;
   if (!live) note = 'Not connected';
   else if (!fresh) note = 'Waiting for the picture…';
 
+  let look = phone ? 'live-picture phone-frame' : 'live-picture';
+  if (note) look += ' live-picture-old';
+  if (picture && picture.w > picture.h) look += ' live-picture-wide';
+
   return (
-    <div className={live && fresh ? 'live-picture' : 'live-picture live-picture-old'}>
+    <div className={look} style={picture ? ({ '--w': picture.w, '--h': picture.h } as CSSProperties) : undefined}>
       {picture ? <img ref={img} alt={label} width={picture.w} height={picture.h} /> : null}
       {note ? (
         <span className="live-picture-note" role="status">
           {note}
         </span>
-      ) : null}
+      ) : (
+        <span className="live-badge">Live</span>
+      )}
       {viewOnly ? <span className="badge">View only</span> : null}
     </div>
   );
