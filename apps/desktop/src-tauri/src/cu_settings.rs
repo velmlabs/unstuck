@@ -247,7 +247,7 @@ fn no_goal_under_way(manager: &ComputerUseManager) -> Result<(), String> {
 }
 
 /// Takes over `next`: starts the engine (again) when it is on, stops it when it is off. When it cannot be switched on,
-/// everything stays as it was. Blocks.
+/// everything stays as it was. Switching off always works, but wrong settings that come with it are not kept. Blocks.
 fn change(
     next: &CuSettings,
     data_dir: &Path,
@@ -258,7 +258,17 @@ fn change(
 ) -> Result<(), String> {
     if !next.enabled {
         manager.stop(QUIT_TIMEOUT);
-        return save(next, data_dir);
+        let checked = next.check();
+        if checked.is_ok() {
+            return save(next, data_dir);
+        }
+        // It still has to be off after a restart.
+        let stored = CuSettings {
+            enabled: false,
+            ..load(data_dir)
+        };
+        save(&stored, data_dir)?;
+        return checked;
     }
     no_goal_under_way(manager)?;
     let program = program.ok_or(NO_PROGRAM)?;
@@ -647,6 +657,40 @@ mod tests {
         assert_eq!(result, Ok(()));
         assert!(started.is_none());
         assert_eq!(load(&folder.0), off);
+    }
+
+    #[test]
+    fn settings_that_would_do_harm_are_not_kept_while_it_is_off() {
+        let folder = Folder::new("off");
+        let manager = ComputerUseManager::new();
+        let mut pasted_key = CuSettings::default();
+        pasted_key.planner.key_env = "sk-live-123".into();
+        let own_app = CuSettings {
+            apps: vec!["Unstuck".into()],
+            ..CuSettings::default()
+        };
+        let no_steps = CuSettings {
+            max_steps: 0,
+            ..CuSettings::default()
+        };
+        // At first there is no file; then it is on, and has to stay off after a restart all the same.
+        for stored in [None, Some(on(&["TextEdit"]))] {
+            for next in [&pasted_key, &own_app, &no_steps] {
+                if let Some(stored) = &stored {
+                    save(stored, &folder.0).unwrap();
+                }
+                let (result, started) = try_change(next, &folder.0, Some("plan6"), &manager);
+                assert_eq!(result, next.check());
+                assert!(result.is_err() && started.is_none());
+                let expected = CuSettings {
+                    enabled: false,
+                    ..stored.clone().unwrap_or_default()
+                };
+                assert_eq!(load(&folder.0), expected);
+                let kept = std::fs::read_to_string(folder.0.join(SETTINGS_FILE)).unwrap();
+                assert!(!kept.contains("sk-live-123"));
+            }
+        }
     }
 
     #[test]
