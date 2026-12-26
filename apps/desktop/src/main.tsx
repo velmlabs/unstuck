@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { appDataDir, join } from '@tauri-apps/api/path';
 import { disable as disableAutostart, enable as enableAutostart } from '@tauri-apps/plugin-autostart';
 import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { sendNotification } from '@tauri-apps/plugin-notification';
@@ -9,6 +10,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { createTauriAuth } from './auth';
 import { createTauriCloudTransport } from './cloud-api';
 import { createCuBridge, createCuTransport } from './computer-use';
+import { createCuSettingsApi } from './cu-settings';
 import { createTauriInboxFetch } from './inbox';
 import { createSidecarBridge, createTauriTransport, type NeedsYouPrompt, type PendingApproval } from './bridge';
 import { createTauriUpdates } from './updates';
@@ -24,6 +26,9 @@ const updates = createTauriUpdates({ invoke, listen });
 // goes on without it.
 const computerUse = createCuBridge(createCuTransport({ invoke, listen }));
 const computerUseListening = computerUse.start().catch(() => undefined);
+
+// The same folder as `runs_dir` in cu_settings.rs.
+const cuSettings = createCuSettingsApi(invoke, async () => join(await appDataDir(), 'computer-use', 'runs'));
 
 const params = new URLSearchParams(window.location.search);
 const rawKind = params.get('window');
@@ -69,6 +74,7 @@ if (rootEl) {
             invoke<PendingApproval | NeedsYouPrompt | null>('window_get_prompt', { label }).catch(() => null),
         }}
         computerUse={computerUse}
+        cuSettings={cuSettings}
         cuWindows={{
           open: async (label) => {
             await invoke(label === 'cu-approve' ? 'window_open_cu_approve' : 'window_open_cu_needs_you').catch(() => undefined);

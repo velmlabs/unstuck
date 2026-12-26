@@ -15,6 +15,7 @@ import { Sidebar } from './components/Sidebar';
 import { UpdateBanner } from './components/UpdateBanner';
 import { cancelTakeover } from './cancel';
 import { windowOfQuestion, type CuWindows } from './cu-question';
+import type { CuSettingsApi } from './cu-settings';
 import { createInboxPoller, validateViewerUrl, type InboxFetch, type InboxPoller, type InboxState } from './inbox';
 import { isMac } from './platform';
 import { Approve } from './screens/Approve';
@@ -100,6 +101,7 @@ export interface AppProps {
   /** Computer use. Already started, and it runs for as long as the window does. */
   computerUse?: CuBridge;
   cuWindows?: CuWindows;
+  cuSettings?: CuSettingsApi;
 }
 
 const EMPTY_CU_STATE = createCuState();
@@ -144,6 +146,7 @@ export function App({
   updates,
   computerUse,
   cuWindows,
+  cuSettings,
 }: AppProps) {
   const settingsStore = useMemo(() => providedStore ?? createBrowserSettingsStore(), [providedStore]);
   const [settings, setSettings] = useState<LocalSettings>(() => settingsStore.load());
@@ -517,14 +520,14 @@ export function App({
     return <Question bridge={computerUse} windows={cuWindows} />;
   }
 
-  const computerUseScreen = computerUse ? (
+  const computerUseScreen = computerUse && cuSettings ? (
     <ComputerUse
       state={cuState}
       bridge={computerUse}
+      settingsApi={cuSettings}
       onShowQuestion={() => {
         if (cuQuestion) void cuWindows?.open(windowOfQuestion(cuQuestion));
       }}
-      openExternal={openExternal}
     />
   ) : null;
 

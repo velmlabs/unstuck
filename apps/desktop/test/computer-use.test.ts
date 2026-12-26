@@ -108,6 +108,17 @@ describe('reduceCuEvent', () => {
     expect(play([failure('models'), result, status('ready')]).error).toEqual({ error: 'models', detail: 'models happened' });
   });
 
+  it('ends a models error with the engine, which starts again with the new key', () => {
+    expect(play([failure('models'), status('offline')]).error).toBeNull();
+    expect(play([failure('models'), status('offline', 'share')]).error?.error).toBe('models');
+  });
+
+  it.each([{ t: 'apps', apps: [] } as CuEvent, failure('failed'), settings, status('offline')])('ends the wait for the apps at %j', (event) => {
+    const asked: CuState = { ...createCuState(), appsAsked: true };
+    expect(play([status('ready')], asked).appsAsked).toBe(true);
+    expect(play([event], asked).appsAsked).toBe(false);
+  });
+
   it('keeps a device error until a ready status', () => {
     const broken = play([failure('device'), result, status('agent', 'x'), status('offline')]);
     expect(broken.error?.error).toBe('device');

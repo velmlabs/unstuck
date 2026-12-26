@@ -6,6 +6,7 @@ import type { StoredAuthSession } from '../src/auth';
 import { createSidecarBridge, type SidecarTransport } from '../src/bridge';
 import { createCuBridge, type CuEvent, type CuTransport } from '../src/computer-use';
 import type { CuWindows } from '../src/cu-question';
+import { createCuSettingsApi, type CuSettings, type CuSettingsApi } from '../src/cu-settings';
 import type { AppToPlan6, Plan6State, Plan6ToApp } from '../src/plan6';
 import { createBrowserSettingsStore, DEFAULT_LOCAL_SETTINGS } from '../src/state';
 import { createFakeAuth } from './fake-auth';
@@ -50,6 +51,37 @@ const result = (more: Partial<Extract<Plan6ToApp, { t: 'result' }>> = {}): Plan6
   ...more,
 });
 
+/** The defaults of Rust. */
+const OFF: CuSettings = {
+  enabled: false,
+  apps: [],
+  max_steps: 60,
+  max_dollars: 0.25,
+  planner: {
+    api: 'openai',
+    url: 'https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1',
+    model: '@cf/planner',
+    key_env: 'CLOUDFLARE_API_TOKEN',
+    price_in: 0.3,
+    price_out: 1.2,
+  },
+  quick: { url: 'https://api.typesafe.ai', model: 'jev', key_env: 'TYPESAFE_API_KEY', price_in: 0.042 },
+};
+
+/** Settings as Rust keeps them, with a store of keys. */
+function fakeSettings(first: Partial<CuSettings>) {
+  const rust = { settings: { ...OFF, ...first }, keys: new Map<string, string>() };
+  const api = {
+    get: vi.fn(async () => structuredClone(rust.settings)),
+    set: vi.fn(async (next: CuSettings) => void (rust.settings = structuredClone(next))),
+    hasKey: vi.fn(async (name: string) => rust.keys.has(name)),
+    setKey: vi.fn(async (name: string, value: string) => void rust.keys.set(name, value)),
+    deleteRuns: vi.fn(async () => undefined),
+    runsFolder: vi.fn(async () => '/data/sh.unstuck.desktop/computer-use/runs'),
+  } satisfies CuSettingsApi;
+  return { rust, api };
+}
+
 let container: HTMLDivElement;
 let root: Root | null = null;
 
@@ -93,7 +125,7 @@ const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeA
 const silentSidecar: SidecarTransport = { send: async () => undefined, listen: async () => () => undefined };
 
 /** The app in one of its windows, with the engine and Rust's kept question played by the test. */
-async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?: boolean; openExternal?: (url: string) => Promise<void> } = {}) {
+async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?: boolean; settings?: Partial<CuSettings>; prepare?: (settings: ReturnType<typeof fakeSettings>) => void } = {}) {
   const sent: AppToPlan6[] = [];
   let handler: ((event: CuEvent) => void) | null = null;
   const transport = {
@@ -111,6 +143,8 @@ async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?
     close: vi.fn(async () => undefined),
     getPrompt: vi.fn(async (): Promise<unknown> => rust.prompt),
   } satisfies CuWindows;
+  const settings = fakeSettings(opts.settings ?? { enabled: true, apps: ['Notes'] });
+  opts.prepare?.(settings);
   const auth = createFakeAuth();
   if (!opts.signedOut) {
     auth.status.mockResolvedValue({ mode: 'self-hosted', relayUrl: 'https://relay.example' } as StoredAuthSession);
@@ -124,8 +158,8 @@ async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?
       settingsStore={store}
       computerUse={bridge}
       cuWindows={windows}
+      cuSettings={settings.api}
       windowKind={windowKind}
-      openExternal={opts.openExternal}
     />,
   );
   return {
@@ -133,6 +167,7 @@ async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?
     transport,
     windows,
     rust,
+    settings,
     /** Like Rust: the kept question changes before the windows hear of it. */
     emit: (...events: CuEvent[]) =>
       act(async () => {
@@ -240,35 +275,26 @@ describe('Computer use screen', () => {
     expect(shown()).toContain('you did not allow it');
   });
 
-  it('helps with macOS permissions and opens each settings page', async () => {
+  it('says from the start where macOS keeps both permissions', async () => {
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)');
-    const openExternal = vi.fn(async () => undefined);
-    const app = await openScreen({ openExternal });
+    const app = await openScreen();
     await app.emit({ t: 'error', error: 'device', detail: 'Accessibility: switch it on' });
     const text = container.querySelector('[role="alert"]')!.textContent;
+    expect(text).toContain('System Settings › Privacy & Security › Accessibility');
+    expect(text).toContain('System Settings › Privacy & Security › Screen Recording');
     expect(text).toContain('Accessibility: switch it on');
-    await click('Open Accessibility');
-    await click('Open Screen Recording');
-    expect(openExternal.mock.calls).toEqual([
-      ['x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'],
-      ['x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'],
-    ]);
-
-    openExternal.mockRejectedValueOnce(new Error('not allowed'));
-    await click('Open Accessibility');
-    expect(container.textContent).toContain('System Settings did not open. Open it yourself');
   });
 
   it('shows only the reason for a device error elsewhere', async () => {
     const app = await openScreen();
     await app.emit({ t: 'error', error: 'device', detail: 'no screen' });
     expect(container.querySelector('[role="alert"]')!.textContent).toContain('no screen');
-    expect(button('Open Accessibility')).toBeUndefined();
+    expect(container.textContent).not.toContain('System Settings');
   });
 
   it.each([
-    ['models', 'Add a model key in the settings'],
-    ['settings', 'settings of computer use'],
+    ['models', 'Add a model key.'],
+    ['settings', 'Correct its settings.'],
     ['failed', 'Something went wrong'],
   ] as const)('shows a %s error with its detail', async (error, words) => {
     const app = await openScreen();
@@ -303,6 +329,383 @@ describe('Computer use screen', () => {
     expect(container.querySelector('.topbar-title')!.textContent).toContain('Computer use');
     await click('Stop');
     expect(app.sent).toEqual([{ t: 'stop_agent' }]);
+  });
+});
+
+const OWN_NAMES = ['*', 'Unstuck', 'unstuck desktop', 'unstuck-desktop', '(no app ticked yet)'];
+const apps = (...names: string[]): Plan6ToApp => ({
+  t: 'apps',
+  apps: names.map((name) => ({ name, allowed: false, commands: name === 'Terminal' })),
+});
+const box = (label: string) =>
+  [...container.querySelectorAll('label')].find((l) => l.textContent?.trim().startsWith(label))?.querySelector('input');
+const tick = (label: string) => act(async () => box(label)!.click());
+const alertText = () => container.querySelector('[role="alert"]')?.textContent ?? null;
+const NO_PROGRAM = 'Computer use is not part of this build yet.';
+const PRIVACY = 'Text and pictures of your screen are sent to the model service you choose.';
+
+/** The settings screen, with the engine running. */
+async function openSettings(opts: Parameters<typeof open>[1] = {}) {
+  const app = await openScreen(opts);
+  await app.emit(status('ready'));
+  await click('Open settings');
+  return app;
+}
+
+describe('Computer use before it is switched on', () => {
+  it('says what it does and what is sent, and changes and sends nothing by itself', async () => {
+    const app = await openScreen({ settings: {} });
+    expect(container.textContent).toContain('works in the apps on this computer');
+    expect(container.textContent).toContain(PRIVACY);
+    expect(container.textContent).toContain('come without the program');
+    expect(box('Switch on computer use')!.checked).toBe(false);
+    expect(goalBox()).toBeNull();
+    expect(app.sent).toEqual([]);
+    expect(app.settings.api.set).not.toHaveBeenCalled();
+    expect(app.settings.api.setKey).not.toHaveBeenCalled();
+  });
+
+  it('switches on, then shows the settings, where an app has to be ticked', async () => {
+    const app = await openScreen({ settings: {} });
+    await tick('Switch on computer use');
+    expect(app.settings.api.set.mock.calls).toEqual([[{ ...OFF, enabled: true }]]);
+    expect(container.querySelector('h1')!.textContent).toBe('Settings of computer use');
+    expect(app.sent).toEqual([]);
+    await app.emit(status('ready'));
+    expect(app.sent).toEqual([{ t: 'apps' }]);
+  });
+
+  it('goes to the goal when an app was ticked before', async () => {
+    await openScreen({ settings: { apps: ['Notes'] } });
+    await tick('Switch on computer use');
+    expect(goalBox()).not.toBeNull();
+  });
+
+  it('shows the message of a build without the program as it is, and stays off', async () => {
+    const app = await openScreen({ settings: {} });
+    app.settings.api.set.mockRejectedValueOnce(NO_PROGRAM);
+    await tick('Switch on computer use');
+    expect(alertText()).toBe(NO_PROGRAM);
+    expect(box('Switch on computer use')!.checked).toBe(false);
+    expect(box('Switch on computer use')!.disabled).toBe(false);
+  });
+
+  it('says why the settings could not be read, and still lets a goal be stopped', async () => {
+    const app = await openScreen({ prepare: ({ api }) => api.get.mockRejectedValue(new Error('no folder')) });
+    expect(alertText()).toBe('no folder');
+    await app.emit(status('agent', { goal: 'x' }));
+    await click('Stop');
+    expect(app.sent).toEqual([{ t: 'stop_agent' }]);
+  });
+});
+
+describe('Computer use goal box', () => {
+  it('stays disabled until an app is ticked, and says so', async () => {
+    const app = await openScreen({ settings: { enabled: true } });
+    await app.emit(status('ready'));
+    expect(goalBox().disabled).toBe(true);
+    expect(container.textContent).toContain('Tick an app in Settings first.');
+    await click('Open settings');
+    await app.emit(apps('Notes'));
+    await tick('Notes');
+    await click('Back');
+    expect(goalBox().disabled).toBe(false);
+    expect(container.textContent).not.toContain('Tick an app');
+  });
+
+  it('offers three ready-made goals while it is empty, and leaves starting to the person', async () => {
+    const app = await openScreen();
+    await app.emit(status('ready'));
+    const ready = () => [...container.querySelectorAll<HTMLButtonElement>('[aria-label="Ready-made goals"] button')];
+    expect(ready()).toHaveLength(3);
+    const words = ready()[0]!.textContent!;
+    await click(words);
+    expect(goalBox().value).toBe(words);
+    expect(ready()).toHaveLength(0);
+    expect(app.sent).toEqual([]);
+    await click('Start');
+    expect(app.sent).toEqual([{ t: 'goal', goal: words }]);
+    expect(ready()).toHaveLength(0);
+  });
+
+  it('starts again on request, and says why that fails', async () => {
+    const app = await openScreen();
+    app.settings.api.set.mockRejectedValueOnce(NO_PROGRAM);
+    await click('Start it again');
+    expect(app.settings.api.set.mock.calls[0]![0]).toMatchObject({ enabled: true, apps: ['Notes'] });
+    expect(alertText()).toBe(NO_PROGRAM);
+    await app.emit(status('offline'));
+    await click('Start it again');
+    expect(app.settings.api.set).toHaveBeenCalledTimes(2);
+    expect(alertText()).toBeNull();
+    await app.emit(status('ready'));
+    expect(button('Start it again')).toBeUndefined();
+  });
+
+  it('waits for the list of apps, because the engine does one thing at a time', async () => {
+    const app = await openSettings();
+    await click('Back');
+    await type('input[aria-label="Goal"]', 'share');
+    expect(button('Start')!.disabled).toBe(true);
+    await app.emit(apps('Notes'));
+    expect(button('Start')!.disabled).toBe(false);
+  });
+
+  it.each(['models', 'settings'] as const)('leads from a %s error to the settings', async (error) => {
+    const app = await openScreen();
+    await app.emit({ t: 'error', error, detail: 'wrong' });
+    await act(async () => container.querySelector<HTMLButtonElement>('[role="alert"] button')!.click());
+    expect(container.querySelector('h1')!.textContent).toBe('Settings of computer use');
+    expect(container.querySelector('[role="alert"] button')).toBeNull();
+  });
+});
+
+describe('Computer use settings', () => {
+  it('switches off', async () => {
+    const app = await openSettings();
+    await tick('Switch on computer use');
+    expect(app.settings.rust.settings).toMatchObject({ enabled: false, apps: ['Notes'] });
+    expect(container.textContent).toContain(PRIVACY);
+  });
+
+  it('shows an error of switching off and what is stored after it', async () => {
+    const app = await openSettings();
+    app.settings.api.set.mockImplementationOnce(async () => {
+      app.settings.rust.settings.enabled = false;
+      throw 'The planner needs an interface and a price for its answers.';
+    });
+    await tick('Switch on computer use');
+    expect(alertText()).toContain('The planner needs an interface');
+    expect(box('Switch on computer use')!.checked).toBe(false);
+    expect(container.textContent).toContain(PRIVACY);
+  });
+
+  const keyField = (name: string) => container.querySelector<HTMLFormElement>(`form[aria-label="${name}"]`)!;
+  const saveKey = (name: string) => act(async () => keyField(name).querySelector('button')!.click());
+
+  it('says whether each key is saved, and sends a new one once without keeping it', async () => {
+    const app = await openSettings({ prepare: ({ rust }) => void rust.keys.set('TYPESAFE_API_KEY', 'old-secret') });
+    expect(keyField('CLOUDFLARE_API_TOKEN').textContent).toContain('Not set');
+    expect(keyField('TYPESAFE_API_KEY').textContent).toContain('Saved');
+    const input = keyField('CLOUDFLARE_API_TOKEN').querySelector('input')!;
+    expect(input.type).toBe('password');
+    await type('form[aria-label="CLOUDFLARE_API_TOKEN"] input', ' sk-secret ');
+    await saveKey('CLOUDFLARE_API_TOKEN');
+    expect(app.settings.api.setKey.mock.calls).toEqual([['CLOUDFLARE_API_TOKEN', 'sk-secret']]);
+    expect(keyField('CLOUDFLARE_API_TOKEN').querySelector('input')!.value).toBe('');
+    expect(keyField('CLOUDFLARE_API_TOKEN').textContent).toContain('Saved');
+    expect(container.innerHTML).not.toContain('secret');
+  });
+
+  it.each(['', 'é', 'x'.repeat(513)])('does not send a key that Rust would refuse: %s', async (value) => {
+    const app = await openSettings();
+    await type('form[aria-label="TYPESAFE_API_KEY"] input', value);
+    await saveKey('TYPESAFE_API_KEY');
+    expect(keyField('TYPESAFE_API_KEY').textContent).toContain('1 to 512');
+    expect(app.settings.api.setKey).not.toHaveBeenCalled();
+  });
+
+  it('shows why a key was not saved, and clears it all the same', async () => {
+    const app = await openSettings();
+    app.settings.api.setKey.mockRejectedValueOnce('Stop the current task first.');
+    await type('form[aria-label="TYPESAFE_API_KEY"] input', 'sk-secret');
+    await saveKey('TYPESAFE_API_KEY');
+    expect(alertText()).toBe('Stop the current task first.');
+    expect(keyField('TYPESAFE_API_KEY').textContent).toContain('Not set');
+    expect(keyField('TYPESAFE_API_KEY').querySelector('input')!.value).toBe('');
+  });
+
+  it('does not claim to know about a key that could not be looked up', async () => {
+    await openSettings({ prepare: ({ api }) => api.hasKey.mockRejectedValue('no') });
+    expect(keyField('TYPESAFE_API_KEY').textContent).toContain('Could not check');
+  });
+
+  it('asks once for a key that both models use', async () => {
+    await openSettings({ settings: { enabled: true, quick: { ...OFF.quick, key_env: 'CLOUDFLARE_API_TOKEN' } } });
+    expect(container.querySelectorAll('input[type="password"]')).toHaveLength(1);
+  });
+
+  it('puts the Cloudflare account ID into the address of the model, and lets it be corrected', async () => {
+    const app = await openSettings();
+    expect(container.textContent).toContain('does not work without it');
+    const input = 'input[aria-label="Cloudflare account ID"]';
+    for (const wrong of ['', 'A'.repeat(32), 'a'.repeat(31)]) {
+      await type(input, wrong);
+      await click('Save account ID');
+      expect(container.textContent).toContain('32 characters');
+    }
+    expect(app.settings.api.set).not.toHaveBeenCalled();
+    for (const id of ['0123456789abcdef'.repeat(2), 'f'.repeat(32)]) {
+      await type(input, ` ${id} `);
+      await click('Save account ID');
+      expect(app.settings.rust.settings.planner).toEqual({
+        ...OFF.planner,
+        url: `https://api.cloudflare.com/client/v4/accounts/${id}/ai/v1`,
+      });
+      expect(container.querySelector<HTMLInputElement>(input)!.value).toBe(id);
+      expect(container.textContent).not.toContain('32 characters');
+    }
+  });
+
+  it('asks for the account ID of the quick model too', async () => {
+    const app = await openSettings({ settings: { enabled: true, planner: { ...OFF.planner, url: 'https://models.example' }, quick: { ...OFF.quick, url: OFF.planner.url } } });
+    await type('input[aria-label="Cloudflare account ID"]', 'f'.repeat(32));
+    await click('Save account ID');
+    expect(app.settings.rust.settings.quick.url).toContain(`/accounts/${'f'.repeat(32)}/`);
+    expect(app.settings.rust.settings.planner.url).toBe('https://models.example');
+  });
+
+  it('asks for no account ID when no address needs one', async () => {
+    await openSettings({ settings: { enabled: true, planner: { ...OFF.planner, url: 'https://models.example/v1' } } });
+    expect(container.querySelector('input[aria-label="Cloudflare account ID"]')).toBeNull();
+  });
+
+  it('lists the apps of the engine without this app, and saves each tick', async () => {
+    const app = await openSettings({ settings: { enabled: true } });
+    expect(container.textContent).toContain('Looking for apps…');
+    await app.emit(apps('Terminal', ...OWN_NAMES, 'Notes', 'Notes'));
+    const names = () => [...container.querySelectorAll('[aria-label="Apps"] label')].map((l) => l.textContent);
+    expect(names()).toEqual(['Notes', 'TerminalCan run commands: every step will ask you.']);
+    await tick('Terminal');
+    expect(app.settings.rust.settings.apps).toEqual(['Terminal']);
+    await tick('Notes');
+    expect(app.settings.rust.settings.apps).toEqual(['Terminal', 'Notes']);
+    await tick('Terminal');
+    expect(app.settings.api.set).toHaveBeenLastCalledWith({ ...OFF, enabled: true, apps: ['Notes'] });
+    expect(box('Notes')!.checked).toBe(true);
+    expect(box('Terminal')!.checked).toBe(false);
+  });
+
+  it('keeps a ticked app in the list that the engine does not name', async () => {
+    const app = await openSettings({ settings: { enabled: true, apps: ['Gone'] } });
+    await app.emit(apps('Notes'));
+    await tick('Gone');
+    expect(app.settings.rust.settings.apps).toEqual([]);
+  });
+
+  it('asks for the apps again after each start of the engine, one question at a time', async () => {
+    const app = await openScreen({ settings: { enabled: true } });
+    await click('Open settings');
+    expect(container.textContent).toContain('once computer use is running');
+    expect(app.sent).toEqual([]);
+    await app.emit(status('ready'));
+    await click('Back');
+    await click('Open settings');
+    expect(app.sent).toEqual([{ t: 'apps' }]);
+    await app.emit(apps());
+    expect(container.textContent).toContain('No apps to show.');
+    await app.emit(status('offline'));
+    await app.emit(status('ready'));
+    expect(app.sent).toEqual([{ t: 'apps' }, { t: 'apps' }]);
+  });
+
+  it('says why the apps could not be asked for', async () => {
+    const app = await openScreen();
+    await app.emit(status('ready'));
+    app.transport.send.mockRejectedValueOnce('computer use is not running');
+    await click('Open settings');
+    expect(alertText()).toBe('computer use is not running');
+    expect(container.textContent).not.toContain('Looking for apps…');
+  });
+
+  it('shows the limits and saves them', async () => {
+    const app = await openSettings();
+    const steps = () => container.querySelector<HTMLInputElement>('input[aria-label="Most steps for each goal"]')!;
+    const dollars = () => container.querySelector<HTMLInputElement>('input[aria-label="Most dollars for each goal"]')!;
+    expect([steps().value, dollars().value]).toEqual(['60', '0.25']);
+    for (const wrong of ['0', '1.5', '', '-1', '4294967296']) {
+      await type('input[aria-label="Most steps for each goal"]', wrong);
+      await click('Save limits');
+      expect(container.textContent).toContain('whole number from 1');
+    }
+    await type('input[aria-label="Most steps for each goal"]', '20');
+    for (const wrong of ['0', '', '-1', 'x', '1e999']) {
+      await type('input[aria-label="Most dollars for each goal"]', wrong);
+      await click('Save limits');
+      expect(container.textContent).toContain('more than 0');
+    }
+    expect(app.settings.api.set).not.toHaveBeenCalled();
+    await type('input[aria-label="Most dollars for each goal"]', '1.5');
+    await click('Save limits');
+    expect(app.settings.rust.settings).toMatchObject({ max_steps: 20, max_dollars: 1.5 });
+    expect(container.textContent).not.toContain('more than 0');
+  });
+
+  it('shows what is stored after a refused change', async () => {
+    const app = await openSettings();
+    app.settings.api.set.mockRejectedValueOnce('The settings could not be saved: disk full');
+    await type('input[aria-label="Most steps for each goal"]', '20');
+    await click('Save limits');
+    expect(alertText()).toBe('The settings could not be saved: disk full');
+    expect(container.querySelector<HTMLInputElement>('input[aria-label="Most steps for each goal"]')!.value).toBe('60');
+    await click('Back');
+    expect(alertText()).toBeNull();
+  });
+
+  it('shows the folder of the logs and deletes them after a confirmation', async () => {
+    const app = await openSettings();
+    expect(container.textContent).toContain('Where logs are kept');
+    expect(container.textContent).toContain('/data/sh.unstuck.desktop/computer-use/runs');
+    await click('Delete logs and pictures');
+    await click('Cancel');
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(app.settings.api.deleteRuns).not.toHaveBeenCalled();
+    await click('Delete logs and pictures');
+    await click('Delete');
+    expect(app.settings.api.deleteRuns).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('[role="dialog"]')).toBeNull();
+    expect(container.textContent).toContain('Logs and pictures were deleted.');
+
+    app.settings.api.deleteRuns.mockRejectedValueOnce('Not everything could be deleted: in use');
+    await click('Delete logs and pictures');
+    await click('Delete');
+    expect(alertText()).toBe('Not everything could be deleted: in use');
+    expect(container.textContent).not.toContain('Logs and pictures were deleted.');
+  });
+
+  it('can still delete the logs when their folder could not be named', async () => {
+    await openSettings({ prepare: ({ api }) => api.runsFolder.mockRejectedValue('no') });
+    expect(container.textContent).toContain('The folder could not be read.');
+    expect(button('Delete logs and pictures')!.disabled).toBe(false);
+  });
+
+  it('disables everything during a goal', async () => {
+    const app = await openSettings();
+    await app.emit(apps('Notes'), status('agent', { goal: 'x' }));
+    expect(container.textContent).toContain('Stop the current task first.');
+    const controls = [...container.querySelectorAll<HTMLInputElement | HTMLButtonElement>('.hub-content input, .hub-content button')];
+    expect(controls.filter((c) => !c.disabled).map((c) => c.textContent)).toEqual(['Back']);
+  });
+
+  it('disables everything while a change is under way', async () => {
+    const app = await openSettings();
+    let finish: () => void = () => undefined;
+    app.settings.api.set.mockReturnValueOnce(new Promise<undefined>((r) => (finish = () => r(undefined))));
+    await click('Save limits');
+    expect(button('Save limits')!.disabled).toBe(true);
+    expect(box('Switch on computer use')!.disabled).toBe(true);
+    await act(async () => finish());
+    expect(button('Save limits')!.disabled).toBe(false);
+  });
+});
+
+describe('createCuSettingsApi', () => {
+  it('calls the commands with the names Rust gives their arguments', async () => {
+    const invoke = vi.fn(async (cmd: string) => (cmd === 'cu_get_settings' ? OFF : cmd === 'cu_has_model_key'));
+    const api = createCuSettingsApi(invoke as never, async () => '/runs');
+    expect(await api.get()).toEqual(OFF);
+    await api.set(OFF);
+    expect(await api.hasKey('A_KEY')).toBe(true);
+    await api.setKey('A_KEY', 'v');
+    await api.deleteRuns();
+    expect(await api.runsFolder()).toBe('/runs');
+    expect(invoke.mock.calls).toEqual([
+      ['cu_get_settings'],
+      ['cu_set_settings', { next: OFF }],
+      ['cu_has_model_key', { name: 'A_KEY' }],
+      ['cu_set_model_key', { name: 'A_KEY', value: 'v' }],
+      ['cu_delete_runs'],
+    ]);
   });
 });
 

@@ -1,14 +1,16 @@
-import { useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import type { CuBridge, CuState } from '../computer-use';
+import type { CuSettingsApi } from '../cu-settings';
 import type { Plan6State } from '../plan6';
 import { isMac } from '../platform';
+import { CuSettings, CuSwitch, useCuSettings } from './CuSettings';
 
 export interface ComputerUseProps {
   state: CuState;
-  bridge: Pick<CuBridge, 'sendGoal' | 'stop' | 'pause' | 'resume'>;
+  bridge: Pick<CuBridge, 'sendGoal' | 'stop' | 'pause' | 'resume' | 'askApps'>;
+  settingsApi: CuSettingsApi;
   /** Shows the window of the open question again. */
   onShowQuestion: () => void;
-  openExternal?: (url: string) => Promise<void>;
 }
 
 const STATE_LABEL: Record<Plan6State, string> = {
@@ -18,13 +20,40 @@ const STATE_LABEL: Record<Plan6State, string> = {
   offline: 'Offline',
 };
 
-export function ComputerUse({ state, bridge, onShowQuestion, openExternal }: ComputerUseProps) {
+/** They only need an app to write in, or none. */
+const READY_MADE_GOALS = [
+  'Write a note that says hello and save it',
+  'Write a shopping list with five things and save it',
+  'Tell me what is on the screen',
+];
+
+export function ComputerUse({ state, bridge, settingsApi, onShowQuestion }: ComputerUseProps) {
+  const [view, setView] = useState<'goal' | 'settings'>('goal');
+  const { settings, error: settingsError, busy, refused, change, clearError } = useCuSettings(settingsApi);
   const [goal, setGoal] = useState('');
   const [sendError, setSendError] = useState<string | null>(null);
   const { status, question, activity, result, error } = state;
   // A `ready` from before can still arrive after a goal was sent, so the status alone doesn't tell.
   const underWay = state.goalSent || Boolean(status?.goal);
-  const canStart = !underWay && status?.state === 'ready' && goal.trim() !== '';
+  const isOff = settings !== null && !settings.enabled && !underWay;
+  const inSettings = view === 'settings' && settings !== null && !isOff;
+  const isReady = status?.state === 'ready';
+  const isDown = !underWay && (!status || status.state === 'offline');
+  const canWrite = !underWay && !busy && Boolean(settings?.apps.length);
+  const canStart = canWrite && isReady && !state.appsAsked && goal.trim() !== '';
+
+  // At each start of the engine as well. Not during a goal: the engine does one thing at a time.
+  const wantsApps = inSettings && isReady && !underWay;
+  useEffect(() => {
+    if (wantsApps) void send(() => bridge.askApps());
+  }, [wantsApps, bridge]);
+
+  function show(next: typeof view) {
+    clearError();
+    setSendError(null);
+    setView(next);
+  }
+  const openSettings = settings && !inSettings ? () => show('settings') : undefined;
 
   async function send(action: () => Promise<void>): Promise<boolean> {
     setSendError(null);
@@ -42,16 +71,43 @@ export function ComputerUse({ state, bridge, onShowQuestion, openExternal }: Com
     if (canStart && (await send(() => bridge.sendGoal(goal.trim())))) setGoal('');
   }
 
-  return (
-    <div className="stack">
-      <h1 style={{ margin: 0 }}>Computer use</h1>
-
+  const problems = (
+    <>
       {sendError ? (
         <div className="error-banner" role="alert">
           {sendError}
         </div>
       ) : null}
-      {error ? <CuError error={error} openExternal={openExternal} /> : null}
+      {settingsError ? (
+        <div className="error-banner" role="alert">
+          {settingsError}
+        </div>
+      ) : null}
+    </>
+  );
+
+  if (!settings && !settingsError && !underWay) return <p className="muted">Loading…</p>;
+
+  if (isOff) {
+    return (
+      <div className="stack">
+        <h1 style={{ margin: 0 }}>Computer use</h1>
+        {problems}
+        <FirstRun
+          disabled={busy}
+          onSwitchOn={async () => {
+            if (await change(() => settingsApi.set({ ...settings, enabled: true }))) {
+              setView(settings.apps.length > 0 ? 'goal' : 'settings');
+            }
+          }}
+        />
+      </div>
+    );
+  }
+
+  const notices = (
+    <>
+      {error ? <CuError error={error} onOpenSettings={openSettings} /> : null}
 
       {question ? (
         <div className="connect-banner" role="status">
@@ -63,6 +119,42 @@ export function ComputerUse({ state, bridge, onShowQuestion, openExternal }: Com
           </button>
         </div>
       ) : null}
+    </>
+  );
+
+  if (inSettings) {
+    return (
+      <div className="stack">
+        <div className="between">
+          <h1 style={{ margin: 0 }}>Settings of computer use</h1>
+          <button type="button" className="btn btn-sm" onClick={() => show('goal')}>
+            Back
+          </button>
+        </div>
+        {problems}
+        {notices}
+        <CuSettings
+          key={refused}
+          settings={settings}
+          api={settingsApi}
+          state={state}
+          goalUnderWay={underWay}
+          busy={busy}
+          onChange={change}
+        />
+      </div>
+    );
+  }
+
+  return (
+    <div className="stack">
+      <div className="between">
+        <h1 style={{ margin: 0 }}>Computer use</h1>
+        <SettingsButton onClick={openSettings} />
+      </div>
+
+      {problems}
+      {notices}
 
       <section className="card stack">
         <div className="between">
@@ -74,11 +166,19 @@ export function ComputerUse({ state, bridge, onShowQuestion, openExternal }: Com
             </span>
           ) : null}
         </div>
-        {status ? null : (
-          <p className="muted" style={{ margin: 0 }}>
-            Computer use is not running.
-          </p>
-        )}
+        {isDown ? (
+          <div className="between">
+            <span className="muted">
+              {status ? 'Computer use is not ready.' : 'Computer use is not running.'} It can take a moment to start.
+            </span>
+            {settings ? (
+              <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void change(() => settingsApi.set(settings))}>
+                Start it again
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+        {settings?.apps.length === 0 ? <span>Tick an app in Settings first.</span> : null}
         <form className="row" onSubmit={(e) => void handleStart(e)}>
           <input
             className="input"
@@ -86,13 +186,22 @@ export function ComputerUse({ state, bridge, onShowQuestion, openExternal }: Com
             aria-label="Goal"
             placeholder="What should the agent do?"
             value={goal}
-            disabled={underWay}
+            disabled={!canWrite}
             onChange={(e) => setGoal(e.target.value)}
           />
           <button type="submit" className="btn btn-primary" disabled={!canStart}>
             Start
           </button>
         </form>
+        {goal === '' && !underWay ? (
+          <div className="row" role="group" aria-label="Ready-made goals">
+            {READY_MADE_GOALS.map((text) => (
+              <button key={text} type="button" className="btn btn-sm" disabled={!canWrite} onClick={() => setGoal(text)}>
+                {text}
+              </button>
+            ))}
+          </div>
+        ) : null}
         {underWay ? (
           <div className="between">
             <span className="cu-text">{status?.goal ? `Goal: ${status.goal}` : 'Starting…'}</span>
@@ -133,6 +242,31 @@ export function ComputerUse({ state, bridge, onShowQuestion, openExternal }: Com
   );
 }
 
+function FirstRun({ disabled, onSwitchOn }: { disabled: boolean; onSwitchOn: () => Promise<void> }) {
+  return (
+    <section className="card stack">
+      <p style={{ margin: 0 }}>
+        An agent works in the apps on this computer for you. You give it a goal, see what it does, and can pause or stop it at
+        any time. It asks you before it does anything that others will see.
+      </p>
+      <strong>Text and pictures of your screen are sent to the model service you choose.</strong>
+      <CuSwitch on={false} disabled={disabled} onChange={() => void onSwitchOn()} />
+      <p className="muted" style={{ margin: 0 }}>
+        After that you add your model keys and tick the apps that the agent may use. Some copies of Unstuck come without the
+        program that computer use needs. It can&apos;t be switched on there.
+      </p>
+    </section>
+  );
+}
+
+function SettingsButton({ onClick }: { onClick?: () => void }) {
+  return onClick ? (
+    <button type="button" className="btn btn-sm" onClick={onClick}>
+      Open settings
+    </button>
+  ) : null;
+}
+
 // Most goals cost less than a cent.
 const DOLLARS = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
 
@@ -152,23 +286,34 @@ function Result({ result }: { result: NonNullable<CuState['result']> }) {
   );
 }
 
-function CuError({ error, openExternal }: { error: NonNullable<CuState['error']>; openExternal?: ComputerUseProps['openExternal'] }) {
+function CuError({ error, onOpenSettings }: { error: NonNullable<CuState['error']>; onOpenSettings?: () => void }) {
   let message: ReactNode;
   switch (error.error) {
     case 'device':
       message = isMac() ? (
-        <MacPermissions openExternal={openExternal} />
+        <>
+          <strong>macOS must let Unstuck see and control this computer.</strong> Open System Settings yourself and allow Unstuck
+          in both places, then quit Unstuck and open it again:
+          <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
+            <li>System Settings › Privacy &amp; Security › Accessibility</li>
+            <li>System Settings › Privacy &amp; Security › Screen Recording</li>
+          </ul>
+        </>
       ) : (
         <strong>The agent can&apos;t see or control this computer.</strong>
       );
       break;
     case 'models':
-      message = <strong>Add a model key in the settings of computer use.</strong>;
+      message = (
+        <>
+          <strong>Add a model key.</strong> <SettingsButton onClick={onOpenSettings} />
+        </>
+      );
       break;
     case 'settings':
       message = (
         <>
-          <strong>Computer use can&apos;t start.</strong> Correct the settings of computer use.
+          <strong>Computer use can&apos;t start.</strong> Correct its settings. <SettingsButton onClick={onOpenSettings} />
         </>
       );
       break;
@@ -180,38 +325,5 @@ function CuError({ error, openExternal }: { error: NonNullable<CuState['error']>
       {message}
       {error.detail ? <code className="error-detail">{error.detail}</code> : null}
     </div>
-  );
-}
-
-const MAC_PERMISSIONS = [
-  { name: 'Accessibility', page: 'Privacy_Accessibility' },
-  { name: 'Screen Recording', page: 'Privacy_ScreenCapture' },
-];
-
-function MacPermissions({ openExternal }: { openExternal?: ComputerUseProps['openExternal'] }) {
-  const [failed, setFailed] = useState(false);
-
-  async function open(page: string) {
-    setFailed(false);
-    try {
-      await openExternal?.(`x-apple.systempreferences:com.apple.preference.security?${page}`);
-    } catch {
-      setFailed(true);
-    }
-  }
-
-  return (
-    <>
-      <strong>macOS must let Unstuck see and control this computer.</strong> Allow Unstuck under both Accessibility and Screen
-      Recording, then quit Unstuck and open it again.
-      <div className="row" style={{ marginTop: 8 }}>
-        {MAC_PERMISSIONS.map(({ name, page }) => (
-          <button key={page} type="button" className="btn btn-sm" onClick={() => void open(page)}>
-            Open {name}
-          </button>
-        ))}
-      </div>
-      {failed ? <div>System Settings did not open. Open it yourself and go to Privacy &amp; Security.</div> : null}
-    </>
   );
 }

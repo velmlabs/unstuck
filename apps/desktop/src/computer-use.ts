@@ -21,12 +21,14 @@ export interface CuState {
   error: { error: string; detail: string } | null;
   /** A goal was sent and its `result` has not come yet. */
   goalSent: boolean;
+  /** The apps were asked for and have not come yet. The engine does nothing else in that time. */
+  appsAsked: boolean;
 }
 
 export const MAX_CU_ACTIVITY = 200;
 
 export function createCuState(): CuState {
-  return { status: null, question: null, activity: [], result: null, apps: [], error: null, goalSent: false };
+  return { status: null, question: null, activity: [], result: null, apps: [], error: null, goalSent: false, appsAsked: false };
 }
 
 /** Errors that are about one goal or one request, so the end of a goal ends them too. */
@@ -35,15 +37,20 @@ const ENDS_WITH_RESULT: readonly string[] = ['busy', 'bad_message', 'too_late', 
 export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
   switch (event.t) {
     case 'status': {
+      // Offline without a goal is how the app says that the engine is gone.
+      const gone = event.state === 'offline' && event.goal === null;
       const over =
+        // It gets its keys when it starts.
+        (gone && state.error?.error === 'models') ||
         (event.state === 'ready' && state.error?.error === 'device') ||
         (event.state !== 'offline' && state.error?.error === 'settings');
       return {
         ...state,
         status: event,
         error: over ? null : state.error,
-        // Offline without a goal is how the app says that the engine is gone. No result will come.
-        goalSent: event.state === 'offline' && event.goal === null ? false : state.goalSent,
+        // No result and no apps will come.
+        goalSent: gone ? false : state.goalSent,
+        appsAsked: gone ? false : state.appsAsked,
       };
     }
     case 'approve_request':
@@ -61,12 +68,13 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
         goalSent: false,
       };
     case 'apps':
-      return { ...state, apps: event.apps };
+      return { ...state, apps: event.apps, appsAsked: false };
     case 'error':
       return {
         ...state,
         error: { error: event.error, detail: event.detail },
         goalSent: event.error === 'settings' ? false : state.goalSent,
+        appsAsked: false,
       };
     default:
       // The live picture and its text boxes are not kept here.
@@ -118,6 +126,7 @@ export interface CuBridge {
   stop(): Promise<void>;
   pause(): Promise<void>;
   resume(): Promise<void>;
+  /** Asks for the list of apps, unless it is on its way. */
   askApps(): Promise<void>;
   approve(id: string, decision: 'once' | 'deny'): Promise<void>;
   answer(id: string, reply: { text: string } | { outcome: 'done' | 'cant_solve' }): Promise<void>;
@@ -210,7 +219,17 @@ export function createCuBridge(transport: CuTransport): CuBridge {
     stop: () => transport.send({ t: 'stop_agent' }),
     pause: () => transport.send({ t: 'pause' }),
     resume: () => transport.send({ t: 'resume' }),
-    askApps: () => transport.send({ t: 'apps' }),
+
+    async askApps(): Promise<void> {
+      if (state.appsAsked) return;
+      setState({ ...state, appsAsked: true });
+      try {
+        await transport.send({ t: 'apps' });
+      } catch (e) {
+        setState({ ...state, appsAsked: false });
+        throw e;
+      }
+    },
 
     async approve(id, decision): Promise<void> {
       // There is no "always": every action is asked for on its own.
