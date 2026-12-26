@@ -68,10 +68,31 @@ describe('the computer-use engine in the installed app', () => {
     expect(programPaths('/Unstuck/unstuck-desktop.exe', 'win32')).toEqual(['/Unstuck/plan6.exe', '/Unstuck/plan6-desktop.exe']);
   });
 
-  it('passes when it lists the apps, or says itself why this computer has none', () => {
-    expect(check()).not.toThrow();
-    script('plan6-desktop', 'echo "there is no X11 desktop here"; exit 1');
-    expect(check()).not.toThrow();
+  it('passes when it lists the apps', () => {
+    for (const platform of ['linux', 'darwin']) expect(check({ platform })()).toBe('listed 1 apps');
+  });
+
+  const NO_SCREEN = 'there is no X11 desktop here (DISPLAY is not set). With Wayland, choose';
+  const WAYLAND = 'this desktop runs on Wayland, which does not say where windows are.';
+  const MAC = 'macOS does not allow it yet. In System Settings, Privacy & Security, switch on the app you started plan6 from';
+  it.each([
+    ['linux', NO_SCREEN, true],
+    ['linux', WAYLAND, true],
+    ['linux', 'cannot reach the desktop: refused', false],
+    ['linux', MAC, false],
+    ['darwin', MAC, true],
+    ['darwin', NO_SCREEN, false],
+    ['win32', 'cannot reach the desktop', false],
+    ['win32', MAC, false],
+  ])('on %s, "%s" is fine: %s', (platform, why, fine) => {
+    script('plan6-desktop', `echo "${why}"; exit 1`);
+    if (fine) expect(check({ platform })()).toBe(`listed no apps: ${why}`);
+    else expect(check({ platform })).toThrow(/does not work/);
+  });
+
+  it('fails when the list is empty', () => {
+    script('plan6', 'exit 0');
+    expect(check()).toThrow(/does not work: it listed no apps/);
   });
 
   it.each(['plan6', 'plan6-desktop'])('fails without %s, or with a broken one', (name) => {

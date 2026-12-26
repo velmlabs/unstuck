@@ -83,11 +83,15 @@ max_steps = 1
 max_dollars = 1
 `;
 
-/**
- * Has `plan6` start the `plan6-desktop` beside it and list the apps. A computer without a desktop, or one that doesn't
- * allow it yet, is fine too: `plan6-desktop` gives the reason, so both programs work.
- */
-export function checkComputerUse(appPath, { timeoutMs = 60_000 } = {}) {
+// The words of `plan6-desktop` (computer-use/desktop/driver/src) for a computer that has no apps for it, or doesn't allow it
+// yet. Both programs work when they come. None for Windows: that always has a list, also on GitHub's computers.
+const NO_APPS = {
+  darwin: /did not start: (macOS does not allow it yet\. In System Settings, .*)/,
+  linux: /did not start: ((?:there is no X11 desktop here|this desktop runs on Wayland).*)/,
+};
+
+/** Has `plan6` start the `plan6-desktop` beside it and list the apps. Returns what came of it. */
+export function checkComputerUse(appPath, { timeoutMs = 60_000, platform = process.platform } = {}) {
   const programs = programPaths(appPath);
   for (const file of programs) if (!fs.existsSync(file)) throw new Error(`a computer-use program is not in the installed app: ${file}`);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan6-check-'));
@@ -95,8 +99,12 @@ export function checkComputerUse(appPath, { timeoutMs = 60_000 } = {}) {
     const settings = path.join(dir, 'plan6.toml');
     fs.writeFileSync(settings, `runs = ${JSON.stringify(path.join(dir, 'runs'))}\n${SETTINGS}`);
     const run = spawnSync(programs[0], ['--config', settings, 'apps'], { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] });
-    if (run.status === 0 || /did not start: (?!no answer|unexpected answer|\{)/.test(run.stderr ?? '')) return;
-    throw new Error(`the computer-use engine does not work: ${run.error?.message ?? `exit code ${run.status ?? run.signal}`}\n${run.stderr ?? ''}`);
+    const apps = (run.stdout ?? '').split('\n').filter((line) => line.trim());
+    if (run.status === 0 && apps.length) return `listed ${apps.length} apps`;
+    const why = NO_APPS[platform]?.exec(run.stderr ?? '')?.[1];
+    if (why) return `listed no apps: ${why.trim()}`;
+    const reason = run.error?.message ?? (run.status === 0 ? 'it listed no apps' : `exit code ${run.status ?? run.signal}`);
+    throw new Error(`the computer-use engine does not work: ${reason}\n${run.stderr ?? ''}`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -106,7 +114,7 @@ export function checkComputerUse(appPath, { timeoutMs = 60_000 } = {}) {
 export async function smoke(appPath, { timeoutMs = 90_000, steadyMs = 10_000, pollMs = 1000 } = {}) {
   const driver = driverPath(appPath);
   if (!isDriver(driver)) throw new Error(`the phone driver is not in the installed app: ${driver}`);
-  checkComputerUse(appPath);
+  console.log(`The computer-use engine ${checkComputerUse(appPath)}`);
   let output = '';
   let ended = null;
   const app = spawn(appPath, [], { stdio: ['ignore', 'pipe', 'pipe'] });

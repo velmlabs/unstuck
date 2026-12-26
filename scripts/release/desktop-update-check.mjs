@@ -61,26 +61,39 @@ const MODEL = { url: 'http://127.0.0.1:9', model: 'none', key_env: 'NO_KEY', pri
 const COMPUTER_USE = { enabled: true, apps: [], max_steps: 1, max_dollars: 1, planner: { ...MODEL, api: 'openai', price_out: 1 }, quick: MODEL };
 const isComputerUse = (p) => /plan6(\.exe)?"?\s+--config\s.*\shost/.test(p.command);
 
+const isInstaller = (p) => /-installer\.exe/i.test(p.command);
+
+/**
+ * How the busy `plan6-desktop` starts: with a hidden console of its own (CREATE_NO_WINDOW), as in the app. The Windows
+ * installer closes console programs with Ctrl-C, which reaches everything in the same console: here, this check too.
+ * Node does that only when no stream is inherited.
+ */
+export const HIDDEN = { stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true };
+
 /**
  * Resolves once the updated app's engine has run for `steadyMs`; rejects with the step that did not happen. Until the update, the
- * computer-use engine runs as well, and a `plan6-desktop` that nobody stops, as one that is busy when the app closes.
+ * computer-use engine runs as well, and a `plan6-desktop` that nobody stops, as one that is busy when the app closes. On Windows, the installer must close that one.
+ * Says what it sees whenever that changes: a check that dies without a word still shows how far it came.
  */
 export async function checkUpdate(
   { app: appPath, expected, bundle, platform, version },
-  { port = FEED_PORT, timeoutMs = 180_000, steadyMs = 10_000, pollMs = 1000, processes = listProcesses, dataDir = appDataDir() } = {},
+  { port = FEED_PORT, timeoutMs = 180_000, steadyMs = 10_000, pollMs = 1000, processes = listProcesses, dataDir = appDataDir(), log = console.log } = {},
 ) {
   const want = sha256(expected);
   if (sha256(appPath) === want) throw new Error('the installed app is already the new version: nothing to update');
   const programs = programPaths(appPath);
   const released = programPaths(expected).map(sha256);
   // Both versions have the same programs. Windows runs one with a byte too much just as well.
-  if (platform.startsWith('windows')) for (const file of programs) fs.appendFileSync(file, '\0');
+  const windows = platform.startsWith('windows');
+  if (windows) for (const file of programs) fs.appendFileSync(file, '\0');
   fs.mkdirSync(dataDir, { recursive: true });
   const settings = path.join(dataDir, 'computer-use.json');
   fs.writeFileSync(settings, JSON.stringify(COMPUTER_USE), { flag: 'wx' });
   const server = await serveUpdate({ bundle, platform, version, port });
-  const busy = spawn(programs[1], [], { stdio: ['pipe', 'ignore', 'ignore'] });
+  let busyState = 'busy';
+  const busy = spawn(programs[1], [], HIDDEN);
   busy.on('error', () => {}); // the smoke check tells why
+  busy.on('exit', () => (busyState = exited ? 'closed' : 'closed too early'));
   const before = new Set(processes().filter(isEngine).map((p) => p.pid));
   let output = '';
   let exited = false;
@@ -95,29 +108,47 @@ export async function checkUpdate(
     for (const p of processes().filter(isEngine)) if (p.ppid === old.pid) before.add(p.pid);
   });
 
-  const isNew = () => {
+  const isNew = (file, hash) => {
     try {
-      return sha256(appPath) === want;
+      return sha256(file) === hash;
     } catch {
       return false; // being replaced right now
     }
   };
-  const deadline = Date.now() + timeoutMs;
+  const start = Date.now();
+  const deadline = start + timeoutMs;
+  let said;
+  let sawInstaller = false;
   let engine;
   let since = 0;
   let sawComputerUse = false;
   try {
     for (;;) {
       await sleep(pollMs);
-      sawComputerUse ||= !exited && processes().some((p) => isComputerUse(p) && p.ppid === old.pid);
-      const updated = exited && isNew();
-      const found = updated ? processes().find((p) => isEngine(p) && !before.has(p.pid)) : undefined;
+      const now = processes();
+      sawComputerUse ||= !exited && now.some((p) => isComputerUse(p) && p.ppid === old.pid);
+      const installing = now.some(isInstaller);
+      sawInstaller ||= installing;
+      const fresh = exited ? [appPath, ...programs].filter((file, i) => isNew(file, [want, ...released][i])) : [];
+      const updated = fresh.includes(appPath);
+      const found = updated ? now.find((p) => isEngine(p) && !before.has(p.pid)) : undefined;
+      const state = [
+        `app ${exited ? 'closed' : 'running'}`,
+        `computer-use engine ${sawComputerUse ? 'seen' : 'not seen yet'}`,
+        `plan6-desktop ${busyState}`,
+        `installer ${installing ? 'running' : sawInstaller ? 'gone' : 'not seen'}`,
+        `new files: ${fresh.map((file) => path.basename(file)).join(', ') || 'none'}`,
+        `new engine ${found?.pid ?? 'not running'}`,
+      ].join('; ');
+      if (state !== said) log(`${Math.round((Date.now() - start) / 1000)}s: ${(said = state)}`);
       if (found && found.pid !== engine?.pid) since = Date.now();
       engine = found;
       if (engine && Date.now() - since >= steadyMs) {
         if (!sawComputerUse) throw new Error('the computer-use engine was not running before the update');
         const stale = programs.find((file, i) => sha256(file) !== released[i]);
         if (stale) throw new Error(`the update left an old ${path.basename(stale)}`);
+        if (windows && busyState === 'busy') throw new Error('the installer did not close a busy plan6-desktop');
+        if (windows && busyState !== 'closed') throw new Error('plan6-desktop was not busy any more when the app closed, so this proves nothing');
         return engine.pid;
       }
       if (spawnError || Date.now() > deadline) {
@@ -156,6 +187,10 @@ export function parseArgs(argv, names) {
 /* v8 ignore start -- the entry point; its proof is the release workflow */
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [cmd, ...rest] = process.argv.slice(2);
+  process.once('SIGINT', () => {
+    console.error('::error::something sent Ctrl-C to the console of this check');
+    process.exit(1);
+  });
   try {
     if (cmd === 'config') {
       const { out } = parseArgs(rest, ['out']);

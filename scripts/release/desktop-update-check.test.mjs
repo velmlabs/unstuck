@@ -1,8 +1,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { appDataDir, buildOldVersionConfig, checkUpdate, parseArgs, serveUpdate } from './desktop-update-check.mjs';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { HIDDEN, appDataDir, buildOldVersionConfig, checkUpdate, parseArgs, serveUpdate } from './desktop-update-check.mjs';
 import { listProcesses } from './desktop-smoke.mjs';
 
 const KEY = 'dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEyMw==';
@@ -57,10 +57,19 @@ describe('desktop update check', () => {
     expect(() => parseArgs(['--app', 'a'], ['app', 'bundle'])).toThrow('missing --bundle');
   });
 
+  // With an inherited stream, Node would leave it in this console, where the installer's Ctrl-C reaches the check as well.
+  it('gives the busy program a console of its own', () => {
+    expect(HIDDEN.windowsHide).toBe(true);
+    expect(HIDDEN.stdio).not.toContain('inherit');
+  });
+
   // Shell scripts stand in for the app; the engine is a real process with the real engine's command line.
   describe.skipIf(process.platform === 'win32')('run', () => {
     const fast = { port: 0, timeoutMs: 2500, steadyMs: 300, pollMs: 100 };
-    const run = (f, more) => checkUpdate(f, { ...fast, processes, dataDir: path.join(dir, 'data'), ...more });
+    const log = vi.fn();
+    const said = () => log.mock.calls.join('\n');
+    beforeEach(() => log.mockClear());
+    const run = (f, more) => checkUpdate(f, { ...fast, processes, dataDir: path.join(dir, 'data'), log, ...more });
     const PROGRAMS = ['plan6', 'plan6-desktop'];
     // Only this test's own processes, so tests running at the same time don't see each other's engines.
     const processes = () => listProcesses().filter((p) => p.command.includes(dir));
@@ -68,7 +77,7 @@ describe('desktop update check', () => {
       file('unstuck-engine', '#!/bin/sh\nsleep 30\n');
       fs.mkdirSync(path.join(dir, 'new'), { recursive: true });
       const expected = file('new/unstuck-desktop', newApp);
-      for (const p of PROGRAMS) for (const to of [p, `new/${p}`]) file(to, `#!/bin/sh\n${p === 'plan6' ? '' : 'exec '}sleep 30\n`);
+      for (const p of PROGRAMS) for (const to of [p, `new/${p}`]) file(to, `#!/bin/sh\n${p === 'plan6' ? '' : `echo $$ > "${dir}/busy"; exec `}sleep 30\n`);
       const app = file('unstuck-desktop', oldApp);
       const bundle = file('bundle', 'x');
       file('bundle.sig', 'sig');
@@ -77,20 +86,39 @@ describe('desktop update check', () => {
     const running = () => `#!/bin/sh\n"${dir}/unstuck-engine" desktop-host &\nwait\n`;
     const replace = (names) => names.map((n) => `cp "${dir}/new/${n}" "${dir}/next"; mv "${dir}/next" "${dir}/${n}"`).join('\n');
     const swap = () => replace([...PROGRAMS, 'unstuck-desktop']);
-    /** An old version whose computer-use engine runs until it updates. */
-    const old = (update) => `#!/bin/sh\n# old\ngrep -q '"enabled":true' "${dir}/data/computer-use.json" || exit 9\n"${dir}/plan6" --config x.toml host &\nsleep 0.8; kill $!\n${update}\n"${dir}/unstuck-desktop" >/dev/null 2>&1 &\n`;
+    /** What the Windows installer does: it closes the busy program first. */
+    const install = (names = [...PROGRAMS, 'unstuck-desktop']) => `kill $(cat "${dir}/busy")\n${replace(names)}`;
+    /** An old version whose computer-use engine runs until it updates, and which has closed when the files change. */
+    const old = (update) => `#!/bin/sh\n# old\ngrep -q '"enabled":true' "${dir}/data/computer-use.json" || exit 9\n"${dir}/plan6" --config x.toml host &\nsleep 0.8; kill $!\n{ sleep 0.3\n${update}\n"${dir}/unstuck-desktop"; } >/dev/null 2>&1 &\n`;
 
     it('passes when the old version is replaced and reopens with an engine', async () => {
       expect(await run(files(old(swap()), running()))).toBeGreaterThan(0);
       await expect.poll(processes).toEqual([]);
+      expect(said()).toMatch(/app running.*computer-use engine seen.*new files: none[\s\S]*app closed[\s\S]*new files: unstuck-desktop, plan6, plan6-desktop; new engine \d+/);
       expect(fs.readdirSync(path.join(dir, 'data'))).toEqual([]);
     });
 
     it('sees on Windows that both programs were replaced', async () => {
       const windows = (update) => ({ ...files(old(update), running()), platform: 'windows-x86_64' });
-      expect(await run(windows(swap()))).toBeGreaterThan(0);
+      expect(await run(windows(install()))).toBeGreaterThan(0);
+      expect(said()).toMatch(/plan6-desktop busy[\s\S]*plan6-desktop closed/);
       fs.rmSync(path.join(dir, 'new'), { recursive: true });
-      await expect(run(windows(replace(['plan6', 'unstuck-desktop'])))).rejects.toThrow(/left an old plan6-desktop/);
+      await expect(run(windows(install(['plan6', 'unstuck-desktop'])))).rejects.toThrow(/left an old plan6-desktop/);
+    });
+
+    it('fails on Windows when the busy program was not closed, or not busy until then', async () => {
+      const windows = (oldApp) => ({ ...files(oldApp, running()), platform: 'windows-x86_64' });
+      await expect(run(windows(old(swap())))).rejects.toThrow(/did not close a busy plan6-desktop/);
+      fs.rmSync(path.join(dir, 'new'), { recursive: true });
+      const early = old(swap()).replace('sleep 0.8', `kill $(cat "${dir}/busy"); sleep 0.8`);
+      await expect(run(windows(early))).rejects.toThrow(/plan6-desktop was not busy/);
+    });
+
+    it('shows the installer', async () => {
+      let n = 0;
+      const more = () => [...processes(), ...(n++ > 3 ? [] : [{ pid: 7, ppid: 1, command: '"C:\\Temp\\Unstuck-0.2.0-installer.exe" /P' }])];
+      await run(files(old(swap()), running()), { processes: more });
+      expect(said()).toMatch(/installer running[\s\S]*installer gone/);
     });
 
     it('fails when the computer-use engine did not run before the update', async () => {

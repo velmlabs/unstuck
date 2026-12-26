@@ -225,7 +225,8 @@ jobs:
               fi
             done
             if [[ "$DEVELOPER_ID" == "true" ]]; then
-              codesign -dv "$app" 2>&1 | grep -q "Authority=Developer ID Application" || { echo "::error::$app is not signed with a Developer ID"; exit 1; }
+              signature="$(codesign -dvv "$app" 2>&1)"
+              grep -q "Authority=Developer ID Application" <<< "$signature" || { echo "::error::$app is not signed with a Developer ID"; exit 1; }
               codesign -d --entitlements - "$app/Contents/MacOS/unstuck-engine" 2>/dev/null | grep -q allow-jit || { echo "::error::engine sidecar lacks the JIT entitlement"; exit 1; }
             fi
             if [[ "$NOTARIZED" == "true" ]]; then

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { parse } from 'yaml';
-import { NOTICES, PROGRAMS, buildComputerUse, buildEnv, needsVisualC, notices } from './build-computer-use.mjs';
+import { NOTICES, PROGRAMS, buildComputerUse, buildEnv, needsVisualC, notices, rustNotices } from './build-computer-use.mjs';
 
 const root = path.resolve(import.meta.dirname, '../..');
 const made = [];
@@ -23,7 +23,10 @@ function metadata(...crates) {
   const packages = crates.map(({ files = {}, kind = null, ...c }) => {
     const folder = path.join(dir, 'crates', c.name);
     fs.mkdirSync(path.join(folder, 'licenses'), { recursive: true }); // some crates have a folder of that name
-    for (const [name, text] of Object.entries(files)) fs.writeFileSync(path.join(folder, name), text);
+    for (const [name, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(folder, name)), { recursive: true });
+      fs.writeFileSync(path.join(folder, name), text);
+    }
     return { id: c.name, version: '1.0.0', source: 'registry', authors: [], manifest_path: path.join(folder, 'Cargo.toml'), kind, ...c };
   });
   const deps = packages.map((p) => ({ pkg: p.id, dep_kinds: [{ kind: p.kind }] }));
@@ -51,6 +54,17 @@ describe('notices', () => {
     expect(text).not.toMatch(/builder|code|plan6 1/);
   });
 
+  it('has the texts of code from others inside a crate, and still needs its own', () => {
+    const files = { 'third_party/fiat/LICENSE': 'Fiat text', 'src/spin/LICENSE-MIT': 'Spin text', 'src/license.rs': 'code', 'src/copying.rs': 'code', 'src/LicenseProtection/mod.rs': 'code' };
+    const text = notices(metadata({ name: 'ring', license: 'ISC', files: { ...files, LICENSE: 'Ring text' } }));
+    expect(text).toContain('ring 1.0.0 (ISC)\n');
+    expect(text).toMatch(/ring 1\.0\.0: third_party\/fiat\/LICENSE\n-+\n\nFiat text/);
+    expect(text).toMatch(/ring 1\.0\.0: src\/spin\/LICENSE-MIT\n-+\n\nSpin text/);
+    expect(text).not.toContain('code');
+    expect(notices(metadata({ name: 'own', license: 'MIT', authors: ['Ann'], files }))).toMatch(/\(c\) Ann[\s\S]*Fiat text/);
+    expect(() => notices(metadata({ name: 'none', license: 'ISC', files }))).toThrow(/none 1\.0\.0 \(ISC\) comes without/);
+  });
+
   it('writes the MIT text for a crate without one, and stops when it does not know the licence or whose it is', () => {
     const bare = (more) => notices(metadata({ name: 'bare', license: 'MIT', ...more }));
     expect(bare({ authors: ['Ann', 'Bo'] })).toMatch(/Copyright \(c\) Ann, Bo\n\nPermission is hereby granted/);
@@ -58,6 +72,16 @@ describe('notices', () => {
     expect(() => bare()).toThrow(/bare 1\.0\.0 \(MIT\) comes without/);
     expect(() => bare({ license: 'MPL-2.0' })).toThrow(/bare 1\.0\.0 \(MPL-2\.0\) comes without its licence text/);
   });
+});
+
+describe('rustNotices', () => {
+  const sysroot = () => path.join(dir, 'rust');
+  it("reads Rust's own page about its standard library as text", () => {
+    fs.mkdirSync(path.join(sysroot(), 'share/doc/rust'), { recursive: true });
+    fs.writeFileSync(path.join(sysroot(), 'share/doc/rust/COPYRIGHT-library.html'), '<html><head>\n<title>T</title></head>\n<h1>Rust</h1>\n\n\n\n<p><b>By:</b> A &lt;a@b&gt; &amp;amp; &quot;B&#39;s&quot; &#x2F;</p>\r\n');
+    expect(rustNotices(sysroot())).toBe('Rust\n\nBy: A <a@b> &amp; "B\'s" /');
+  });
+  it('stops without it', () => expect(() => rustNotices(sysroot())).toThrow(/standard library.*rustup/));
 });
 
 describe('buildEnv', () => {
@@ -89,13 +113,21 @@ describe.skipIf(process.platform === 'win32')('buildComputerUse', () => {
     fs.writeFileSync(file, `#!/bin/sh\nif [ "$1" = metadata ]; then cat '${dir}/metadata.json'; exit; fi\n${body}\n`, { mode: 0o755 });
     return file;
   }
+  /** A rustc that knows where it is. */
+  function rustc() {
+    const file = path.join(dir, 'rustc');
+    fs.mkdirSync(path.join(dir, 'share/doc/rust'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'share/doc/rust/COPYRIGHT-library.html'), '<p>The Rust Project</p>');
+    fs.writeFileSync(file, `#!/bin/sh\n[ "$*" = "--print sysroot" ] && echo '${dir}'\n`, { mode: 0o755 });
+    return file;
+  }
   const makes = (text, ext = '') => `mkdir -p "$7/$5/release"; for p in plan6 plan6-desktop; do printf '${text}' > "$7/$5/release/$p${ext}"; done`;
-  const build = (body, more) => buildComputerUse({ dir, out, cargo: cargo(body), triple: LINUX, log: () => {}, ...more });
+  const build = (body, more) => buildComputerUse({ dir, out, cargo: cargo(body), rustc: rustc(), triple: LINUX, log: () => {}, ...more });
 
   it('puts both programs where Tauri looks for them, with their notices', () => {
     build(`[ "$1 $2 $3 $4" = "build --release --locked --target" ] || exit 9\n${makes('new')}`);
     for (const file of staged()) expect(fs.readFileSync(file, 'utf8')).toBe('new');
-    expect(fs.readFileSync(path.join(out, NOTICES), 'utf8')).toContain('plan6-desktop');
+    expect(fs.readFileSync(path.join(out, NOTICES), 'utf8')).toMatch(/plan6-desktop[\s\S]*Rust's standard library[\s\S]*The Rust Project/);
   });
 
   it('leaves no older programs behind when it fails', () => {
@@ -143,6 +175,6 @@ describe('the desktop release', () => {
 
   it('closes both programs before the Windows installer replaces them', () => {
     const hooks = fs.readFileSync(path.join(root, 'apps/desktop/src-tauri', conf.bundle.windows.nsis.installerHooks), 'utf8');
-    for (const p of PROGRAMS) expect(hooks).toContain(`"$INSTDIR\\${p}.exe"`);
+    for (const p of PROGRAMS) expect(hooks).toContain(`!insertmacro CLOSE_PROGRAM "$INSTDIR\\${p}.exe"`);
   });
 });

@@ -40,14 +40,36 @@ OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 /** Whose the crates are that come without a licence text and without a name, from the LICENSE file of their repository. */
 const HOLDERS = { 'https://github.com/xa11y/xa11y': '2025 Stephen Crowe' };
 
-/** The licence texts that a crate comes with. */
+const isLicence = (file) => /^((un)?licen[cs]e|copy(ing|right)|notice)/i.test(path.basename(file)) && !file.endsWith('.rs');
+
+/** The licence texts that a crate comes with, each with what it is for: the crate, or code from others in one of its folders. */
 function licenceTexts(crate) {
   const dir = path.dirname(crate.manifest_path);
-  const files = fs.readdirSync(dir, { withFileTypes: true }).filter((f) => f.isFile() && /^(un)?licen[cs]e|^copy(ing|right)|^notice/i.test(f.name));
-  if (files.length) return files.map((f) => fs.readFileSync(path.join(dir, f.name), 'utf8').replaceAll('\r\n', '\n').trim());
+  const files = fs.readdirSync(dir, { recursive: true }).filter((f) => isLicence(f) && fs.statSync(path.join(dir, f)).isFile());
+  const name = `${crate.name} ${crate.version}`;
+  const own = `${name} (${crate.license}) ${crate.repository ?? ''}`.trim();
+  const isOwn = (file) => path.dirname(file) === '.';
+  const texts = files.map((f) => [fs.readFileSync(path.join(dir, f), 'utf8').replaceAll('\r\n', '\n').trim(), isOwn(f) ? own : `${name}: ${f.replaceAll('\\', '/')}`]);
+  if (files.some(isOwn)) return texts;
   const holder = HOLDERS[crate.repository] ?? crate.authors.join(', ');
-  if (crate.license !== 'MIT' || !holder) throw new Error(`${crate.name} ${crate.version} (${crate.license}) comes without its licence text: add it to the notices by hand`);
-  return [`Copyright (c) ${holder}\n\n${MIT.trim()}`];
+  if (crate.license !== 'MIT' || !holder) throw new Error(`${name} (${crate.license}) comes without its licence text: add it to the notices by hand`);
+  return [[`Copyright (c) ${holder}\n\n${MIT.trim()}`, own], ...texts];
+}
+
+const LINE = '-'.repeat(80);
+
+/** Rust's own page about its standard library, which is in every Rust program, as text. */
+export function rustNotices(sysroot) {
+  const file = path.join(sysroot, 'share/doc/rust/COPYRIGHT-library.html');
+  if (!fs.existsSync(file)) throw new Error(`the notices of Rust's standard library are not there (${file}): use Rust from rustup`);
+  const named = { lt: '<', gt: '>', quot: '"', amp: '&' };
+  return fs
+    .readFileSync(file, 'utf8')
+    .replace(/<head>.*?<\/head>/s, '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&(?:#x([\da-f]+)|#(\d+)|(lt|gt|quot|amp));/gi, (_, hex, number, name) => named[name] ?? String.fromCodePoint(hex ? parseInt(hex, 16) : Number(number)))
+    .replace(/\s*\n/g, (space) => (space.split('\n').length > 2 ? '\n\n' : '\n'))
+    .trim();
 }
 
 /** The notices for everything that `cargo metadata` says is linked into the programs, each text once. */
@@ -58,28 +80,29 @@ export function notices(metadata) {
   for (const id of linked) for (const d of needs.get(id)) if (d.dep_kinds.some((k) => k.kind === null)) linked.add(d.pkg);
   const users = new Map();
   for (const crate of [...linked].map((id) => crates.get(id)).filter((c) => c.source)) {
-    for (const text of licenceTexts(crate)) users.set(text, [...(users.get(text) ?? []), `${crate.name} ${crate.version} (${crate.license}) ${crate.repository ?? ''}`.trim()]);
+    for (const [text, user] of licenceTexts(crate)) users.set(text, [...(users.get(text) ?? []), user]);
   }
-  const line = '-'.repeat(80);
-  return `The computer-use engine of Unstuck Desktop (plan6 and plan6-desktop) contains the software below.\n\n${[...users].map(([text, names]) => `${line}\n${names.sort().join('\n')}\n${line}\n\n${text}\n`).join('\n')}`;
+  return `The computer-use engine of Unstuck Desktop (plan6 and plan6-desktop) contains the software below.\n\n${[...users].map(([text, names]) => `${LINE}\n${names.sort().join('\n')}\n${LINE}\n\n${text}\n`).join('\n')}`;
 }
 
 /** Builds both programs from this commit and puts them and the notices into `out`. Nothing older stays there when it fails. */
-export function buildComputerUse({ triple, out, dir = ENGINE_DIR, cargo = 'cargo', log = console.log }) {
+export function buildComputerUse({ triple, out, dir = ENGINE_DIR, cargo = 'cargo', rustc = 'rustc', log = console.log }) {
   const ext = triple.includes('windows') ? '.exe' : '';
   const staged = PROGRAMS.map((name) => path.join(out, `${name}-${triple}${ext}`));
   for (const file of [...staged, path.join(out, NOTICES)]) fs.rmSync(file, { force: true });
   const target = path.join(dir, 'target');
   let metadata;
+  let sysroot;
   try {
     execFileSync(cargo, ['build', '--release', '--locked', '--target', triple, '--target-dir', target], { cwd: dir, env: buildEnv(triple), stdio: 'inherit' });
     metadata = execFileSync(cargo, ['metadata', '--format-version', '1', '--locked', '--filter-platform', triple], { cwd: dir, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
+    sysroot = execFileSync(rustc, ['--print', 'sysroot'], { cwd: dir, encoding: 'utf8' }).trim();
   } catch (e) {
     throw new Error(`The computer-use engine could not be built (${e.message}). It needs Rust, and on Linux libxkbcommon-dev.`);
   }
   const built = PROGRAMS.map((name) => path.join(target, triple, 'release', name + ext));
   for (const file of built) if (ext && needsVisualC(file)) throw new Error(`${file} needs Visual C++ files that the installer doesn't bring`);
-  const text = notices(JSON.parse(metadata));
+  const text = `${notices(JSON.parse(metadata))}\n${LINE}\nRust's standard library\n${LINE}\n\n${rustNotices(sysroot)}\n`;
   fs.mkdirSync(out, { recursive: true });
   built.forEach((file, i) => {
     fs.copyFileSync(file, staged[i]);
