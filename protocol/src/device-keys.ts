@@ -7,7 +7,13 @@ export interface DeviceKeyLine { id: string; key: Uint8Array }
 export const DEVICE_KEYS_MAX = 32;
 export const DEVICE_KEY_ID_RE = /^[a-z2-7]{8}$/;
 
+/** Throws unless the key is 32 bytes. The message never shows the key. */
+export function assertDeviceKey(key: Uint8Array): void {
+  if (key.length !== 32) throw new RangeError('a device key must be 32 bytes');
+}
+
 export function formatDeviceKey(id: string, key: Uint8Array): string {
+  assertDeviceKey(key);
   return `udk_${id}_${b64urlEncode(key)}`;
 }
 
@@ -25,6 +31,7 @@ const WORDS_LABEL = new TextEncoder().encode('unstuck-device-words-v1');
 
 /** Four words for a key, e.g. "river-salt-moon-east": the first 44 bits of a labelled SHA-256, 11 bits a word. */
 export async function deviceWords(key: Uint8Array): Promise<string> {
+  assertDeviceKey(key);
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array([...WORDS_LABEL, ...key])));
   const bits = digest.subarray(0, 6).reduce((n, byte) => n * 256 + byte, 0); // 48 bits, exact in a number
   const top = Math.floor(bits / 16); // 44

@@ -7,7 +7,15 @@ export * from './relay';
 export * from './e2e';
 export * from './alerts';
 export * from './device-words';
-export * from './device-keys';
+export {
+  DEVICE_KEYS_MAX,
+  DEVICE_KEY_ID_RE,
+  deviceWords,
+  formatDeviceKey,
+  parseDeviceKey,
+  type DeviceKeyLine,
+  type DeviceKind,
+} from './device-keys';
 export * from './guard';
 export {
   DESKTOP_CHUNK_BYTES,

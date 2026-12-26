@@ -33,6 +33,13 @@ describe('device key line', () => {
     }
   });
 
+  it.each([0, 16, 31, 33])('refuses to write or name a key of %i bytes, without showing it', async (length) => {
+    const key = new Uint8Array(length).fill(0xab);
+    const refused = new RangeError('a device key must be 32 bytes');
+    expect(() => formatDeviceKey('ab2c3d4e', key)).toThrow(refused);
+    await expect(deviceWords(key)).rejects.toThrow(refused);
+  });
+
   it('allows 32 devices', () => expect(DEVICE_KEYS_MAX).toBe(32));
 });
 
@@ -40,6 +47,13 @@ describe('four words', () => {
   it('the word list is the English BIP-39 list', () => {
     expect(DEVICE_WORDS).toHaveLength(2048);
     expect(sha256Hex(DEVICE_WORDS.join('\n') + '\n')).toBe('2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda');
+  });
+
+  it('carries its licence in a comment that bundlers keep', () => {
+    const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const notice = fs.readFileSync(path.join(root, '../THIRD_PARTY_NOTICES.md'), 'utf8').split('```')[1]!.trim();
+    const comment = /\/\*!([\s\S]*?)\*\//.exec(fs.readFileSync(path.join(root, 'src/device-words.ts'), 'utf8'))?.[1] ?? '';
+    expect(comment.replace(/^ \* ?/gm, '')).toContain(notice);
   });
 
   it('gives four words, the same for the same key', async () => {
