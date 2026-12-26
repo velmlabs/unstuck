@@ -276,7 +276,9 @@ export class Unstuck {
   private ensureEngine(): Promise<EngineProcess> {
     if (this.engine) return this.engine;
     const started = (async () => {
-      const engine = await spawnEngine(resolveEnginePath(this.opts), { host: this.opts.host, port: this.opts.port, env: { ...process.env, ...optionEnv(this.opts) } });
+      // Only remoteBrowser() uses the device key, and it reads it itself.
+      const env = { ...process.env, ...optionEnv(this.opts), UNSTUCK_DEVICE_KEY: undefined };
+      const engine = await spawnEngine(resolveEnginePath(this.opts), { host: this.opts.host, port: this.opts.port, env });
       engine.peer.handle(Methods.cdpSend, (raw) => {
         const p = raw as CdpSendParams;
         const page = this.pages.get(p.pageId);

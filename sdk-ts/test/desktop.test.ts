@@ -21,6 +21,7 @@ import { Unstuck, UnstuckConfigError, UnstuckDesktopError, UnstuckError } from '
 import { Unstuck as EdgeUnstuck } from '../src/edge';
 import { hideDeviceKey, optionEnv } from '../src/options';
 import { InProcessUnstuck } from '../src/in-process';
+import { scriptedEngine } from './helpers';
 
 interface WsSocket {
   send(data: string | Uint8Array): void;
@@ -459,6 +460,24 @@ describe('a device key', () => {
     transport.close();
 
     await expect(new Unstuck(self).remoteBrowser()).rejects.toMatchObject({ code: 'device_key_not_accepted' });
+  });
+
+  it('stays out of the environment of the takeover engine', async () => {
+    cleanups.push(async () => void vi.unstubAllEnvs());
+    // It names the variables it was started with in the error for a takeover.
+    const enginePath = scriptedEngine(
+      "out({ id: m.id, error: { code: 'names', message: Object.keys(process.env).filter((k) => k.startsWith('UNSTUCK_')).sort().join() } });",
+    );
+    const variables = async (deviceKey?: string) => {
+      const client = new Unstuck({ relay: 'ws://127.0.0.1:9', agentKey: 'ak_1', enginePath, deviceKey });
+      cleanups.push(() => client.close());
+      const inner = client as unknown as { ensureEngine(): Promise<{ peer: { request(method: string, params: object): Promise<unknown> } }> };
+      return (await inner.ensureEngine()).peer.request('takeover', {}).catch((e: Error) => e.message.split(','));
+    };
+    expect(await variables()).toContain('UNSTUCK_RELAY_URL');
+    expect(await variables(LINE)).not.toContain('UNSTUCK_DEVICE_KEY');
+    vi.stubEnv('UNSTUCK_DEVICE_KEY', LINE);
+    expect(await variables()).not.toContain('UNSTUCK_DEVICE_KEY');
   });
 
   it('that is set but empty or broken is an error before any request, without its value', async () => {
