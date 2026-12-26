@@ -61,7 +61,7 @@ Choose the phone, open **Settings** and click **Remove this phone**. A task that
 Text and pictures of the phone's screen, and sound it plays when the agent listens, are sent to the model services shown in Settings: Cloudflare and TypeSafe by default. For this computer it is text and pictures of the window in front, never sound.
 
 - **Cloudflare (Workers AI)** plans the steps. It gets your goal, your answers to the agent's questions, what was done so far, the text on the screen and pictures of it.
-- **TypeSafe (api.typesafe.ai)** makes the quick decisions. It gets your goal, the step, what the agent wrote or read, and the text on the screen. To find a button by its looks or to check a result, it also gets a picture of the screen, and cut-outs of the buttons.
+- **TypeSafe (api.typesafe.ai)** makes the quick decisions. It gets your goal, the step, what was done so far with your answers to the agent's questions, what the agent wrote or read, and the text on the screen. To find a button by its looks or to check a result, it also gets a picture of the screen, and cut-outs of the buttons.
 - **Sound of a phone** goes to Cloudflare. When the agent listens to a piece of music or watches a video, it records what the phone plays, never its microphone. The phone is silent meanwhile.
 
 All of this can include names, messages and anything else that is on the screen. While an app that you did not tick is in front, the agent sends only its name, except for the system's own permission windows. The terms of both services apply. **Settings** shows their addresses; the app has no choice of other services.
@@ -85,6 +85,16 @@ pnpm install
 cd computer-use && cargo build --release --locked && cd ..   # on Linux, install libxkbcommon-dev first
 pnpm --filter @velmlabs/unstuck-engine build
 UNSTUCK_PLAN6_BIN="$PWD/computer-use/target/release/plan6" pnpm desktop:dev
+```
+
+On Windows, in PowerShell:
+
+```powershell
+pnpm install
+cd computer-use; cargo build --release --locked; cd ..
+pnpm --filter @velmlabs/unstuck-engine build
+$env:UNSTUCK_PLAN6_BIN = "$PWD\computer-use\target\release\plan6.exe"
+pnpm desktop:dev
 ```
 
 `desktop:dev` also builds `driver.jar`, the program that the engine puts on a phone. Without a JDK the app starts all the same, but phones can't be added. `UNSTUCK_PLAN6_DRIVER` names a `driver.jar` from elsewhere.
