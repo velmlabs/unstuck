@@ -4,6 +4,7 @@
 //!
 //! They belong to the computer, not to an account: signing in or out leaves them alone.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -146,6 +147,8 @@ struct State {
     path: Option<PathBuf>,
     /// Read when first needed, since the secure store may ask the person.
     entries: Option<Vec<Entry>>,
+    /// Removed in this run: never taken from the file again, which may not have been written.
+    removed: HashSet<String>,
     /// The engine got an empty list because this one could not be read.
     engine_got_none: bool,
 }
@@ -176,8 +179,7 @@ impl<B: SecretBackend> DeviceStore<B> {
     pub fn load_from(&self, path: PathBuf) {
         *self.lock() = State {
             path: Some(path),
-            entries: None,
-            engine_got_none: false,
+            ..State::default()
         };
     }
 
@@ -192,7 +194,7 @@ impl<B: SecretBackend> DeviceStore<B> {
             .ok_or("The app's data folder could not be found.")?;
         let entries = match &mut state.entries {
             Some(entries) => entries,
-            unread => unread.insert(self.load(path)?),
+            unread => unread.insert(self.load(path, &state.removed)?),
         };
         Ok((path, entries))
     }
@@ -211,7 +213,7 @@ impl<B: SecretBackend> DeviceStore<B> {
     }
 
     /// An error only when the file is there but cannot be read, so that it is not written over.
-    fn load(&self, path: &Path) -> Result<Vec<Entry>, String> {
+    fn load(&self, path: &Path, removed: &HashSet<String>) -> Result<Vec<Entry>, String> {
         let unreadable = |e: std::io::Error| format!("The list of devices could not be read: {e}");
         let raw = match std::fs::read(path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -225,7 +227,10 @@ impl<B: SecretBackend> DeviceStore<B> {
 
         let mut entries: Vec<Entry> = Vec::new();
         for record in records {
-            if is_device_id(&record.id) && entries.iter().all(|e| e.record.id != record.id) {
+            if is_device_id(&record.id)
+                && !removed.contains(&record.id)
+                && entries.iter().all(|e| e.record.id != record.id)
+            {
                 entries.push(Entry { record, key: None });
             }
         }
@@ -332,10 +337,13 @@ impl<B: SecretBackend> DeviceStore<B> {
         if !is_device_id(id) {
             return Err("There is no such device.".into());
         }
-        let saved = self.open(&mut self.lock()).and_then(|(path, entries)| {
+        let mut state = self.lock();
+        state.removed.insert(id.into());
+        let saved = self.open(&mut state).and_then(|(path, entries)| {
             entries.retain(|e| e.record.id != id);
             save(path, entries)
         });
+        drop(state);
         tell();
         match (self.secrets.delete_device_key(id), saved) {
             (Ok(()), Ok(())) => Ok(()),
@@ -1006,6 +1014,40 @@ mod tests {
             removing.join().unwrap().unwrap();
         });
         assert!(computer.backend.inner.raw_keys().is_empty());
+    }
+
+    #[test]
+    fn a_device_removed_while_the_file_cannot_be_read_does_not_come_back() {
+        let computer = Computer::new("removed-unread");
+        let first = computer.start();
+        let gone = first.add("a", DeviceKind::Agent, 1).unwrap().0.id;
+        let kept = first.add("b", DeviceKind::Agent, 1).unwrap().0.id;
+        let settings = SettingsStore::default();
+        for no_delete in [false, true] {
+            let saved = computer.stored();
+            std::fs::remove_file(computer.file()).unwrap();
+            std::fs::create_dir_all(computer.file()).unwrap();
+            computer
+                .backend
+                .no_delete
+                .store(no_delete, Ordering::SeqCst);
+            let id = if no_delete { &kept } else { &gone };
+            let store = computer.start();
+            let mut told = Vec::new();
+            let removed = remove_device(&store, &settings, id, || {
+                // It can be read again just before the engine is told.
+                std::fs::remove_dir(computer.file()).unwrap();
+                std::fs::write(computer.file(), &saved).unwrap();
+                told = engine_commands(&store, &settings);
+            });
+            // Only a key that is still there can bring it back, after a restart.
+            assert_eq!(removed.is_err(), no_delete);
+            assert!(!told[0]["devices"].to_string().contains(id.as_str()));
+            assert!(!json!(store.for_engine()).to_string().contains(id.as_str()));
+            assert!(!ids(&store).contains(id));
+            assert!(store.is_gone(id));
+        }
+        assert_eq!(ids(&computer.start()), [kept]);
     }
 
     #[test]
