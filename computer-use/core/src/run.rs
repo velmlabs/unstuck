@@ -1,11 +1,11 @@
 //! The loop: plan, pick, check the rules, act, look again.
-use crate::{config::{Rules, SHADE}, models::*, owner::*, device::*, rules::{self, Verdict}, screen::*};
+use crate::{config::{Rules, SHADE}, ears::Ears, models::*, owner::*, device::*, rules::{self, Verdict}, screen::*};
 use serde_json::json;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome { /** `confirmed`: the result was seen on screen after the last approved action. */ Done { summary: String, confirmed: bool }, Stopped(String) }
-pub struct Agent<'a> { pub rules: &'a Rules, pub device: &'a mut dyn Device, pub planner: &'a mut dyn Planner, pub decider: Option<&'a mut dyn Decider>, pub owner: &'a mut dyn Owner, pub log: &'a mut dyn FnMut(serde_json::Value), /** Between tries of a check. */ pub pause: std::time::Duration }
+pub struct Agent<'a> { pub rules: &'a Rules, pub device: &'a mut dyn Device, pub planner: &'a mut dyn Planner, pub decider: Option<&'a mut dyn Decider>, pub ears: Option<&'a mut dyn Ears>, pub owner: &'a mut dyn Owner, pub log: &'a mut dyn FnMut(serde_json::Value), /** Between tries of a check. */ pub pause: std::time::Duration }
 
 /// What a step led to.
 #[allow(clippy::large_enum_variant)] // there is only ever one of them
@@ -30,6 +30,20 @@ pub struct Session {
     doubted: bool,
     /// The screen changed between two steps without the agent doing anything.
     moved: bool,
+    /// The goal, and the final steps that were already held back once because something seemed to be missing.
+    goal: String, early: HashSet<String>,
+    /// What the watched posts hold.
+    posts: Vec<serde_json::Value>,
+    /// What was picked from the owner's folders: what was asked for, and what it is.
+    picked: Vec<(String, String)>,
+    /// Which of them went where.
+    sent: HashSet<String>,
+    /// The music that was asked for, and how well each piece fits it.
+    theme: String, heard: Vec<(String, f64)>,
+    /// Pieces at which nothing could be heard, one entry for each try since something was heard.
+    silent: Vec<String>,
+    /// The plan has more pieces to listen to.
+    more: bool,
     /// How often lost text was typed again.
     retyped: usize,
     /// Approved actions whose result was not seen yet.
@@ -48,6 +62,8 @@ pub struct Session {
     seek: Option<(Act, usize, bool)>,
     /// How often a scroll was repeated because what the plan scrolls for does not show yet.
     hunt: Option<usize>,
+    /// The screen spoke against the answer once already.
+    denied: bool,
     /// Where the list is that moved when something was scrolled last.
     scroller: Option<[i32; 4]>,
     /// What `read` steps collected, the newest last.
@@ -66,8 +82,12 @@ pub struct Session {
 }
 type Res<T> = Result<T, String>;
 
+const AGAINST: &str = "`answer` was written before the result was seen. `screen` holds the texts that are on the screen now, from top to bottom. Does `screen` show that `answer` is not true, for example because something that should be gone, moved or changed is still there as it was?";
 const KNOWN: &str = "`goal` is what the owner asked for. Does it only ask to find something out or to open something, does `answer` answer all of it, and does `screen`, which holds texts from the screen, really say everything that `answer` says?";
 const FIRST: &str = "`read` holds the texts of a screen, from top to bottom, collected while scrolling down. The first item in it is the one that was opened; other items may follow, each starting with its author's name again. `answer` quotes a text. Is that text from the first item, and not from a later one?";
+const POSTS: &str = "`goal` is what the owner asked for, `posts` are all posts that were watched for it, and `answer` is what the owner will be told. Does `answer` tell what `goal` wants to know, and does nothing in `answer` contradict `posts`?";
+const TOLD: &str = "`goal` is what the owner asked for. Does `goal` only ask to look at posts and tell something about them, and does `answer` tell all of it?";
+const SENT: &str = "`goal` is what the owner asked for, and `sent` is what was sent on so far. Does `goal` only ask to look at posts, to tell something about them, and to send some of them on, and is all of that done by `answer` and `sent`?";
 const WHOLE: &str = "`read` holds the texts of a screen, from top to bottom, collected while scrolling down. Is the text that `answer` quotes complete, so that nothing is missing at its end compared with the same text in `read`?";
 const PERMISSION: &str = "If the goal can be reached without it, tap the button that refuses. Only if not, tap the one that allows the least. Then go on with the goal.";
 const JUDGE: &str = "Only if the screen shows that the owner's whole goal is reached, answer with `done` alone. Otherwise plan everything that is still missing, without another check of the same thing.";
@@ -94,6 +114,10 @@ fn row(a: &Act, s: &Screen, target: &str) -> bool {
 fn is_more(name: &str) -> bool { matches!(name.trim_start_matches(['.', '…', ' ']), "more" | "see more" | "See more" | "read more" | "Read more" | "show more" | "Show more" | "selengkapnya" | "lihat selengkapnya" | "Lihat selengkapnya" | "baca selengkapnya" | "Baca selengkapnya" | "lainnya") }
 /// Only letters and digits, so line breaks, emoji and punctuation make no difference.
 fn plain(s: &str) -> String { s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() }
+/// A step to type into what is not a text box but a button.
+fn brings_up_a_box(step: &Step, s: &Screen) -> bool {
+    match step.element { Some(i) => s.get(i).is_some_and(|e| !e.edit && e.tap), None => !s.elements.iter().any(|e| e.edit) && ["button", "icon", "tombol", "ikon"].iter().any(|w| step.target.to_lowercase().contains(w)) }
+}
 /// Texts between quotation marks that are long enough to be a quote. A quote may hold quotation marks itself.
 fn quotes(s: &str) -> Vec<String> {
     // round marks inside straight ones belong to the text
@@ -108,6 +132,13 @@ fn only_selected(before: &Screen, after: &Screen, i: usize) -> bool {
     before.get(i).is_some_and(|e| matches!(e.kind.as_str(), "ListItem" | "TreeItem" | "TableRow" | "TableCell")) && plain(before) == plain(after)
 }
 /// Steps with a target on the screen.
+const EARLY: &str = "Does `goal` ask for something that belongs to it before `next step`, and that is missing in `done` and on `screen`? What can only come after the step, such as checking the result, does not count.";
+/// Softer than this, 0 to 1, is silence.
+const SILENT: f64 = 0.002;
+/// After so many pieces the owner decides.
+const PIECES: usize = 10;
+const MUTE: &str = "This app does not let its sound be recorded. Do not listen again and do not choose by the names. If the owner has not said yet which piece to take, ask them, with the names on this screen; then do what they say.";
+impl Session { /** Two pieces were silent, or one three times. */ fn mute(&self) -> bool { self.silent.len() > 2 || self.silent.iter().any(|n| *n != self.silent[0]) } /** What was heard, the best first. */ fn ranking(&self) -> String { self.heard.iter().map(|(n, p)| format!("\"{n}\" {:.0}%", p * 100.0)).collect::<Vec<_>>().join(", ") } }
 fn aimed(d: Do) -> bool { matches!(d, Do::Tap | Do::Long | Do::Double | Do::Right | Do::Hover | Do::Drag | Do::Type) }
 fn lost(e: DeviceError) -> String { match e { DeviceError::Refused { why, .. } => format!("the device refused: {why}"), DeviceError::Lost(w) => format!("lost the connection: {w}") } }
 fn short(s: &str) -> String { let mut o: String = s.chars().take(80).collect(); if o.len() < s.len() { o.push('…'); } o }
@@ -139,7 +170,7 @@ impl Agent<'_> {
     /// For an outside agent: do one step, seen on screen `number`, under the same rules.
     pub fn one(&mut self, st: &mut Session, mut step: Step, number: Option<u64>) -> Res<String> {
         const LOOK: &str = "Use `look` to see the screen as it is now.";
-        if matches!(step.what, Do::Done | Do::GiveUp | Do::Ask | Do::Check | Do::Read) { return Err("that is not something to do on the device".into()); }
+        if matches!(step.what, Do::Done | Do::GiveUp | Do::Ask | Do::Check | Do::Read | Do::Listen | Do::Watch | Do::Send | Do::Pick) { return Err("that is not something to do on the device".into()); }
         self.go_on()?; st.handed = 0; let aimed = aimed(step.what); if step.what == Do::Keys { step.keys = rules::shortcut(&step.keys).ok_or("`keys` needs a shortcut such as ctrl+s; use `type` for text")?; }
         if step.what == Do::Drag && step.to.is_empty() && step.to_element.is_none() { return Err("`drag` needs `to_element`".into()); }
         if st.screen.number == 0 && !aimed && step.element.is_none() { st.screen = self.device.wait(3000).map_err(lost)?; }
@@ -173,7 +204,7 @@ impl Agent<'_> {
     fn note(&mut self, v: serde_json::Value) { (self.log)(v) }
 
     fn work(&mut self, goal: &str) -> Res<Outcome> {
-        let mut st = Session { screen: self.device.wait(3000).map_err(lost)?, own: true, ..Default::default() };
+        let mut st = Session { screen: self.device.wait(3000).map_err(lost)?, own: true, goal: goal.into(), ..Default::default() };
         let apps = if self.rules.everything() { self.device.apps().map_err(lost)? } else { self.rules.apps.clone() };
         let mut plan: VecDeque<Step> = VecDeque::new(); let mut why = "This is the start.".to_string();
         let (mut plans, mut steps, mut refused, mut first) = (0, 0, 0, false); let mut expected = false; // the planner saw the permission window
@@ -189,7 +220,7 @@ impl Agent<'_> {
             }
             if self.rules.allows(&st.screen.app) { st.mine = st.screen.app.clone(); }
             if !plan.is_empty() && self.return_to_app(plan[0].what, &mut st)? { continue; }
-            let spent = self.planner.spent() + self.decider.as_ref().map_or(0.0, |d| d.spent());
+            let spent = self.planner.spent() + self.decider.as_ref().map_or(0.0, |d| d.spent()) + self.ears.as_ref().map_or(0.0, |e| e.spent());
             if spent >= self.rules.max_dollars { return Err(format!("the spending limit is reached (${spent:.3})")); }
             if plan.is_empty() {
                 if plans == self.rules.max_plans { return Err(format!("it needed more than {plans} plans; last reason: {why}")); }
@@ -205,10 +236,12 @@ impl Agent<'_> {
                 plans += 1; let hidden = self.private(&st.screen); expected = self.rules.system(&st.screen.app); st.planned = st.screen.number;
                 let screen = if hidden { st.screen.hidden() } else { st.screen.clone() };
                 let shot = if hidden { None } else { shot }; st.shot_size = shot.as_ref().map(|s| s.size);
+                let places: Vec<(String, String)> = self.rules.send.iter().map(|(n, p)| (n.clone(), p.about.clone())).collect();
                 let read = st.read.concat(); let mut waits = PLANNER_WAITS.iter();
                 plan = loop {
-                    match self.planner.plan(&Situation { goal, apps: &apps, done: &st.done, why: &why, screen: &screen, shot: shot.as_ref(), read: &read }) {
-                        Ok(p) => break p.into(),
+                    match self.planner.plan(&Situation { goal, apps: &apps, done: &st.done, why: &why, screen: &screen, shot: shot.as_ref(), read: &read, music: self.ears.as_ref().map(|e| e.theme()), places: &places, store: self.rules.store.is_some() }) {
+                        // Later steps lose their numbers, which are for this screen only. Keep what they stood for.
+                        Ok(mut p) => { if !hidden { for s in p.iter_mut().skip(1).filter(|s| s.target.trim().is_empty()) { if let Some(e) = s.element.and_then(|i| st.screen.get(i)) { s.target = e.name().into(); } } } break p.into() }
                         Err(e) => { let Some(w) = waits.next().filter(|_| passes(&e)) else { return Err(e) }; self.note(json!({"waiting": format!("{e}; trying again in {w} s")})); for _ in 0..*w { self.go_on()?; std::thread::sleep(self.pause); } }
                     }
                 };
@@ -216,7 +249,10 @@ impl Agent<'_> {
                 if plan.is_empty() { why = "The last plan had no steps.".into(); continue; }
             }
             steps += 1; if steps > self.rules.max_steps { return Err(format!("it took more than {} steps", self.rules.max_steps)); }
-            let step = plan.pop_front().unwrap(); let text = format!("{:?}", step.what);
+            let mut step = plan.pop_front().unwrap();
+            // "Type into the Comment button" means: tap it, then type into the box that comes up.
+            if step.what == Do::Type && brings_up_a_box(&step, &st.screen) { let tap = Step { what: Do::Tap, text: String::new(), ..step.clone() }; plan.push_front(Step { element: None, target: "the text box that came up".into(), ..step }); step = tap; }
+            let text = format!("{:?}", step.what); st.more = plan.iter().any(|s| s.what == Do::Listen);
             let next = self.step(goal, step, first, &mut st)?; if first { first = false; st.judging = false; }
             match next {
                 Next::On(n) => { st.retries = 0; if !n.is_empty() { self.note(json!({"did": n})); st.done.push(n); } }
@@ -293,6 +329,9 @@ impl Agent<'_> {
                 let digits = |t: &str| -> HashSet<String> { t.split(|c: char| !c.is_ascii_digit()).filter(|x| !x.is_empty()).map(String::from).collect() }; let mut known = digits(goal); for (_, t) in &st.typed { known.extend(digits(t)); }
                 if !first && st.planned != st.screen.number && !digits(&step.text).is_subset(&known) { return Ok(Next::Replan(format!("The answer was written before this screen was seen, so it was a guess and is not used.\n{JUDGE}"))); }
                 if first && st.judging { st.checked = true; }
+                if self.denies(&step.text, st)? { st.checked = false;
+                    if st.denied { return Ok(Next::End(Outcome::Done { summary: step.text, confirmed: false })); }
+                    st.denied = true; return Ok(Next::Replan(format!("You said \"{}\", but this screen seems to show that it is not true. Look at the list and the picture. If it did not work, say so with `give_up`, or reach the goal in another way.", step.text))); }
                 if let Some(next) = self.answer(goal, &step.text, st)? { return Ok(next); }
                 if !st.checked && !st.doubted { st.doubted = true; return Ok(Next::Replan(format!("You said it is done (\"{}\"), but nothing has shown that yet.\n{JUDGE}", step.text))); }
                 return Ok(Next::End(Outcome::Done { summary: step.text, confirmed: st.checked })); }
@@ -303,6 +342,10 @@ impl Agent<'_> {
                 st.asked = true; st.done.push(format!("asked the owner \"{q}\"; answer: \"{a}\"")); return Ok(Next::Replan("The owner answered a question.".into())); }
             Do::Check => return self.check(step, st),
             Do::Read => return self.read(step, st),
+            Do::Listen => return self.listen(step, st),
+            Do::Watch => return self.watch(step, st),
+            Do::Send => return self.send(step, st),
+            Do::Pick => return self.pick(step, st),
             Do::Open => (Act::Open { app }, None), Do::Link => (Act::Link { app, url: step.url.clone() }, None), Do::Share => (Act::Share { app, text: step.text.clone() }, None),
             Do::Back => (key("back"), None), Do::Home => (key("home"), None), Do::Enter => (key("enter"), None),
             Do::Keys => (if step.keys == "enter" { key("enter") } else { Act::Keys { keys: step.keys.clone() } }, None),
@@ -326,6 +369,11 @@ impl Agent<'_> {
         }
     }
 
+    /// Whether the screen speaks against an answer about something that was approved and done.
+    fn denies(&mut self, text: &str, st: &mut Session) -> Res<bool> {
+        if st.once.is_empty() || text.is_empty() || self.private(&st.screen) { return Ok(false); } let screen = self.texts(st)?.unwrap_or_default().join("\n"); if screen.is_empty() { return Ok(false); }
+        Ok(match self.decider.as_mut().and_then(|d| d.judge(json!({"answer": text, "screen": screen}), AGAINST)) { Some(Ok(p)) => { self.note(json!({"screen_against_it": p})); p >= 0.6 } Some(Err(e)) => { self.note(json!({"decider_failed": e})); false } None => false })
+    }
     /// Whether something can be seen now, by its words. None when nobody can say.
     fn shows(&mut self, what: &str, st: &Session) -> Res<Option<bool>> {
         if self.private(&st.screen) || rules::owner_only(self.rules, &st.screen).is_some() { return Ok(None); }
@@ -445,6 +493,41 @@ impl Agent<'_> {
         Ok(Next::Replan(format!("This does not seem to be true of the screen ({sure:.2}): {fact}\n{JUDGE}")))
     }
 
+    /// Hear the piece that plays now. After the last one of the plan the planner is told which fits best.
+    fn listen(&mut self, step: Step, st: &mut Session) -> Res<Next> {
+        let name = if step.target.trim().is_empty() { "the music" } else { step.target.trim() }.to_string();
+        if self.private(&st.screen) { return Ok(Next::Replan(format!("{} is on screen, so nothing was listened to.", st.screen.app))); }
+        let Some(ears) = self.ears.as_mut() else { return Ok(Next::Replan("The agent cannot listen here. If the goal needs it, ask the owner which piece to take.".into())) };
+        let theme = [step.text.trim(), &st.theme, ears.theme()].into_iter().find(|t| !t.is_empty()).unwrap_or("").to_string(); let (long, enough) = (ears.long(), ears.enough());
+        if theme.is_empty() { return Ok(Next::Replan("`listen` needs `text`: the music that the goal asks for. If the goal does not say it, ask the owner what music they like.".into())); }
+        if st.mute() { return Ok(Next::Replan(MUTE.into())); }
+        if st.theme != theme { st.theme = theme.clone(); st.heard.clear(); }
+        let mut sound = None;
+        for _ in 0..2 { // the driver waits a few seconds for the first sound
+            self.go_on()?;
+            match self.device.listen(long) {
+                Ok(s) if s.peak >= SILENT => { sound = Some(s.wav); break; } Ok(_) => {}
+                Err(DeviceError::Refused { why, .. }) => return Ok(Next::Replan(format!("Could not listen: {why}. Do not choose by the names; ask the owner which piece to take."))),
+                Err(e) => return Err(lost(e)),
+            }
+        }
+        st.screen = self.device.look(false).map_err(lost)?.0;
+        let Some(wav) = sound else {
+            let n = format!("listened to \"{name}\", but nothing could be heard"); self.note(json!({"did": n})); st.done.push(n); st.silent.push(name.clone()); if st.mute() { return Ok(Next::Replan(MUTE.into())); }
+            return Ok(Next::Replan(format!("Nothing could be heard at \"{name}\". Is it playing? A second tap may have stopped it.")));
+        };
+        st.silent.clear();
+        let h = match self.ears.as_mut().unwrap().hear(&wav, &theme) { Ok(h) => h, Err(e) => return Ok(Next::Replan(format!("The music could not be judged: {e}"))) };
+        st.heard.retain(|x| x.0 != name); st.heard.push((name.clone(), h.fits)); st.heard.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let n = format!("listened to \"{name}\": it fits {:.0}%, singing {:.0}%", h.fits * 100.0, h.singing * 100.0);
+        if st.more { return Ok(Next::On(n)); }
+        self.note(json!({"did": n})); st.done.push(n); let best = &st.heard[0];
+        let then = if best.1 >= enough { format!("Take \"{}\" and go on with the goal.", best.0) }
+            else if st.heard.len() < PIECES { format!("None fits well enough. Listen to others that you have not heard yet, further down or under a fitting search or category. If there are no others, ask the owner whether to take \"{}\".", best.0) }
+            else { format!("None fits well enough, and that is enough listening. Ask the owner whether to take \"{}\".", best.0) };
+        Ok(Next::Replan(format!("How well the music fits \"{theme}\": {}. {then}", st.ranking())))
+    }
+
     /// Collect the texts from here down, screen by screen, without asking the planner in between.
     fn read(&mut self, step: Step, st: &mut Session) -> Res<Next> {
         let what = if step.target.is_empty() { "what was opened" } else { &step.target }; let from = if st.tapped.is_empty() { String::new() } else { format!(", after: {}", st.tapped) };
@@ -474,11 +557,13 @@ impl Agent<'_> {
         Ok(Next::Replan(format!("This was read: {what}. If that is all the goal needs, answer with `done` alone.")))
     }
     /// Every text on screen in full, from top to bottom. None when the screen changed meanwhile.
-    fn texts(&mut self, st: &mut Session) -> Res<Option<Vec<String>>> {
+    fn texts(&mut self, st: &mut Session) -> Res<Option<Vec<String>>> { Ok(self.texts_at(st)?.map(|v| v.into_iter().map(|t| t.0).collect())) }
+    /// The same, with how far from the left each one begins.
+    fn texts_at(&mut self, st: &mut Session) -> Res<Option<Vec<(String, i32)>>> {
         let mut o = vec![]; if self.private(&st.screen) { return Ok(Some(o)); }
         for e in st.screen.elements.iter().filter(|e| !e.password) {
             let t = if e.length.is_some() { match self.device.text(e.i, st.screen.number) { Ok(t) => t, Err(DeviceError::Refused { screen, .. }) => { if let Some(s) = screen { st.screen = *s; } return Ok(None); } Err(e) => return Err(lost(e)) } } else if e.text.is_empty() { e.label.clone() } else { e.text.clone() };
-            if !t.trim().is_empty() { o.push(t); }
+            if !t.trim().is_empty() { o.push((t, e.area[0])); }
         }
         Ok(Some(o))
     }
@@ -486,6 +571,13 @@ impl Agent<'_> {
     fn answer(&mut self, goal: &str, text: &str, st: &mut Session) -> Res<Option<Next>> {
         let given = plain(&format!("{goal} {}", st.typed.iter().map(|t| t.1.as_str()).collect::<Vec<_>>().join(" ")));
         let quotes: Vec<String> = quotes(text).into_iter().filter(|q| !given.contains(&plain(q))).collect();
+        let watched = !st.posts.is_empty() && st.read.last().is_some_and(|r| r.starts_with(WATCHED));
+        if watched && !st.checked && st.once.is_empty() {
+            let last = &st.posts[st.posts.len().saturating_sub(30)..]; let state = json!({"goal": goal, "posts": last, "answer": text, "sent": st.done.iter().filter(|d| d.starts_with("sent ")).collect::<Vec<_>>()}); let mut p = [0.0; 2];
+            for (p, q) in p.iter_mut().zip([POSTS, if st.done.iter().any(|d| d.starts_with("sent ")) { SENT } else { TOLD }]) { match self.decider.as_mut().and_then(|d| d.judge(state.clone(), q)) { Some(Ok(v)) => *p = v, Some(Err(e)) => { self.note(json!({"decider_failed": e})); *p = 0.5; } None => *p = 0.5 } }
+            self.note(json!({"answer_fits_posts": p[0], "answer_tells_all": p[1]})); if p[0] >= 0.7 && p[1] >= 0.7 { st.checked = true; return Ok(None); }
+            if p[0] < 0.3 && !st.misquoted { st.misquoted = true; return Ok(Some(Next::Replan("The answer does not fit what the watched posts hold, or a part of what the owner wants to know is missing. Compare it with the posts. If they do not say it, say so in the answer.".into()))); }
+        }
         // An answer without a long quote, right after its screen was seen or read: the decider can compare the two, so the planner need not say it again.
         if quotes.is_empty() && !st.checked && st.once.is_empty() && (!st.read.is_empty() || st.planned == st.screen.number) {
             let screen = match st.read.last() { Some(r) => r.clone(), None => self.texts(st)?.unwrap_or_default().join("\n") };
@@ -494,7 +586,7 @@ impl Agent<'_> {
         if quotes.is_empty() && st.read.is_empty() { return Ok(None); }
         let here = self.texts(st)?.unwrap_or_default().join(" "); let all = plain(&format!("{} {here}", st.read.concat().replace("\\n", " ")));
         let mut wrong = quotes.iter().find(|q| !all.contains(&plain(q))).map(|q| format!("This quote was not on the screen like that: \"{}\". Copy it exactly and completely; use `read` if it was not read yet.", short(q)));
-        if let (None, false, Some(read), true) = (&wrong, quotes.is_empty(), st.read.last(), st.once.is_empty()) {
+        if let (None, false, Some(read), true) = (&wrong, quotes.is_empty() || watched, st.read.last(), st.once.is_empty()) {
             let state = json!({"read": read, "answer": text}); let mut sure = 1.0;
             for (q, w) in [(FIRST, "The quote seems to be from a later item, not from the one that was opened. The opened one comes first in what was read."), (WHOLE, "The quote seems to be cut off. Copy the whole text.")] {
                 match self.decider.as_mut().and_then(|d| d.judge(state.clone(), q)) { Some(Ok(p)) => { sure = f64::min(sure, p); if p < 0.7 { wrong = Some(w.into()); break; } } Some(Err(e)) => { self.note(json!({"decider_failed": e})); sure = 0.0; } None => sure = 0.0 }
@@ -599,8 +691,18 @@ impl Agent<'_> {
         let full = if let Act::Type { text, .. } = &act { format!("{name}: {text}") } else { name.clone() }; let key = format!("{full}\n{}\n{}", st.screen.app, if boxes.is_empty() { st.screen.lines() } else { format!("{boxes:?}") });
         if st.once.contains(&key) { return Ok(Next::Replan(format!("Already did this once: {name}. It may have worked. Look for the result; do not repeat it."))); }
         if st.maybe.contains(&key) { warnings.push("the connection broke when this was done before; it may have happened already".into()); }
+        // A plan made before this screen was seen can forget a part of the goal. Afterwards it is too late.
+        if serious && !st.goal.is_empty() && !st.early.contains(&name) {
+            let state = json!({"goal": st.goal, "done": st.done, "screen": st.screen.elements.iter().map(|e| e.line()).collect::<Vec<_>>(), "next step": name});
+            match self.decider.as_mut().and_then(|d| d.judge(state, EARLY)) {
+                Some(Ok(p)) => { self.note(json!({"too_early": p})); if p >= 0.8 { st.early.insert(name.clone()); return Ok(Next::Replan(format!("Before this: {name}. It seems that a part of the goal is still missing which has to come first. Compare the goal with what is done and with this screen. Do what is missing; if nothing is, plan this step again."))); } }
+                Some(Err(e)) => self.note(json!({"decider_failed": e})), None => {}
+            }
+        }
         self.note(json!({"asking_owner": name, "reasons": reasons, "warnings": warnings}));
         let mut texts: Vec<String> = boxes.iter().map(|(b, t)| if b.is_empty() { t.clone() } else { format!("{b}: {t}") }).collect(); if let Act::Type { text, .. } = &act { texts.insert(0, format!("to be typed: {text}")); }
+        if !st.heard.is_empty() { texts.push(format!("music heard for \"{}\": {}", st.theme, st.ranking())); }
+        if !st.picked.is_empty() { texts.push(format!("taken from your folders: {}", st.picked.iter().map(|p| p.1.as_str()).collect::<Vec<_>>().join("; "))); }
         // A point or a button without a name says nothing to someone who only reads this.
         let action = if (matches!(act, Act::TapAt { .. }) || name.contains("the unnamed ")) && !step.target.is_empty() { format!("{name}. The agent takes it for: {}", short(&step.target)) } else { name.clone() };
         if !self.owner.approve(&Approval { action, app: st.screen.app.clone(), reasons, texts, warnings, shot }) { return Err(if self.owner.unanswered() { format!("nobody answered, so this was not done: {name}") } else { format!("the owner did not approve: {name}") }); }
@@ -631,6 +733,13 @@ impl Agent<'_> {
     }
 }
 
+#[path = "pick.rs"]
+mod pick;
+#[path = "send.rs"]
+mod send;
+#[path = "watch.rs"]
+mod watch;
+use watch::WATCHED;
 #[cfg(test)]
 #[path = "run_tests.rs"]
 mod tests;

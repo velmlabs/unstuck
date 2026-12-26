@@ -1,4 +1,5 @@
 use super::*;
+use crate::ears::Heard;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
 fn b(i: usize, text: &str) -> Element { Element { i, kind: "Button".into(), text: text.into(), tap: true, area: [0, i as i32 * 100, 200, i as i32 * 100 + 50], ..Default::default() } }
@@ -8,7 +9,9 @@ fn field(i: usize, hint: &str, text: &str) -> Element { Element { hint: hint.int
 #[derive(Default)]
 struct App { page: String, title: String, body: String, posts: Vec<(String, String)>, acts: Vec<Act>, n: u64, last: String, exact: Vec<bool>,
     /// What to do wrong: "lost" loses the connection on Publish, "silent" posts without changing the screen, "ignored" does nothing on Publish, "moves" changes the screen while the owner decides, "drops" loses typed text, "doubts" keeps it but says it did not
-    fault: &'static str, keyboard: bool, /** A desktop, and how often a person is still at its mouse. */ desk: bool, busy: usize }
+    fault: &'static str, keyboard: bool, /** A desktop, and how often a person is still at its mouse. */ desk: bool, busy: usize,
+    /// What each recording brings: how loud it is, or why there is none.
+    sounds: VecDeque<Result<f64, DeviceError>> }
 #[derive(Clone)]
 struct Fake(Rc<RefCell<App>>);
 impl App {
@@ -42,6 +45,7 @@ impl Device for Fake {
     fn look(&mut self, shot: bool) -> Result<(Screen, Option<Shot>), DeviceError> { Ok((self.0.borrow_mut().screen(), shot.then(|| Shot { jpeg: "x".into(), size: [360, 640] }))) }
     fn wait(&mut self, _: u64) -> Result<Screen, DeviceError> { let mut a = self.0.borrow_mut(); if a.fault == "thaw" { a.fault = ""; } else if a.page == "frozen" { a.page = "form".into(); } Ok(a.screen()) }
     fn apps(&mut self) -> Result<Vec<String>, DeviceError> { Ok(vec!["app".into(), "bank".into()]) }
+    fn listen(&mut self, ms: u64) -> Result<Sound, DeviceError> { assert_eq!(ms, 10_000); self.0.borrow_mut().sounds.pop_front().unwrap_or(Ok(0.5)).map(|peak| Sound { wav: "WAV".into(), peak }) }
     fn text(&mut self, i: usize, _: u64) -> Result<String, DeviceError> { let a = self.0.borrow(); if a.page == "story, all" { return Ok(STORY.into()); } Ok(if i == 1 { a.title.clone() } else { a.body.clone() }) }
     fn act(&mut self, act: &Act, number: u64, exact: bool) -> Result<Acted, DeviceError> {
         let mut a = self.0.borrow_mut(); let before = a.screen();
@@ -86,12 +90,18 @@ impl Planner for Plans { fn plan(&mut self, s: &Situation) -> Result<Vec<Step>, 
     if self.next.is_empty() && s.why.contains("You said it is done") { return Ok(vec![step(Do::Wait, "", ""), step(Do::Done, "", "posted")]); }
     self.why.push(format!("{} | {}", s.why, s.done.join("; "))); self.cost += 0.01; self.next.pop_front().ok_or("no more plans".into()) } fn spent(&self) -> f64 { self.cost } }
 /// Picks the element whose name is the target.
-struct Picks { confidence: f64, trick: f64, fail: bool, found: Result<Found, String>, asked: usize, close: Option<(usize, f64)>, /** What the picture says about any fact. */ picture: Option<Result<f64, String>>, /** Answers to `judge`, then None. */ says: VecDeque<f64>, asks: Vec<serde_json::Value> }
+struct Picks { confidence: f64, trick: f64, fail: bool, found: Result<Found, String>, asked: usize, close: Option<(usize, f64)>, /** What the picture says about any fact. */ picture: Option<Result<f64, String>>, /** Answers to `judge`, then None. */ says: VecDeque<f64>, asks: Vec<serde_json::Value>, /** The same for "is it too early?", then no. */ early: VecDeque<f64>, held: Vec<serde_json::Value> }
 impl Decider for Picks {
     fn pick(&mut self, _: &str, step: &Step, s: &Screen, from: &[usize]) -> Result<Pick, String> { if self.fail { return Err("down".into()); } Ok(Pick { choice: s.elements.iter().find(|e| from.contains(&e.i) && (e.hint == step.target || e.text == step.target)).map(|e| e.i), confidence: self.confidence, trick: self.trick, close: self.close.filter(|c| s.get(c.0).is_some()), ..Default::default() }) }
     fn find(&mut self, _: &Step, _: &Screen, _: &[usize], _: &Shot) -> Result<Found, String> { self.asked += 1; self.found.clone() }
-    fn judge(&mut self, state: serde_json::Value, _: &str) -> Option<Result<f64, String>> { self.asks.push(state); self.says.pop_front().map(Ok) }
+    fn judge(&mut self, state: serde_json::Value, _: &str) -> Option<Result<f64, String>> { if !state["next step"].is_null() { self.held.push(state); return Some(Ok(self.early.pop_front().unwrap_or(0.0))); } self.asks.push(state); self.says.pop_front().map(Ok) }
     fn check(&mut self, fact: &str, s: &Screen, shot: Option<&Shot>) -> Result<f64, String> { if let (Some(r), Some(_)) = (&self.picture, shot) { return r.clone(); } let fact = fact.strip_prefix("This can be seen: ").unwrap_or(fact); Ok(if s.elements.iter().any(|e| e.text == fact) { 1.0 } else { 0.0 }) }
+}
+/// Gives its scores in order. `asked` holds the themes.
+struct Fan { theme: String, scores: VecDeque<Result<f64, String>>, asked: Vec<String> }
+impl Ears for Fan {
+    fn theme(&self) -> &str { &self.theme } fn long(&self) -> u64 { 10_000 } fn enough(&self) -> f64 { 0.6 } fn spent(&self) -> f64 { self.asked.len() as f64 * 0.001 }
+    fn hear(&mut self, wav: &str, theme: &str) -> Result<Heard, String> { assert_eq!(wav, "WAV"); self.asked.push(theme.into()); self.scores.pop_front().expect("one score too few").map(|fits| Heard { fits, singing: 0.1 }) }
 }
 struct Boss { app: Fake, yes: bool, seen: Vec<Approval>, handed: usize, quit: bool }
 impl Owner for Boss {
@@ -107,15 +117,15 @@ impl Owner for Boss {
 fn step(what: Do, target: &str, text: &str) -> Step { Step { what, target: target.into(), text: text.into(), ..Default::default() } }
 fn open() -> Step { Step { what: Do::Open, app: "app".into(), ..Default::default() } }
 fn post() -> Vec<Step> { vec![open(), step(Do::Type, "Title", "Kopi"), step(Do::Type, "Body", "Halo"), step(Do::Tap, "Publish", ""), step(Do::Check, "Kopi", ""), step(Do::Done, "", "posted")] }
-struct T { app: Fake, plans: Plans, picks: Option<Picks>, boss: Boss, rules: Rules, log: Vec<serde_json::Value> }
+struct T { app: Fake, plans: Plans, picks: Option<Picks>, ears: Option<Fan>, boss: Boss, rules: Rules, log: Vec<serde_json::Value> }
 fn t(page: &str, plans: Vec<Vec<Step>>) -> T {
     let app = Fake(Rc::new(RefCell::new(App { page: page.into(), ..Default::default() })));
-    T { boss: Boss { app: app.clone(), yes: true, seen: vec![], handed: 0, quit: false }, app, plans: Plans { next: plans.into(), ..Default::default() }, picks: Some(Picks { confidence: 0.99, trick: 0.0, fail: false, found: Ok(Found::Nothing), asked: 0, close: None, picture: None, says: VecDeque::new(), asks: vec![] }), rules: Rules { apps: vec!["app".into()], ..Default::default() }, log: vec![] }
+    T { boss: Boss { app: app.clone(), yes: true, seen: vec![], handed: 0, quit: false }, app, plans: Plans { next: plans.into(), ..Default::default() }, picks: Some(Picks { confidence: 0.99, trick: 0.0, fail: false, found: Ok(Found::Nothing), asked: 0, close: None, picture: None, says: VecDeque::new(), asks: vec![], early: VecDeque::new(), held: vec![] }), ears: None, rules: Rules { apps: vec!["app".into()], ..Default::default() }, log: vec![] }
 }
 impl T {
     fn quit(mut self) -> Self { self.boss.quit = true; self }
-    fn agent<R>(&mut self, f: impl FnOnce(&mut Agent) -> R) -> R { let mut phone = self.app.clone(); let log = &mut self.log; f(&mut Agent { rules: &self.rules, device: &mut phone, planner: &mut self.plans, decider: self.picks.as_mut().map(|p| p as &mut dyn Decider), owner: &mut self.boss, log: &mut |v| log.push(v), pause: Default::default() }) }
-    fn go(&mut self) -> Outcome { let mut phone = self.app.clone(); let log = &mut self.log; Agent { rules: &self.rules, device: &mut phone, planner: &mut self.plans, decider: self.picks.as_mut().map(|p| p as &mut dyn Decider), owner: &mut self.boss, log: &mut |v| log.push(v), pause: Default::default() }.run("post it") }
+    fn agent<R>(&mut self, f: impl FnOnce(&mut Agent) -> R) -> R { let mut phone = self.app.clone(); let log = &mut self.log; f(&mut Agent { rules: &self.rules, device: &mut phone, planner: &mut self.plans, decider: self.picks.as_mut().map(|p| p as &mut dyn Decider), ears: self.ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.boss, log: &mut |v| log.push(v), pause: Default::default() }) }
+    fn go(&mut self) -> Outcome { let mut phone = self.app.clone(); let log = &mut self.log; Agent { rules: &self.rules, device: &mut phone, planner: &mut self.plans, decider: self.picks.as_mut().map(|p| p as &mut dyn Decider), ears: self.ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.boss, log: &mut |v| log.push(v), pause: Default::default() }.run("post it") }
     fn posts(&self) -> usize { self.app.0.borrow().posts.len() }
     fn fault(mut self, f: &'static str) -> Self { self.app.0.borrow_mut().fault = f; self.boss.yes = true; self }
 }
@@ -218,6 +228,16 @@ fn done(confirmed: bool) -> Outcome { Outcome::Done { summary: "posted".into(), 
     let done = step(Do::Done, "", "The form is open"); let r = go(vec![0.9], vec![done.clone()]); assert_eq!((r.0, r.1), (true, 1)); assert_eq!((&r.2[0]["goal"], &r.2[0]["answer"]), (&"post it".into(), &"The form is open".into())); assert!(r.2[0]["screen"].as_str().unwrap().contains("Publish"));
     assert!(!go(vec![0.5], vec![done.clone()]).0, "not sure enough"); assert!(!go(vec![], vec![done]).0, "nobody to compare them");
     let mut p = post(); p.remove(4); let r = go(vec![1.0; 9], p); assert!(!r.0 && r.2.iter().all(|a| a.get("goal").is_none()), "what was sent has to be checked: {:?}", r.2);
+}
+#[test] fn an_answer_that_the_screen_speaks_against_is_not_believed() {
+    let go = |says: Vec<f64>, last: Vec<Vec<Step>>| { let mut t = t("home", [vec![post()], last].concat()); t.picks.as_mut().unwrap().says = says.into(); let o = t.go(); (o, t.plans.why, t.picks.unwrap().asks) };
+    let done = || vec![step(Do::Done, "", "posted")]; let r = go(vec![0.1], vec![]); assert_eq!(r.0, self::done(true)); assert_eq!((r.1.len(), &r.2[0]["answer"]), (1, &"posted".into())); assert!(r.2[0]["screen"].as_str().unwrap().contains("Kopi"));
+    let r = go(vec![0.9], vec![vec![step(Do::GiveUp, "", "it did not work")]; 2]); assert!(stopped(&r.0, "did not work"), "{:?}", r.0); assert!(r.1[1].contains("not true"), "{:?}", r.1);
+    let r = go(vec![0.9, 0.9], vec![done()]); assert_eq!(r.0, self::done(false), "it never says so twice as if it were sure");
+    let mut t = t("form", vec![vec![step(Do::Check, "Publish", ""), done()[0].clone()]]); t.picks.as_mut().unwrap().says = vec![0.9].into(); assert_eq!(t.go(), self::done(true)); assert!(t.picks.unwrap().asks.is_empty(), "nothing was sent or changed");
+}
+#[test] fn a_later_step_with_only_a_number_keeps_its_name() {
+    let n = |i| Step { element: Some(i), ..step(Do::Tap, "", "") }; let mut t = t("long", vec![vec![n(1), n(2)]]); t.go(); let a = t.app.0.borrow(); assert_eq!(a.acts, [Act::Tap { i: 1 }, Act::Tap { i: 2 }], "{:?}", t.plans.why);
 }
 #[test] fn when_nothing_moves_the_other_list_is_scrolled() {
     let ways = |plan: Vec<Step>| { let mut t = t("two", vec![plan]); t.go(); let a = t.app.0.borrow(); (a.acts.iter().filter_map(|a| if let Act::Scroll { i, .. } = a { Some(*i) } else { None }).collect::<Vec<_>>(), a.acts.contains(&Act::Tap { i: 2 }), t.plans.why.get(1).cloned().unwrap_or_default()) };
@@ -411,7 +431,7 @@ fn el(i: usize, s: Step) -> Step { Step { element: Some(i), ..s } }
     let mut t = t("form", vec![]).fault("cancel"); let mut st = Session::default(); let (s, _) = t.agent(|a| a.look(&mut st, false)).unwrap(); assert_eq!(t.agent(|a| a.one(&mut st, el(3, step(Do::Tap, "", "")), Some(s.number))).unwrap_err(), "cancelled"); assert_eq!((t.posts(), t.boss.seen.len()), (0, 1));
     let mut t = self::t("form", vec![vec![step(Do::Tap, "Next", "")]]).quit(); assert!(stopped(&t.go(), "cancelled")); assert!(t.app.0.borrow().acts.is_empty());
 }
-#[test] fn only_real_steps_can_be_asked_for() { let mut t = t("form", vec![]); let mut st = Session::default(); t.agent(|a| a.look(&mut st, false)).unwrap(); for d in [Do::Done, Do::GiveUp, Do::Ask, Do::Check] { assert!(t.agent(|a| a.one(&mut st, step(d, "x", "x"), None)).is_err()); } }
+#[test] fn only_real_steps_can_be_asked_for() { let mut t = t("form", vec![]); let mut st = Session::default(); t.agent(|a| a.look(&mut st, false)).unwrap(); for d in [Do::Listen, Do::Watch, Do::Send, Do::Pick, Do::Done, Do::GiveUp, Do::Ask, Do::Check] { assert!(t.agent(|a| a.one(&mut st, step(d, "x", "x"), None)).is_err()); } }
 #[test] fn an_open_notification_shade_is_closed_without_leaving_the_form() {
     for all in [false, true] { let mut t = t("home", vec![post()]).fault("shade"); if all { t.rules.apps = vec!["*".into()]; } assert_eq!(t.go(), done(true)); assert_eq!(t.app.0.borrow().posts, [("Kopi".to_string(), "Halo".to_string())]);
     assert_eq!(t.app.0.borrow().acts.iter().filter(|a| matches!(a, Act::Open { .. })).count(), 1); assert_eq!(t.plans.why.len(), 1); }
@@ -467,4 +487,63 @@ fn keys(k: &str) -> Step { Step { what: Do::Keys, keys: k.into(), ..Default::def
     assert!(one(&mut t, &mut st, keys("write this")).unwrap_err().contains("shortcut")); assert!(one(&mut t, &mut st, Step { what: Do::Drag, element: Some(3), ..Default::default() }).unwrap_err().contains("to_element"));
     let mut p = Step { what: Do::Keys, keys: "Ctrl-A".into(), ..Default::default() }; assert!(one(&mut t, &mut st, p.clone()).unwrap().contains("ctrl+a")); p = Step { what: Do::Drag, element: Some(4), to_element: Some(1), ..Default::default() }; assert!(one(&mut t, &mut st, p).unwrap().contains("drag"));
     assert_eq!(t.app.0.borrow().acts, [Act::Keys { keys: "ctrl+a".into() }, Act::Drag { i: 4, to: 1 }]);
+}
+
+fn fan(mut t: T, theme: &str, scores: &[f64]) -> T { t.ears = Some(Fan { theme: theme.into(), scores: scores.iter().map(|s| Ok(*s)).collect(), asked: vec![] }); t }
+fn hear(name: &str) -> Step { step(Do::Listen, name, "calm") }
+#[test] fn it_listens_to_every_piece_and_then_takes_the_best() {
+    let mut t = fan(t("form", vec![vec![hear("A"), hear("B"), hear("C"), step(Do::Tap, "Publish", "")], vec![step(Do::Done, "", "took B")]]), "", &[0.2, 0.9, 0.4]); t.go();
+    assert_eq!(t.posts(), 0, "what the plan guessed after listening is not done"); assert_eq!(t.plans.why.len(), 2, "no plan between two pieces");
+    let w = &t.plans.why[1]; assert!(w.contains("fits \"calm\": \"B\" 90%, \"C\" 40%, \"A\" 20%. Take \"B\"") && w.contains("listened to \"A\": it fits 20%, singing 10%"), "{w}"); assert_eq!(t.ears.unwrap().asked, ["calm"; 3]);
+}
+#[test] fn the_usual_theme_counts_when_the_goal_names_none() {
+    let mut a = fan(t("form", vec![vec![step(Do::Listen, "A", "")], vec![step(Do::GiveUp, "", "x")]]), "quiet guitar", &[0.7]); a.go(); assert_eq!(a.ears.unwrap().asked, ["quiet guitar"]);
+    let mut b = fan(t("form", vec![vec![step(Do::Listen, "A", " ")], vec![step(Do::GiveUp, "", "x")]]), "", &[]); b.go(); assert!(b.plans.why[1].contains("needs `text`"), "{:?}", b.plans.why);
+}
+#[test] fn the_music_that_the_goal_asked_for_is_remembered() {
+    let mut t = fan(t("form", vec![vec![hear("A"), step(Do::Listen, "B", "")], vec![step(Do::GiveUp, "", "x")]]), "quiet guitar", &[0.7, 0.8]); t.go(); assert_eq!(t.ears.unwrap().asked, ["calm", "calm"]);
+}
+#[test] fn when_nothing_fits_it_listens_on_and_in_the_end_asks() {
+    let some = |from: usize| (from..from + 5).map(|i| hear(&format!("S{i}"))).collect::<Vec<_>>();
+    let mut t = fan(t("form", vec![some(0), some(5), vec![step(Do::GiveUp, "", "x")]]), "", &[0.1, 0.2, 0.3, 0.2, 0.1, 0.1, 0.5, 0.1, 0.1, 0.1]); t.go();
+    assert!(t.plans.why[1].contains("Listen to others"), "{:?}", t.plans.why); assert!(t.plans.why[2].contains("Ask the owner whether to take \"S6\""), "{:?}", t.plans.why);
+}
+#[test] fn scores_for_other_music_are_forgotten() {
+    let mut t = fan(t("form", vec![vec![hear("A")], vec![step(Do::Listen, "B", "loud")], vec![step(Do::GiveUp, "", "x")]]), "", &[0.9, 0.7]); t.go(); let w = t.plans.why[2].split(" | ").next().unwrap(); assert!(w.contains("\"B\" 70%") && !w.contains("\"A\""), "{w}");
+}
+#[test] fn silence_is_tried_twice_and_never_judged() {
+    let mut a = fan(t("form", vec![vec![hear("A")], vec![step(Do::GiveUp, "", "x")]]), "", &[0.8]); a.app.0.borrow_mut().sounds = [Ok(0.0), Ok(0.3)].into(); a.go(); assert!(a.plans.why[1].contains("Take \"A\""), "{:?}", a.plans.why);
+    let mut b = fan(t("form", vec![vec![hear("A"), hear("B")], vec![step(Do::GiveUp, "", "x")]]), "", &[]); b.app.0.borrow_mut().sounds = [Ok(0.0), Ok(0.001)].into(); b.go(); assert!(b.plans.why[1].contains("Nothing could be heard at \"A\""), "{:?}", b.plans.why); assert!(b.ears.unwrap().asked.is_empty());
+}
+#[test] fn an_app_that_stays_silent_is_not_listened_to_for_long() {
+    let mut t1 = fan(t("form", vec![vec![hear("A")], vec![hear("B")], vec![hear("C")], vec![step(Do::GiveUp, "", "x")]]), "", &[]); t1.app.0.borrow_mut().sounds = [Ok(0.0), Ok(0.0), Ok(0.0), Ok(0.0)].into(); t1.go();
+    assert!(!t1.plans.why[1].contains("does not let") && t1.plans.why[2].contains("does not let its sound be recorded") && t1.plans.why[3].contains("does not let"), "{:?}", t1.plans.why); assert!(t1.ears.unwrap().asked.is_empty(), "the third is not even tried, or it would be heard");
+}
+#[test] fn it_says_why_it_cannot_listen() {
+    let two = || vec![vec![hear("A")], vec![step(Do::GiveUp, "", "x")]];
+    let mut a = t("form", two()); a.go(); assert!(a.plans.why[1].contains("cannot listen here"));
+    let mut b = fan(t("form", two()), "", &[]); b.app.0.borrow_mut().sounds = [Err(DeviceError::Refused { code: "no_sound".into(), why: "too old".into(), screen: None })].into(); b.go(); assert!(b.plans.why[1].contains("too old"));
+    let mut c = fan(t("form", two()), "", &[]); c.app.0.borrow_mut().sounds = [Err(DeviceError::Lost("gone".into()))].into(); assert!(matches!(c.go(), Outcome::Stopped(w) if w.contains("lost the connection")));
+    let mut d = fan(t("form", two()), "", &[]); d.ears.as_mut().unwrap().scores = [Err("down".to_string())].into(); d.go(); assert!(d.plans.why[1].contains("could not be judged: down"));
+    let mut e = fan(t("bank", two()), "", &[]); e.go(); assert!(e.ears.unwrap().asked.is_empty(), "nothing is recorded in an app that is not allowed");
+}
+#[test] fn listening_costs_count_towards_the_limit() { let mut t = fan(t("form", vec![vec![hear("A"), hear("B")]]), "", &[0.1, 0.1]); t.rules.max_dollars = 0.0105; assert!(matches!(t.go(), Outcome::Stopped(w) if w.contains("spending limit"))); }
+#[test] fn the_owner_sees_what_was_heard_before_it_is_posted() {
+    let mut t = fan(t("form", vec![vec![hear("A")], vec![step(Do::Tap, "Publish", ""), step(Do::Check, "Kopi", ""), step(Do::Done, "", "posted")]]), "", &[0.9]); t.go();
+    assert!(t.boss.seen[0].texts.contains(&"music heard for \"calm\": \"A\" 90%".to_string()), "{:?}", t.boss.seen); assert!(t.boss.seen[0].warnings.is_empty());
+}
+#[test] fn something_that_the_goal_still_needs_comes_before_the_final_step() {
+    let share = || vec![step(Do::Tap, "Publish", ""), step(Do::Check, "Kopi", ""), step(Do::Done, "", "posted")]; let typed = || vec![open(), step(Do::Type, "Title", "Kopi")];
+    let mut t1 = t("form", vec![[typed(), share()].concat(), [vec![step(Do::Type, "Body", "Halo")], share()].concat()]); t1.picks.as_mut().unwrap().early = [0.95, 0.1].into(); t1.go();
+    assert_eq!(t1.app.0.borrow().posts, [("Kopi".to_string(), "Halo".to_string())]); assert_eq!(t1.boss.seen.len(), 1, "the owner is only asked once nothing is missing"); assert!(t1.plans.why[1].contains("still missing"), "{:?}", t1.plans.why);
+    let asked = &t1.picks.as_ref().unwrap().held[0]; assert_eq!(asked["goal"], "post it"); assert!(asked["next step"].as_str().unwrap().contains("Publish") && asked["done"].to_string().contains("Kopi"), "{asked}");
+    let mut t2 = t("form", vec![[typed(), share()].concat(), share()]); t2.picks.as_mut().unwrap().early = [0.95, 0.95].into(); t2.go(); assert_eq!(t2.posts(), 1, "held back once, then the owner decides");
+}
+#[test] fn typing_into_a_button_means_tapping_it_first() {
+    let s = |edit| Screen { elements: vec![Element { i: 1, text: "Comment".into(), tap: true, edit, ..Default::default() }, Element { i: 2, text: "just text".into(), ..Default::default() }], ..Default::default() }; let by = |n| Step { what: Do::Type, element: Some(n), ..Default::default() };
+    for (st, edit, yes) in [(step(Do::Type, "the Comment button", ""), false, true), (step(Do::Type, "the comment box", ""), false, false), (step(Do::Type, "the Comment button", ""), true, false), (by(1), false, true), (by(1), true, false), (by(2), false, false), (by(9), false, false)] { assert_eq!(brings_up_a_box(&st, &s(edit)), yes, "{st:?} {edit}"); }
+}
+#[test] fn the_owner_is_told_which_of_their_photos_is_posted() {
+    let mut t = t("form", vec![]); let mut st = Session { goal: "post it".into(), ..Default::default() }; st.picked.push(("cup".into(), "IMG_1.jpg, photo of 2026-12-20 14:03, shows a cup".into())); t.agent(|a| a.look(&mut st, false)).unwrap();
+    let at = Step { element: Some(st.screen.elements.iter().find(|e| e.name() == "Publish").unwrap().i), ..step(Do::Tap, "Publish", "") }; let n = Some(st.screen.number); let _ = t.agent(|a| a.one(&mut st, at, n)); assert_eq!(t.boss.seen.len(), 1); assert!(t.boss.seen[0].texts.contains(&"taken from your folders: IMG_1.jpg, photo of 2026-12-20 14:03, shows a cup".to_string()), "{:?}", t.boss.seen);
 }

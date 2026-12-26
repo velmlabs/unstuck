@@ -3,7 +3,7 @@ use serde::Deserialize;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config { /** Folder for approvals, pictures and logs. */ #[serde(default = "runs")] pub runs: String, /** Our program for the phone or the desktop, when it is not where it is built. */ pub driver: Option<String>, pub phone: Option<PhoneConfig>, pub desktop: Option<DesktopConfig>, pub planner: ModelConfig, pub decider: Option<JevConfig>, /** Sends questions, approvals and the live phone to the owner's own device. */ pub unstuck: Option<UnstuckConfig>, pub rules: Rules }
+pub struct Config { /** Folder for approvals, pictures and logs. */ #[serde(default = "runs")] pub runs: String, /** Our program for the phone or the desktop, when it is not where it is built. */ pub driver: Option<String>, pub phone: Option<PhoneConfig>, pub desktop: Option<DesktopConfig>, /** Folders to keep the same here and on the device. */ pub files: Option<FilesConfig>, /** Places that watched posts may be sent to. */ #[serde(default)] pub send: std::collections::BTreeMap<String, SendConfig>, pub planner: ModelConfig, pub decider: Option<JevConfig>, /** Sends questions, approvals and the live phone to the owner's own device. */ pub unstuck: Option<UnstuckConfig>, /** How the agent listens to music. */ pub music: Option<MusicConfig>, pub rules: Rules }
 /// Unstuck Cloud, or a relay of your own.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +67,38 @@ fn limit_name() -> String { "max_tokens".into() }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JevConfig { pub url: String, pub model: String, pub key_env: String, pub price_in: f64, /** Send pictures too, to find things whose name does not help. */ #[serde(default = "yes")] pub images: bool }
+/// Folders that are kept the same on this computer and on the phone or the separate desktop.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesConfig { /** The folder on this computer. Each of `folders` is a folder in it. */ #[serde(default = "shared")] pub folder: String, /** In the phone's storage or the desktop's home folder. */ #[serde(default = "plan6")] pub folders: Vec<String>, /** Larger files are not copied. */ #[serde(default = "large")] pub max_mb: u64, /** Folders on this computer that the agent may take photos and videos from. They are only read. */ #[serde(default)] pub from: Vec<String>, /** It looks at this many of the newest. */ #[serde(default = "hundred")] pub newest: usize }
+fn shared() -> String { "shared".into() } fn plan6() -> Vec<String> { vec!["Plan6".into()] } fn large() -> u64 { 500 } fn hundred() -> usize { 100 }
+/// A place of the owner's own that watched posts may be sent to without asking each time.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SendConfig {
+    pub url: String, /** What it is, for the planning model. */ #[serde(default)] pub about: String,
+    /// The environment variable with its key, sent as "Authorization: Bearer". Empty when it needs none.
+    #[serde(default)] pub key_env: String, /** Send the key as `key` in the body, for servers that cannot see headers, such as Google scripts. */ #[serde(default)] pub key_in_body: bool,
+}
+impl SendConfig { /** On this computer. */ pub fn local(&self) -> bool { self.url.strip_prefix("http://").is_some_and(|r| ["127.0.0.1", "localhost"].iter().any(|h| r.strip_prefix(h).is_some_and(|r| r.is_empty() || r.starts_with([':', '/'])))) } }
+/// The model that listens to music, and what the owner likes. The recordings go to that model.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MusicConfig {
+    /// Never listen.
+    pub off: bool,
+    /// What the owner likes, for goals that do not say it.
+    pub theme: String,
+    /// How long to listen to each piece.
+    pub seconds: u64,
+    /// The least that is good enough, 0 to 1.
+    pub fits: f64,
+    pub url: String, pub key_env: String, /** Dollars per million tokens. */ pub price_in: f64,
+}
+impl Default for MusicConfig {
+    fn default() -> Self { MusicConfig { off: false, theme: String::new(), seconds: 10, fits: 0.5, url: format!("https://api.cloudflare.com/client/v4/accounts/{{CLOUDFLARE_ACCOUNT_ID}}{EARS}"), key_env: "CLOUDFLARE_API_TOKEN".into(), price_in: 0.15 } }
+}
+const EARS: &str = "/ai/run/@cf/cloudflare/clef-omni";
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Rules {
@@ -92,6 +124,9 @@ pub struct Rules {
     pub sure: f64,
     pub max_steps: usize, pub max_plans: usize, pub max_dollars: f64,
     pub approval_minutes: u64,
+    /// Where watched posts may be sent, by name. Filled from the [send.…] blocks.
+    #[serde(skip)] pub store: Option<crate::files::Store>,
+    #[serde(skip)] pub send: std::collections::BTreeMap<String, SendConfig>,
 }
 impl Default for Rules {
     fn default() -> Self {
@@ -106,19 +141,45 @@ impl Default for Rules {
             commands: l("terminal,console,konsole,xterm,uxterm,terminator,tilix,kitty,alacritty,ghostty,wezterm,foot,iterm,iterm2,warp,powershell,pwsh,cmd,conhost,openconsole,script editor,automator,regedit,mmc,taskmgr,run,xfrun4,xfce4-appfinder,krunner"),
             keys: l("ctrl+a,ctrl+c,ctrl+x,ctrl+z,ctrl+y,ctrl+shift+z,ctrl+f,ctrl+g,ctrl+l,ctrl+n,ctrl+o,ctrl+s,ctrl+t,ctrl+b,ctrl+i,ctrl+u,ctrl+tab,ctrl+shift+tab,ctrl+home,ctrl+end,ctrl+left,ctrl+right,ctrl+up,ctrl+down,tab,shift+tab,escape,up,down,left,right,shift+up,shift+down,shift+left,shift+right,home,end,shift+home,shift+end,page_up,page_down"),
             challenge: l("captcha,security code,verification code,enter the code,confirm it's you,confirm you're human,not a robot,unusual activity,suspicious login,two-factor,kode verifikasi,kode keamanan,masukkan kode,aktivitas mencurigakan"),
-            sure: 0.8, max_steps: 60, max_plans: 20, max_dollars: 0.5, approval_minutes: 10,
+            sure: 0.8, max_steps: 60, max_plans: 20, max_dollars: 0.5, approval_minutes: 10, store: None, send: Default::default(),
         }
     }
 }
 impl Config {
     pub fn parse(s: &str) -> Result<Config, String> {
-        let c: Config = toml::from_str(s).map_err(|e| e.to_string())?;
+        let mut c: Config = toml::from_str(s).map_err(|e| e.to_string())?;
         if let Some(u) = &c.unstuck { let local = ["ws://127.0.0.1", "ws://localhost"].iter().any(|p| u.relay.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with([':', '/']))); if !u.relay.starts_with("wss://") && !local { return Err("unstuck.relay must start with wss://".into()); } }
         if c.phone.is_some() == c.desktop.is_some() { return Err("name one device: a [phone] or a [desktop]".into()); }
+        if let Some(m) = &c.music {
+            if !(3..=20).contains(&m.seconds) { return Err("music.seconds must be from 3 to 20".into()); }
+            if !(0.0..=1.0).contains(&m.fits) { return Err("music.fits must be from 0 to 1".into()); }
+            if !m.off && !c.sounds() { return Err("[music] works only on an Android phone with our own driver so far, not on desktops or through Appium: remove that block".into()); }
+        }
+        for (n, p) in &c.send { if n.trim() != n || n.is_empty() { return Err("a [send.…] block needs a name".into()); }
+        if !p.url.starts_with("https://") && !p.local() { return Err(format!("send.{n}.url must start with https://")); }
+        if p.key_in_body && p.key_env.is_empty() { return Err(format!("send.{n}.key_in_body needs key_env")); } }
+        c.rules.send = c.send.clone();
+        if let Some(f) = &c.files {
+            if let Some(d) = f.from.iter().find(|d| d.is_empty() || d.starts_with('~')) { return Err(format!("files.from: write the whole path instead of \"{d}\"")); }
+            if !(1..=500).contains(&f.newest) { return Err("files.newest must be from 1 to 500".into()); }
+            if !f.from.is_empty() && !c.planner.images { return Err("files.from needs a planner that sees pictures (images = true)".into()); }
+            if let (false, Some(end)) = (f.from.is_empty(), crate::files::End::of(&c)) { c.rules.store = Some(crate::files::Store { from: f.from.clone(), newest: f.newest, max: f.max_mb * 1_000_000, end }); }
+            for n in &f.folders { if n.is_empty() || n == "Android" || n.starts_with("Android/") || n.split('/').any(|p| p.is_empty() || p.starts_with('.') || p.chars().any(|c| c.is_control() || c == '\\' || c == ':')) { return Err(format!("files.folders: \"{n}\" is not a folder that can be kept the same")); } }
+            if matches!(c.phone, Some(PhoneConfig::Appium { .. })) || matches!(c.desktop, Some(DesktopConfig::Here { .. })) { return Err("[files] works with a phone container, a phone over ADB and a separate Linux desktop. This computer's own desktop has its files already".into()); }
+        }
         if c.rules.apps.is_empty() { return Err("rules.apps is empty: list the apps the agent may use".into()); }
         Ok(c)
     }
     pub fn target(&self) -> Target<'_> { match (&self.phone, &self.desktop) { (Some(p), _) => Target::Phone(p), (_, Some(d)) => Target::Desktop(d), _ => unreachable!("parse() has seen to it") } }
+    /// Only our own driver on a phone can record sound so far.
+    fn sounds(&self) -> bool { matches!(self.phone, Some(PhoneConfig::Container { .. } | PhoneConfig::Adb { .. })) }
+    /// How to listen. Without a [music] block only when the planner is at Cloudflare too, because then the screen goes there already.
+    pub fn ears(&self) -> Option<MusicConfig> {
+        if !self.sounds() { return None; }
+        if let Some(m) = &self.music { return (!m.off).then(|| m.clone()); }
+        let (account, _) = self.planner.url.strip_prefix("https://api.cloudflare.com/").and_then(|u| u.split_once("/ai/"))?;
+        Some(MusicConfig { url: format!("https://api.cloudflare.com/{account}{EARS}"), key_env: self.planner.key_env.clone(), ..Default::default() })
+    }
     /// What the device is, before there is a connection.
     pub fn kind(&self) -> crate::screen::Kind { use crate::screen::Kind::*; match self.target() { Target::Phone(_) => Android, Target::Desktop(DesktopConfig::Here { .. }) => crate::screen::Kind::here(), Target::Desktop(_) => Linux } }
 }
@@ -141,6 +202,13 @@ impl Rules {
 mod tests {
     use super::*;
     const ONE: &str = include_str!("../../plan6.example.toml");
+    #[test] fn it_can_listen_without_any_setting_when_the_planner_is_at_cloudflare() {
+        let m = Config::parse(ONE).unwrap().ears().unwrap(); assert_eq!(m.url, "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/cloudflare/clef-omni"); assert_eq!((m.key_env.as_str(), m.theme.as_str(), m.seconds), ("CLOUDFLARE_API_TOKEN", "", 10));
+        let other = ONE.replace("https://api.cloudflare.com/client", "https://example.com/client"); assert!(Config::parse(&other).unwrap().ears().is_none(), "sound goes nowhere new unless the owner says so");
+        let with = |c: &str, m: &str| Config::parse(&format!("{c}\n[music]\n{m}")); let m = with(&other, "theme = \"calm\"\nfits = 0.5").unwrap().ears().unwrap(); assert_eq!((m.theme.as_str(), m.fits), ("calm", 0.5)); assert_eq!(m.url, MusicConfig::default().url);
+        assert!(with(ONE, "off = true").unwrap().ears().is_none()); for bad in ["seconds = 60", "seconds = 1", "fits = 7", "them = \"x\""] { assert!(with(ONE, bad).is_err(), "{bad}"); }
+        let desk = include_str!("../../plan6.linux.example.toml"); assert!(Config::parse(desk).unwrap().ears().is_none()); assert!(with(desk, "theme = \"calm\"").unwrap_err().contains("[music]")); assert!(with(desk, "off = true").is_ok());
+    }
     #[test] fn the_example_works() { let c = Config::parse(ONE).unwrap(); assert_eq!(c.planner.api, Api::Openai); assert_eq!(c.kind(), crate::screen::Kind::Android); assert!(c.decider.is_some()); assert!(c.rules.risky.contains(&"publish".to_string()), "word lists keep their defaults"); }
     #[test] fn unstuck_needs_a_safe_relay() {
         let with = |r: &str| Config::parse(&format!("{ONE}\n[unstuck]\nkey_env = \"K\"\n{r}")); let u = with("").unwrap().unstuck.unwrap(); assert!(u.viewer().is_some() && u.api().is_some());
@@ -170,4 +238,14 @@ mod tests {
         for a in ["mousepad", "Firefox", "TextEdit", "notepad", "com.instagram.android", "Commander", "Runner"] { assert!(all.allows(a), "{a}"); }
     }
     #[test] fn mistakes_are_not_ignored() { assert!(Config::parse(&ONE.replace("max_dollars", "max_dolars")).unwrap_err().contains("max_dolars")); assert!(Config::parse(&ONE.replace("apps = [\"org.chromium.webview_shell\"]", "apps = []")).unwrap_err().contains("apps")); }
+    #[test] fn places_to_send_to() {
+        let with = |r: &str| Config::parse(&format!("{ONE}\n[send.sheet]\n{r}")); let c = with("url = \"https://x.y/z\"\nabout = \"my prices\"\nkey_env = \"K\"\nkey_in_body = true").unwrap(); assert_eq!(c.rules.send["sheet"].about, "my prices"); assert!(Config::parse(ONE).unwrap().rules.send.is_empty());
+        for (r, ok) in [("url = \"http://127.0.0.1:8/x\"", true), ("url = \"http://localhost\"", true), ("url = \"http://localhost.evil.com\"", false), ("url = \"http://x.y\"", false), ("url = \"https://x\"\nkey_in_body = true", false), ("about = \"x\"", false), ("url = \"https://x\"\nkey = \"no\"", false)] { assert_eq!(with(r).is_ok(), ok, "{r}"); }
+    }
+    #[test] fn folders_to_keep_the_same() {
+        let with = |r: &str| Config::parse(&format!("{ONE}\n[files]\n{r}")); let f = with("").unwrap().files.unwrap(); assert_eq!((f.folder.as_str(), f.folders, f.max_mb), ("shared", vec!["Plan6".to_string()], 500)); assert!(with("folders = [\"DCIM/Camera\", \"Download\"]").is_ok());
+        for n in ["", "..", "a/../b", "/x", "Android", "Android/data", ".x", "a:b"] { assert!(with(&format!("folders = [\"{n}\"]")).is_err(), "{n}"); }
+        assert!(with("").unwrap().rules.store.is_none()); let s = with("from = [\"/p/q\"]").unwrap().rules.store.unwrap(); assert_eq!((s.from[0].as_str(), s.newest, s.max), ("/p/q", 100, 500_000_000)); for r in ["from = [\"~/x\"]", "from = [\"\"]", "from = [\"/x\"]\nnewest = 0"] { assert!(with(r).is_err(), "{r}"); }
+        assert!(Config::parse(&format!("{}\n[files]", include_str!("../../plan6.linux.example.toml"))).is_err());
+    }
 }

@@ -70,12 +70,12 @@ impl Driver {
         Err(DeviceError::Refused { code: code.into(), why, screen: screen(&r, self.kind).ok().map(Box::new) })
     }
 }
-fn good_name(n: &str) -> bool { !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !n.starts_with(['.', '-']) }
+pub(crate) fn good_name(n: &str) -> bool { !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !n.starts_with(['.', '-']) }
 fn spawn(c: &mut Command) -> Result<Driver, String> { let mut c = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?; Ok(Driver::over(Box::new(c.stdout.take().unwrap()), Box::new(c.stdin.take().unwrap()), Some(c))) }
 /// Our program for the desktop lies next to this one. If not, the system looks for it.
 fn beside() -> std::path::PathBuf { let n = if cfg!(windows) { "plan6-desktop.exe" } else { "plan6-desktop" }; std::env::current_exe().ok().map(|p| p.with_file_name(n)).filter(|p| p.exists()).unwrap_or_else(|| n.into()) }
 /// Docker, or Podman where there is no Docker.
-fn engine() -> &'static str { let has = |n: &str| Command::new(n).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()); if !has("docker") && has("podman") { "podman" } else { "docker" } }
+pub(crate) fn engine() -> &'static str { let has = |n: &str| Command::new(n).arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success()); if !has("docker") && has("podman") { "podman" } else { "docker" } }
 /// Only programs that the broker starts can reach Android's services.
 #[cfg(target_os = "linux")]
 fn through_broker(run: &Path, name: &str, start: &str) -> Result<Driver, String> {
@@ -83,6 +83,16 @@ fn through_broker(run: &Path, name: &str, start: &str) -> Result<Driver, String>
     let mut s = UnixStream::connect(format!("/proc/self/fd/{}/ctl.sock", dir.as_raw_fd())).map_err(|e| format!("{name} does not answer: {e}"))?;
     s.write_all(format!("@{start}\n").as_bytes()).map_err(|e| e.to_string())?; Ok(Driver::over(Box::new(s.try_clone().map_err(|e| e.to_string())?), Box::new(s), None))
 }
+/// Run a command in a phone of our own that needs Android's services, and return what it prints.
+#[cfg(target_os = "linux")]
+pub(crate) fn command(runtime: &str, name: &str, cmd: &str) -> Result<String, String> {
+    use std::os::{fd::AsRawFd, unix::net::UnixStream}; let run = Path::new(runtime).join("run").join(name); let bad = |e: std::io::Error| e.to_string();
+    if std::fs::read_to_string(run.join("engine")).map_err(bad)?.trim() == "kernel" { let o = Command::new("docker").args(["exec", name, "/system/bin/sh", "-c", cmd]).output().map_err(bad)?; return Ok(String::from_utf8_lossy(&o.stdout).into()); }
+    let dir = File::open(run).map_err(bad)?; let mut s = UnixStream::connect(format!("/proc/self/fd/{}/ctl.sock", dir.as_raw_fd())).map_err(bad)?; s.set_read_timeout(Some(Duration::from_secs(60))).map_err(bad)?;
+    s.write_all(format!("{cmd}\n").as_bytes()).map_err(bad)?; let mut o = String::new(); s.read_to_string(&mut o).map_err(bad)?; Ok(o)
+}
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn command(_: &str, _: &str, _: &str) -> Result<String, String> { Err("this phone can only be reached from Linux".into()) }
 #[cfg(not(target_os = "linux"))]
 fn through_broker(_: &Path, _: &str, _: &str) -> Result<Driver, String> { Err("this phone can only be reached from Linux; on a Mac use ./toolbox.sh plan6".into()) }
 fn screen(r: &Value, kind: Kind) -> Result<Screen, DeviceError> { serde_json::from_value(r["screen"].clone()).map(|s| Screen { kind, ..s }).map_err(|e| DeviceError::Lost(format!("unreadable screen: {e}"))) }
@@ -98,6 +108,15 @@ impl Device for Driver {
         let r = self.send(q)?; Ok(Acted { screen: screen(&r, self.kind)?, changed: r["changed"] == true, typed: r["typed"].as_bool() })
     }
     fn apps(&mut self) -> Result<Vec<String>, DeviceError> { let r = self.send(json!({"cmd": "apps"}))?; Ok(serde_json::from_value(r["apps"].clone()).unwrap_or_default()) }
+    fn listen(&mut self, ms: u64) -> Result<Sound, DeviceError> {
+        let r = self.send(json!({"cmd": "listen", "ms": ms}))?; let bad = || DeviceError::Lost("the driver sent no sound".into());
+        Ok(Sound { wav: r["wav"].as_str().ok_or_else(bad)?.into(), peak: r["peak"].as_f64().ok_or_else(bad)? })
+    }
+    fn film(&mut self, ms: u64, every: u64) -> Result<Film, DeviceError> {
+        if self.kind.desktop() { let mut f = Film::default(); let start = std::time::Instant::now(); for k in 0..ms.div_ceil(every.max(1)) { std::thread::sleep(Duration::from_millis(k * every).saturating_sub(start.elapsed())); f.shots.extend(self.look(true)?.1); } return Ok(f); }
+        let r = self.send(json!({"cmd": "film", "ms": ms, "every": every}))?; let shots = r["shots"].as_array().ok_or(DeviceError::Lost("the driver sent no pictures".into()))?;
+        Ok(Film { shots: shots.iter().filter_map(|s| Some(Shot { jpeg: s["shot"].as_str()?.into(), size: serde_json::from_value(s["shot_size"].clone()).ok()? })).collect(), sound: r["sound"]["wav"].as_str().map(|w| Sound { wav: w.into(), peak: r["sound"]["peak"].as_f64().unwrap_or(0.0) }) })
+    }
     fn hand(&mut self, h: &Hand) -> Result<(), DeviceError> { let mut q = serde_json::to_value(h).map_err(|e| DeviceError::Lost(e.to_string()))?; q["cmd"] = json!("hand"); self.send(q).map(|_| ()) }
 }
 impl Drop for Driver { fn drop(&mut self) { if let Some(c) = &mut self.child { let _ = c.kill(); let _ = c.wait(); } } }
@@ -112,6 +131,15 @@ mod tests {
         std::thread::spawn(move || for (l, a) in BufReader::new(b).lines().zip(answers) { let _ = tx.send(l.unwrap()); let _ = writeln!(w, "{a}"); }); (Driver::over(Box::new(a.try_clone().unwrap()), Box::new(a), None), rx)
     }
     const S: &str = r#"{"id":1,"changed":true,"typed":true,"screen":{"number":5,"app":"a","size":[720,1280],"elements":[{"i":1,"kind":"Button","box":[1,2,3,4],"text":"Hi","tap":true,"new_field":1}]}}"#;
+    #[test] fn a_film_has_pictures_and_maybe_sound() {
+        let (mut d, _rx) = fake(&[r#"{"shots":[{"shot":"QQ","shot_size":[3,4]},{}],"sound":{"wav":"UklG","peak":0.5},"id":1}"#, r#"{"shots":[],"no_sound":"too old","id":2}"#, r#"{"id":3}"#]);
+        assert_eq!(d.film(3000, 1000).unwrap(), Film { shots: vec![Shot { jpeg: "QQ".into(), size: [3, 4] }], sound: Some(Sound { wav: "UklG".into(), peak: 0.5 }) }); assert_eq!(d.film(1, 1).unwrap(), Film::default()); assert!(matches!(d.film(1, 1), Err(DeviceError::Lost(_))));
+    }
+    #[test] fn a_recording_comes_with_its_loudness() {
+        let (mut d, rx) = fake(&[r#"{"wav":"UklG","peak":0.25,"id":1}"#, r#"{"error":"no_sound","why":"too old","id":2}"#, r#"{"id":3}"#]);
+        assert_eq!(d.listen(9000).unwrap(), Sound { wav: "UklG".into(), peak: 0.25 }); assert!(matches!(d.listen(1), Err(DeviceError::Refused { why, .. }) if why == "too old")); assert!(matches!(d.listen(1), Err(DeviceError::Lost(_))));
+        let q: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap(); assert_eq!((q["cmd"].as_str(), q["ms"].as_u64()), (Some("listen"), Some(9000)));
+    }
     #[test] fn actions_are_sent_as_the_driver_expects() { let (mut d, rx) = fake(&[S]); let a = d.act(&Act::Type { i: 1, text: "x\ny".into() }, 4, true).unwrap(); assert_eq!((a.screen.number, a.changed, a.typed, a.screen.elements[0].area), (5, true, Some(true), [1, 2, 3, 4])); let q: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap(); assert_eq!(q, json!({"id": 1, "cmd": "act", "kind": "type", "i": 1, "text": "x\ny", "screen": 4, "exact": true})); }
     #[test] fn a_tap_on_a_point_is_a_tap() { assert_eq!(serde_json::to_value(Act::TapAt { x: 1, y: 2 }).unwrap(), json!({"kind": "tap", "x": 1, "y": 2})); assert_eq!(serde_json::to_value(Act::HideKeyboard).unwrap(), json!({"kind": "hide_keyboard"})); }
     #[test] fn refusals_are_safe_and_failures_are_not() {

@@ -109,6 +109,8 @@ public final class Driver {
             case "look": { look(); return reply(q); }
             case "wait": { boolean ok = settle(q.optLong("ms", 6000)); return reply(q).put("settled", ok); }
             case "text": { Item i = item(q); if (i.password) throw new Refused("password", "passwords are never read"); return new JSONObject().put("text", str(i.node.getText())); }
+            case "listen": return Ear.listen(Math.max(500, Math.min(20000, q.optInt("ms", 10000))), true);
+            case "film": return film(Math.max(500, Math.min(20000, q.optInt("ms", 3000))), Math.max(300, q.optInt("every", 1000)));
             case "act": return act(q);
             case "apps": return new JSONObject().put("apps", new JSONArray(apps()));
             case "hand": hand(q); return new JSONObject().put("ok", true);
@@ -248,11 +250,21 @@ public final class Driver {
     static String str(CharSequence c) { return c == null ? "" : c.toString(); }
 
     /** Models shrink large pictures without saying so, which moves every coordinate. So send one that fits all of them, with its size. */
-    void shot(JSONObject r) throws Exception {
+    /** Pictures at even distances, and the sound meanwhile where Android lets us have it. */
+    JSONObject film(int ms, int every) throws Exception {
+        java.util.concurrent.FutureTask<JSONObject> sound = new java.util.concurrent.FutureTask<>(() -> Ear.listen(ms, false)); new Thread(sound, "ear").start();
+        JSONArray all = new JSONArray(); long begin = SystemClock.uptimeMillis();
+        for (int k = 0; k * every < ms; k++) { SystemClock.sleep(Math.max(0, begin + (long) k * every - SystemClock.uptimeMillis())); JSONObject o = new JSONObject(); shot(o, 800); all.put(o); }
+        JSONObject r = new JSONObject().put("shots", all);
+        try { r.put("sound", sound.get(ms + 15000L, java.util.concurrent.TimeUnit.MILLISECONDS)); } catch (java.util.concurrent.ExecutionException e) { r.put("no_sound", String.valueOf(e.getCause().getMessage())); }
+        return r;
+    }
+    void shot(JSONObject r) throws Exception { shot(r, 1280); }
+    void shot(JSONObject r, float most) throws Exception {
         Bitmap b = ui.takeScreenshot();
         if (b == null) throw new Refused("no_screenshot", "Android gave no screenshot; the app may block them");
         Bitmap c = b.copy(Bitmap.Config.ARGB_8888, false); b.recycle();
-        float f = Math.min(1f, 1280f / Math.max(c.getWidth(), c.getHeight()));
+        float f = Math.min(1f, most / Math.max(c.getWidth(), c.getHeight()));
         if (f < 1) c = Bitmap.createScaledBitmap(c, Math.round(c.getWidth() * f), Math.round(c.getHeight() * f), true);
         ByteArrayOutputStream o = new ByteArrayOutputStream(); c.compress(Bitmap.CompressFormat.JPEG, 80, o);
         r.put("shot", Base64.encodeToString(o.toByteArray(), Base64.NO_WRAP)).put("shot_size", new JSONArray(Arrays.asList(c.getWidth(), c.getHeight()))); c.recycle();
@@ -345,7 +357,8 @@ public final class Driver {
     void touch(Point a, Point b, int ms) throws Refused {
         int steps = a.equals(b) ? 0 : ms / 16; long t = press(a); boolean up = false;
         try {
-            for (int k = 1; k <= steps; k++) { SystemClock.sleep(16); send(motion(t, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, a.x + (b.x - a.x) * (float) k / steps, a.y + (b.y - a.y) * (float) k / steps)); }
+            // By the clock, because without a GPU an app may need much longer than 16 ms for each move; but in five moves at least.
+            for (float k = 0; steps > 0 && k < 1; ) { SystemClock.sleep(16); k = Math.min(Math.min(1f, k + 0.2f), (SystemClock.uptimeMillis() - t) / (float) ms); send(motion(t, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k)); }
             if (steps == 0) SystemClock.sleep(ms); else SystemClock.sleep(80); // rest at the end so the list does not fling
             send(motion(t, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, b.x, b.y)); up = true;
         } finally { if (!up) cancel(t, b); }

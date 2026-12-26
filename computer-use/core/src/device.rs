@@ -37,6 +37,12 @@ pub enum DeviceError {
 }
 /// The refusal while a person uses the desktop's own mouse or keyboard.
 pub const PERSON: &str = "person";
+/// A WAV file in base64, and how loud its loudest moment was before it was made louder, 0 to 1.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sound { pub wav: String, pub peak: f64 }
+/// Pictures at even distances and the sound meanwhile.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Film { pub shots: Vec<Shot>, pub sound: Option<Sound> }
 pub trait Device {
     fn kind(&self) -> Kind { Kind::Android }
     fn look(&mut self, shot: bool) -> Result<(Screen, Option<Shot>), DeviceError>;
@@ -50,6 +56,13 @@ pub trait Device {
     fn act(&mut self, act: &Act, number: u64, exact: bool) -> Result<Acted, DeviceError>;
     /// Every app that can be opened.
     fn apps(&mut self) -> Result<Vec<String>, DeviceError> { Err(DeviceError::Refused { code: "no_list".into(), why: "this connection cannot list the apps; name them in rules.apps instead of \"*\"".into(), screen: None }) }
+    /// Record what the device itself plays, for `ms`.
+    fn listen(&mut self, _ms: u64) -> Result<Sound, DeviceError> { Err(DeviceError::Refused { code: "no_sound".into(), why: "this connection cannot record sound".into(), screen: None }) }
+    /// Pictures of the next `ms`, one every `every`. Without a way to record, only pictures.
+    fn film(&mut self, ms: u64, every: u64) -> Result<Film, DeviceError> {
+        let mut f = Film::default(); let start = std::time::Instant::now();
+        for k in 0..ms.div_ceil(every.max(1)) { std::thread::sleep(std::time::Duration::from_millis(k * every).saturating_sub(start.elapsed())); match self.look(true) { Ok((_, s)) => f.shots.extend(s), Err(DeviceError::Refused { .. }) => break, Err(e) => return Err(e) } } Ok(f)
+    }
     /// Pass on what a person does.
     fn hand(&mut self, _: &Hand) -> Result<(), DeviceError> { Err(DeviceError::Refused { code: "no_hands".into(), why: "a takeover needs our own driver, not Appium".into(), screen: None }) }
 }

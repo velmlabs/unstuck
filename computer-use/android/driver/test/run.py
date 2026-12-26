@@ -2,7 +2,7 @@
 """Tests the driver on a running phone.   driver/test/run.py <container> [adb-serial]   (root: it enters the phone's network)
 With a serial the driver is started over ADB; otherwise through the runtime's control socket.
 WIRE=<settings file> tests the connection named there instead, e.g. Appium (cargo build --release --example wire)."""
-import base64, json, os, select, socket, subprocess, sys, tempfile, time, traceback
+import base64, json, os, select, socket, struct, subprocess, sys, tempfile, time, traceback
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE))); JAR = os.path.join(ROOT, "android/driver/bin/driver.jar")
 NAME, SERIAL = sys.argv[1], (sys.argv[2:] or [None])[0]
 WIRE = os.environ.get("WIRE")
@@ -33,7 +33,7 @@ class Phone:
         end = time.time() + 8
         while time.time() < end:
             s = self.look()
-            if any(e.get("text", "").startswith(("New post", "Sign in", "Long list", "Jump", "Clock", "Dead", "Picky", "Test blog")) for e in s["elements"]): return s
+            if any(e.get("text", "").startswith(("New post", "Sign in", "Long list", "Jump", "Clock", "Dead", "Picky", "Tone", "Test blog")) for e in s["elements"]): return s
             time.sleep(0.1)
         raise AssertionError(f"{path} did not load: {s}")
     def close(self): (self.p.stdin.close(), self.p.wait(20)) if WIRE else self.p.kill() if SERIAL else self.s.close()
@@ -91,6 +91,11 @@ def test_says_when_nothing_changed(p):
     s = p.page("/dead"); p.ask("wait"); s = p.look(); r = p.ask("act", kind="tap", i=find(s, text="Nothing")["i"], screen=s["number"])
     if r["changed"]: s = r["screen"]; r = p.ask("act", kind="tap", i=find(s, text="Nothing")["i"], screen=s["number"])  # the first tap may only move the focus
     assert r["changed"] is False, r
+def test_scrolling_skips_nothing_and_does_not_wait_for_every_move(p):
+    s = p.page("/long"); rows = lambda s: [int(e["text"][4:]) for e in s["elements"] if e.get("text", "").startswith("Row ")]; took = []
+    for _ in range(4):
+        old = rows(s); t = time.time(); r = p.ask("act", kind="scroll", dir="down", screen=s["number"]); took.append(time.time() - t); s = r["screen"]; new = rows(s); assert r["changed"] and old[0] < new[0] <= old[-1] < new[-1], (old, new)
+    assert sorted(took)[1] < 2, took
 def test_scrolls(p): s = p.page("/long"); r = p.ask("act", kind="scroll", dir="down", screen=s["number"]); assert not has(r["screen"], "Row 0"), [e.get("text") for e in r["screen"]["elements"]][:5]; r = p.ask("act", kind="scroll", dir="up", screen=r["screen"]["number"]); assert has(r["screen"], "Row 0")
 def test_passwords_hidden_and_refused(p):
     s = p.page("/login"); e = next(e for e in s["elements"] if e.get("password")); assert "hunter2" not in json.dumps(s) and "•" not in json.dumps(s), s
@@ -119,6 +124,19 @@ def test_links_arrive_whole_and_run_nothing(p):
     r = p.ask("act", kind="share", app=APP, text=f"it's; touch {mark} $(touch {mark})", screen=r["screen"]["number"]); assert subprocess.run(["docker", "exec", NAME, "/system/bin/sh", "-c", f"ls {mark}"], capture_output=True).returncode != 0, "it ran"
 def test_opens_apps_and_goes_home(p): r = p.ask("act", kind="open", app="com.android.settings", screen=p.look()["number"]); assert r["screen"]["app"] == "com.android.settings", r; r = p.ask("act", kind="key", key="home", screen=r["screen"]["number"]); assert r["screen"]["app"] != "com.android.settings", r["screen"]["app"]
 def test_screenshot_fits_every_model(p): r = p.ask("look", shot=True); b = base64.b64decode(r["shot"]); assert max(r["shot_size"]) <= 1280, r["shot_size"]; assert b[:3] == b"\xff\xd8\xff" and len(b) > 5000
+def test_hears_what_the_phone_plays_and_nothing_else(p):
+    if WIRE: return # only our own driver can
+    def heard(ms):
+        r = p.ask("listen", ms=ms); assert "wav" in r, r; b = base64.b64decode(r["wav"]); assert b[:4] == b"RIFF" and len(b) in (44, 44 + ms * 32), len(b); v = struct.unpack(f"<{(len(b) - 44) // 2}h", b[44:]); return r["peak"], v
+    quiet = lambda: (p.ask("act", kind="key", key="home", screen=p.look()["number"]), subprocess.run(["docker", "exec", NAME, "/system/bin/sh", "-c", f"kill $(pidof {APP} plan6.practice)"], capture_output=True), time.sleep(1)); quiet(); s = p.page("/tone"); peak, v = heard(500); assert peak < 0.002, f"{peak} without any sound"
+    p.ask("act", kind="tap", i=find(s, text="Play tone")["i"], screen=s["number"]); time.sleep(1); t = time.time(); peak, v = heard(2000); assert 1.5 < time.time() - t < 6, time.time() - t
+    ups = sum(a < 0 <= b for a, b in zip(v, v[1:])); assert peak > 0.002 and max(v) > 15000 and 830 < ups < 900, (peak, max(v), ups) # 440 a second; Android needs a moment at the start
+    quiet(); assert heard(500)[0] < 0.002
+def test_films_pictures_and_sound_together(p):
+    if WIRE: return
+    s = p.page("/tone"); p.ask("act", kind="tap", i=find(s, text="Play tone")["i"], screen=s["number"]); time.sleep(1); t = time.time(); r = p.ask("film", ms=3000, every=1000); took = time.time() - t
+    assert len(r["shots"]) == 3 and all(max(x["shot_size"]) <= 800 and base64.b64decode(x["shot"])[:3] == b"\xff\xd8\xff" for x in r["shots"]), r["shots"][0]["shot_size"]; assert 2.5 < took < 7, took
+    assert len(base64.b64decode(r["sound"]["wav"])) == 44 + 3000 * 32 and r["sound"]["peak"] > 0.002, r["sound"]["peak"]; subprocess.run(["docker", "exec", NAME, "/system/bin/sh", "-c", f"kill $(pidof {APP})"], capture_output=True)
 
 POSTS = tempfile.mktemp(suffix=".json"); pid = subprocess.check_output(["docker", "inspect", "-f", "{{.State.Pid}}", NAME], text=True).strip()
 web = subprocess.Popen(["nsenter", "-t", pid, "-n", sys.executable, f"{HERE}/pages.py", POSTS]); bad = 0; p = None

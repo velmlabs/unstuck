@@ -1,5 +1,5 @@
 //! What other agents can do with the device: look, act, or hand over a whole goal.
-use crate::{config::Config, mcp::{self, Tools}, models::*, owner::Files, device::Device, run::*, screen::*};
+use crate::{config::Config, ears::{Ears, Omni}, mcp::{self, Tools}, models::*, owner::Files, device::Device, run::*, screen::*};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -37,10 +37,10 @@ impl DeviceTools<'_> {
             "act" => { let n = args.as_object_mut().and_then(|a| a.remove("screen")); if args["do"].is_null() { return Err("wrong arguments: `do` is missing".into()); } Job::Act(read(args)?, n.and_then(|n| n.as_u64())) }
             _ => Job::Run(read::<Goal>(args)?.goal),
         };
-        let (planner, mut decider) = (self.models)(matches!(job, Job::Run(_)))?; let mut planner = planner.unwrap_or(Box::new(NoPlanner));
+        let (planner, mut decider) = (self.models)(matches!(job, Job::Run(_)))?; let mut planner = planner.unwrap_or(Box::new(NoPlanner)); let mut ears = if matches!(job, Job::Run(_)) { Omni::of(self.cfg)? } else { None };
         if self.state.phone.is_none() { let lock = self.files.lock()?; self.state.session.forget_screen(); self.state.phone = Some(((self.connect)()?, lock)); }
         let (phone, st) = (&mut self.state.phone.as_mut().unwrap().0, &mut self.state.session);
-        let mut agent = Agent { rules: &self.cfg.rules, device: phone.as_mut(), planner: planner.as_mut(), decider: decider.as_mut().map(|d| d.as_mut() as &mut dyn Decider), owner: &mut self.files, log: &mut self.log, pause: Duration::from_secs(1) };
+        let mut agent = Agent { rules: &self.cfg.rules, device: phone.as_mut(), planner: planner.as_mut(), decider: decider.as_mut().map(|d| d.as_mut() as &mut dyn Decider), ears: ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.files, log: &mut self.log, pause: Duration::from_secs(1) };
         let r = match job {
             Job::Look(picture) => agent.look(st, picture).map(|(s, shot)| { let mut o = vec![text(show(&s) + &shot.as_ref().map_or(String::new(), |p| format!("\nThe picture is {} x {} pixels.", p.size[0], p.size[1])))]; if let Some(p) = shot { o.push(json!({"type": "image", "data": p.jpeg, "mimeType": "image/jpeg"})); } o }),
             // What was done must be told even when the screen after it cannot be read.

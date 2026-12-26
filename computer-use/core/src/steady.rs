@@ -46,6 +46,8 @@ impl Device for Steady {
         match self.device.as_mut().unwrap().act(act, n, exact) { Ok(mut a) => { self.seen(&mut a.screen); Ok(a) } Err(DeviceError::Lost(w)) => { self.again(&w)?; Err(DeviceError::Lost(w)) } Err(e) => Err(self.refused(e)) }
     }
     fn apps(&mut self) -> Result<Vec<String>, DeviceError> { self.ask(|d| d.apps()) }
+    fn listen(&mut self, ms: u64) -> Result<Sound, DeviceError> { self.ask(|d| d.listen(ms)) }
+    fn film(&mut self, ms: u64, every: u64) -> Result<Film, DeviceError> { self.ask(|d| d.film(ms, every)) }
     /// A person sees that a touch did nothing, and touches again.
     fn hand(&mut self, h: &Hand) -> Result<(), DeviceError> { if self.device.is_none() { self.again("the connection is broken")?; } match self.device.as_mut().unwrap().hand(h) { Err(DeviceError::Lost(w)) => self.again(&w), r => r } }
 }

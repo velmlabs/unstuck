@@ -96,7 +96,7 @@ pub fn judge(r: &Rules, s: &Screen, a: &Act, hint: Option<&Pick>, planner_says_r
         Act::Right { i } | Act::Hover { i } => match target(*i) { Err(e) => return Verdict::No(e), Ok(_) => vec![] }, // shows a menu or a hint, no more
         Act::Drag { i, to } => match (target(*i), target(*to)) { (Err(e), _) | (_, Err(e)) => return Verdict::No(e), (Ok(a), Ok(b)) => { let mut v = at(s, a); v.extend(at(s, b)); v } },
         Act::TapAt { x, y } => match s.at((*x, *y)) { Some(e) => match target(e.i) { Err(e) => return Verdict::No(e), Ok(e) => vec![e] }, None => { why.push("nothing on screen says what is at that point".into()); vec![] } },
-        Act::Type { i, .. } => match target(*i) { Err(e) => return Verdict::No(e), Ok(e) if !e.edit => return Verdict::No("that element does not take text".into()), Ok(_) => vec![] },
+        Act::Type { i, .. } => match target(*i) { Err(e) => return Verdict::No(e), Ok(e) if !e.edit => return Verdict::No(format!("element {i} does not take text. If it brings up a text box, tap it first and then type into that box")), Ok(_) => vec![] },
         Act::Keys { keys } => { if !harmless_keys(r, s, keys) { why.push(format!("the shortcut {keys} can change or send something")); } vec![] }
         Act::Key { .. } => { // enter: sends in many apps, searches in a search box
             if !s.elements.iter().any(|e| e.edit && e.focused && search(e)) && !(naming_a_file(s) && s.elements.iter().any(|e| e.text == "Save" && e.tap && !e.off)) { why.push("the enter key can send or submit".into()); } vec![] }

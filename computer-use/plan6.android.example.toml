@@ -27,8 +27,28 @@ price_in = 0.042
 # [unstuck]
 # key_env = "UNSTUCK_API_KEY"
 
+# How the agent listens to music on the phone, see "Choosing music" in docs/agent.md. It works without this block when the planner is at Cloudflare.
+# [music]
+# theme = "calm, warm coffee-shop music without singing"  # for goals that do not say what music you want
+# fits = 0.5                 # how well a piece must fit, 0 to 1
+# seconds = 10               # how long to listen to each piece
+# off = true                 # never listen
+
 [rules]
 apps = ["com.android.settings"] # the only apps the agent may use; ["*"] is the whole phone
 links = []                   # sites it may open without asking
 max_steps = 60
 max_dollars = 0.25           # per goal
+
+# A place of your own that watched posts may be sent to, see "Doing something with what it saw" in docs/agent.md.
+# [send.sheet]
+# url = "https://script.google.com/macros/s/.../exec"
+# about = "my list of offers"
+# key_env = "SHEET_KEY"
+# key_in_body = true
+
+# Folders to keep the same here and on the phone, see "Files" in docs/agent.md.
+# [files]
+# folder = "shared"
+# folders = ["Plan6"]
+# from = ["/home/you/Pictures"]   # photos and videos that it may choose from; small versions of them go to the planner's model

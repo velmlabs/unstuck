@@ -6,7 +6,7 @@ license = "Apache-2.0"
 
 [dependencies]
 base64 = "0.22"
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ring = "0.17"
 roxmltree = "0.21"
 serde = { version = "1", features = ["derive"] }

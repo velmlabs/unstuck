@@ -1,5 +1,5 @@
 //! For an app that lets a person control plan6, such as Unstuck Desktop: one JSON message per line on standard input and output, each with its type in `t`. See docs/unstuck-desktop.md.
-use crate::{config::Config, device::*, hands::Hands, models::Decider, owner::{plain, Files, Owner}, run::{Agent, Outcome}, screen::{Kind, Screen, Shot}, tools::{Connect, Models}, unstuck::{line, Event, Far, Input, Page}};
+use crate::{config::Config, device::*, ears::{Ears, Omni}, hands::Hands, models::Decider, owner::{plain, Files, Owner}, run::{Agent, Outcome}, screen::{Kind, Screen, Shot}, tools::{Connect, Models}, unstuck::{line, Event, Far, Input, Page}};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::VecDeque, io::{BufRead, BufReader, Read, Write}, path::PathBuf, sync::{atomic::{AtomicBool, Ordering::SeqCst}, Arc, Condvar, Mutex, MutexGuard}, thread::{sleep, spawn}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
@@ -130,6 +130,7 @@ impl Drop for Asked { fn drop(&mut self) { if self.id.is_some() || self.link.now
 fn words(v: &Value) -> Option<String> {
     let s = |k: &str| v[k].as_str().map(String::from);
     if let Some(p) = v["plan"].as_array() { return Some(format!("Planned {} step{}", p.len(), if p.len() == 1 { "" } else { "s" })); }
+    if v["post"].is_object() { return Some(format!("Watched: {} — {}", v["post"]["author"].as_str().unwrap_or(""), v["post"]["about"].as_str().unwrap_or(""))); }
     for (k, before) in [("goal", "Goal: "), ("did", "Did: "), ("not_done", "Not done: "), ("replan", "Planning again: "), ("owner_needed", "Needs you: "), ("asking_owner", "Asks you: "), ("approved", "You allowed: "), ("approval_void", "The approval no longer counts: "), ("waiting", "Waiting: "), ("back_to_app", ""), ("decider_failed", "The decision model failed: "), ("done", "Done: "), ("stopped", "Stopped: ")] { if let Some(t) = s(k) { return Some(format!("{before}{t}")); } }
     None
 }
@@ -145,6 +146,8 @@ impl Device for Seen<'_> {
     fn text(&mut self, i: usize, number: u64) -> Result<String, DeviceError> { self.inner.text(i, number) }
     fn act(&mut self, act: &Act, number: u64, exact: bool) -> Result<Acted, DeviceError> { self.inner.act(act, number, exact) }
     fn apps(&mut self) -> Result<Vec<String>, DeviceError> { self.inner.apps() }
+    fn listen(&mut self, ms: u64) -> Result<Sound, DeviceError> { self.show(); self.inner.listen(ms) }
+    fn film(&mut self, ms: u64, every: u64) -> Result<Film, DeviceError> { self.show(); self.inner.film(ms, every) }
     fn hand(&mut self, h: &Hand) -> Result<(), DeviceError> { self.inner.hand(h) }
 }
 
@@ -177,10 +180,10 @@ impl Host<'_> {
             Job::Takeover => { let phones = self.files.unstuck.take(); let r = self.files.hand_over("You asked for it.", device); self.files.unstuck = phones; r.map(|_| ()) }
             Job::Goal(goal) => {
                 link.now().goal = Some(goal.clone()); link.status(); let start = Instant::now();
-                let (planner, mut decider) = match (self.models)(true) { Ok((Some(p), d)) => (p, d), Ok((None, _)) => return self.failed(link, "there is no planning model"), Err(e) => return self.failed(link, &e) }; let mut planner = planner;
+                let (planner, mut decider) = match (self.models)(true) { Ok((Some(p), d)) => (p, d), Ok((None, _)) => return self.failed(link, "there is no planning model"), Err(e) => return self.failed(link, &e) }; let mut planner = planner; let mut ears = match Omni::of(self.cfg) { Ok(e) => e, Err(e) => return self.failed(link, &e) };
                 let log = &mut self.log; let mut note = |v: Value| { link.activity(&v); log(v); }; let mut seen = Seen { inner: device, link: link.clone(), hands };
-                let o = Agent { rules: &self.cfg.rules, device: &mut seen, planner: planner.as_mut(), decider: decider.as_mut().map(|d| d.as_mut() as &mut dyn Decider), owner: &mut self.files, log: &mut note, pause: Duration::from_secs(1) }.run(&goal);
-                let dollars = planner.spent() + decider.map_or(0.0, |d| d.spent()); let (ok, confirmed, text) = match o { Outcome::Done { summary, confirmed } => (true, confirmed, summary), Outcome::Stopped(w) => (false, false, w) };
+                let o = Agent { rules: &self.cfg.rules, device: &mut seen, planner: planner.as_mut(), decider: decider.as_mut().map(|d| d.as_mut() as &mut dyn Decider), ears: ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.files, log: &mut note, pause: Duration::from_secs(1) }.run(&goal);
+                let dollars = planner.spent() + decider.map_or(0.0, |d| d.spent()) + ears.map_or(0.0, |e| e.spent()); let (ok, confirmed, text) = match o { Outcome::Done { summary, confirmed } => (true, confirmed, summary), Outcome::Stopped(w) => (false, false, w) };
                 let lost = text.contains("lost the connection"); if lost { link.now().there = false; }
                 link.finish(&json!({"t": "result", "ok": ok, "confirmed": confirmed, "cancelled": !ok && self.files.stop.load(SeqCst), "text": plain(&text), "seconds": start.elapsed().as_secs(), "dollars": (dollars * 1e4).round() / 1e4}));
                 if lost { Err(text) } else { Ok(()) }

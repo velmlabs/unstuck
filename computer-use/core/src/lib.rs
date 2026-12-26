@@ -3,6 +3,8 @@ pub mod appium;
 pub mod config;
 pub mod device;
 pub mod driver;
+pub mod ears;
+pub mod files;
 pub mod hands;
 pub mod host;
 pub mod mcp;
