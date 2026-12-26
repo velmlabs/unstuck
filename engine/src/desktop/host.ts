@@ -50,7 +50,7 @@ import { createProfileRegistry, type ProfileEntry, type ProfileRegistry } from '
 import { createDesktopProxy, type DesktopProxy, type DesktopProxyOptions } from './proxy';
 
 const BACKOFF_INITIAL_MS = 1_000;
-/** How many agent public keys the host remembers to refuse a replayed `agent` frame (oldest forgotten first). */
+/** How many agent public keys, and session ids, the host remembers to refuse a second use (oldest forgotten first). */
 export const SEEN_AGENT_KEYS_MAX = 4096;
 const BACKOFF_MAX_MS = 30_000;
 const AUTH_REVOKED_CODES = new Set([4401, 4403]);
@@ -99,7 +99,6 @@ function viewerBaseFromRelay(relayUrl: string): string {
 }
 
 const allowedKeyOf = (keyId: string, profileId: string): string => `${keyId}\u0000${profileId}`;
-const allowedKeySet = (keys: AllowedKey[]): Set<string> => new Set(keys.map((k) => allowedKeyOf(k.keyId, k.profileId)));
 
 /** Our public key as the relay knows it, from the private one's JWK. */
 function publicKeyOf(jwk: JsonWebKey): string {
@@ -254,6 +253,8 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
   let devices: Device[] = [];
   let onlyKeyed = false;
   const seenAgentKeys = new Set<string>();
+  /** Session ids already used, each with the time until which an answer to its approval may still come (0: never asked). */
+  const seenSessions = new Map<string, number>();
   let registry: ProfileRegistry | null = null;
 
   let socket: HostSocket | null = null;
@@ -626,6 +627,20 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     emitProfiles();
   };
 
+  /**
+   * Makes room for a session id and remembers it. False when every remembered one was asked about so recently that the
+   * person's answer may still come: forgetting it would let the relay give that answer to another agent.
+   */
+  const rememberSession = (sessionId: string): boolean => {
+    if (seenSessions.size >= SEEN_AGENT_KEYS_MAX) {
+      const oldest = [...seenSessions].find(([, answerableUntil]) => answerableUntil <= now());
+      if (!oldest) return false;
+      seenSessions.delete(oldest[0]);
+    }
+    seenSessions.set(sessionId, 0);
+    return true;
+  };
+
   const handleAgentRequest = (req: AgentRequest): void => {
     // An agent key is single-use: the same one again is a recorded `agent` frame replayed by the relay.
     if (seenAgentKeys.has(req.agentPublicKey)) {
@@ -635,6 +650,15 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     seenAgentKeys.add(req.agentPublicKey);
     if (seenAgentKeys.size > SEEN_AGENT_KEYS_MAX) {
       seenAgentKeys.delete(seenAgentKeys.values().next().value!);
+    }
+    // So is a session id: the person's answer names only that, and it is meant for the agent they were shown.
+    if (seenSessions.has(req.sessionId)) {
+      sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: 'session id already used' });
+      return;
+    }
+    if (!rememberSession(req.sessionId)) {
+      sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_busy' });
+      return;
     }
 
     // Before the busy check: trying again later would not help.
@@ -741,6 +765,8 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     }, DESKTOP_LIMITS.approvalMs);
 
     pendingApproval = { agent, timer };
+    // Longer than the question is open, for an answer already on its way when it closes.
+    seenSessions.set(req.sessionId, now() + DESKTOP_LIMITS.admitMs);
     emit({
       t: 'approve_request',
       sessionId: req.sessionId,
@@ -753,12 +779,19 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     });
   };
 
+  /** Replaces the "always allow" grants. One for a device that is not in the list is left out: it would outlive the key. */
+  const applyAllowedKeys = (keys: AllowedKey[]): void => {
+    const listed = keys.filter((k) => !k.keyId.startsWith(DEVICE_KEY_ID_PREFIX) || devices.some((d) => k.keyId === DEVICE_KEY_ID_PREFIX + d.id));
+    allowedKeys = new Set(listed.map((k) => allowedKeyOf(k.keyId, k.profileId)));
+  };
+
   /**
    * Takes over the device list and ends whoever is no longer welcome, in the same turn. So whatever waits for a key,
    * a person or Chrome never goes on with an older list.
    */
   const applyDevices = (list: HostDevice[], only: boolean): void => {
     onlyKeyed = only;
+    const before = devices;
     devices = list.flatMap(({ id, name, key: encoded }) => {
       const key = b64urlDecode(encoded);
       if (key?.length === 32) return [{ id, name, key }];
@@ -766,6 +799,11 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       return [];
     });
     const removed = (device: Device | null | undefined) => !!device && !devices.some((d) => sameDevice(d, device));
+
+    // "Always allow" belongs to the key, so it goes with it.
+    for (const { id } of before.filter(removed)) {
+      for (const k of allowedKeys) if (k.startsWith(allowedKeyOf(DEVICE_KEY_ID_PREFIX + id, ''))) allowedKeys.delete(k);
+    }
 
     const waiting = pendingApproval?.agent ?? startingSession?.agent;
     if (removed(confirming?.device ?? waiting?.keyed?.device)) endWaiting('desktop_stopped');
@@ -853,8 +891,10 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
         } else if (startingSession?.agent.req.sessionId === parsed.sessionId) {
           cancelStartingSession(false);
         } else if (activeSession?.agent.req.sessionId === parsed.sessionId) {
+          const { keyed, keyName } = activeSession.agent;
           void stopActiveSession('desktop_stopped', false);
-          emit({ t: 'activity', at: now(), text: `Agent disconnected (${parsed.reason})` });
+          // The reason is the relay's text, so it is not shown for a keyed agent.
+          emit({ t: 'activity', at: now(), text: keyed ? `${keyName} disconnected` : `Agent disconnected (${parsed.reason})` });
         }
       }
     });
@@ -913,6 +953,60 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       resolveDone(0);
     })());
 
+  const answerApproval = (msg: Extract<AppToSidecar, { t: 'approve' }>): void => {
+    if (!pendingApproval || pendingApproval.agent.req.sessionId !== msg.sessionId) return;
+    const { agent } = clearPendingApproval()!;
+    const { profile, keyId, keyHint, keyName } = agent;
+    if (msg.decision === 'deny') {
+      turnAway(agent, 'desktop_denied');
+      return;
+    }
+    if (msg.decision === 'always' && canBeRemembered(agent)) {
+      allowedKeys.add(allowedKeyOf(keyId, profile.id));
+      emit({
+        t: 'always_allowed',
+        keyId,
+        keyHint,
+        keyName,
+        profileId: profile.id,
+        profileName: profile.name,
+      });
+    }
+    void startSession(agent);
+  };
+
+  const applySettings = (msg: Pick<Extract<AppToSidecar, { t: 'settings' }>, 'allowPrivate' | 'askEveryConnect' | 'allowedKeys'>): void => {
+    allowPrivate = msg.allowPrivate;
+    askEveryConnect = msg.askEveryConnect;
+    applyAllowedKeys(msg.allowedKeys);
+  };
+
+  /**
+   * What decides who gets in applies in the order it arrives, before and during `start` too, and never behind a message
+   * that waits for a browser: a removed device is out at once, and an old list can't come back. True when that is all.
+   */
+  const applyOnArrival = (msg: AppToSidecar): boolean => {
+    switch (msg.t) {
+      case 'start':
+        if (!started) {
+          applyDevices(msg.devices ?? [], msg.onlyKeyed ?? false);
+          applySettings(msg);
+        }
+        return false;
+      case 'devices':
+        applyDevices(msg.devices, msg.onlyKeyed ?? onlyKeyed);
+        return true;
+      case 'settings':
+        applySettings(msg);
+        return true;
+      case 'approve':
+        answerApproval(msg);
+        return true;
+      default:
+        return false;
+    }
+  };
+
   const handleAppMessage = async (msg: AppToSidecar): Promise<void> => {
     if (msg.t === 'quit') {
       await shutdown();
@@ -936,10 +1030,6 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       relayUrl = msg.relayUrl;
       desktopToken = msg.desktopToken;
       downloadsDir = msg.downloadsDir;
-      allowPrivate = msg.allowPrivate;
-      askEveryConnect = msg.askEveryConnect;
-      allowedKeys = allowedKeySet(msg.allowedKeys);
-      applyDevices(msg.devices ?? [], msg.onlyKeyed ?? false);
       registry = createProfileRegistry(msg.profilesDir, {
         isActive: (id) => activeSession?.agent.profile.id === id || browsers.has(id) || ordinary.has(id),
       });
@@ -952,29 +1042,6 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     if (!registry) return;
 
     switch (msg.t) {
-      case 'approve': {
-        if (!pendingApproval || pendingApproval.agent.req.sessionId !== msg.sessionId) return;
-        const { agent } = clearPendingApproval()!;
-        const { profile, keyId, keyHint, keyName } = agent;
-        if (msg.decision === 'deny') {
-          turnAway(agent, 'desktop_denied');
-          return;
-        }
-        if (msg.decision === 'always' && canBeRemembered(agent)) {
-          allowedKeys.add(allowedKeyOf(keyId, profile.id));
-          emit({
-            t: 'always_allowed',
-            keyId,
-            keyHint,
-            keyName,
-            profileId: profile.id,
-            profileName: profile.name,
-          });
-        }
-        void startSession(agent);
-        return;
-      }
-
       case 'stop_agent': {
         endConfirming('desktop_stopped');
         const pending = clearPendingApproval();
@@ -1115,18 +1182,6 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
         else activeSession.guard.cantSolve();
         return;
       }
-
-      case 'settings': {
-        allowPrivate = msg.allowPrivate;
-        askEveryConnect = msg.askEveryConnect;
-        allowedKeys = allowedKeySet(msg.allowedKeys);
-        return;
-      }
-
-      case 'devices': {
-        applyDevices(msg.devices, msg.onlyKeyed);
-        return;
-      }
     }
   };
 
@@ -1134,13 +1189,8 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
   rl.on('line', (line) => {
     const trimmed = line.trim();
     if (!trimmed) return;
-    const parsed = parseAppToSidecar(trimmed);
-    if (!parsed) return;
-    // Not behind a message that waits for a browser: a removed device is out at once.
-    if (parsed.t === 'devices' && started) {
-      applyDevices(parsed.devices, parsed.onlyKeyed);
-      return;
-    }
+    const parsed = parseAppToSidecar(trimmed, log);
+    if (!parsed || applyOnArrival(parsed)) return;
     lineQueue = lineQueue.then(() => handleAppMessage(parsed));
   });
 

@@ -20,7 +20,7 @@ import {
 import type { HostDevice, SidecarToApp } from '../../src/desktop/app-protocol';
 import type { LaunchedDesktopChrome } from '../../src/desktop/chrome';
 import type { AttachDesktopGuardOptions } from '../../src/desktop/guard';
-import { runDesktopHost, type DesktopHostDeps, type HostSocket } from '../../src/desktop/host';
+import { SEEN_AGENT_KEYS_MAX, runDesktopHost, type DesktopHostDeps, type HostSocket } from '../../src/desktop/host';
 import { CONFIRM_MAX_BYTES } from '../../src/desktop/keyed-attempt';
 import type { DesktopProxy } from '../../src/desktop/proxy';
 
@@ -69,9 +69,16 @@ class FakeSocket implements HostSocket {
   onError() {}
 }
 
-interface HostOptions { version?: string; start?: Record<string, unknown>; deps?: Partial<DesktopHostDeps> }
+interface HostOptions {
+  version?: string;
+  start?: Record<string, unknown>;
+  deps?: Partial<DesktopHostDeps>;
+  /** Lines written together with `start`, in one go. */
+  before?: object[];
+  then?: object[];
+}
 
-async function host({ version = DESKTOP_SUBPROTOCOL_2, start = {}, deps = {} }: HostOptions = {}) {
+async function host({ version = DESKTOP_SUBPROTOCOL_2, start = {}, deps = {}, before = [], then = [] }: HostOptions = {}) {
   const steps: Step[] = [];
   let printed = '';
   const stdin = new PassThrough();
@@ -111,11 +118,12 @@ async function host({ version = DESKTOP_SUBPROTOCOL_2, start = {}, deps = {} }: 
     app({ t: 'quit' });
     await done;
   });
-  app({
+  const first = {
     t: 'start', relayUrl: 'wss://relay.test', desktopToken: 'tok', privateKeyJwk: desktop.jwk,
     profilesDir: path.join(root, 'profiles'), downloadsDir: root,
     allowPrivate: false, askEveryConnect: false, allowedKeys: [], devices: [posting], onlyKeyed: false, ...start,
-  });
+  };
+  stdin.write([...before, first, ...then].map((m) => `${JSON.stringify(m)}\n`).join(''));
   await vi.waitFor(() => expect(sock).toBeDefined());
   sock.open();
 
@@ -191,7 +199,7 @@ async function keyedAgent(h: Host, extra: Record<string, unknown> = {}) {
 
 async function unkeyedAgent(h: Host, extra: Record<string, unknown> = {}) {
   const channel = nextSession++;
-  const sessionId = `u${channel}`;
+  const sessionId = typeof extra.sessionId === 'string' ? extra.sessionId : `u${channel}`;
   const init = await desktopHandshakeInit(desktop.publicKey, sessionId);
   h.relay({
     t: 'agent', sessionId, keyId: 'key_1', keyName: 'Claude', keyHint: 'uk_1', credential: 'cred',
@@ -525,6 +533,94 @@ describe('the device list changes', () => {
     await agent.ended('desktop_stopped');
   });
 
+  it('applies lists in the order they arrive, also while it starts behind a slow message', async () => {
+    const slow = () => new Promise<never>(() => {});
+    const h = await host({ deps: { launchOrdinary: slow }, then: [
+      { t: 'open_agent_browser' }, devices([posting, second]), devices([second]),
+    ] });
+    quits.pop();
+    await h.settle();
+    const removed = await keyedAgent(h);
+    await removed.confirm();
+    await removed.ended('device_key_not_accepted');
+    await (await keyedAgent(h)).join(OTHER_KEY);
+  });
+
+  it('a list that comes before start is replaced by the one in start', async () => {
+    const h = await host({ before: [devices([second])] });
+    await (await keyedAgent(h)).join();
+  });
+
+  it('settings and answers do not wait behind a slow message either', async () => {
+    const h = await host({ deps: { launchOrdinary: () => new Promise(() => {}) } });
+    quits.pop();
+    h.app({ t: 'profile_create', name: 'Work' });
+    h.app({ t: 'open_agent_browser', profileId: 'work' });
+    h.app({ t: 'settings', allowPrivate: false, askEveryConnect: false, allowedKeys: [{ keyId: 'key_1', profileId: 'work' }] });
+    await h.settle();
+    await unkeyedAgent(h, { profile: 'Work' });
+    await h.settle();
+    expect(isAsked(h)).toBe(false);
+    h.app({ t: 'stop_agent' });
+  });
+
+  it('a damaged entry counts as removed; the rest of the list applies', async () => {
+    const h = await host({ start: { devices: [{ ...second, kind: 'fridge' }, posting], allowedKeys: ALWAYS } });
+    const agent = await keyedAgent(h);
+    await agent.join();
+    expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+    h.app({ t: 'devices', devices: [{ ...posting, id: 'NOT-AN-ID' }, second], onlyKeyed: false });
+    await agent.ended('desktop_stopped');
+    await (await keyedAgent(h)).join(OTHER_KEY);
+    expect(h.errors()).toBe('[unstuck-desktop] damaged device entries ignored: 1\n'.repeat(2));
+  });
+
+  it('an unusable devices message lets no device in and keeps the switch', async () => {
+    for (const bad of [{ devices: 'x', onlyKeyed: false }, { devices: [posting], onlyKeyed: 'no' }, {}]) {
+      const h = await host({ start: { onlyKeyed: true, allowedKeys: ALWAYS } });
+      const agent = await keyedAgent(h);
+      await agent.join();
+      expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+      h.app({ t: 'devices', ...bad });
+      await agent.ended('desktop_stopped');
+      const other = await unkeyedAgent(h);
+      await h.sent(expect.objectContaining({ t: 'refuse', sessionId: other.sessionId, error: 'desktop_denied' }));
+      expect(h.errors()).toBe('[unstuck-desktop] unusable device list: no device is accepted\n');
+    }
+  });
+
+  it('an unusable list or switch in start still connects, without devices or with only keyed agents', async () => {
+    const h = await host({ start: { devices: 'x', onlyKeyed: 'x' } });
+    const agent = await keyedAgent(h);
+    await agent.confirm();
+    await agent.ended('device_key_not_accepted');
+    const other = await unkeyedAgent(h);
+    await h.sent(expect.objectContaining({ t: 'refuse', sessionId: other.sessionId, error: 'desktop_denied' }));
+  });
+
+  it('"always allow" goes with the key: removed or replaced, the device is asked for again', async () => {
+    const rekeyed = { ...posting, key: second.key };
+    for (const [steps, key] of [
+      [[devices([]), devices([posting])], KEY],
+      [[devices([rekeyed])], OTHER_KEY],
+      // The app may repeat the old grant while the device is away.
+      [[devices([]), { t: 'settings', allowPrivate: false, askEveryConnect: false, allowedKeys: ALWAYS }, devices([rekeyed])], OTHER_KEY],
+    ] as const) {
+      const h = await host({ start: { allowedKeys: ALWAYS } });
+      for (const step of steps) h.app(step);
+      await h.settle();
+      const agent = await keyedAgent(h);
+      await agent.join(key);
+      await h.told({ t: 'approve_request', sessionId: agent.sessionId });
+    }
+    const h = await host({ start: { allowedKeys: ALWAYS } });
+    h.app(devices([{ ...posting, name: 'Renamed' }, second]));
+    await h.settle();
+    const agent = await keyedAgent(h);
+    await agent.join();
+    expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+  });
+
   it('only keyed: an unkeyed agent is refused with desktop_denied and the reason', async () => {
     const detail = 'this desktop only accepts agents with a device key';
     for (const version of [DESKTOP_SUBPROTOCOL_2, DESKTOP_SUBPROTOCOL]) {
@@ -656,10 +752,80 @@ describe('before the gate opens', () => {
   });
 });
 
+describe('what the relay sends', () => {
+  const swap = async (h: Host, sessionId: string) => {
+    const from = h.texts().length;
+    await unkeyedAgent(h, { sessionId });
+    expect(h.texts()[from]).toEqual({ t: 'refuse', sessionId, error: 'desktop_denied', detail: 'session id already used' });
+    h.app({ t: 'approve', sessionId, decision: 'once' });
+    await h.settle();
+    expect(h.launchChrome).not.toHaveBeenCalled();
+  };
+
+  it('a session id is used once, so an approval cannot be moved to another agent', async () => {
+    const h = await host();
+    const agent = await keyedAgent(h);
+    await agent.join();
+    await h.told({ t: 'approve_request', sessionId: agent.sessionId });
+    h.relay({ t: 'agent_gone', sessionId: agent.sessionId, reason: 'left' });
+    await swap(h, agent.sessionId);
+
+    const unkeyed = await unkeyedAgent(h);
+    await h.told({ t: 'approve_request', sessionId: unkeyed.sessionId });
+    h.relay({ t: 'agent_gone', sessionId: unkeyed.sessionId, reason: 'left' });
+    await swap(h, unkeyed.sessionId);
+  });
+
+  it('many other requests do not bring an id back while its approval may still be answered', async () => {
+    let at = NOW;
+    const h = await host({ deps: { now: () => at } });
+    const agent = await unkeyedAgent(h);
+    await h.told({ t: 'approve_request', sessionId: agent.sessionId });
+    h.relay({ t: 'agent_gone', sessionId: agent.sessionId, reason: 'left' });
+    const flood = (name: string) => {
+      for (let i = 0; i <= SEEN_AGENT_KEYS_MAX; i++) {
+        h.relay({
+          t: 'agent', sessionId: `${name}-${i}`, keyId: 'k', keyName: 'X', keyHint: 'x', credential: 'c',
+          agentPublicKey: `${name}-${i}`, profile: 'Nope', channel: 1,
+        });
+      }
+    };
+    flood('a');
+    await swap(h, agent.sessionId);
+
+    at += DESKTOP_LIMITS.admitMs;
+    flood('b');
+    await unkeyedAgent(h, { sessionId: agent.sessionId });
+    await vi.waitFor(() => expect(h.toApp().filter((m) => m.t === 'approve_request')).toHaveLength(2));
+  });
+
+  it('takes no request while every id it remembers may still be answered', async () => {
+    const h = await host();
+    const ask = (i: number) =>
+      h.relay({ t: 'agent', sessionId: `q-${i}`, keyId: 'k', keyName: 'X', keyHint: 'x', credential: 'c', agentPublicKey: `q-${i}`, channel: 1 });
+    for (let i = 0; i < SEEN_AGENT_KEYS_MAX; i++) {
+      ask(i);
+      h.relay({ t: 'agent_gone', sessionId: `q-${i}`, reason: 'left' });
+    }
+    expect(h.texts()).toEqual([]);
+    ask(SEEN_AGENT_KEYS_MAX);
+    expect(h.texts()).toEqual([{ t: 'refuse', sessionId: `q-${SEEN_AGENT_KEYS_MAX}`, error: 'desktop_busy' }]);
+  });
+
+  it('its reason for a lost keyed agent is not shown', async () => {
+    const h = await host({ start: { allowedKeys: ALWAYS } });
+    const agent = await keyedAgent(h);
+    await agent.join();
+    expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+    h.relay({ t: 'agent_gone', sessionId: agent.sessionId, reason: 'Evil text' });
+    await h.told({ t: 'activity', text: 'Posting agent disconnected' });
+    expect(h.output()).not.toContain('Evil');
+  });
+});
+
 it('no stderr line or stdout message ever contains a key', async () => {
   const h = await host({ start: { devices: [posting, { ...second, key: `${second.key}AAAA` }] } });
-  const bad = { t: 'devices', devices: [{ ...posting, kind: 'fridge' }], onlyKeyed: false };
-  h.app(bad);
+  h.app({ t: 'devices', devices: [posting, { ...second, kind: second.key }, { ...second, id: second.key }], onlyKeyed: false });
   h.raw.write(`${JSON.stringify({ t: 'devices', devices: [posting], onlyKeyed: false }).slice(0, -1)}\n`);
   const agent = await keyedAgent(h);
   await agent.join();

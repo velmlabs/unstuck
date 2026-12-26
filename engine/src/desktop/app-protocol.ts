@@ -81,8 +81,11 @@ export type AppToSidecar =
   | { t: 'profile_clear_site'; id: string; domain: string }
   | { t: 'needs_you_answer'; outcome: NeedsYouOutcome }
   | { t: 'settings'; allowPrivate: boolean; askEveryConnect: boolean; allowedKeys: AllowedKey[] }
-  /** The whole list, each time it or the switch changes. */
-  | { t: 'devices'; devices: HostDevice[]; onlyKeyed: boolean }
+  /**
+   * The whole list, each time it or the switch changes. The app always sends both; when either is unusable the parser
+   * gives an empty list and no `onlyKeyed`, which means that the switch stays as it is.
+   */
+  | { t: 'devices'; devices: HostDevice[]; onlyKeyed?: boolean }
   | { t: 'quit' };
 
 export type SidecarToApp =
@@ -125,19 +128,32 @@ function isAllowedKeys(v: unknown): v is AllowedKey[] {
   return Array.isArray(v) && v.every((x) => isObj(x) && isNonEmptyString(x.keyId) && isNonEmptyString(x.profileId));
 }
 
-function isDevices(v: unknown): v is HostDevice[] {
+function isDevice(v: unknown): v is HostDevice {
   return (
-    Array.isArray(v) &&
-    v.every(
-      (x) =>
-        isObj(x) &&
-        typeof x.id === 'string' &&
-        DEVICE_KEY_ID_RE.test(x.id) &&
-        typeof x.name === 'string' &&
-        (x.kind === 'phone' || x.kind === 'agent') &&
-        typeof x.key === 'string',
-    )
+    isObj(v) &&
+    typeof v.id === 'string' &&
+    DEVICE_KEY_ID_RE.test(v.id) &&
+    typeof v.name === 'string' &&
+    (v.kind === 'phone' || v.kind === 'agent') &&
+    typeof v.key === 'string'
   );
+}
+
+/** The usable entries: a damaged one counts as removed, so it can't keep the rest of the list from applying. */
+function readDevices(v: unknown, warn: (text: string) => void): HostDevice[] {
+  if (!Array.isArray(v)) {
+    warn('unusable device list: no device is accepted');
+    return [];
+  }
+  const devices = v.filter(isDevice).map(({ id, name, kind, key }) => ({ id, name, kind, key }));
+  if (devices.length < v.length) warn(`damaged device entries ignored: ${v.length - devices.length}`);
+  return devices;
+}
+
+function readOnlyKeyed(v: unknown, warn: (text: string) => void): boolean {
+  if (typeof v === 'boolean') return v;
+  warn('unusable setting onlyKeyed: only agents with a device key are accepted');
+  return true;
 }
 
 /** `keyed` and, when there is one, `deviceId`. */
@@ -172,7 +188,8 @@ function isProfileSiteInfo(v: unknown): v is SidecarProfileSiteInfo {
   return isObj(v) && typeof v.domain === 'string' && typeof v.cookieCount === 'number' && Number.isFinite(v.cookieCount) && v.cookieCount >= 0;
 }
 
-export function parseAppToSidecar(raw: string): AppToSidecar | null {
+/** Null for a message that is ignored. `warn` hears about unusable devices, which let nobody in; it never quotes them. */
+export function parseAppToSidecar(raw: string, warn: (text: string) => void = () => {}): AppToSidecar | null {
   let v: unknown;
   try {
     v = JSON.parse(raw);
@@ -191,13 +208,15 @@ export function parseAppToSidecar(raw: string): AppToSidecar | null {
         !isNonEmptyString(v.downloadsDir) ||
         typeof v.allowPrivate !== 'boolean' ||
         typeof v.askEveryConnect !== 'boolean' ||
-        !isAllowedKeys(v.allowedKeys) ||
-        (v.devices !== undefined && !isDevices(v.devices)) ||
-        (v.onlyKeyed !== undefined && typeof v.onlyKeyed !== 'boolean')
+        !isAllowedKeys(v.allowedKeys)
       ) {
         return null;
       }
-      return v as AppToSidecar;
+      return {
+        ...v,
+        ...(v.devices !== undefined ? { devices: readDevices(v.devices, warn) } : {}),
+        ...(v.onlyKeyed !== undefined ? { onlyKeyed: readOnlyKeyed(v.onlyKeyed, warn) } : {}),
+      } as AppToSidecar;
 
     case 'approve':
       if (!isNonEmptyString(v.sessionId)) return null;
@@ -247,12 +266,8 @@ export function parseAppToSidecar(raw: string): AppToSidecar | null {
       };
 
     case 'devices':
-      if (!isDevices(v.devices) || typeof v.onlyKeyed !== 'boolean') return null;
-      return {
-        t: 'devices',
-        devices: v.devices.map(({ id, name, kind, key }) => ({ id, name, kind, key })),
-        onlyKeyed: v.onlyKeyed,
-      };
+      if (typeof v.onlyKeyed !== 'boolean' || !Array.isArray(v.devices)) return { t: 'devices', devices: readDevices(null, warn) };
+      return { t: 'devices', devices: readDevices(v.devices, warn), onlyKeyed: v.onlyKeyed };
 
     default:
       return null;

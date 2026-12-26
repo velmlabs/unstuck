@@ -91,25 +91,6 @@ describe('app-protocol', () => {
         askEveryConnect: false,
         allowedKeys: [123],
       }),
-      ...[{ devices: 'x' }, { devices: [{ id: 'ab2c3d4e' }] }, { onlyKeyed: 1 }].map((extra) =>
-        JSON.stringify({
-          t: 'start',
-          relayUrl: 'wss://r',
-          desktopToken: 'tok',
-          privateKeyJwk: { kty: 'EC' },
-          profilesDir: '/p',
-          downloadsDir: '/d',
-          allowPrivate: false,
-          askEveryConnect: false,
-          allowedKeys: [],
-          ...extra,
-        }),
-      ),
-      JSON.stringify({ t: 'devices', devices: [] }),
-      JSON.stringify({ t: 'devices', onlyKeyed: true }),
-      ...[{ id: 'AB' }, { name: 1 }, { kind: 'fridge' }, { key: null }].map((bad) =>
-        JSON.stringify({ t: 'devices', devices: [{ id: 'ab2c3d4e', name: 'A', kind: 'agent', key: 'AAAA', ...bad }], onlyKeyed: false }),
-      ),
       JSON.stringify({ t: 'approve', sessionId: 's1', decision: 'maybe' }),
       JSON.stringify({ t: 'approve', sessionId: '', decision: 'once' }),
       JSON.stringify({ t: 'open_agent_browser', profileId: 123 }),
@@ -132,6 +113,30 @@ describe('app-protocol', () => {
     for (const raw of invalid) {
       expect(parseAppToSidecar(raw), raw).toBeNull();
     }
+  });
+
+  it('drops device entries it cannot use, and says so without quoting them', () => {
+    const good = { id: 'ab2c3d4e', name: 'A', kind: 'agent', key: 'AAAA' };
+    const bad = [{ id: 'SECRET' }, { name: 1 }, { kind: 'SECRET' }, { key: null }].map((x) => ({ ...good, ...x }));
+    const start = { t: 'start', relayUrl: 'wss://r', desktopToken: 'tok', privateKeyJwk: { kty: 'EC' }, profilesDir: '/p', downloadsDir: '/d', allowPrivate: false, askEveryConnect: false, allowedKeys: [] };
+    const parse = (msg: object) => {
+      const warnings: string[] = [];
+      return { msg: parseAppToSidecar(JSON.stringify(msg), (w) => warnings.push(w)), warnings };
+    };
+    const dropped = ['damaged device entries ignored: 5'];
+    const unusable = ['unusable device list: no device is accepted'];
+    const devices = [...bad, null, good];
+
+    expect(parse({ t: 'devices', devices, onlyKeyed: true })).toEqual({ msg: { t: 'devices', devices: [good], onlyKeyed: true }, warnings: dropped });
+    expect(parse({ ...start, devices, onlyKeyed: true })).toEqual({ msg: { ...start, devices: [good], onlyKeyed: true }, warnings: dropped });
+    for (const x of [{ devices: 'SECRET', onlyKeyed: true }, { devices: [good], onlyKeyed: 1 }, {}]) {
+      expect(parse({ t: 'devices', ...x })).toEqual({ msg: { t: 'devices', devices: [] }, warnings: unusable });
+    }
+    expect(parse({ ...start, devices: {} })).toEqual({ msg: { ...start, devices: [] }, warnings: unusable });
+    expect(parse({ ...start, devices: [good], onlyKeyed: 1 })).toEqual({
+      msg: { ...start, devices: [good], onlyKeyed: true },
+      warnings: ['unusable setting onlyKeyed: only agents with a device key are accepted'],
+    });
   });
 
   it('serializes and parses all valid SidecarToApp messages', () => {
