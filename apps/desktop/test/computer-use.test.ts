@@ -8,6 +8,7 @@ import {
   createCuState,
   createCuTransport,
   reduceCuEvent,
+  type CuBridge,
   type CuDeviceEvent,
   type CuEvent,
   type CuHubTransport,
@@ -423,6 +424,108 @@ describe('createCuBridge', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe('giving back while the device still works on the input', () => {
+    const working = status('agent', 'share');
+    const held = { ...working, paused: true, takeover: true } as CuEvent;
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+
+    /** Paused by a takeover, with text that no picture has shown yet. */
+    async function typed() {
+      const f = fake();
+      const bridge = createCuBridge(f.transport);
+      await bridge.start();
+      f.emit(working);
+      await bridge.takeOver();
+      f.emit(held);
+      await bridge.input({ t: 'text', text: 'a' });
+      f.sent.length = 0;
+      return { f, bridge };
+    }
+
+    it('shows it until the pause has ended, and does it once', async () => {
+      const { f, bridge } = await typed();
+      expect(bridge.getState()).toMatchObject({ resuming: null, pausedByTakeover: true });
+      void bridge.resume('give back');
+      void bridge.resume();
+      expect(bridge.getState().resuming).toBe('give back');
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(f.sent).toEqual([{ t: 'resume' }]);
+      expect(bridge.getState()).toMatchObject({ resuming: 'give back', pausedByTakeover: false });
+      f.emit(working);
+      expect(bridge.getState().resuming).toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each<[string, (b: CuBridge, f: ReturnType<typeof fake>) => unknown, string[]]>([
+      ['a new takeover', (b) => b.takeOver(), []],
+      ['Resume and then Pause', (b) => [b.resume(), b.pause()], ['pause']],
+      ['Stop', (b) => b.stop(), ['stop_agent']],
+      ['a new goal', (b) => b.sendGoal('next'), ['goal']],
+      ['the end of the goal', (_, f) => f.emit({ t: 'result', ok: true, confirmed: true, cancelled: false, text: 'x', seconds: 1, dollars: 0 }), []],
+      ['the end of the pause', (_, f) => f.emit(working), []],
+      ['the engine going away', (_, f) => f.emit(status('offline')), []],
+      ['the end of the bridge', (b) => b.dispose(), []],
+    ])('is called off by %s', async (_what, happen, expected) => {
+      const { f, bridge } = await typed();
+      void bridge.resume('give back');
+      await vi.advanceTimersByTimeAsync(1000);
+      happen(bridge, f);
+      expect(bridge.getState().resuming).toBeNull();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(f.sent.map((m) => m.t)).toEqual(expected);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('leaves the pause of the next goal alone after Stop', async () => {
+      const { f, bridge } = await typed();
+      void bridge.resume('give back');
+      await bridge.stop();
+      f.emit({ t: 'result', ok: false, confirmed: false, cancelled: true, text: 'x', seconds: 1, dollars: 0 }, status('ready'));
+      await bridge.sendGoal('next');
+      f.emit(status('agent', 'next'));
+      await bridge.pause();
+      f.emit({ ...status('agent', 'next'), paused: true } as CuEvent);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(f.sent.map((m) => m.t)).toEqual(['stop_agent', 'goal', 'pause']);
+      expect(bridge.getState().pausedByTakeover).toBe(false);
+    });
+
+    it('pauses again for a takeover that comes when the resume is on its way', async () => {
+      const { f, bridge } = await typed();
+      void bridge.resume('give back');
+      await vi.advanceTimersByTimeAsync(3000);
+      await bridge.takeOver();
+      expect(f.sent.map((m) => m.t)).toEqual(['resume', 'pause']);
+      expect(bridge.getState()).toMatchObject({ resuming: null, pausedByTakeover: true });
+    });
+
+    it('does not wait for a tap, nor for text that a picture came after', async () => {
+      const { f, bridge } = await typed();
+      await vi.advanceTimersByTimeAsync(400);
+      f.emit({ t: 'picture', n: 1, w: 1, h: 1, jpeg: 'x' });
+      await bridge.input({ t: 'mouse', action: 'down', x: 1, y: 1, button: 'left' });
+      await bridge.input({ t: 'mouse', action: 'up', x: 1, y: 1, button: 'left' });
+      f.sent.length = 0;
+      void bridge.resume('give back');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.sent).toEqual([{ t: 'resume' }]);
+    });
+
+    it('keeps the pause when the resume or the pause is refused', async () => {
+      const { f, bridge } = await typed();
+      f.transport.send = async () => Promise.reject(new Error('gone'));
+      const refused = expect(bridge.resume('give back')).rejects.toThrow('gone');
+      await vi.advanceTimersByTimeAsync(3000);
+      await refused;
+      expect(bridge.getState()).toMatchObject({ resuming: null, pausedByTakeover: true });
+      f.emit(working);
+      expect(bridge.getState().pausedByTakeover).toBe(false);
+      await expect(bridge.takeOver()).rejects.toThrow('gone');
+      expect(bridge.getState().pausedByTakeover).toBe(false);
+    });
   });
 
   it('ends a pause that outlived its goal, in the main window only', async () => {

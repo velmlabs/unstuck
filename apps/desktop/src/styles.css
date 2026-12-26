@@ -1287,6 +1287,11 @@ body {
   grid-template: 'head' auto 'bar' auto 'screen' auto 'work' 1fr / minmax(0, 1fr);
 }
 
+/* As wide as "Giving back…", which takes its place. */
+.btn-give-back {
+  min-width: 8.5em;
+}
+
 /* Four buttons fit beside the phone during a goal. */
 .device-view-phone form :is(.between, .row) {
   gap: 8px;

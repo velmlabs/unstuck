@@ -1527,7 +1527,6 @@ describe('Taking over a phone', () => {
     await tap();
     expect(inputs(app)).toEqual(TAP);
     await wait(800);
-    await draw(3);
     await click('Give back');
     expect(app.sent.at(-1)).toEqual({ t: 'resume' });
     expect(controls()).toBe(false);
@@ -1587,6 +1586,99 @@ describe('Taking over a phone', () => {
       act(() => root?.unmount());
       root = null;
     }
+  });
+
+  /** Taken over during a goal, with a key that no picture has shown yet. */
+  async function typeDuringGoal() {
+    const phone = await openPhone();
+    const working = phoneStatus('agent', { goal: 'share', watching: true });
+    await phone.say(working);
+    await click('Take over');
+    await phone.say({ ...working, paused: true, takeover: true });
+    await phone.draw(2);
+    await press('a');
+    await wait(800);
+    phone.app.sent.length = 0;
+    return { ...phone, working };
+  }
+  const labels = () => [...container.querySelectorAll('.device-view-work form button')].map((b) => b.textContent);
+
+  it('says that it gives back until what was typed has arrived, and only Stop works then', async () => {
+    const { app, say, working } = await typeDuringGoal();
+    await click('Give back');
+    expect(labels()).toEqual(['Settings', 'Giving back…', 'Stop']);
+    expect(button('Giving back…')!.disabled).toBe(true);
+    expect(controls()).toBe(false);
+    await wait(1000);
+    // Another device and back.
+    await choose('Brand B');
+    await choose('Brand A');
+    expect(button('Giving back…')!.disabled).toBe(true);
+    expect(app.sent.filter((m) => m.t === 'resume')).toEqual([]);
+    await wait(2000);
+    expect(app.sent.filter((m) => m.t === 'resume')).toHaveLength(1);
+    expect(button('Giving back…')).toBeDefined();
+    await say(working);
+    expect(labels()).toEqual(['Settings', 'Take over', 'Pause', 'Stop']);
+    expect(button('Take over')!.disabled).toBe(false);
+  });
+
+  it('stops at once while it gives back', async () => {
+    const { app } = await typeDuringGoal();
+    await click('Give back');
+    await click('Stop');
+    await wait(5000);
+    expect(app.sent.map((m) => m.t).filter((t) => t !== 'drawn' && t !== 'key')).toEqual(['stop_agent']);
+    expect(button('Give back')).toBeUndefined();
+    expect(button('Take over')!.disabled).toBe(false);
+  });
+
+  it('takes no takeover while a pause of the person ends', async () => {
+    const { app, say } = await openPhone();
+    await say(phoneStatus('agent', { goal: 'share', watching: true, paused: true, takeover: true }));
+    await click('Resume');
+    expect(app.sent).toEqual([{ t: 'resume' }]);
+    expect(button('Take over')!.disabled).toBe(true);
+    expect(button('Resume')!.disabled).toBe(true);
+  });
+
+  it('still knows after another device was chosen that taking over paused the agent', async () => {
+    const { app, say } = await openPhone();
+    const working = phoneStatus('agent', { goal: 'share', watching: true });
+    await say(working);
+    await click('Take over');
+    await say({ ...working, paused: true }, need('q', 'takeover'), phoneStatus('needs_you', { goal: 'share', watching: true, paused: true, takeover: true }));
+    await choose('Brand B');
+    await choose('Brand A');
+    await click('Take over');
+    await wait(800);
+    app.sent.length = 0;
+    await click('Done');
+    expect(app.sent.map((m) => m.t)).toEqual(['resume', 'needs_you_answer']);
+  });
+
+  it('offers only the question again when the pause has ended and the answer is refused', async () => {
+    const { app, say } = await openPhone();
+    const working = phoneStatus('agent', { goal: 'share', watching: true });
+    await say(working);
+    await click('Take over');
+    await say({ ...working, paused: true }, need('q', 'takeover'), phoneStatus('needs_you', { goal: 'share', watching: true, paused: true, takeover: true }));
+    await wait(800);
+    await click('Take over');
+    await wait(800);
+    app.transport.send.mockImplementation(async (_device, cmd) => {
+      app.sent.push(cmd);
+      if (cmd.t === 'needs_you_answer') throw new Error('refused');
+    });
+    app.sent.length = 0;
+    await click('Done');
+    await say(phoneStatus('needs_you', { goal: 'share', watching: true, takeover: true }));
+    expect(container.textContent).toContain('refused');
+    await click('Done');
+    expect(app.sent.map((m) => m.t)).toEqual(['resume', 'needs_you_answer', 'needs_you_answer']);
+    await say(closed('q'), working);
+    expect(button('Take over')).toBeDefined();
+    expect(button('Give back')).toBeUndefined();
   });
 
   it('lets the person give the phone back when the question was answered in its window', async () => {

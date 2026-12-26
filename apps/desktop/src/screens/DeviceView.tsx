@@ -45,12 +45,12 @@ const PHONE_KEYS = [
 
 /** What the person took over the phone for while a goal is under way. */
 interface HandsFor {
-  /** The goal, and whether taking over is what paused it. */
-  goal: 'paused by it' | 'paused before' | null;
+  /** The goal itself, which is paused for it. */
+  goal: boolean;
   /** A question of the agent, by its id. */
   question: string | null;
 }
-const NO_HANDS: HandsFor = { goal: null, question: null };
+const NO_HANDS: HandsFor = { goal: false, question: null };
 
 /** They only need an app to write in, or none. */
 const READY_MADE_GOALS = [
@@ -97,7 +97,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   const isPaused = Boolean(status?.paused);
   const isTaken = isLive && status.takeover;
   const handsQuestion = question?.t === 'needs_you' && question.kind === 'takeover' ? question.id : null;
-  const wantsHands = takeover !== null || (underWay && (handsQuestion ? hands.question === handsQuestion : hands.goal !== null));
+  const wantsHands = takeover !== null || (underWay && (handsQuestion ? hands.question === handsQuestion : hands.goal));
   const canStart = canWrite && isReady && takeover === null && !state.takeoverAsked && !state.appsAsked && goal.trim() !== '';
 
   // At each start of the engine as well. Not during a goal: the engine does one thing at a time.
@@ -115,7 +115,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
     if (!underWay) setHands(NO_HANDS);
   }, [underWay]);
   useEffect(() => {
-    if (isPaused) return () => setHands(NO_HANDS);
+    if (isPaused) return () => setHands((old) => ({ ...old, goal: false }));
   }, [isPaused]);
 
   const isIn = isActive && wantsHands;
@@ -184,33 +184,37 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
     if (await send(() => bridge.sendGoal(goal.trim()))) setGoal('');
   }
 
-  /** Takes over or gives back. */
-  async function hand(next: HandsFor, action: () => Promise<void>) {
+  /** Takes over or gives back. `back` is what stays when that fails. */
+  async function hand(next: HandsFor, action: () => Promise<void>, back = () => hands) {
     if (performance.now() - handedAt.current < ANSWER_AFTER_MS) return;
     handedAt.current = performance.now();
     setHands(next);
     if (await send(action)) return;
     handedAt.current = -Infinity;
-    setHands(hands);
+    setHands(back());
   }
 
   function handleTakeOver() {
     if (!underWay) void hand(NO_HANDS, () => bridge.takeOver());
     else if (handsQuestion) void hand({ ...hands, question: handsQuestion }, async () => undefined);
-    else if (isPaused) void hand({ goal: 'paused before', question: null }, async () => undefined);
-    else void hand({ goal: 'paused by it', question: null }, () => bridge.pause());
+    else void hand({ goal: true, question: null }, () => bridge.takeOver());
   }
 
   function handleGiveBack() {
-    void hand(NO_HANDS, () => (takeover === null ? bridge.resume() : bridge.answer(takeover, { outcome: 'done' })));
+    void hand(NO_HANDS, () => (takeover === null ? bridge.resume('give back') : bridge.answer(takeover, { outcome: 'done' })));
   }
 
   /** The agent can ask before it comes to the pause that taking over began. The answer ends that too. */
   function answerHands(id: string, outcome: 'done' | 'cant_solve') {
-    void hand(NO_HANDS, async () => {
-      if (hands.goal === 'paused by it') await bridge.resume();
+    let left = hands;
+    const action = async () => {
+      if (state.pausedByTakeover) {
+        await bridge.resume('give back');
+        left = { ...hands, goal: false };
+      }
       await bridge.answer(id, { outcome });
-    });
+    };
+    void hand(NO_HANDS, action, () => left);
   }
 
   function pressOnPhone(key: string) {
@@ -362,7 +366,13 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   );
 
   let handsButtons: ReactNode = null;
-  if (isPhone && wantsHands && handsQuestion) {
+  if (isPhone && state.resuming === 'give back') {
+    handsButtons = (
+      <button type="button" className="btn btn-give-back" disabled>
+        Giving back…
+      </button>
+    );
+  } else if (isPhone && wantsHands && handsQuestion) {
     handsButtons = (
       <>
         <button type="button" className="btn" onClick={() => answerHands(handsQuestion, 'cant_solve')}>
@@ -377,9 +387,9 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
     handsButtons = (
       <button
         type="button"
-        className="btn"
+        className={wantsHands ? 'btn btn-give-back' : 'btn'}
         data-focus="hands"
-        disabled={!isLive}
+        disabled={!isLive || state.resuming !== null}
         onClick={wantsHands ? handleGiveBack : handleTakeOver}
       >
         {wantsHands ? 'Give back' : 'Take over'}
@@ -442,8 +452,8 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
               {handsButtons}
               {underWay ? (
                 <>
-                  {wantsHands ? null : isPaused ? (
-                    <button type="button" className="btn" onClick={() => void send(() => bridge.resume())}>
+                  {wantsHands || state.resuming === 'give back' ? null : isPaused ? (
+                    <button type="button" className="btn" disabled={state.resuming !== null} onClick={() => void send(() => bridge.resume())}>
                       Resume
                     </button>
                   ) : (

@@ -26,6 +26,10 @@ export interface CuState {
   error: { error: string; detail: string } | null;
   /** A goal was sent and its `result` has not come yet. */
   goalSent: boolean;
+  /** A pause is about to end, by Resume or because the person gives the device back. */
+  resuming: 'resume' | 'give back' | null;
+  /** The pause of the goal came from taking over, not from Pause. */
+  pausedByTakeover: boolean;
   /** The apps were asked for and have not come yet. The engine does nothing else in that time. */
   appsAsked: boolean;
 }
@@ -43,6 +47,8 @@ export function createCuState(): CuState {
     apps: [],
     error: null,
     goalSent: false,
+    resuming: null,
+    pausedByTakeover: false,
     appsAsked: false,
   };
 }
@@ -182,8 +188,9 @@ export interface CuBridge {
   /** Ends the goal. */
   stop(): Promise<void>;
   pause(): Promise<void>;
-  resume(): Promise<void>;
-  /** Gives the person the device when no goal is under way, unless that was asked for already. */
+  /** Once the input has arrived. Whatever needs the pause again calls it off. */
+  resume(how?: 'resume' | 'give back'): Promise<void>;
+  /** Gives the person the device: at once without a goal, else by pausing it. Not again while that is under way. */
   takeOver(): Promise<void>;
   /** What the person does on the live picture, in order. Never fails: what was typed must not get into a message about it. */
   input(input: LiveInput): Promise<void>;
@@ -229,8 +236,10 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
   /** The last input is on its way. */
   let inputSent: Promise<void> = Promise.resolve();
   let inputAt = -Infinity;
-  /** The device still works on the input. Ends with a picture: the engine takes none while more input waits. */
+  /** The device still works on what was typed. Ends with a picture: the engine takes none while more input waits. */
   let working: { done: Promise<void>; end: () => void } | null = null;
+  /** A resume that waits for the input. */
+  let pendingResume: { done: Promise<void>; callOff: () => void } | null = null;
   let lookingAgain: ReturnType<typeof setInterval> | undefined;
 
   function setState(next: CuState): void {
@@ -255,7 +264,14 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
         working = null;
       }
     }
+    const wasPaused = state.status?.paused;
     setState(reduceCuEvent(state, event));
+    if (event.t === 'status' && !event.paused) {
+      if (wasPaused) pendingResume?.callOff();
+      if (!pendingResume && state.resuming) setState({ ...state, resuming: null });
+      if (wasPaused && state.pausedByTakeover) setState({ ...state, pausedByTakeover: false });
+    }
+    if (event.t === 'result' || state.status?.state === 'offline' || !hasGoal()) endPause();
     if (event.t === 'status') lookAgainWhileOffline();
     if (event.t === 'status' || event.t === 'result') endOldPause();
     for (const listener of eventListeners) listener(event);
@@ -263,21 +279,72 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
 
   /** A goal can end while it is paused. The engine keeps the pause, also for its next start, and would begin the next goal with it. */
   function endOldPause(): void {
-    if (controlsPicture && state.status?.paused && !state.status.goal && !state.goalSent) void resume().catch(() => undefined);
+    if (controlsPicture && state.status?.paused && !hasGoal()) void transport.send({ t: 'resume' }).catch(() => undefined);
+  }
+
+  const hasGoal = () => state.goalSent || Boolean(state.status?.goal);
+
+  /** Nothing of a pause is left for what comes next. */
+  function endPause(): void {
+    pendingResume?.callOff();
+    if (state.resuming || state.pausedByTakeover) setState({ ...state, resuming: null, pausedByTakeover: false });
   }
 
   /** What the person typed just before still arrives. */
-  async function afterInput(cmd: AppToPlan6, input = inputSent): Promise<void> {
+  async function waitFor(input: Promise<unknown>): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([input, new Promise<void>((resolve) => void (timer = setTimeout(resolve, INPUT_WAIT_MS)))]);
     clearTimeout(timer);
-    await transport.send(cmd);
   }
 
-  function resume(): Promise<void> {
+  function resume(how: NonNullable<CuState['resuming']> = 'resume'): Promise<void> {
+    if (pendingResume) return pendingResume.done;
     // At the end of a pause the engine drops the input that it has not come to. After an answer it does not.
     const isHeld = state.status?.takeover && state.status.state === 'agent';
-    return afterInput({ t: 'resume' }, isHeld ? inputSent.then(() => working?.done) : inputSent);
+    const input = isHeld ? inputSent.then(() => working?.done) : inputSent;
+    let stopWaiting = () => undefined as void;
+    const calledOff = new Promise<void>((resolve) => void (stopWaiting = resolve));
+    const mine = {
+      done: waitFor(Promise.race([input, calledOff])).then(async () => {
+        if (pendingResume !== mine) return;
+        pendingResume = null;
+        working = null;
+        const { pausedByTakeover } = state;
+        setState({ ...state, pausedByTakeover: false });
+        try {
+          await transport.send({ t: 'resume' });
+        } catch (e) {
+          setState({ ...state, resuming: null, pausedByTakeover });
+          throw e;
+        }
+      }),
+      callOff() {
+        pendingResume = null;
+        stopWaiting();
+        setState({ ...state, resuming: null });
+      },
+    };
+    pendingResume = mine;
+    setState({ ...state, resuming: how });
+    return mine.done;
+  }
+
+  async function pause(byTakeover: boolean): Promise<void> {
+    pendingResume?.callOff();
+    setState({ ...state, resuming: null, pausedByTakeover: byTakeover });
+    try {
+      await transport.send({ t: 'pause' });
+    } catch (e) {
+      setState({ ...state, pausedByTakeover: false });
+      throw e;
+    }
+  }
+
+  async function takeOver(): Promise<void> {
+    if (!hasGoal()) return ask('takeoverAsked', 'takeover');
+    pendingResume?.callOff();
+    // A resume that was sent already ends this pause.
+    if (!state.status?.paused || state.resuming) await pause(true);
   }
 
   async function sayWatch(): Promise<void> {
@@ -364,10 +431,12 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
       generation += 1;
       unlisten?.();
       unlisten = null;
+      pendingResume?.callOff();
       lookAgainWhileOffline();
     },
 
     async sendGoal(goal: string): Promise<void> {
+      endPause();
       const wasSent = state.goalSent;
       setState({
         ...state,
@@ -385,20 +454,21 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
       }
     },
 
-    stop: () => transport.send({ t: 'stop_agent' }),
-    pause: () => transport.send({ t: 'pause' }),
+    async stop(): Promise<void> {
+      pendingResume?.callOff();
+      await transport.send({ t: 'stop_agent' });
+    },
+    pause: () => pause(false),
     resume,
 
     askApps: () => ask('appsAsked', 'apps'),
-    takeOver: () => ask('takeoverAsked', 'takeover'),
+    takeOver,
 
     input(input) {
-      if (input.t !== 'key' || input.action === 'down') {
-        inputAt = performance.now();
-        if (!working) {
-          let end = () => undefined as void;
-          working = { done: new Promise((resolve) => void (end = resolve)), end: () => end() };
-        }
+      if (input.t !== 'key' || input.action === 'down') inputAt = performance.now();
+      if (!working && (input.t === 'text' || (input.t === 'key' && input.action === 'down'))) {
+        let end = () => undefined as void;
+        working = { done: new Promise((resolve) => void (end = resolve)), end: () => end() };
       }
       inputSent = inputSent.then(() => transport.send(input)).catch(() => undefined);
       return inputSent;
@@ -424,7 +494,8 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
     },
 
     async answer(id, reply): Promise<void> {
-      await afterInput(
+      await waitFor(inputSent);
+      await transport.send(
         'text' in reply ? { t: 'needs_you_answer', id, text: reply.text } : { t: 'needs_you_answer', id, outcome: reply.outcome },
       );
     },
