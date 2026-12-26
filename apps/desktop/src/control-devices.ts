@@ -9,6 +9,8 @@ export interface ControlDevice {
   words: string | null;
   createdAt: number;
   lastUsedAt: number | null;
+  /** It has a connection to this computer now. */
+  connected: boolean;
 }
 
 /** `line` holds the key. Only for the screen, and only once: never store or log it. */

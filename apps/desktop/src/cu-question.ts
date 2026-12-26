@@ -1,6 +1,6 @@
 // The question that a window of its own asks for computer use: an approval, or something only the person can do.
 import { useEffect, useState } from 'react';
-import type { CuHub, CuState } from './computer-use';
+import { startedBy, type CuHub, type CuState } from './computer-use';
 import { isPlan6Event, type Plan6Closed, type Plan6ToApp } from './plan6';
 
 export type CuWindowLabel = 'cu-approve' | 'cu-needs-you';
@@ -37,6 +37,8 @@ const HOW_IT_ENDED: Record<Plan6Closed, string> = {
 interface Asked<L extends CuWindowLabel> {
   device: string;
   deviceName: string;
+  /** The device whose goal asks. Null for a goal of the person at this computer. */
+  startedBy: string | null;
   /** In milliseconds since 1970. The question may have waited behind another one since. */
   askedAt: number;
   question: Questions[L];
@@ -54,7 +56,7 @@ function readPrompt<L extends CuWindowLabel>(label: L, prompt: unknown): Asked<L
   if (!isPlan6Event(prompt) || prompt.t !== QUESTION_TYPE[label]) return null;
   const { device, deviceName, askedAt } = prompt as { device?: unknown; deviceName?: unknown; askedAt?: unknown };
   if (typeof device !== 'string' || typeof deviceName !== 'string' || typeof askedAt !== 'number') return null;
-  return { device, deviceName, askedAt, question: prompt as Questions[L] };
+  return { device, deviceName, startedBy: startedBy(prompt) ?? null, askedAt, question: prompt as Questions[L] };
 }
 
 /**

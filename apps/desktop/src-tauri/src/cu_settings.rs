@@ -422,10 +422,16 @@ pub(crate) fn not_restarted(manager: &ComputerUseManager, error: String) -> Stri
 }
 
 /// Deletes the engine's logs and pictures. Stops the engine, which has files open there. Blocks.
-fn delete_runs(engine_dir: &Path, manager: &ComputerUseManager) -> Result<(), String> {
+fn delete_runs(
+    engine_dir: &Path,
+    manager: &ComputerUseManager,
+    tried: impl FnOnce(),
+) -> Result<(), String> {
     no_goal(!manager.begin_restart())?;
     manager.stop(QUIT_TIMEOUT);
-    match std::fs::remove_dir_all(runs_dir(engine_dir)) {
+    let removed = std::fs::remove_dir_all(runs_dir(engine_dir));
+    tried();
+    match removed {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(format!("Not everything could be deleted: {e}"))
         }
@@ -586,10 +592,11 @@ pub async fn cu_delete_runs(app: AppHandle, device: Option<String>) -> Result<()
         let manager = app.state::<CuEngines>().engine(device);
         no_goal(manager.goal_under_way())?;
         // Also when something could not be deleted: the engine has been stopped.
-        let deleted = delete_runs(&engine_dir(&data_dir, device), &manager);
-        if device == HERE && deleted.is_ok() {
-            cu_link::runs_deleted(app);
-        }
+        let deleted = delete_runs(&engine_dir(&data_dir, device), &manager, || {
+            if device == HERE {
+                cu_link::runs_deleted(app);
+            }
+        });
         let started = if device == HERE {
             start_if_on(app)
         } else {
@@ -1035,28 +1042,44 @@ mod tests {
         let folder = Folder::new("runs");
         let runs = folder.0.join("computer-use").join("runs");
         let manager = ComputerUseManager::new();
+        let tried = Cell::new(0);
         written(&on(&["TextEdit"]), &folder.0);
         std::fs::create_dir_all(runs.join("deeper")).unwrap();
         std::fs::write(runs.join("1.jsonl"), "x").unwrap();
 
         manager.record(&json!({ "t": "status", "state": "needs_you", "goal": "x" }));
         assert_eq!(
-            delete_runs(&folder.0.join("computer-use"), &manager),
+            delete_runs(&folder.0.join("computer-use"), &manager, || {
+                tried.set(tried.get() + 1)
+            }),
             Err("Stop the current task first.".into())
         );
         assert!(runs.join("1.jsonl").exists());
+        assert_eq!(tried.get(), 0);
 
         manager.record(&json!({ "t": "result", "ok": true }));
         assert_eq!(
-            delete_runs(&folder.0.join("computer-use"), &manager),
+            delete_runs(&folder.0.join("computer-use"), &manager, || {
+                tried.set(tried.get() + 1)
+            }),
             Ok(())
         );
         assert!(!runs.exists());
         assert!(folder.0.join("computer-use").join("plan6.toml").exists());
         // Nothing to delete is fine too.
         assert_eq!(
-            delete_runs(&folder.0.join("computer-use"), &manager),
+            delete_runs(&folder.0.join("computer-use"), &manager, || {
+                tried.set(tried.get() + 1)
+            }),
             Ok(())
         );
+        assert_eq!(tried.get(), 2);
+        // Something is left, and a part can be gone all the same.
+        std::fs::write(&runs, "not a folder").unwrap();
+        assert!(delete_runs(&folder.0.join("computer-use"), &manager, || {
+            tried.set(tried.get() + 1)
+        })
+        .is_err());
+        assert_eq!(tried.get(), 3);
     }
 }

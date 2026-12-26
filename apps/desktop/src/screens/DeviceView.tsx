@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { LivePicture, type LiveBadge } from '../components/LivePicture';
+import { StartedBy } from '../components/StartedBy';
 import type { CuBridge, CuState } from '../computer-use';
 import { changeDevice, deviceLabel, isNameTaken, NAME_TAKEN, phoneSettingsApi, type CuDevice, type CuDevicesApi } from '../cu-devices';
 import type { CuSettingsApi } from '../cu-settings';
@@ -436,6 +437,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
         ) : null}
         {settings?.apps.length === 0 ? <span>Tick an app in Settings first.</span> : null}
         <form className="stack" onSubmit={(e) => void handleStart(e)}>
+          {underWay ? <StartedBy name={state.startedBy} /> : null}
           <textarea
             className="input device-goal"
             rows={2}
@@ -490,7 +492,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
             ))}
           </div>
         ) : null}
-        {result ? <Result result={result} /> : null}
+        {result ? <Result result={result} startedBy={state.startedBy} /> : null}
         <Activity lines={activity} />
       </>
     );
@@ -723,14 +725,17 @@ function SettingsButton({ onClick }: { onClick?: () => void }) {
 // Most goals cost less than a cent.
 const DOLLARS = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
 
-function Result({ result }: { result: NonNullable<CuState['result']> }) {
+function Result({ result, startedBy }: { result: NonNullable<CuState['result']>; startedBy: string | null }) {
   const seconds = Math.round(result.seconds);
   let title = 'Not done';
   if (result.cancelled) title = 'Stopped.';
   else if (result.ok) title = result.confirmed ? 'Done' : 'The agent thinks it is done but could not see the result.';
   return (
     <section className="device-result" role="status" data-testid="cu-result">
-      <strong>{title}</strong>
+      <div className="between">
+        <strong>{title}</strong>
+        <StartedBy name={startedBy} />
+      </div>
       {result.cancelled ? null : <span className="cu-text">{result.text}</span>}
       <span className="muted tabular">
         {seconds} {seconds === 1 ? 'second' : 'seconds'} · {DOLLARS.format(result.dollars)}

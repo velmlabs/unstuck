@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { StartedBy } from '../components/StartedBy';
 import type { CuBridge, CuHub } from '../computer-use';
 import { useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
 
@@ -32,7 +33,7 @@ function useSecondsLeft(askedAt: number, seconds: number): number {
   return Math.max(0, Math.ceil((end - now) / 1000));
 }
 
-function Question({ bridge, deviceName, askedAt, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-approve'>, 'serial' | 'device'>) {
+function Question({ bridge, deviceName, startedBy, askedAt, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-approve'>, 'serial' | 'device'>) {
   const heading = useRef<HTMLHeadingElement>(null);
   const left = useSecondsLeft(askedAt, question.seconds);
   const { ready, sent, error, answer } = useCuAnswer();
@@ -47,7 +48,10 @@ function Question({ bridge, deviceName, askedAt, question, ended }: { bridge: Cu
 
   return (
     <div className="cu-question">
-      <span className="muted cu-text">{deviceName}</span>
+      <div className="between">
+        <span className="muted cu-text">{deviceName}</span>
+        <StartedBy name={startedBy} />
+      </div>
       <h1 ref={heading} tabIndex={-1}>
         {question.text}
       </h1>

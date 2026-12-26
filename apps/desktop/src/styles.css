@@ -1128,6 +1128,20 @@ body {
   overflow-wrap: anywhere;
 }
 
+.started-by {
+  gap: 0.3em;
+  align-self: flex-start;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(100%, 36ch);
+}
+
+.started-by bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* The Devices page: a card for each device, and the chosen one beside them. */
 .devices-layout {
   display: grid;

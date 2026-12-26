@@ -66,7 +66,7 @@ export function Billing({ cloudApi, openExternal }: BillingProps) {
         <>
           <div className="kpi-grid">
             <div className="kpi-card">
-              <span className="kpi-label">Free takeovers ({billing.month})</span>
+              <span className="kpi-label">Free takeovers and runs ({billing.month})</span>
               <div className="kpi-value">
                 {billing.freeUsed} / {billing.freeLimit}
               </div>

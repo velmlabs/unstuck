@@ -19,6 +19,9 @@ use crate::sidecar::MAX_LINE_BYTES;
 const THIS_COMPUTER: &str = "this-computer";
 /// The relay drops a connection that is silent for 600 s. With the `TICK` of `cu_link.rs` this stays under 240 s.
 const STATUS_EVERY: u64 = 200_000;
+/// The relay says only after this time that a device is gone, because it could come back. Whatever was sent to it
+/// meanwhile did not arrive. A device that left right after a message left more than this before the relay says so.
+const RELAY_GRACE: u64 = 30_000;
 /// Ids of finished goals kept for each device.
 const FINISHED_KEPT: usize = 1000;
 /// Room for what goes around a message on its way.
@@ -172,6 +175,8 @@ pub(crate) struct Session {
     /// The status it got last, and when.
     told: Value,
     told_at: u64,
+    /// How its device's last goal ended, and when that was sent.
+    ending: Option<(Value, u64)>,
 }
 
 struct Running {
@@ -187,6 +192,8 @@ struct Running {
     answered: bool,
     /// The engine could not be told to stop, so it has to be told again.
     stop_again: bool,
+    /// The engine has said that it works on it.
+    shown: bool,
 }
 
 /// Whoever may end a pause.
@@ -273,15 +280,17 @@ impl RemoteControl {
                 session: session.into(),
             }];
         }
+        let missed = self.missed.remove(device);
         let new = Session {
             device: device.into(),
             kind,
             told: Value::Null,
             told_at: self.now,
+            ending: missed.clone().map(|m| (m, self.now)),
         };
         self.sessions.insert(session.into(), new);
         let mut effects = self.statuses();
-        effects.extend(self.missed.remove(device).map(|m| to(session, m)));
+        effects.extend(missed.map(|m| to(session, m)));
         if let (DeviceKind::Phone, Some(question)) = (kind, &self.question) {
             let mut m = question.m.clone();
             let gone = (self.now - question.asked_at) as f64 / 1000.0;
@@ -293,15 +302,22 @@ impl RemoteControl {
 
     /// Its goal goes on.
     pub fn closed(&mut self, session: &str) {
-        self.sessions.remove(session);
         self.want_apps.remove(session);
+        let Some(gone) = self.sessions.remove(session) else {
+            return;
+        };
+        if let Some((m, at)) = gone.ending {
+            if self.now - at < RELAY_GRACE {
+                self.keep_if_missed(&gone.device, m);
+            }
+        }
     }
 
     /// The process that holds the connections is gone.
     pub fn all_closed(&mut self) {
-        self.sessions.clear();
+        let all: Vec<String> = self.sessions.keys().cloned().collect();
+        all.iter().for_each(|session| self.closed(session));
         self.ended.clear();
-        self.want_apps.clear();
     }
 
     pub fn incoming(&mut self, session: &str, m: &Value) -> Vec<Effect> {
@@ -406,6 +422,7 @@ impl RemoteControl {
             hidden: vec![],
             answered: false,
             stop_again: false,
+            shown: false,
         });
     }
 
@@ -559,6 +576,9 @@ impl RemoteControl {
             Some("status") => {
                 self.reachable = ev["state"] != "offline";
                 self.paused = ev["paused"] == true;
+                if let Some(running) = self.running.as_mut().filter(|r| r.sent) {
+                    running.shown |= ev["goal"].is_string();
+                }
                 if self.paused {
                     self.pausing.clear();
                 }
@@ -794,9 +814,13 @@ impl RemoteControl {
         effects
     }
 
-    /// For when the device connects again.
+    /// For when the device connects again, also when it turns out that it was gone already.
     fn keep_if_missed(&mut self, device: &str, m: Value) {
-        let connected = self.sessions.values().any(|s| s.device == device);
+        let mut connected = false;
+        for s in self.sessions.values_mut().filter(|s| s.device == device) {
+            s.ending = Some((m.clone(), self.now));
+            connected = true;
+        }
         if !connected && !self.removed.contains(device) {
             self.missed.insert(device.into(), m);
         }
@@ -829,6 +853,19 @@ impl RemoteControl {
     /// The goal that has the computer now.
     pub fn goal_under_way(&self) -> Option<&Goal> {
         self.running.as_ref().map(|r| &r.goal)
+    }
+
+    /// The goal of another device that the engine does not show yet: it is about to start.
+    pub fn goal_about_to_start(&self) -> Option<&Goal> {
+        let waiting = self.running.as_ref().filter(|r| !r.shown);
+        waiting
+            .map(|r| &r.goal)
+            .filter(|goal| goal.owner != Owner::Desktop)
+    }
+
+    /// The devices that have a connection.
+    pub fn connected(&self) -> BTreeSet<String> {
+        self.sessions.values().map(|s| s.device.clone()).collect()
     }
 
     /// Whether the goal of a `StartGoal` is still wanted. If so the caller sends it to the engine now.
@@ -1284,6 +1321,43 @@ pub(crate) mod tests {
         Effect::EndSession {
             session: session.into(),
         }
+    }
+
+    #[test]
+    fn a_goal_is_about_to_start_until_the_engine_shows_it() {
+        let mut c = rig();
+        let waits = |c: &RemoteControl| c.goal_about_to_start().map(|g| g.id.clone());
+        assert_eq!(waits(&c), None);
+        let effects = c.incoming("a", &goal("goal-0001"));
+        assert_eq!(waits(&c).as_deref(), Some("goal-0001"));
+        assert!(c.take_to_engine(starting(&effects)));
+        // The engine can still say how it was before.
+        c.engine_event(&ready());
+        assert_eq!(waits(&c).as_deref(), Some("goal-0001"));
+        c.engine_event(&engine_status("agent", "Share the note".into()));
+        assert_eq!(waits(&c), None);
+        c.engine_event(&result(true, "Shared"));
+
+        c.incoming("a", &goal("goal-0002"));
+        c.goal_refused("goal-0002", "no_credits");
+        assert_eq!(waits(&c), None);
+        // One typed here is not from another device.
+        c.local_goal("x").unwrap();
+        assert_eq!(waits(&c), None);
+    }
+
+    #[test]
+    fn knows_which_devices_are_connected() {
+        let mut c = rig();
+        c.opened("a2", AGENT, DeviceKind::Agent);
+        c.closed("a");
+        c.closed("b");
+        assert_eq!(
+            Vec::from_iter(c.connected()),
+            [AGENT.to_string(), PHONE.into()]
+        );
+        c.all_closed();
+        assert!(c.connected().is_empty());
     }
 
     fn refused(what: &str, id: &str, error: &str) -> Value {
@@ -1948,6 +2022,43 @@ pub(crate) mod tests {
         let back = said(&c.opened("a2", AGENT, DeviceKind::Agent), "a2");
         assert_eq!(back[1], refused("goal", "goal-0001", "off"));
         assert_eq!(c.goal_refused("goal-0001", "off"), vec![]);
+    }
+
+    #[test]
+    fn what_was_sent_to_an_agent_that_was_already_gone_is_told_again() {
+        // The relay says that an agent is gone only after `RELAY_GRACE`.
+        for (gone_after, again) in [(6_000, true), (29_999, true), (30_005, false)] {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            c.tick(1_000);
+            let over = said(&c.engine_event(&result(true, "Done.")), "a")[0].clone();
+            c.tick(1_000 + gone_after);
+            c.closed("a");
+            let back = said(&c.opened("a2", AGENT, DeviceKind::Agent), "a2");
+            assert_eq!(back.contains(&over), again, "{gone_after}");
+            // Once is enough: it was there when it got this one.
+            c.tick(100_000);
+            c.closed("a2");
+            assert_eq!(
+                said(&c.opened("a3", AGENT, DeviceKind::Agent), "a3").len(),
+                1
+            );
+        }
+        let mut c = rig();
+        start(&mut c, "a", "goal-0001");
+        c.goal_refused("goal-0001", "off");
+        c.all_closed();
+        let back = said(&c.opened("a2", AGENT, DeviceKind::Agent), "a2");
+        assert_eq!(back[1], refused("goal", "goal-0001", "off"));
+        // Another connection of it was there.
+        c.opened("a3", AGENT, DeviceKind::Agent);
+        start(&mut c, "a2", "goal-0002");
+        c.engine_event(&result(true, "Done."));
+        c.closed("a2");
+        assert_eq!(
+            said(&c.opened("a4", AGENT, DeviceKind::Agent), "a4").len(),
+            1
+        );
     }
 
     #[test]

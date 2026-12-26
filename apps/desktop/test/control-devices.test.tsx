@@ -74,6 +74,7 @@ const POSTING: ControlDevice = {
   words: 'corn-lamp-wide-nine',
   createdAt: 1,
   lastUsedAt: USED,
+  connected: false,
 };
 const PHONE: ControlDevice = { ...POSTING, id: 'ph2c3d4e', name: 'My phone', kind: 'phone', words: 'river-salt-moon-east', lastUsedAt: null };
 const LINE = 'udk_nw2c3d4e_not-a-real-key';
@@ -134,6 +135,16 @@ const devicesCard = (devices: ControlDevicesApi, props: { onCopy?: (t: string) =
 );
 
 describe('who may control this computer', () => {
+  it('shows which devices are connected now, and follows them', async () => {
+    const { api, state } = fakeDevices([POSTING, { ...PHONE, connected: true }]);
+    await render(devicesCard(api));
+    const shown = () => [...container.querySelectorAll('tbody tr')].map((tr) => tr.children[3]!.textContent);
+    expect(shown()).toEqual([new Date(USED).toLocaleString(), 'Connected now']);
+    state.list = [{ ...POSTING, connected: true }, PHONE];
+    await act(async () => state.changed());
+    expect(shown()).toEqual(['Connected now', 'Never']);
+  });
+
   it('lists name, kind, four words, last use and Remove', async () => {
     const { api } = fakeDevices([POSTING, PHONE]);
     await render(devicesCard(api));

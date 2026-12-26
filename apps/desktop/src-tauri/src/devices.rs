@@ -21,7 +21,7 @@ use crate::settings::{write_atomic, SettingsStore};
 use crate::sidecar::SidecarManager;
 
 pub const DEVICES_FILE: &str = "devices.json";
-/// Tells the main window to read the list again. Carries nothing.
+/// Tells the main window to read the list again, also when a device has connected or left. Carries nothing.
 pub const DEVICES_CHANGED: &str = "devices-changed";
 
 const MAX_DEVICES: usize = 32;
@@ -48,6 +48,8 @@ pub struct DeviceView {
     pub words: Option<String>,
     pub created_at: u64,
     pub last_used_at: Option<u64>,
+    /// It has a connection to this computer now.
+    pub connected: bool,
 }
 
 /// The only answer that holds a key, and the only time that a window gets one. No `Debug`, so it cannot be printed.
@@ -139,6 +141,7 @@ impl Entry {
             words: key.map(|(_, key)| device_words(key)),
             created_at,
             last_used_at,
+            connected: false,
         }
     }
 }
@@ -402,6 +405,14 @@ impl<B: SecretBackend> DeviceStore<B> {
         })
     }
 
+    /// What the person has called this device.
+    pub fn name(&self, id: &str) -> Option<String> {
+        self.read(None, |entries| {
+            let entry = entries.iter().find(|e| e.record.id == id)?;
+            Some(entry.record.name.clone())
+        })
+    }
+
     /// Whether this device is certainly not in the list. `false` when that cannot be told.
     pub fn is_gone(&self, id: &str) -> bool {
         self.read(false, |entries| entries.iter().all(|e| e.record.id != id))
@@ -428,6 +439,13 @@ fn list_devices<B: SecretBackend>(
         tell();
     }
     Ok(list)
+}
+
+fn with_connected(mut list: Vec<DeviceView>, is: impl Fn(&str) -> bool) -> Vec<DeviceView> {
+    for device in &mut list {
+        device.connected = is(&device.id);
+    }
+    list
 }
 
 fn new_agent<B: SecretBackend>(
@@ -497,7 +515,12 @@ async fn in_background<T: Send + 'static>(
 #[tauri::command]
 pub async fn devices_list(app: AppHandle) -> Result<Vec<DeviceView>, String> {
     in_background(app, |app| {
-        list_devices(&app.state::<DevicesState>(), || tell_engine(app))
+        let list = list_devices(&app.state::<DevicesState>(), || tell_engine(app))?;
+        let browser = app.state::<SidecarManager>().browser_device();
+        let computer = cu_link::connected(app);
+        Ok(with_connected(list, |id| {
+            browser.as_deref() == Some(id) || computer.contains(id)
+        }))
     })
     .await
 }
@@ -799,6 +822,32 @@ mod tests {
 
         computer.backend.no_get.store(false, Ordering::SeqCst);
         assert_eq!(ids(&computer.start()), [first, second, third]);
+    }
+
+    #[test]
+    fn a_device_has_the_name_that_the_person_gave_it() {
+        let computer = Computer::new("name");
+        let store = computer.start();
+        let id = store
+            .add("Posting agent", DeviceKind::Agent, 1)
+            .unwrap()
+            .0
+            .id;
+        assert_eq!(store.name(&id).as_deref(), Some("Posting agent"));
+        assert_eq!(store.name("zz2c3d4e"), None);
+        store.remove(&id, || {}).unwrap();
+        assert_eq!(store.name(&id), None);
+    }
+
+    #[test]
+    fn the_list_says_which_devices_are_connected() {
+        let computer = Computer::new("connected");
+        let store = computer.start();
+        let first = store.add("a", DeviceKind::Agent, 1).unwrap().0.id;
+        store.add("b", DeviceKind::Agent, 1).unwrap();
+        let list = with_connected(listed(&store), |id| id == first);
+        assert_eq!(serde_json::json!(list)[0]["connected"], true);
+        assert_eq!(serde_json::json!(list)[1]["connected"], false);
     }
 
     #[test]
@@ -1239,7 +1288,7 @@ mod tests {
             answer["device"],
             json!({
                 "id": new.device.id, "name": "Agent", "kind": "agent", "words": new.device.words,
-                "createdAt": 7, "lastUsedAt": null,
+                "createdAt": 7, "lastUsedAt": null, "connected": false,
             })
         );
         let list = serde_json::to_string(&listed(&store)).unwrap();

@@ -1,6 +1,7 @@
 //! Between the rules in `cu_remote.rs`, the engine of this computer, and the process that holds the connections of other
 //! devices. Nothing here may log a goal, a question or a message.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -8,18 +9,20 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager, Runtime};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::cloud::{cloud_origin, HttpClient};
-use crate::computer_use::{ComputerUseManager, CuEngines, HERE};
-use crate::cu_remote::{Effect, Goal, RemoteControl};
+use crate::computer_use::{tell_here_again, ComputerUseManager, CuEngines, HERE};
+use crate::cu_remote::{Effect, Goal, Owner, RemoteControl};
 use crate::cu_settings::GOAL_UNDER_WAY;
-use crate::devices::DeviceKind;
+use crate::devices::{DeviceKind, DevicesState, DEVICES_CHANGED};
 use crate::runs::{self, CloudRuns, RunMeter, RunRefusal};
 use crate::secrets::SecretsState;
-use crate::sidecar::SidecarManager;
+use crate::sidecar::{KeepAwakeController, SidecarManager};
 
 pub const TICK: Duration = Duration::from_secs(30);
+/// When the list of devices could not be read.
+const NO_NAME: &str = "Another device";
 const NOT_OPEN: &str = "that question is no longer open";
 
 /// What can take a while, so it is done without the lock.
@@ -28,6 +31,18 @@ enum Later {
     /// For the process that holds the connections.
     Line(Value),
     Start(Goal),
+    /// A goal of another device began or is over.
+    Awake(bool),
+    /// What `for_windows` adds to the last status has changed.
+    TellAgain,
+}
+
+#[derive(Clone, Default)]
+struct Seen {
+    /// Its id.
+    goal: Option<String>,
+    /// The engine did not show it yet.
+    starting: bool,
 }
 
 /// The rules behind their one lock. Whatever goes to the engine is given to it under that lock, which does not block:
@@ -38,6 +53,12 @@ pub struct CuRemote {
     /// The goal that the engine got from another device, when Unstuck Cloud counts it. Only used under the lock of
     /// `control`.
     counted: Mutex<Option<(Goal, RunMeter<CloudRuns>)>>,
+    /// Of the goal of another device, when something changed last. Only used under the lock of `control`.
+    seen: Mutex<Seen>,
+    /// What the person calls the devices that were connected, also after they were removed.
+    names: Mutex<HashMap<String, String>>,
+    /// Held while the windows are told something, so that they never get an older status last.
+    telling: Mutex<()>,
     later: Sender<Later>,
     waiting: Mutex<Option<Receiver<Later>>>,
     since: Instant,
@@ -49,6 +70,9 @@ impl Default for CuRemote {
         Self {
             control: Mutex::default(),
             counted: Mutex::default(),
+            seen: Mutex::default(),
+            names: Mutex::default(),
+            telling: Mutex::default(),
             later,
             waiting: Mutex::new(Some(waiting)),
             since: Instant::now(),
@@ -100,6 +124,28 @@ impl CuRemote {
         if let Some((_, run)) = self.counted().take_if(over) {
             run.ended();
         }
+        self.goal_changed(control);
+    }
+
+    /// Leaves for later what follows from a goal of another device that began or is over.
+    fn goal_changed(&self, control: &RemoteControl) {
+        let theirs = |goal: &&Goal| goal.owner != Owner::Desktop;
+        let next = Seen {
+            goal: control
+                .goal_under_way()
+                .filter(theirs)
+                .map(|g| g.id.clone()),
+            starting: control.goal_about_to_start().is_some(),
+        };
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let before = std::mem::replace(&mut *seen, next.clone());
+        if before.goal.is_some() != next.goal.is_some() {
+            let _ = self.later.send(Later::Awake(next.goal.is_some()));
+        }
+        // Once the engine shows the goal, it says itself how that ends.
+        if before.goal != next.goal && (before.starting || next.starting) {
+            let _ = self.later.send(Later::TellAgain);
+        }
     }
 
     fn act(
@@ -132,6 +178,53 @@ impl CuRemote {
             }
             _ => vec![],
         });
+    }
+
+    /// `name` is from the list of devices on this computer. A device that is no longer in it keeps the name it had.
+    fn named(&self, device: &str, name: Option<String>) {
+        if let Some(name) = name {
+            self.names().insert(device.into(), name);
+        }
+    }
+
+    fn names(&self) -> MutexGuard<'_, HashMap<String, String>> {
+        self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn telling(&self) -> MutexGuard<'_, ()> {
+        self.telling.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the windows get for an event of this computer's engine: with who started the goal, which the engine does
+    /// not know, and with a goal that it does not show yet.
+    pub fn for_windows(&self, mut ev: Value) -> Value {
+        let is_status = ev["t"] == "status";
+        if !is_status && ev["t"] != "approve_request" && ev["t"] != "needs_you" {
+            return ev;
+        }
+        let control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(goal) = control.goal_about_to_start().filter(|_| is_status) {
+            ev["goal"] = goal.text.clone().into();
+        }
+        let Some(goal) = control.goal_under_way() else {
+            return ev;
+        };
+        if is_status && ev["goal"].is_null() {
+            return ev;
+        }
+        ev["owner"] = match &goal.owner {
+            Owner::Desktop => json!({ "kind": "desktop" }),
+            Owner::Device(id) => {
+                let name = self.names().get(id).cloned();
+                json!({ "kind": "device", "name": name.unwrap_or(NO_NAME.into()) })
+            }
+        };
+        ev
+    }
+
+    fn connected(&self) -> BTreeSet<String> {
+        let control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
+        control.connected()
     }
 
     fn sessions_lost(&self, engine: &ComputerUseManager) {
@@ -247,12 +340,23 @@ fn here<R: Runtime>(app: &AppHandle<R>) -> Arc<ComputerUseManager> {
 }
 
 pub fn sidecar_said<R: Runtime>(app: &AppHandle<R>, ev: &Value) {
-    app.state::<CuRemote>().sidecar_said(&here(app), ev);
+    let remote = app.state::<CuRemote>();
+    if let ("cu_open", Some(device)) = (ev["t"].as_str().unwrap_or(""), ev["deviceId"].as_str()) {
+        let name = app
+            .try_state::<DevicesState>()
+            .and_then(|devices| devices.name(device));
+        remote.named(device, name);
+    }
+    remote.sidecar_said(&here(app), ev);
+    if matches!(ev["t"].as_str(), Some("cu_open" | "cu_close")) {
+        let _ = app.emit(DEVICES_CHANGED, ());
+    }
 }
 
 /// The process that holds the connections has ended.
 pub fn sessions_lost<R: Runtime>(app: &AppHandle<R>) {
     app.state::<CuRemote>().sessions_lost(&here(app));
+    let _ = app.emit(DEVICES_CHANGED, ());
 }
 
 /// Before the engine is started or stopped for it.
@@ -269,6 +373,11 @@ pub fn device_removed<R: Runtime>(app: &AppHandle<R>, device: &str) {
     app.state::<CuRemote>().device_removed(&here(app), device);
 }
 
+/// The devices that are connected for computer use.
+pub fn connected<R: Runtime>(app: &AppHandle<R>) -> BTreeSet<String> {
+    app.state::<CuRemote>().connected()
+}
+
 /// Does what was left for later, until the app ends.
 pub fn run<R: Runtime>(app: AppHandle<R>) {
     let waiting = &app.state::<CuRemote>().waiting;
@@ -281,11 +390,15 @@ pub fn run<R: Runtime>(app: AppHandle<R>) {
     };
     thread::spawn(move || {
         let starter = app.clone();
+        let awake = KeepAwakeController::default();
         serve(
             waiting,
-            |line| {
+            |later| match later {
                 // Without that process there is no connection either.
-                let _ = app.state::<SidecarManager>().send(line);
+                Later::Line(line) => drop(app.state::<SidecarManager>().send(line)),
+                Later::Awake(on) => awake.set_active(on),
+                Later::TellAgain => tell_here_again(&app),
+                Later::Start(_) => {}
             },
             move |goal| start_goal(&starter, &goal),
             || drop(app.state::<CuRemote>().lock(&here(&app))),
@@ -296,18 +409,18 @@ pub fn run<R: Runtime>(app: AppHandle<R>) {
 /// `start` may take its time; meanwhile everything else goes on. `due` is called at least every `TICK`.
 fn serve(
     waiting: Receiver<Later>,
-    line: impl Fn(Value),
+    now: impl Fn(Later),
     start: impl Fn(Goal) + Send + Sync + 'static,
     due: impl Fn(),
 ) {
     let start = Arc::new(start);
     loop {
         match waiting.recv_timeout(TICK) {
-            Ok(Later::Line(l)) => line(l),
             Ok(Later::Start(goal)) => {
                 let start = Arc::clone(&start);
                 thread::spawn(move || start(goal));
             }
+            Ok(later) => now(later),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -318,9 +431,10 @@ fn serve(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::computer_use::CuSpawn;
+    use crate::computer_use::{tell, CuSpawn, CU_EVENT_NAME};
     use crate::cu_remote::tests::{approval, goal, message, with_id, AGENT, PHONE};
     use crate::secrets::tests::signed_out;
+    use tauri::Listener;
 
     pub const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -388,7 +502,7 @@ pub(crate) mod tests {
         pub fn starting(&self) -> impl FnOnce(Result<Option<RunMeter<CloudRuns>>, RunRefusal>) {
             let goal = self.waiting.iter().find_map(|later| match later {
                 Later::Start(goal) => Some(goal),
-                Later::Line(_) => None,
+                _ => None,
             });
             let (remote, engine, goal) = (Arc::clone(&self.remote), self.engine(), goal.unwrap());
             move |run| remote.send_goal(&engine, &goal, run)
@@ -411,6 +525,7 @@ pub(crate) mod tests {
                             return m.clone();
                         }
                     }
+                    Ok(Later::Awake(_) | Later::TellAgain) => {}
                     Err(_) => panic!("no {fields} for {session}"),
                 }
             }
@@ -629,7 +744,11 @@ pub(crate) mod tests {
         thread::spawn(move || {
             serve(
                 waiting,
-                move |line| drop(sent.send(line)),
+                move |later| {
+                    if let Later::Line(line) = later {
+                        let _ = sent.send(line);
+                    }
+                },
                 move |goal| {
                     let _ = wait.lock().unwrap().recv();
                     r.send_goal(&e, &goal, Ok(None));
@@ -733,6 +852,161 @@ pub(crate) mod tests {
             json!({ "t": "result", "goal": "goal-0001", "cancelled": true }),
         );
         assert!(!live.engine().goal_under_way());
+    }
+
+    /// What was left for later besides messages: whether to stay awake, and when to tell the windows again.
+    fn left(live: &Live) -> Vec<Later> {
+        let other = |later: &Later| matches!(later, Later::Awake(_) | Later::TellAgain);
+        live.waiting.try_iter().filter(other).collect()
+    }
+
+    fn engine_status(state: &str, goal: Value) -> Value {
+        json!({ "t": "status", "state": state, "goal": goal })
+    }
+
+    #[test]
+    fn the_windows_get_who_started_the_goal() {
+        let live = Live::new();
+        live.remote.named(AGENT, Some("Posting agent".into()));
+        live.remote.switched(&live.engine(), true);
+        live.open("a", AGENT, "agent");
+        let ready = engine_status("ready", Value::Null);
+        assert_eq!(live.remote.for_windows(ready.clone()), ready);
+
+        // The engine does not have it yet, but it has the computer.
+        live.goal("a", "goal-0001", "Share the note");
+        let agent = json!({ "kind": "device", "name": "Posting agent" });
+        let mut starting = engine_status("ready", "Share the note".into());
+        starting["owner"] = agent.clone();
+        assert_eq!(live.remote.for_windows(ready.clone()), starting);
+        // The name stays when the device is gone while its goal ends.
+        live.remote.named(AGENT, None);
+        for ev in [
+            engine_status("agent", "Share the note".into()),
+            approval("q1"),
+            json!({ "t": "needs_you", "id": "q2", "kind": "question", "text": "Which?" }),
+        ] {
+            let mut shown = ev.clone();
+            shown["owner"] = agent.clone();
+            assert_eq!(live.remote.for_windows(ev), shown);
+        }
+        for other in ["activity", "picture", "result"] {
+            let ev = json!({ "t": other });
+            assert_eq!(live.remote.for_windows(ev.clone()), ev);
+        }
+        live.desktop(json!({ "t": "stop_agent" })).unwrap_err();
+        assert_eq!(live.remote.for_windows(ready.clone()), ready);
+
+        live.remote
+            .lock(&live.engine())
+            .local_goal("typed here")
+            .unwrap();
+        let here = live.remote.for_windows(approval("q1"));
+        assert_eq!(here["owner"], json!({ "kind": "desktop" }));
+        assert_eq!(live.remote.for_windows(ready.clone()), ready);
+    }
+
+    #[test]
+    fn a_device_without_a_name_is_still_another_device() {
+        let live = Live::new();
+        live.remote.switched(&live.engine(), true);
+        live.remote.named(AGENT, None);
+        // The name in this line is not used.
+        live.open("a", AGENT, "agent");
+        live.goal("a", "goal-0001", "x");
+        let owner = json!({ "kind": "device", "name": "Another device" });
+        let asked = live.remote.for_windows(approval("q1"));
+        assert_eq!(asked["owner"], owner);
+    }
+
+    #[test]
+    fn the_computer_stays_awake_only_for_a_goal_of_another_device() {
+        let live = Live::new();
+        let engine = live.engine();
+        live.remote.switched(&engine, true);
+        live.open("a", AGENT, "agent");
+        assert_eq!(left(&live), [], "a connection is no reason");
+
+        live.goal("a", "goal-0001", "x");
+        live.remote.lock(&engine).take_to_engine(&Goal {
+            id: "goal-0001".into(),
+            text: "x".into(),
+            owner: Owner::Device(AGENT.into()),
+        });
+        assert_eq!(left(&live), [Later::Awake(true), Later::TellAgain]);
+        // Nothing changes while it works or waits for a person.
+        let working = engine_status("agent", "x".into());
+        engine.record(&working);
+        live.remote.engine_said(&engine, &working);
+        live.remote.engine_said(&engine, &approval("q1"));
+        assert_eq!(left(&live), []);
+        live.remote
+            .engine_said(&engine, &json!({ "t": "result", "ok": true, "text": "" }));
+        assert_eq!(left(&live), [Later::Awake(false)]);
+
+        // One that the engine never got: the windows have to hear that it is over.
+        live.goal("a", "goal-0002", "x");
+        live.remote.switched(&engine, false);
+        let once = [Later::Awake(true), Later::TellAgain];
+        let over = [Later::Awake(false), Later::TellAgain];
+        assert_eq!(left(&live), Vec::from_iter(once.into_iter().chain(over)));
+
+        live.remote.switched(&engine, true);
+        live.remote.lock(&engine).local_goal("typed here").unwrap();
+        live.remote.engine_said(&engine, &working);
+        assert_eq!(left(&live), []);
+    }
+
+    #[test]
+    fn the_app_tells_the_windows_who_started_a_goal() {
+        let app = tauri::test::mock_app();
+        app.manage(CuRemote::default());
+        app.manage(CuEngines::default());
+        let app = app.handle();
+        let engine = here(app);
+        let (heard, events) = channel();
+        app.listen_any(CU_EVENT_NAME, {
+            move |e| drop(heard.send(serde_json::from_str::<Value>(e.payload()).unwrap()))
+        });
+        let next = || {
+            events
+                .recv_timeout(PATIENCE)
+                .expect("the windows heard nothing")
+        };
+        let changes = {
+            let (heard, changes) = channel();
+            app.listen_any(DEVICES_CHANGED, move |_| {
+                let _ = heard.send(());
+            });
+            move || changes.try_iter().count()
+        };
+
+        switched(app, true);
+        let mut ready = engine_status("ready", Value::Null);
+        ready["device"] = "linux".into();
+        engine.record(&ready);
+        tell(app, HERE, "This computer", &ready);
+        assert_eq!(next()["owner"], Value::Null);
+
+        let open = json!({ "t": "cu_open", "sessionId": "a", "deviceId": AGENT, "kind": "agent", "name": "x" });
+        sidecar_said(app, &open);
+        assert_eq!(changes(), 1, "the list shows who is connected");
+        assert_eq!(connected(app), BTreeSet::from([AGENT.to_string()]));
+        let m = goal("goal-0001");
+        sidecar_said(app, &json!({ "t": "cu_in", "sessionId": "a", "m": m }));
+        tell_here_again(app);
+        let shown = next();
+        assert_eq!(shown["goal"], "Share the note");
+        assert_eq!(shown["owner"]["kind"], "device");
+        assert_eq!(shown["device"], HERE);
+        assert_eq!(shown["platform"], "linux");
+        let (engines, remote) = (app.state::<CuEngines>(), app.state::<CuRemote>());
+        assert_eq!(engines.snapshot(&remote), [shown]);
+
+        assert_eq!(changes(), 0);
+        sessions_lost(app);
+        assert_eq!(changes(), 1);
+        assert!(connected(app).is_empty());
     }
 
     #[test]

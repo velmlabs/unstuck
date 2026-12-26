@@ -110,7 +110,7 @@ export function deviceLabel(enabled: boolean, { status, question, takeover, goal
   if (takeover) return 'Taken over';
   if (status.paused && (status.goal || goalSent)) return 'Paused';
   if (status.state === 'needs_you') return 'Needs you';
-  return status.state === 'agent' || goalSent ? 'Working' : 'Ready';
+  return status.goal || goalSent ? 'Working' : 'Ready';
 }
 
 /** The device to show first: one that needs the person, else one with a goal, else the last one, else the first. */

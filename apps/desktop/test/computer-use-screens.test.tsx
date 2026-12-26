@@ -522,6 +522,99 @@ async function openSettings(opts: Parameters<typeof open>[1] = {}) {
   return app;
 }
 
+describe('A goal from another device', () => {
+  const LONG = 'A'.repeat(64);
+  const from = (name: string) => ({ owner: { kind: 'device' as const, name } });
+  const here = { owner: { kind: 'desktop' as const } };
+  const label = () => container.querySelector('.started-by');
+
+  it('shows who started the goal', async () => {
+    const app = await openScreen();
+    await app.emit(status('ready'));
+    expect(label()).toBeNull();
+    await app.emit({ ...status('agent', { goal: 'Write a note' }), ...from('Posting agent') });
+    expect(label()!.textContent).toBe('Started by Posting agent');
+    // Also while it asks something, and beside how it ended.
+    await app.emit(approval('a'), { ...status('needs_you', { goal: 'Write a note' }), ...from('Posting agent') });
+    expect(label()!.textContent).toBe('Started by Posting agent');
+    await app.emit(closed('a'), result(), status('ready'));
+    expect(container.querySelectorAll('.started-by')).toHaveLength(1);
+    expect(container.querySelector('.device-result .started-by')!.textContent).toBe('Started by Posting agent');
+  });
+
+  it("does not mark the person's own goal, also after one of an agent", async () => {
+    const app = await openScreen();
+    await app.emit(status('ready'), { ...status('agent', { goal: 'x' }), ...from('Posting agent') }, result(), status('ready'));
+    expect(label()).not.toBeNull();
+    await type('[aria-label="Goal"]', 'share the note');
+    expect(container.querySelector('form')!.textContent).not.toContain('Posting agent');
+    await click('Start');
+    expect(label()).toBeNull();
+    await app.emit({ ...status('agent', { goal: 'share the note' }), ...here });
+    expect(label()).toBeNull();
+    await app.emit(result(), status('ready'));
+    expect(label()).toBeNull();
+  });
+
+  it('shows a goal that is about to start, and can stop it', async () => {
+    const app = await openScreen();
+    await app.emit(status('ready'), { ...status('ready', { goal: 'Write a note' }), ...from('Posting agent') });
+    expect(container.querySelector('.device-pane .badge')!.textContent).toBe('Working');
+    expect(goalBox().value).toBe('Write a note');
+    expect(isLocked()).toBe(true);
+    await click('Stop');
+    expect(app.sent).toEqual([{ t: 'stop_agent' }]);
+    await app.emit(status('ready'));
+    expect(label()).toBeNull();
+    expect(isLocked()).toBe(false);
+  });
+
+  it("Stop works on an agent's goal", async () => {
+    const app = await openScreen();
+    await app.emit({ ...status('agent', { goal: 'Write a note' }), ...from('Posting agent') });
+    await click('Stop');
+    expect(app.sent).toEqual([{ t: 'stop_agent' }]);
+    await app.emit(result({ ok: false, cancelled: true }), status('ready'));
+    expect(container.querySelector('.device-result')!.textContent).toContain('Stopped.');
+    expect(label()!.textContent).toBe('Started by Posting agent');
+  });
+
+  it('begins with an empty page: what is left of the goal before is not of this one', async () => {
+    const app = await openScreen();
+    const line = (text: string): Plan6ToApp => ({ t: 'activity', at: 1, text });
+    await app.emit(status('agent', { goal: 'x' }), line('Goal: x'), { t: 'error', error: 'failed', detail: 'old' }, result(), status('ready'));
+    await app.emit({ ...status('ready', { goal: 'Write a note' }), ...from('Posting agent') }, { ...status('agent', { goal: 'Write a note' }), ...from('Posting agent') });
+    expect(container.querySelector('.device-result')).toBeNull();
+    expect(container.querySelector('[role="alert"]')).toBeNull();
+    expect(container.querySelector('[aria-label="Activity"]')!.textContent).not.toContain('Goal: x');
+    await app.emit(line('Goal: Write a note'), { ...status('agent', { goal: 'Write a note', paused: true }), ...from('Posting agent') });
+    expect(container.querySelector('[aria-label="Activity"]')!.textContent).toContain('Goal: Write a note');
+  });
+
+  it.each(['cu-approve', 'cu-needs-you'] as const)('the %s window names who asked, from Rust and as text', async (windowKind) => {
+    const question = windowKind === 'cu-approve' ? approval('a') : need('a', 'question');
+    const app = await open(windowKind, { prompt: { ...kept('here', question), ...from(HTML) } });
+    expect(label()!.textContent).toBe(`Started by ${HTML}`);
+    expect(container.querySelector('b')).toBeNull();
+    // Not from the event.
+    await app.emit({ ...question, ...from('Somebody else') });
+    expect(container.textContent).not.toContain('Somebody else');
+
+    for (const other of [here, {}, { owner: { kind: 'device' } }]) {
+      act(() => root!.unmount());
+      await open(windowKind, { prompt: { ...kept('here', question), ...other } });
+      expect(label()).toBeNull();
+      expect(container.textContent).toContain('This computer');
+    }
+  });
+
+  it('has the whole name of a device whose name does not fit', async () => {
+    const app = await openScreen();
+    await app.emit({ ...status('agent', { goal: 'x' }), ...from(LONG) });
+    expect(label()!.getAttribute('title')).toBe(LONG);
+  });
+});
+
 describe('Computer use before it is switched on', () => {
   it('says what it does and what is sent, and changes and sends nothing by itself', async () => {
     const app = await openScreen({ settings: {} });

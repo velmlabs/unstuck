@@ -153,7 +153,15 @@ export function ControlDevices({ devices, onCopy, onRemoved }: ControlDevicesPro
                 <td className="cu-text">{device.name}</td>
                 <td>{device.kind ? KINDS[device.kind] : 'Unknown'}</td>
                 <td>{device.words ?? <span className="muted">Not accepted now: its key could not be read.</span>}</td>
-                <td>{device.lastUsedAt === null ? 'Never' : new Date(device.lastUsedAt).toLocaleString()}</td>
+                <td>
+                  {device.connected ? (
+                    <span className="badge badge-agent">Connected now</span>
+                  ) : device.lastUsedAt === null ? (
+                    'Never'
+                  ) : (
+                    new Date(device.lastUsedAt).toLocaleString()
+                  )}
+                </td>
                 <td>
                   <button
                     type="button"

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { StartedBy } from '../components/StartedBy';
 import type { CuBridge, CuHub } from '../computer-use';
 import { useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
 
@@ -14,7 +15,7 @@ export function CuNeedsYou({ hub, windows }: CuNeedsYouProps) {
   return <Question key={shown.serial} bridge={hub.device(shown.device)} {...shown} />;
 }
 
-function Question({ bridge, deviceName, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-needs-you'>, 'serial' | 'device'>) {
+function Question({ bridge, deviceName, startedBy, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-needs-you'>, 'serial' | 'device'>) {
   const heading = useRef<HTMLHeadingElement>(null);
   const [text, setText] = useState('');
   const { ready, sent, error, answer } = useCuAnswer();
@@ -27,7 +28,10 @@ function Question({ bridge, deviceName, question, ended }: { bridge: CuBridge } 
 
   return (
     <div className="cu-question">
-      <span className="muted cu-text">{deviceName}</span>
+      <div className="between">
+        <span className="muted cu-text">{deviceName}</span>
+        <StartedBy name={startedBy} />
+      </div>
       <h1 ref={heading} tabIndex={-1} className="cu-question-body">
         {question.text}
       </h1>

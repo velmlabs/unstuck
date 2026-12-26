@@ -873,6 +873,19 @@ describe('createCuBridge', () => {
     expect(bridge.getState().goalSent).toBe(false);
   });
 
+  it('keeps who started the goal under way when another one is not taken', async () => {
+    const { transport, emit } = fake();
+    const bridge = createCuBridge(transport);
+    await bridge.start();
+    const owner = { kind: 'device' as const, name: 'Posting agent' };
+    emit({ ...status('agent', 'x'), owner });
+    transport.send = async () => {
+      throw new Error('Stop the current task first.');
+    };
+    await expect(bridge.sendGoal('mine')).rejects.toThrow('Stop');
+    expect(bridge.getState()).toMatchObject({ startedBy: 'Posting agent', goalSent: false });
+  });
+
   it('does not wait for a goal that could not be sent, and keeps why the engine is not running', async () => {
     const f = fake();
     const bridge = createCuBridge({

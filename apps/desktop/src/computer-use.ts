@@ -10,7 +10,18 @@ export interface CuSettingsError {
   detail: string;
 }
 
-export type CuEvent = Plan6ToApp | CuSettingsError;
+/** Rust adds this to a status with a goal and to a question. A name is the one in the list of devices on this computer. */
+export type CuOwner = { kind: 'desktop' } | { kind: 'device'; name: string };
+
+export type CuEvent = (Plan6ToApp & { owner?: CuOwner }) | CuSettingsError;
+
+/** The name of the device that started the goal, null for the person at this computer, undefined when nothing says it. */
+export function startedBy(event: object): string | null | undefined {
+  const { owner } = event as { owner?: { kind?: unknown; name?: unknown } | null };
+  const { kind, name } = owner ?? {};
+  if (kind === 'device' && typeof name === 'string') return name;
+  return kind === 'desktop' ? null : undefined;
+}
 
 export interface CuState {
   status: Extract<Plan6ToApp, { t: 'status' }> | null;
@@ -26,6 +37,8 @@ export interface CuState {
   error: { error: string; detail: string } | null;
   /** A goal was sent and its `result` has not come yet. */
   goalSent: boolean;
+  /** The name of the device that started the goal under way, or the last one. Null for the person at this computer. */
+  startedBy: string | null;
   /** A pause is about to end, by Resume or because the person gives the device back. */
   resuming: 'resume' | 'give back' | null;
   /** The pause of the goal came from taking over, not from Pause. */
@@ -47,6 +60,7 @@ export function createCuState(): CuState {
     apps: [],
     error: null,
     goalSent: false,
+    startedBy: null,
     resuming: null,
     pausedByTakeover: false,
     appsAsked: false,
@@ -55,6 +69,9 @@ export function createCuState(): CuState {
 
 /** Errors that are about one goal or one request, so the end of a goal ends them too. */
 const ENDS_WITH_RESULT: readonly string[] = ['busy', 'bad_message', 'too_late', 'failed'];
+
+/** Nothing is left of what the goal before did. */
+const NEW_GOAL: Pick<CuState, 'result' | 'activity' | 'startedBy'> = { result: null, activity: [], startedBy: null };
 
 export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
   switch (event.t) {
@@ -66,8 +83,13 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
         (gone && state.error?.error === 'models') ||
         (event.state === 'ready' && state.error?.error === 'device') ||
         (event.state !== 'offline' && state.error?.error === 'settings');
+      const owner = startedBy(event);
+      // It was not sent from here, so nothing has made room for it yet.
+      const began = event.goal !== null && event.goal !== state.status?.goal && !state.goalSent;
       return {
         ...state,
+        ...(began ? NEW_GOAL : {}),
+        ...(owner !== undefined ? { startedBy: owner } : {}),
         status: event,
         error: over ? null : state.error,
         // No result and no apps will come.
@@ -453,18 +475,18 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     async sendGoal(goal: string): Promise<void> {
       endPause();
       const wasSent = state.goalSent;
+      const { startedBy: before } = state;
       setState({
         ...state,
-        result: null,
+        ...NEW_GOAL,
         // Wrong settings stay wrong whatever is sent.
         error: state.error?.error === 'settings' ? state.error : null,
-        activity: [],
         goalSent: true,
       });
       try {
         await transport.send({ t: 'goal', goal });
       } catch (e) {
-        if (!wasSent) setState({ ...state, goalSent: false });
+        setState({ ...state, goalSent: wasSent, startedBy: state.startedBy ?? before });
         throw e;
       }
     },

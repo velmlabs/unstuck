@@ -343,6 +343,14 @@ impl LastReports {
         self.0.lock().map(|k| k.clone()).unwrap_or_default()
     }
 
+    /// The device whose agent uses the browser now.
+    pub fn browser_device(&self) -> Option<String> {
+        let device = |e: serde_json::Value| Some(e["agent"]["deviceId"].as_str()?.to_string());
+        self.agent_connected()
+            .then(|| self.list().into_iter().find_map(device))
+            .flatten()
+    }
+
     pub fn agent_connected(&self) -> bool {
         self.list().iter().any(|e| {
             e.get("t").and_then(|v| v.as_str()) == Some("status")
@@ -490,6 +498,10 @@ impl SidecarManager {
         self.inner.last.agent_connected()
     }
 
+    pub fn browser_device(&self) -> Option<String> {
+        self.inner.last.browser_device()
+    }
+
     /// Starts the engine again after `quit_and_wait`, when the app keeps running after all. Blocks briefly.
     pub fn resume(&self, app: AppHandle) {
         let deadline = Instant::now() + QUIT_TIMEOUT;
@@ -608,11 +620,19 @@ impl SidecarManager {
 
 /// Sends the windows an event about the engine process itself, and keeps it for windows that open later.
 fn report(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
-    inner.last.record(ev);
+    record(app, inner, ev);
     if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
         keep_prompt(&prompts, ev);
     }
     let _ = app.emit(SIDECAR_EVENT_NAME, &ev.0);
+}
+
+fn record(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
+    let before = inner.last.browser_device();
+    inner.last.record(ev);
+    if inner.last.browser_device() != before {
+        let _ = app.emit(DEVICES_CHANGED, ());
+    }
 }
 
 /// Keeps the open prompt for the window that shows it. An approval ends with its engine too.
@@ -634,7 +654,7 @@ fn handle_event(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
     if ev.is_computer_use() {
         return cu_link::sidecar_said(app, &ev.0);
     }
-    inner.last.record(ev);
+    record(app, inner, ev);
     if let Some(active) = ev.should_keep_awake() {
         inner.keepawake.set_active(active);
     }
@@ -1105,6 +1125,23 @@ mod tests {
             ));
             assert_eq!(last.agent_connected(), connected, "{state}");
         }
+    }
+
+    #[test]
+    fn knows_whose_agent_uses_the_browser() {
+        let last = LastReports::default();
+        let say = |state: &str, agent: serde_json::Value| {
+            last.record(&SidecarEvent(
+                serde_json::json!({ "t": "status", "state": state, "agent": agent }),
+            ));
+            last.browser_device()
+        };
+        let keyed = serde_json::json!({ "keyName": "x", "keyed": true, "deviceId": "ab2c3d4e" });
+        assert_eq!(say("agent", keyed.clone()).as_deref(), Some("ab2c3d4e"));
+        assert_eq!(say("needs_you", keyed).as_deref(), Some("ab2c3d4e"));
+        let unkeyed = serde_json::json!({ "keyName": "x", "keyed": false });
+        assert_eq!(say("agent", unkeyed), None);
+        assert_eq!(say("ready", serde_json::Value::Null), None);
     }
 
     #[test]

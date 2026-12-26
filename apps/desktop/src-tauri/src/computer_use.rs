@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, EventTarget, Manager, State};
+use tauri::{AppHandle, Emitter, EventTarget, Manager, Runtime, State};
 
 use crate::adb::without_console;
 use crate::cu_link::{self, CuRemote};
@@ -480,12 +480,12 @@ impl CuEngines {
     }
 
     /// What each engine said last, as its events were sent.
-    pub fn snapshot(&self) -> Vec<Value> {
+    pub(crate) fn snapshot(&self, remote: &CuRemote) -> Vec<Value> {
         self.all()
             .iter()
             .flat_map(|(device, engine)| {
                 let said = engine.snapshot();
-                said.into_iter().map(|ev| of_device(device, &ev))
+                said.into_iter().map(|ev| for_windows(remote, device, &ev))
             })
             .collect()
     }
@@ -536,13 +536,34 @@ pub fn stop_all(app: &AppHandle, timeout: Duration) {
 }
 
 /// Passes on what an engine says, as `{ device, …event }`.
-fn tell(app: &AppHandle, device: &str, name: &str, ev: &Value) {
-    let ev = of_device(device, ev);
+pub(crate) fn tell<R: Runtime>(app: &AppHandle<R>, device: &str, name: &str, ev: &Value) {
+    let remote = app.state::<CuRemote>();
+    let _telling = remote.telling();
+    let ev = for_windows(&remote, device, ev);
     if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
         let for_goal = app.state::<CuEngines>().engine(device).goal_under_way();
         keep_prompt(&prompts, name, &ev, for_goal);
     }
     let _ = app.emit_to(receiver(&ev), CU_EVENT_NAME, ev);
+}
+
+/// Says the last status of this computer once more, since what `CuRemote::for_windows` adds to it has changed.
+pub fn tell_here_again<R: Runtime>(app: &AppHandle<R>) {
+    let remote = app.state::<CuRemote>();
+    let _telling = remote.telling();
+    let kept = app.state::<CuEngines>().engine(HERE).snapshot();
+    if let Some(status) = kept.iter().find(|ev| ev["t"] == "status") {
+        let _ = app.emit(CU_EVENT_NAME, for_windows(&remote, HERE, status));
+    }
+}
+
+fn for_windows(remote: &CuRemote, device: &str, ev: &Value) -> Value {
+    let ev = of_device(device, ev);
+    if device == HERE {
+        remote.for_windows(ev)
+    } else {
+        ev
+    }
 }
 
 /// A `status` has a `device` of its own, such as `android`. That goes on as `platform`.
@@ -724,8 +745,8 @@ pub fn cu_send(
 
 /// What the engines said last, for a page that started listening after it was sent. For the main window only.
 #[tauri::command]
-pub fn cu_snapshot(engines: State<'_, CuEngines>) -> Vec<Value> {
-    engines.snapshot()
+pub fn cu_snapshot(engines: State<'_, CuEngines>, remote: State<'_, CuRemote>) -> Vec<Value> {
+    engines.snapshot(&remote)
 }
 
 fn keep_running(
@@ -2002,7 +2023,7 @@ mod tests {
         let phone = wait_for(&events, "phone-1", "approve_request");
         assert!(engines.phone_at_work());
         assert_eq!(here["id"], phone["id"], "ids alone tell nothing");
-        let snapshot = engines.snapshot();
+        let snapshot = engines.snapshot(&CuRemote::default());
         assert!(snapshot.contains(&here) && snapshot.contains(&phone));
 
         send("here", json!({ "t": "stop_agent" }));
@@ -2016,7 +2037,10 @@ mod tests {
         assert!(engines.send("phone-2", json!({ "t": "apps" })).is_err());
 
         engines.remove("phone-1");
-        assert!(engines.snapshot().iter().all(|ev| ev["device"] == "here"));
+        assert!(engines
+            .snapshot(&CuRemote::default())
+            .iter()
+            .all(|ev| ev["device"] == "here"));
         assert!(engines.engine("here").is_running());
         engines.stop_all(PATIENCE);
     }
