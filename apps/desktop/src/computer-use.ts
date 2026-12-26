@@ -107,6 +107,8 @@ export function createCuTransport(deps: TauriIpcDeps): CuTransport {
 export interface CuBridge {
   getState(): CuState;
   subscribe(listener: (state: CuState) => void): () => void;
+  /** Every event as it is taken in, for a window that needs more than the state keeps, such as how a question ended. */
+  onEvent(listener: (event: CuEvent) => void): () => void;
   /** Starts listening and catches up on what was said before. */
   start(): Promise<void>;
   /** Stops listening. The engine and its goal go on. */
@@ -124,6 +126,7 @@ export interface CuBridge {
 export function createCuBridge(transport: CuTransport): CuBridge {
   let state = createCuState();
   const listeners = new Set<(state: CuState) => void>();
+  const eventListeners = new Set<(event: CuEvent) => void>();
   let unlisten: (() => void) | null = null;
   let started = false;
   let generation = 0;
@@ -134,7 +137,10 @@ export function createCuBridge(transport: CuTransport): CuBridge {
     for (const listener of listeners) listener(state);
   }
 
-  const apply = (event: CuEvent): void => setState(reduceCuEvent(state, event));
+  const apply = (event: CuEvent): void => {
+    setState(reduceCuEvent(state, event));
+    for (const listener of eventListeners) listener(event);
+  };
 
   return {
     getState: () => state,
@@ -143,6 +149,13 @@ export function createCuBridge(transport: CuTransport): CuBridge {
       listeners.add(listener);
       return () => {
         listeners.delete(listener);
+      };
+    },
+
+    onEvent(listener) {
+      eventListeners.add(listener);
+      return () => {
+        eventListeners.delete(listener);
       };
     },
 

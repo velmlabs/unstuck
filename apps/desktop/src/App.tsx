@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPkceSession, exchangeCloudAuth, type NativeAuth, type PkceSession, type StoredAuthSession } from './auth';
 import type {
   ActivityEntry,
@@ -9,15 +9,20 @@ import type {
   SidecarStatusState,
 } from './bridge';
 import { createCloudApi, type CloudApi, type CloudTransport } from './cloud-api';
+import { createCuState, type CuBridge } from './computer-use';
 import { EngineError } from './components/EngineError';
 import { Sidebar } from './components/Sidebar';
 import { UpdateBanner } from './components/UpdateBanner';
 import { cancelTakeover } from './cancel';
+import { windowOfQuestion, type CuWindows } from './cu-question';
 import { createInboxPoller, validateViewerUrl, type InboxFetch, type InboxPoller, type InboxState } from './inbox';
 import { isMac } from './platform';
 import { Approve } from './screens/Approve';
 import { Billing } from './screens/Billing';
 import { Browsers } from './screens/Browsers';
+import { ComputerUse } from './screens/ComputerUse';
+import { CuApprove } from './screens/CuApprove';
+import { CuNeedsYou } from './screens/CuNeedsYou';
 import { Devices } from './screens/Devices';
 import { SetupGuide } from './screens/SetupGuide';
 import { History } from './screens/History';
@@ -45,6 +50,7 @@ import type { UpdateStatus, Updates } from './updates';
 const TAB_TITLES: Record<HubTab, string> = {
   overview: 'Overview',
   browsers: 'Browsers & Sessions',
+  'computer-use': 'Computer use',
   inbox: 'Live Inbox',
   devices: 'Devices',
   history: 'History',
@@ -54,7 +60,10 @@ const TAB_TITLES: Record<HubTab, string> = {
   settings: 'Settings',
 };
 
-export type WindowKind = 'main' | 'approve' | 'needs-you';
+/** The tabs that work without an account. */
+const SIGNED_OUT_TABS: readonly HubTab[] = ['browsers', 'computer-use', 'settings'];
+
+export type WindowKind = 'main' | 'approve' | 'needs-you' | 'cu-approve' | 'cu-needs-you';
 
 export interface AuxiliaryWindows {
   openApprove: () => Promise<void>;
@@ -88,7 +97,14 @@ export interface AppProps {
   /** This computer's name from the OS (Rust `system_computer_name`); replaces the default "My Computer". */
   getComputerName?: () => Promise<string | null>;
   updates?: Updates;
+  /** Computer use. Already started, and it runs for as long as the window does. */
+  computerUse?: CuBridge;
+  cuWindows?: CuWindows;
 }
+
+const EMPTY_CU_STATE = createCuState();
+const noCuState = () => EMPTY_CU_STATE;
+const noCuUpdates = () => () => undefined;
 
 const defaultCopyText = async (text: string) => {
   await navigator.clipboard?.writeText(text);
@@ -126,6 +142,8 @@ export function App({
   inboxPollIntervalMs,
   getComputerName,
   updates,
+  computerUse,
+  cuWindows,
 }: AppProps) {
   const settingsStore = useMemo(() => providedStore ?? createBrowserSettingsStore(), [providedStore]);
   const [settings, setSettings] = useState<LocalSettings>(() => settingsStore.load());
@@ -144,6 +162,7 @@ export function App({
   const [initialApprove, setInitialApprove] = useState<PendingApproval | null>(null);
   const [initialNeedsYou, setInitialNeedsYou] = useState<NeedsYouPrompt | null>(null);
   const [inboxState, setInboxState] = useState<InboxState>(EMPTY_INBOX_STATE);
+  const cuState = useSyncExternalStore(computerUse?.subscribe ?? noCuUpdates, computerUse?.getState ?? noCuState);
   const inboxPollerRef = useRef<InboxPoller | null>(null);
   const pendingPkceRef = useRef<PkceSession | null>(null);
   const openApprovalIdRef = useRef<string | null>(null);
@@ -200,7 +219,7 @@ export function App({
 
   // Load initial prompt for auxiliary windows
   useEffect(() => {
-    if (windowKind === 'main' || !windows?.getInitialPrompt) return;
+    if ((windowKind !== 'approve' && windowKind !== 'needs-you') || !windows?.getInitialPrompt) return;
     let cancelled = false;
     void windows.getInitialPrompt(windowKind).then((prompt) => {
       if (cancelled || !prompt) return;
@@ -276,6 +295,15 @@ export function App({
       void windows.closeAuxiliary('needs-you');
     }
   }, [windowKind, windows, sidecarState.needsYou]);
+
+  // The windows of computer use open here and close themselves: only they know whether another question came.
+  const cuQuestion = cuState.question;
+  const openCuQuestionRef = useRef<typeof cuQuestion>(null);
+  useEffect(() => {
+    if (windowKind !== 'main' || !cuWindows || !cuQuestion || openCuQuestionRef.current === cuQuestion) return;
+    openCuQuestionRef.current = cuQuestion;
+    void cuWindows.open(windowOfQuestion(cuQuestion));
+  }, [windowKind, cuWindows, cuQuestion]);
 
   useEffect(() => {
     if (sidecarState.lastError?.error === 'auth_revoked' && session) {
@@ -483,6 +511,23 @@ export function App({
     );
   }
 
+  if (windowKind === 'cu-approve' || windowKind === 'cu-needs-you') {
+    if (!computerUse || !cuWindows) return null;
+    const Question = windowKind === 'cu-approve' ? CuApprove : CuNeedsYou;
+    return <Question bridge={computerUse} windows={cuWindows} />;
+  }
+
+  const computerUseScreen = computerUse ? (
+    <ComputerUse
+      state={cuState}
+      bridge={computerUse}
+      onShowQuestion={() => {
+        if (cuQuestion) void cuWindows?.open(windowOfQuestion(cuQuestion));
+      }}
+      openExternal={openExternal}
+    />
+  ) : null;
+
   const updateBanner = updates ? (
     <UpdateBanner
       status={updateStatus}
@@ -506,6 +551,7 @@ export function App({
   }
 
   if (!session) {
+    const openTab = SIGNED_OUT_TABS.includes(activeTab) ? activeTab : 'overview';
     const authContent =
       authView === 'own-relay' ? (
         <OwnRelay
@@ -586,7 +632,7 @@ export function App({
       <div className="hub-layout">
         <Sidebar
           mode="signed-out"
-          activeTab={activeTab === 'browsers' || activeTab === 'settings' ? activeTab : 'overview'}
+          activeTab={openTab}
           status={sidecarState.status}
           computerName={settings.computerName}
           profileCount={sidecarState.profiles.length}
@@ -601,7 +647,7 @@ export function App({
         <div className="hub-shell">
           <header className="topbar">
             <div className="topbar-title">
-              <span>{activeTab === 'browsers' || activeTab === 'settings' ? TAB_TITLES[activeTab] : 'Connect Unstuck Desktop'}</span>
+              <span>{openTab === 'overview' ? 'Connect Unstuck Desktop' : TAB_TITLES[openTab]}</span>
               <span className="topbar-crumb">{settings.computerName}</span>
             </div>
             <div className="topbar-actions">
@@ -644,6 +690,8 @@ export function App({
                   onOpenBrowser={(profileId) => bridge.openAgentBrowser(profileId)}
                   onStopAgent={() => bridge.stopAgent()}
                 />
+              ) : activeTab === 'computer-use' ? (
+                computerUseScreen
               ) : activeTab === 'settings' ? (
                 <Settings
                   mode="self-hosted"
@@ -805,6 +853,8 @@ export function App({
             onStopAgent={() => bridge.stopAgent()}
           />
         ) : null}
+
+        {activeTab === 'computer-use' ? computerUseScreen : null}
 
         {activeTab === 'inbox' && session.mode === 'cloud' ? (
           <Inbox

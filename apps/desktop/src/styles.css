@@ -1056,6 +1056,46 @@ body {
   white-space: nowrap;
 }
 
+/* Computer use. What the engine says can be long and hold anything that is on the screen. */
+.cu-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* A question window: its text scrolls, its buttons stay in view. */
+.cu-question {
+  height: 100vh;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cu-question h1 {
+  margin: 0;
+  max-height: 40vh;
+  overflow-y: auto;
+  font-size: 16px;
+  outline: none;
+  overflow-wrap: anywhere;
+}
+
+.cu-question-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.cu-question-body img {
+  max-width: 100%;
+  align-self: flex-start;
+}
+
+.cu-question-body .code-block {
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
 /* Modal backdrop */
 .modal-backdrop {
   position: fixed;

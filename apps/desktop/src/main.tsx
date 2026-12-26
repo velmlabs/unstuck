@@ -23,11 +23,12 @@ const updates = createTauriUpdates({ invoke, listen });
 // Listens from the start, so that nothing computer use says is missed. A window that may not read the snapshot
 // goes on without it.
 const computerUse = createCuBridge(createCuTransport({ invoke, listen }));
-void computerUse.start().catch(() => undefined);
+const computerUseListening = computerUse.start().catch(() => undefined);
 
 const params = new URLSearchParams(window.location.search);
 const rawKind = params.get('window');
-const windowKind: WindowKind = rawKind === 'approve' || rawKind === 'needs-you' ? rawKind : 'main';
+const AUXILIARY_KINDS: readonly WindowKind[] = ['approve', 'needs-you', 'cu-approve', 'cu-needs-you'];
+const windowKind: WindowKind = AUXILIARY_KINDS.find((kind) => kind === rawKind) ?? 'main';
 
 const rootEl = document.getElementById('root');
 if (rootEl) {
@@ -66,6 +67,20 @@ if (rootEl) {
           },
           getInitialPrompt: async (label) =>
             invoke<PendingApproval | NeedsYouPrompt | null>('window_get_prompt', { label }).catch(() => null),
+        }}
+        computerUse={computerUse}
+        cuWindows={{
+          open: async (label) => {
+            await invoke(label === 'cu-approve' ? 'window_open_cu_approve' : 'window_open_cu_needs_you').catch(() => undefined);
+          },
+          close: async (label) => {
+            await invoke('window_close_auxiliary', { label }).catch(() => undefined);
+          },
+          // Read after listening began: a question that closes later is then heard of, not left on the screen.
+          getPrompt: async (label) => {
+            await computerUseListening;
+            return invoke('window_get_prompt', { label });
+          },
         }}
         getComputerName={() => invoke<string | null>('system_computer_name').catch(() => null)}
         subscribeDeepLink={(handler) =>

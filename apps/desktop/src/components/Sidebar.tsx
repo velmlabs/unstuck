@@ -54,6 +54,14 @@ function TabIcon({ id }: { id: HubTab }): ReactNode {
           <path d="M12.5 3a17 17 0 0 1 0 18" />
         </svg>
       );
+    case 'computer-use':
+      return (
+        <svg {...common}>
+          <rect x="2" y="4" width="20" height="13" rx="2" />
+          <line x1="8" y1="21" x2="16" y2="21" />
+          <line x1="12" y1="17" x2="12" y2="21" />
+        </svg>
+      );
     case 'history':
     case 'activity':
       return (
@@ -97,10 +105,11 @@ function TabIcon({ id }: { id: HubTab }): ReactNode {
 const SIGNED_OUT_TABS: TabDescriptor[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'browsers', label: 'Browsers & Sessions' },
+  { id: 'computer-use', label: 'Computer use' },
   { id: 'settings', label: 'Settings' },
 ];
 
-const WORKSPACE_IDS = new Set<HubTab>(['overview', 'inbox', 'browsers']);
+const WORKSPACE_IDS = new Set<HubTab>(['overview', 'inbox', 'browsers', 'computer-use']);
 const MANAGEMENT_IDS = new Set<HubTab>(['history', 'activity', 'keys', 'devices', 'billing']);
 const SYSTEM_IDS = new Set<HubTab>(['settings']);
 
