@@ -117,7 +117,7 @@ const browser = await chromium.connectOverCDP(rb.wsEndpoint); // Playwright, Pup
 ## 📱 How the person gets the link
 
 - **Local, free, no account:** the link opens on the machine your agent runs on (and your local network).
-- **Unstuck Cloud:** set `UNSTUCK_API_KEY` (free key at [unstuck.sh](https://unstuck.sh), 100 takeovers a month) and the link opens on any phone, with an alert by Telegram (recommended), phone notification, browser or email ([phone alerts](https://unstuck.sh/docs/alerts/)). Or [self-host the relay](https://unstuck.sh/docs/self-host/).
+- **Unstuck Cloud:** set `UNSTUCK_API_KEY` (free key at [unstuck.sh](https://unstuck.sh), 100 takeovers and runs a month) and the link opens on any phone, with an alert by Telegram (recommended), phone notification, browser or email ([phone alerts](https://unstuck.sh/docs/alerts/)). Or [self-host the relay](https://unstuck.sh/docs/self-host/).
 
 Beyond CAPTCHAs: [sign-in approvals](https://unstuck.sh/docs/approvals/) finish by themselves once the person approves on their phone, and [questions](https://unstuck.sh/docs/questions/) ask for a decision with no page at all.
 

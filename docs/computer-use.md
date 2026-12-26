@@ -1,6 +1,6 @@
 # Computer use in Unstuck Desktop
 
-An agent works for you in the apps on an Android phone or on this computer. You give it a goal, watch it, and can stop it at any time. [An agent of yours](#let-your-agent-use-this-computer) can give this computer a goal too. It asks you before it does anything that others will see.
+An agent works for you in the apps on an Android phone or on this computer. You give it a goal, watch it, and can stop it at any time. [An agent of yours](#let-your-agent-use-this-computer) can give this computer a goal too. The agent on this computer asks you before it does anything that others will see, whoever gave it the goal.
 
 It is all on one page: **Devices**. **This computer** is the first device; the others are the phones you add.
 
@@ -95,27 +95,27 @@ try {
 }
 ```
 
-**What you see.** The device's page and every question say **Started by** and the name you gave the agent. Goals without that label are your own. **Stop** works on both. **Connected now** in the list of devices shows which agents are connected. The computer stays awake while an agent's goal runs or waits for you.
+**What you see.** The device's page and every question say **Started by** and the name you gave the agent. Goals without that label are your own. **Stop** works on both. **Connected now** in the list of devices shows which agents are connected. The computer stays awake while an agent's goal runs, waits for you or is paused by you, but not while the agent itself has paused it.
 
 **What the agent can do**
 
 | Command | What it does |
 |---|---|
-| `goal "<text>"` | Starts a goal and waits for its result. Ctrl+C stops the goal |
+| `goal "<text>"` | Starts a goal and waits for its result. Ctrl+C stops the goal; after 10 seconds without an answer it gives up and says that the goal may still be running |
 | `status` | Shows what the computer is doing, and the agent's own goal |
 | `pause`, `resume` | Pauses its own goal, or goes on with it. It can't undo a pause that you made |
-| `stop` | Stops its own goal |
+| `stop` | Stops its own goal. For a goal of another shell this works only when that shell is gone |
 | `apps` | Lists the apps and which ones you ticked. Refused while a goal runs |
 
 All of them start with `unstuck desktop`.
 
-**What it can't do.** It can never approve anything or answer a question; only you can, on this computer. It gets the progress of its own goal, but no questions and no answers: it is only told that a person has to answer. After you wrote an answer, it is only told whether the goal succeeded. After an approval or a takeover, the text of the result can still say what happened. It can't see or stop the goals of others, yours included.
+**What it can't do.** It can never approve anything or answer a question; only you can, on this computer. It gets the progress of its own goal, and that can contain text from the screen, such as the names of buttons and what was typed. It gets no questions and no answers: it is only told that a person has to answer. After you wrote an answer, it is only told whether the goal succeeded. After an approval or a takeover, the text of the result can still say what happened. It can't see or stop the goals of others, yours included.
 
-**One connection at a time.** For now, one agent at a time can be connected to this computer, for a browser or for computer use. So while `goal` runs in one shell, another shell can't connect to stop it. Press Ctrl+C in the first shell, or click **Stop** on the desktop; both always work. A stopped goal ends before its next step; while the model is still thinking, that can take until it has answered. When a shell has ended, it can take up to 30 seconds until the next one gets in; until then it is told `desktop_busy`. If the connection was lost, the goal goes on: connect again with `status` or `stop`. A result that came in the meantime is shown then.
+**One connection at a time.** For now, one agent at a time can be connected to this computer, for a browser or for computer use. So while `goal` runs in one shell, another shell can't connect to stop it. Press Ctrl+C in the first shell, or click **Stop** on the desktop; both always work. A stopped goal ends before its next step; while the model is still thinking, that can take until it has answered. A connection without a goal under way ends after 10 minutes. When a shell has ended, it can take up to 30 seconds until the next one gets in; until then it is told `desktop_busy`. If the connection was lost, the goal goes on: connect again with `status` or `stop`. A result that came in the meantime is shown then, if the connection was closed. When the agent's machine only vanished, for example because it lost its network or power, the result can be lost.
 
 **Remove an agent** under **Devices** and its connection ends at once. A goal of it that is under way is stopped.
 
-**What it costs.** Nothing on your own relay. Through Unstuck Cloud, a goal of an agent costs 1 credit once the work begins on the computer: it has looked at the screen and made its plan. If it never gets that far, it costs nothing. A goal that is stopped while it makes its plan can still cost 1 credit, because the plan is finished first. Goals that you type on the desktop are free, and so is stopping. The first 100 takeovers and goals of agents in a month are free. You pay the model services yourself, as always.
+**What it costs.** Nothing on your own relay. Through Unstuck Cloud, a goal of an agent costs 1 credit, taken once: when its plan is made, when something is done on the computer, or when you are asked or called for, whichever comes first. If the goal is stopped or ends before any of these, it costs nothing. Goals that you type on the desktop are free, and so is stopping. The first 100 takeovers and goals of agents in a month are free. You pay the model services yourself, as always.
 
 ## Remove a phone
 
@@ -131,7 +131,7 @@ Text and pictures of the phone's screen, and sound it plays when the agent liste
 
 All of this can include names, messages and anything else that is on the screen. While an app that you did not tick is in front, the agent sends only its name, except for the system's own permission windows. The terms of both services apply. **Settings** shows their addresses; the app has no choice of other services.
 
-**Nothing of this goes to Unstuck:** no goal, text, picture or sound, and no question of the agent or your answer. When [an agent of yours](#let-your-agent-use-this-computer) starts a goal, the goal, its progress and its result travel between that agent and this computer, encrypted with the device key. Unstuck Cloud can't read them; it only counts that there was a goal. Questions show on this computer only, not as an alert on your phone.
+**Nothing of this goes to Unstuck:** no goal, text, picture or sound, and no question of the agent or your answer. When [an agent of yours](#let-your-agent-use-this-computer) starts a goal, the goal, its progress and its result travel between that agent and this computer, encrypted with the device key. Unstuck Cloud can't read them. It keeps a record of each goal (which computer, when it began and ended, and whether the free allowance or a credit paid for it) and of the connection (its API key, its times and how much data went through). Questions show on this computer only, not as an alert on your phone.
 
 These stay on this computer: the live picture, and the logs and pictures of questions, until you click **Delete logs and pictures** in the device's settings.
 
