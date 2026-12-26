@@ -150,7 +150,8 @@ export function LivePicture({ source, live, working, viewOnly, phone, label, onB
       {image && hands ? (
         <div className="live-surface" ref={surface}>
           {image}
-          <form>
+          {/* Enter in a read-only box would submit it, and load the app anew. */}
+          <form onSubmit={(e) => e.preventDefault()}>
             {/* React never reads it: what is typed goes to the phone only. It keeps the focus while the picture is late. */}
             <input aria-label={`Keyboard for ${label}`} aria-describedby={hands.hint} disabled={!wanted} readOnly={!active} />
           </form>

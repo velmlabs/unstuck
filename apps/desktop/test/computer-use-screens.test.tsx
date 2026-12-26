@@ -935,6 +935,7 @@ describe('Devices page', () => {
     ['needs the person', 'Brand B', approval('q')],
     ['works', 'Brand B', phoneStatus('agent', { goal: 'x' })],
     ['is paused', 'Brand B', phoneStatus('agent', { goal: 'x', paused: true })],
+    ['is first, and not on one with an old pause', 'This computer', phoneStatus('ready', { paused: true })],
   ] as const)('opens on the device that %s', async (_what, name, event) => {
     const app = await open('main', { phones: [A, B] });
     await app.emitFrom('phone-a', phoneStatus('ready'));
@@ -1508,6 +1509,8 @@ describe('Taking over a phone', () => {
     const { app, say, draw } = await openPhone();
     const working = phoneStatus('agent', { goal: 'share', watching: true });
     await say(working);
+    // Where Start leaves it. Nobody writes there now.
+    container.querySelector<HTMLElement>('[aria-label="Goal"]')!.focus();
     await click('Take over');
     expect(app.sent).toEqual([{ t: 'pause' }]);
     expect(container.textContent).toContain('The agent pauses before its next step. Then you control this phone.');
@@ -1517,12 +1520,14 @@ describe('Taking over a phone', () => {
     await say({ ...working, paused: true, takeover: true });
     await draw(2);
     expect(controls()).toBe(true);
+    expect(document.activeElement).toBe(keyboard());
     expect(container.textContent).toContain('The agent is paused until you give the phone back.');
     expect(button('Resume')).toBeUndefined();
     expect(button('Stop')).toBeDefined();
     await tap();
     expect(inputs(app)).toEqual(TAP);
     await wait(800);
+    await draw(3);
     await click('Give back');
     expect(app.sent.at(-1)).toEqual({ t: 'resume' });
     expect(controls()).toBe(false);
@@ -1531,7 +1536,7 @@ describe('Taking over a phone', () => {
     expect(button('Pause')).toBeDefined();
   });
 
-  it('gives no control by a pause alone, and starts no paused goal later', async () => {
+  it('gives no control by a pause alone, and ends one that outlived its goal', async () => {
     const { app, say, draw } = await openPhone();
     const paused = phoneStatus('agent', { goal: 'share', watching: true, paused: true, takeover: true });
     await say(paused);
@@ -1544,17 +1549,67 @@ describe('Taking over a phone', () => {
     await draw(3);
     expect(controls()).toBe(true);
     // The goal ended all the same, and its pause was left.
+    app.sent.length = 0;
     await say(result(), ready({ paused: true }));
     expect(controls()).toBe(false);
-    await wait(800);
-    app.sent.length = 0;
+    expect(app.sent).toEqual([{ t: 'resume' }]);
+    expect(cardOf('Brand A').textContent).toContain('Ready');
+  });
+
+  it.each([
+    ['ends', 'Take over', ['resume', 'needs_you_answer']],
+    ['leaves', 'Pause', ['needs_you_answer']],
+  ])('%s the pause that came from "%s" when a question for the person is answered', async (_what, by, expected) => {
+    for (const label of ['Done', "I can't"]) {
+      const { app, say, draw } = await openPhone();
+      const working = phoneStatus('agent', { goal: 'share', watching: true });
+      await say(working);
+      await click(by);
+      expect(app.sent).toEqual([{ t: 'pause' }]);
+      const paused = by === 'Pause';
+      if (paused) {
+        // The person can take over the paused phone too: it is still their pause.
+        await say({ ...working, paused, takeover: true });
+        await click('Take over');
+      }
+      // The agent got to a question before it got to a place to pause.
+      await say({ ...working, paused: true }, need('q', 'takeover'), phoneStatus('needs_you', { goal: 'share', watching: true, paused: true, takeover: true }));
+      await wait(800);
+      await click('Take over');
+      await draw(2);
+      await wait(800);
+      app.sent.length = 0;
+      await click(label);
+      expect(app.sent.map((m) => m.t)).toEqual(expected);
+      await say(closed('q'), { ...working, paused });
+      expect(button('Give back')).toBeUndefined();
+      expect(button(paused ? 'Resume' : 'Pause')).toBeDefined();
+      act(() => root?.unmount());
+      root = null;
+    }
+  });
+
+  it('lets the person give the phone back when the question was answered in its window', async () => {
+    const { app, say } = await openPhone();
+    const paused = phoneStatus('agent', { goal: 'share', watching: true, paused: true });
+    await say(phoneStatus('agent', { goal: 'share', watching: true }));
     await click('Take over');
-    expect(app.sent.map((m) => m.t)).toEqual(['resume', 'takeover']);
-    await say(HANDS, taken, closed('mine'), ready({ paused: true }));
-    app.sent.length = 0;
-    await type('[aria-label="Goal"]', 'share');
-    await click('Start');
-    expect(app.sent.map((m) => m.t)).toEqual(['resume', 'goal']);
+    await say(paused, need('q', 'takeover'));
+    await wait(800);
+    await click('Take over');
+    await say(closed('q'), { ...paused, takeover: true });
+    await wait(800);
+    await click('Give back');
+    expect(app.sent.at(-1)).toEqual({ t: 'resume' });
+  });
+
+  it('does not open an empty page when Enter is pressed while the picture is late', async () => {
+    await takeOver();
+    await windowHas('blur');
+    expect(keyboard().readOnly).toBe(true);
+    const submit = new Event('submit', { bubbles: true, cancelable: true });
+    keyboard().form!.dispatchEvent(submit);
+    expect(submit.defaultPrevented).toBe(true);
   });
 
   it('offers it for a question of the agent, with both answers', async () => {

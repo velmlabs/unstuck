@@ -100,7 +100,7 @@ export function deviceLabel(enabled: boolean, { status, question, takeover, goal
   if (!enabled && !goalSent && !status?.goal) return 'Off';
   if (!status || status.state === 'offline') return 'Not connected';
   if (takeover) return 'Taken over';
-  if (status.paused) return 'Paused';
+  if (status.paused && (status.goal || goalSent)) return 'Paused';
   if (status.state === 'needs_you') return 'Needs you';
   return status.state === 'agent' || goalSent ? 'Working' : 'Ready';
 }

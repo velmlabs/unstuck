@@ -1287,6 +1287,20 @@ body {
   grid-template: 'head' auto 'bar' auto 'screen' auto 'work' 1fr / minmax(0, 1fr);
 }
 
+/* Four buttons fit beside the phone during a goal. */
+.device-view-phone form :is(.between, .row) {
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.device-view-phone form .between > :first-child {
+  margin-right: auto;
+}
+
+.device-view-phone form .btn {
+  padding-inline: 10px;
+}
+
 .device-goal {
   display: block;
   width: 100%;

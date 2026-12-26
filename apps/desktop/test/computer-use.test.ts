@@ -357,6 +357,98 @@ describe('createCuBridge', () => {
     expect(bridge.getState().takeoverAsked).toBe(false);
   });
 
+  it('gives back only after the input that is on its way, but does not wait for ever', async () => {
+    vi.useFakeTimers();
+    try {
+      for (const last of ['resume', 'needs_you_answer'] as const) {
+        const f = fake();
+        const bridge = createCuBridge(f.transport);
+        const begun: string[] = [];
+        let finish = () => undefined as void;
+        f.transport.send = (m) => {
+          begun.push(m.t);
+          return m.t === 'text' ? new Promise((resolve) => void (finish = resolve)) : Promise.resolve();
+        };
+        const end = () => (last === 'resume' ? bridge.resume() : bridge.answer('1', { outcome: 'done' }));
+        void bridge.input({ t: 'text', text: 'a' });
+        void end();
+        await vi.advanceTimersByTimeAsync(500);
+        expect(begun).toEqual(['text']);
+        finish();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(begun).toEqual(['text', last]);
+        void bridge.input({ t: 'text', text: 'stuck' });
+        void end();
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(begun).toEqual(['text', last, 'text', last]);
+      }
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ends a pause during a goal when a picture shows that the device has done the input', async () => {
+    vi.useFakeTimers();
+    try {
+      const f = fake();
+      const bridge = createCuBridge(f.transport);
+      await bridge.start();
+      const held = { ...status('agent', 'share'), paused: true, takeover: true } as CuEvent;
+      let n = 0;
+      const picture = (): CuEvent => ({ t: 'picture', n: (n += 1), w: 1, h: 1, jpeg: 'x' });
+      const resumes = () => f.sent.filter((m) => m.t === 'resume').length;
+      f.emit(held);
+      await bridge.input({ t: 'text', text: 'a' });
+      void bridge.resume();
+      await vi.advanceTimersByTimeAsync(100);
+      // This one was taken before the input came.
+      f.emit(picture());
+      await vi.advanceTimersByTimeAsync(400);
+      expect(resumes()).toBe(0);
+      f.emit(picture());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(resumes()).toBe(1);
+      // Nothing is on its way, and letting a key go does nothing on the device.
+      await bridge.input({ t: 'key', action: 'up', key: 'a', modifiers: 0 });
+      await bridge.resume();
+      expect(resumes()).toBe(2);
+      // No picture comes.
+      await bridge.input({ t: 'text', text: 'b' });
+      void bridge.resume();
+      await vi.advanceTimersByTimeAsync(2900);
+      expect(resumes()).toBe(2);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(resumes()).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('ends a pause that outlived its goal, in the main window only', async () => {
+    const paused = { ...status('ready'), paused: true } as CuEvent;
+    const working = { ...status('agent', 'share'), paused: true } as CuEvent;
+    const done: CuEvent = { t: 'result', ok: false, confirmed: false, cancelled: true, text: 'x', seconds: 1, dollars: 0 };
+    for (const [events, expected] of [
+      [[paused], 1],
+      [[working], 0],
+      [[working, done, paused], 1],
+      [[working, paused, done], 1],
+    ] as const) {
+      const f = fake();
+      const bridge = createCuBridge(f.transport);
+      await bridge.start();
+      f.emit(...events);
+      await vi.waitFor(() => expect(f.sent.filter((m) => m.t === 'resume').length).toBeGreaterThanOrEqual(expected));
+      expect(f.sent.some((m) => m.t === 'resume')).toBe(expected > 0);
+    }
+    const f = fake();
+    await createCuBridge(f.transport, { controlsPicture: false }).start();
+    f.emit(paused);
+    await Promise.resolve();
+    expect(f.sent).toEqual([]);
+  });
+
   it('sends input in the order it was made, one at a time, and says nothing about what fails', async () => {
     const f = fake();
     const bridge = createCuBridge(f.transport);

@@ -43,6 +43,15 @@ const PHONE_KEYS = [
   ['Home', 'BrowserHome'],
 ] as const;
 
+/** What the person took over the phone for while a goal is under way. */
+interface HandsFor {
+  /** The goal, and whether taking over is what paused it. */
+  goal: 'paused by it' | 'paused before' | null;
+  /** A question of the agent, by its id. */
+  question: string | null;
+}
+const NO_HANDS: HandsFor = { goal: null, question: null };
+
 /** They only need an app to write in, or none. */
 const READY_MADE_GOALS = [
   'Write a note that says hello and save it',
@@ -69,8 +78,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   const root = useRef<HTMLElement | null>(null);
   const startedAt = useRef(-Infinity);
   const [sendError, setSendError] = useState<string | null>(null);
-  /** What the person took over the phone for: a question of the agent by its id, or a goal. */
-  const [handsFor, setHandsFor] = useState<string | null>(null);
+  const [hands, setHands] = useState(NO_HANDS);
   /** The picture takes the mouse and keyboard. */
   const [isActive, setIsActive] = useState(false);
   /** A second click of a double click must not undo the first. */
@@ -89,7 +97,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   const isPaused = Boolean(status?.paused);
   const isTaken = isLive && status.takeover;
   const handsQuestion = question?.t === 'needs_you' && question.kind === 'takeover' ? question.id : null;
-  const wantsHands = takeover !== null || (underWay && handsFor === (handsQuestion ?? 'goal'));
+  const wantsHands = takeover !== null || (underWay && (handsQuestion ? hands.question === handsQuestion : hands.goal !== null));
   const canStart = canWrite && isReady && takeover === null && !state.takeoverAsked && !state.appsAsked && goal.trim() !== '';
 
   // At each start of the engine as well. Not during a goal: the engine does one thing at a time.
@@ -104,10 +112,10 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
 
   // The end of a goal or of its pause ends what the person wanted, whoever ended it.
   useEffect(() => {
-    if (!underWay) setHandsFor(null);
+    if (!underWay) setHands(NO_HANDS);
   }, [underWay]);
   useEffect(() => {
-    if (isPaused) return () => setHandsFor(null);
+    if (isPaused) return () => setHands(NO_HANDS);
   }, [isPaused]);
 
   const isIn = isActive && wantsHands;
@@ -118,8 +126,8 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
     if (!isIn || hasEntered.current) return;
     hasEntered.current = true;
     // Whoever writes a goal meanwhile goes on with it.
-    if (!document.activeElement?.matches(GOAL_BOX)) setFocus({ on: PICTURE });
-  }, [isIn, wantsHands]);
+    if (underWay || !document.activeElement?.matches(GOAL_BOX)) setFocus({ on: PICTURE });
+  }, [isIn, wantsHands, underWay]);
 
   function setGoal(text: string) {
     drafts.set(device.id, text);
@@ -173,32 +181,36 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
     startedAt.current = performance.now();
     // Not on Stop: another press of the same key would end the goal.
     setFocus({ on: GOAL_BOX });
-    if (await send(() => afterPause(() => bridge.sendGoal(goal.trim())))) setGoal('');
-  }
-
-  /** A goal can end while it is paused. The engine keeps the pause for what comes next. */
-  async function afterPause(action: () => Promise<void>) {
-    if (isPaused && !underWay) await bridge.resume();
-    await action();
+    if (await send(() => bridge.sendGoal(goal.trim()))) setGoal('');
   }
 
   /** Takes over or gives back. */
-  async function hand(next: string | null, action: () => Promise<void>) {
+  async function hand(next: HandsFor, action: () => Promise<void>) {
     if (performance.now() - handedAt.current < ANSWER_AFTER_MS) return;
     handedAt.current = performance.now();
-    setHandsFor(next);
+    setHands(next);
     if (await send(action)) return;
     handedAt.current = -Infinity;
-    setHandsFor(handsFor);
+    setHands(hands);
   }
 
   function handleTakeOver() {
-    if (!underWay) void hand(null, () => afterPause(() => bridge.takeOver()));
-    else void hand(handsQuestion ?? 'goal', async () => (handsQuestion || isPaused ? undefined : bridge.pause()));
+    if (!underWay) void hand(NO_HANDS, () => bridge.takeOver());
+    else if (handsQuestion) void hand({ ...hands, question: handsQuestion }, async () => undefined);
+    else if (isPaused) void hand({ goal: 'paused before', question: null }, async () => undefined);
+    else void hand({ goal: 'paused by it', question: null }, () => bridge.pause());
   }
 
   function handleGiveBack() {
-    void hand(null, () => (takeover === null ? bridge.resume() : bridge.answer(takeover, { outcome: 'done' })));
+    void hand(NO_HANDS, () => (takeover === null ? bridge.resume() : bridge.answer(takeover, { outcome: 'done' })));
+  }
+
+  /** The agent can ask before it comes to the pause that taking over began. The answer ends that too. */
+  function answerHands(id: string, outcome: 'done' | 'cant_solve') {
+    void hand(NO_HANDS, async () => {
+      if (hands.goal === 'paused by it') await bridge.resume();
+      await bridge.answer(id, { outcome });
+    });
   }
 
   function pressOnPhone(key: string) {
@@ -353,15 +365,10 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   if (isPhone && wantsHands && handsQuestion) {
     handsButtons = (
       <>
-        <button type="button" className="btn" onClick={() => void hand(null, () => bridge.answer(handsQuestion, { outcome: 'cant_solve' }))}>
+        <button type="button" className="btn" onClick={() => answerHands(handsQuestion, 'cant_solve')}>
           I can&apos;t
         </button>
-        <button
-          type="button"
-          className="btn btn-primary"
-          data-focus="hands"
-          onClick={() => void hand(null, () => bridge.answer(handsQuestion, { outcome: 'done' }))}
-        >
+        <button type="button" className="btn btn-primary" data-focus="hands" onClick={() => answerHands(handsQuestion, 'done')}>
           Done
         </button>
       </>

@@ -200,12 +200,17 @@ export interface CuBridge {
 }
 
 export interface CuBridgeOptions {
-  /** False in the question windows: only the main window may start and stop the live picture. */
+  /** False in the question windows: only the main window may start and stop the live picture, and end a pause. */
   controlsPicture?: boolean;
 }
 
 /** How often a device that is not connected is looked for while somebody waits for its picture. */
 const LOOK_AGAIN_MS = 3000;
+
+/** Longer than this, what ends the person's turn does not wait for their input. */
+const INPUT_WAIT_MS = 3000;
+/** A picture that comes sooner after an input can have been taken before it. */
+const PICTURE_TAKES_MS = 300;
 
 /** The bridge to one device. */
 export function createCuBridge(transport: CuTransport, { controlsPicture = true }: CuBridgeOptions = {}): CuBridge {
@@ -223,6 +228,9 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
   let last = 0;
   /** The last input is on its way. */
   let inputSent: Promise<void> = Promise.resolve();
+  let inputAt = -Infinity;
+  /** The device still works on the input. Ends with a picture: the engine takes none while more input waits. */
+  let working: { done: Promise<void>; end: () => void } | null = null;
   let lookingAgain: ReturnType<typeof setInterval> | undefined;
 
   function setState(next: CuState): void {
@@ -242,11 +250,35 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
       // Everything arrives in order, so a lower number is not a late picture but a new count.
       if (event.n === last) return;
       last = event.n;
+      if (performance.now() - inputAt >= PICTURE_TAKES_MS) {
+        working?.end();
+        working = null;
+      }
     }
     setState(reduceCuEvent(state, event));
     if (event.t === 'status') lookAgainWhileOffline();
+    if (event.t === 'status' || event.t === 'result') endOldPause();
     for (const listener of eventListeners) listener(event);
   };
+
+  /** A goal can end while it is paused. The engine keeps the pause, also for its next start, and would begin the next goal with it. */
+  function endOldPause(): void {
+    if (controlsPicture && state.status?.paused && !state.status.goal && !state.goalSent) void resume().catch(() => undefined);
+  }
+
+  /** What the person typed just before still arrives. */
+  async function afterInput(cmd: AppToPlan6, input = inputSent): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([input, new Promise<void>((resolve) => void (timer = setTimeout(resolve, INPUT_WAIT_MS)))]);
+    clearTimeout(timer);
+    await transport.send(cmd);
+  }
+
+  function resume(): Promise<void> {
+    // At the end of a pause the engine drops the input that it has not come to. After an answer it does not.
+    const isHeld = state.status?.takeover && state.status.state === 'agent';
+    return afterInput({ t: 'resume' }, isHeld ? inputSent.then(() => working?.done) : inputSent);
+  }
 
   async function sayWatch(): Promise<void> {
     const on = watching;
@@ -355,12 +387,19 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
 
     stop: () => transport.send({ t: 'stop_agent' }),
     pause: () => transport.send({ t: 'pause' }),
-    resume: () => transport.send({ t: 'resume' }),
+    resume,
 
     askApps: () => ask('appsAsked', 'apps'),
     takeOver: () => ask('takeoverAsked', 'takeover'),
 
     input(input) {
+      if (input.t !== 'key' || input.action === 'down') {
+        inputAt = performance.now();
+        if (!working) {
+          let end = () => undefined as void;
+          working = { done: new Promise((resolve) => void (end = resolve)), end: () => end() };
+        }
+      }
       inputSent = inputSent.then(() => transport.send(input)).catch(() => undefined);
       return inputSent;
     },
@@ -385,7 +424,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
     },
 
     async answer(id, reply): Promise<void> {
-      await transport.send(
+      await afterInput(
         'text' in reply ? { t: 'needs_you_answer', id, text: reply.text } : { t: 'needs_you_answer', id, outcome: reply.outcome },
       );
     },

@@ -54,8 +54,9 @@ const show = async (options: Partial<LiveInputOptions> = {}) => {
 const surface = () => container.querySelector<HTMLElement>('[data-surface]')!;
 const input = () => container.querySelector('input')!;
 const frame = () => vi.advanceTimersByTime(20);
-const pointer = (type: string, x: number, y: number, more: MouseEventInit = {}) => {
-  const event = new MouseEvent(type, { clientX: x, clientY: y, bubbles: type !== 'pointerleave', cancelable: true, ...more });
+const pointer = (type: string, x: number, y: number, more: MouseEventInit & { pointerId?: number } = {}) => {
+  const event = new MouseEvent(type, { clientX: x, clientY: y, bubbles: type !== 'pointerleave', cancelable: true, buttons: type === 'pointermove' ? 1 : 0, ...more });
+  if (more.pointerId !== undefined) Object.defineProperty(event, 'pointerId', { value: more.pointerId });
   surface().dispatchEvent(event);
   return event;
 };
@@ -178,6 +179,40 @@ describe('useLiveInput with the mouse', () => {
     expect(sent).toHaveLength(3);
   });
 
+  it('follows one pointer only', async () => {
+    await show();
+    pointer('pointerdown', 200, 200, { pointerId: 1 });
+    pointer('pointerdown', 300, 300, { pointerId: 2 });
+    pointer('pointermove', 300, 310, { pointerId: 2 });
+    pointer('pointerleave', 90, 310, { pointerId: 2 });
+    pointer('pointerup', 300, 310, { pointerId: 2 });
+    frame();
+    expect(sent).toEqual([mouse('down', 200, 300)]);
+    pointer('pointerup', 200, 200, { pointerId: 1 });
+    expect(sent.slice(1)).toEqual([mouse('up', 200, 300)]);
+  });
+
+  it('lets the button go when a move says that it is up', async () => {
+    await show();
+    pointer('pointerdown', 200, 200);
+    pointer('pointermove', 210, 200);
+    // It was let go where nobody could hear it. The right one is still down.
+    pointer('pointermove', 300, 300, { buttons: 2 });
+    expect(sent.slice(1)).toEqual([mouse('move', 220, 300), mouse('up', 220, 300)]);
+  });
+
+  it('sends a move and the wheel before what is typed after them', async () => {
+    await show();
+    pointer('pointerdown', 200, 200);
+    pointer('pointermove', 210, 200);
+    key('keydown', 'a');
+    wheel(280, 370, 0, 10);
+    insert('insertFromPaste', 'b');
+    expect(sent.slice(1).map((m) => (m.t === 'mouse' ? m.action : m.t))).toEqual(['move', 'key', 'wheel', 'text']);
+    frame();
+    expect(sent).toHaveLength(5);
+  });
+
   it('scrolls by what the picture is smaller than the phone, once for each frame, and keeps the page still', async () => {
     await show();
     expect(wheel(280, 370, 0, 10).defaultPrevented).toBe(true);
@@ -250,6 +285,24 @@ describe('useLiveInput with the keyboard', () => {
     await show();
     expect(key('keydown', '@', { ctrlKey: true, altKey: true, altGraph: true }).defaultPrevented).toBe(true);
     expect(sent).toEqual([{ t: 'text', text: '@' }]);
+  });
+
+  it.each(['ctrlKey', 'metaKey'])('copies and cuts on the phone with %s, and pastes from this computer', async (modifier) => {
+    await show();
+    const modifiers = modifier === 'ctrlKey' ? 2 : 4;
+    for (const name of ['c', 'X']) {
+      sent.length = 0;
+      expect(key('keydown', name, { [modifier]: true }).defaultPrevented).toBe(true);
+      key('keydown', name, { [modifier]: true, repeat: true });
+      key('keyup', name, { [modifier]: true });
+      expect(sent).toEqual([
+        { t: 'key', action: 'down', key: name, modifiers },
+        { t: 'key', action: 'up', key: name, modifiers },
+      ]);
+    }
+    sent.length = 0;
+    expect(key('keydown', 'v', { [modifier]: true }).defaultPrevented).toBe(false);
+    expect(sent).toEqual([]);
   });
 
   it('leaves shortcuts of a Mac that no phone knows to the Mac', async () => {
