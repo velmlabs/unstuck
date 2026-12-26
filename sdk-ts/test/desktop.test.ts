@@ -1,5 +1,6 @@
 import http from 'node:http';
 import { createRequire } from 'node:module';
+import { inspect } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DESKTOP_SECRET_PREFIX,
@@ -19,6 +20,7 @@ import {
 import { Unstuck, UnstuckConfigError, UnstuckDesktopError, UnstuckError } from '../src/index';
 import { Unstuck as EdgeUnstuck } from '../src/edge';
 import { optionEnv } from '../src/options';
+import { InProcessUnstuck } from '../src/in-process';
 
 interface WsSocket {
   send(data: string | Uint8Array): void;
@@ -476,6 +478,33 @@ describe('a device key', () => {
     vi.stubEnv('UNSTUCK_DEVICE_KEY', cut);
     expect(await failure(self)).toBe('UNSTUCK_DEVICE_KEY is not a device key');
     expect(relay.getRequests()).toBe(0);
+  });
+
+  it('never shows when a client is inspected or serialised', async () => {
+    cleanups.push(async () => void vi.unstubAllEnvs());
+    const self = { relay: 'ws://127.0.0.1:9', agentKey: 'ak_1' };
+    const hidden = (client: unknown) => {
+      for (const text of [inspect(client, { depth: null, showHidden: false }), JSON.stringify(client)]) {
+        expect(text).not.toContain('udk_');
+        expect(text).not.toContain(LINE.slice(-20));
+      }
+    };
+    /** With the in-process engine started, so what it holds is looked at too. */
+    const started = (inner: unknown) => void (inner as { ensureEngine(): unknown }).ensureEngine();
+    const check = (deviceKey?: string) => {
+      const binary = new Unstuck({ ...self, deviceKey });
+      const inProcess = new Unstuck({ ...self, deviceKey, mode: 'in-process' });
+      const edge = new EdgeUnstuck({ ...self, deviceKey });
+      started((inProcess as unknown as { inProcess: unknown }).inProcess);
+      started((edge as unknown as { inner: unknown }).inner);
+      for (const client of [binary, inProcess, edge]) hidden(client);
+    };
+
+    check(LINE);
+    vi.stubEnv('UNSTUCK_DEVICE_KEY', LINE);
+    check();
+    hidden(new InProcessUnstuck(self, { UNSTUCK_DEVICE_KEY: LINE }));
+    hidden(new InProcessUnstuck({ ...self, deviceKey: LINE }, {}));
   });
 
   it('goes into the environment the options describe', () => {

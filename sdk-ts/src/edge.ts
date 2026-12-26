@@ -8,7 +8,7 @@ import { createWrap } from './browser/wrap';
 import type { WrapOptions, Wrapped } from './browser/options';
 import { openRemoteBrowserTransport, type RemoteBrowser, type RemoteBrowserOptions, type RemoteBrowserTransport } from './desktop';
 import { UnstuckConfigError } from './errors';
-import { validateOptions, type AskOptions, type TakeoverOptions, type UnstuckOptions } from './options';
+import { hideDeviceKey, validateOptions, type AskOptions, type TakeoverOptions, type UnstuckOptions } from './options';
 
 export type { UnstuckOptions, TakeoverLink, TakeoverOptions, AskOptions } from './options';
 export { UnstuckError, UnstuckEngineError, UnstuckConfigError, UnstuckRescueError, UnstuckDesktopError } from './errors';
@@ -30,8 +30,8 @@ export class Unstuck {
   constructor(opts: UnstuckOptions = {}) {
     validateOptions(opts);
     if (opts.mode === 'binary') throw new UnstuckConfigError('binary mode needs Node.js: this runtime loaded the in-process entry, which has no engine binary');
-    this.opts = opts;
-    this.inner = new InProcessUnstuck(opts, {});
+    this.opts = hideDeviceKey(opts);
+    this.inner = new InProcessUnstuck(this.opts, {});
     this.wrapper = createWrap({
       takeover: (page, o) => this.takeover(page, o),
       store: (profile) => {

@@ -21,7 +21,7 @@ import { openRemoteBrowser, openRemoteBrowserTransport, type RemoteBrowser, type
 import { resolveEnginePath, spawnEngine, type EngineProcess } from './engine-process';
 import { ENGINE_TOO_OLD_FOR_DESKTOP, UnstuckConfigError, UnstuckEngineError } from './errors';
 import { InProcessUnstuck } from './in-process';
-import { askParams, callUserOnLink, optionEnv, validateOptions, type AskOptions, type TakeoverLink, type TakeoverOptions, type UnstuckOptions } from './options';
+import { askParams, callUserOnLink, hideDeviceKey, optionEnv, validateOptions, type AskOptions, type TakeoverLink, type TakeoverOptions, type UnstuckOptions } from './options';
 
 export type { TakeoverLink, UnstuckOptions, AskOptions };
 
@@ -63,9 +63,11 @@ export class Unstuck {
   private readonly askLinks: Map<string, (l: TakeoverLink) => void> = new Map();
   private nextAskLink = 0;
   private readonly wrapper: ReturnType<typeof createWrap>;
+  private readonly opts: UnstuckOptions;
 
-  constructor(private readonly opts: UnstuckOptions = {}) {
+  constructor(opts: UnstuckOptions = {}) {
     validateOptions(opts);
+    this.opts = hideDeviceKey(opts);
     this.wrapper = createWrap({
       takeover: (page, o) => this.takeover(page, o),
       store: (profile) => createFileSessionStore(nodeStoreFs(), profileFile(unstuckHome(), profile)),
@@ -73,7 +75,7 @@ export class Unstuck {
       approvalTimeoutS: opts.approvalTimeoutS,
     });
     // On Node, the environment is the fallback for options, exactly like binary mode.
-    this.inProcess = opts.mode === 'in-process' ? new InProcessUnstuck(opts, process.env, 'in-process mode needs a relay: set apiKey or relay + agentKey') : null;
+    this.inProcess = opts.mode === 'in-process' ? new InProcessUnstuck(this.opts, process.env, 'in-process mode needs a relay: set apiKey or relay + agentKey') : null;
   }
 
   /**

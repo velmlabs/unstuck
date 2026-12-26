@@ -19,7 +19,7 @@ import type { AskResult, TakeoverResult } from '@velmlabs/unstuck-protocol';
 import { attachPage, PageClosedError, type AttachedPage } from './attach';
 import { startKeepAlive, toCdpClient } from './cdp-adapter';
 import { UnstuckConfigError } from './errors';
-import { askParams, callUserOnLink, optionEnv, validateOptions, validateTakeoverOptions, type AskOptions, type TakeoverLink, type TakeoverOptions, type UnstuckOptions } from './options';
+import { askParams, callUserOnLink, hideDeviceKey, optionEnv, validateOptions, validateTakeoverOptions, type AskOptions, type TakeoverLink, type TakeoverOptions, type UnstuckOptions } from './options';
 import { VERSION } from './version';
 
 /** What the in-process entry says when no relay is configured (the Node entry passes its own wording). */
@@ -60,6 +60,7 @@ function siteOf(url: string): string | undefined {
 
 /** Unstuck running core's engine in this JavaScript runtime (Workers, or `mode: 'in-process'` on Node). */
 export class InProcessUnstuck {
+  private readonly opts: UnstuckOptions;
   private readonly env: Record<string, string | undefined>;
   private readonly choice: TransportChoice;
   private readonly alerter: CloudAlerter | null;
@@ -73,12 +74,14 @@ export class InProcessUnstuck {
   private readonly inFlight = new Set<Promise<unknown>>();
 
   constructor(
-    private readonly opts: UnstuckOptions,
+    opts: UnstuckOptions,
     env: Record<string, string | undefined>,
     private readonly noRelay = NO_RELAY_EDGE,
   ) {
     validateOptions(opts);
+    this.opts = hideDeviceKey(opts);
     this.env = { ...env, ...optionEnv(opts) };
+    delete this.env.UNSTUCK_DEVICE_KEY; // only remoteBrowser() uses it, and reads it itself
     this.choice = selectTransport({}, this.env);
     const cloud = cloudAlertsFor(this.choice, this.env);
     this.agentName = cleanAgentName(this.env.UNSTUCK_AGENT_NAME);

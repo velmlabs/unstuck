@@ -45,7 +45,7 @@ Phone alerts (below) work in both modes.
 | `cloudApi` | Override Unstuck Cloud's API URL. Only with `apiKey` |
 | `viewerUrl` | Override the viewer URL used in takeover links (`https://`, or `http://` to localhost) |
 | `relay`, `agentKey` | Your own relay (`wss://…`, or `ws://` to localhost) and its agent key |
-| `deviceKey` | Unstuck Desktop device key for `remoteBrowser()` and `remoteBrowserTransport()` (or `UNSTUCK_DEVICE_KEY`) |
+| `deviceKey` | Unstuck Desktop device key for `remoteBrowser()` and `remoteBrowserTransport()` (or `UNSTUCK_DEVICE_KEY`; on the Workers entry pass the option, as environment variables aren't read there) |
 | `mode` | `'binary'` or `'in-process'`. See Runtimes. `'binary'` on the in-process entry (Workers) throws `UnstuckConfigError` |
 | `timeoutS` | Default takeover timeout in seconds (default 600) |
 | `requireCode` | Ask the person for a 6-digit code. It needs an `onLink` that sends the code by another channel than the link |
