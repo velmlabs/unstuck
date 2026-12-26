@@ -5,7 +5,9 @@ import {
   DESKTOP_LIMITS,
   DESKTOP_SECRET_PREFIX,
   DESKTOP_SUBPROTOCOL,
+  DESKTOP_SUBPROTOCOL_2,
   DESKTOP_TOKEN_PREFIX,
+  tagFrame,
 } from '@velmlabs/unstuck-protocol';
 import type { DesktopAgentGrant, DesktopAuthorizer, DesktopHubRecord } from '@velmlabs/unstuck-relay-core';
 import { closeDesktopHub, createRelayWorker } from '../src/worker';
@@ -489,6 +491,138 @@ describe('DesktopHubDO kill switch (closeDesktopHub)', () => {
     expect(res.status).toBe(426);
     expect(host.closeInfo()).toBeNull();
     expect(agent.closeInfo()).toBeNull();
+    host.ws.close();
+  });
+});
+
+const V1 = [DESKTOP_SUBPROTOCOL];
+const V2 = [DESKTOP_SUBPROTOCOL_2, DESKTOP_SUBPROTOCOL];
+const hostWs = (id: string, versions: string[]) => openDesktopWs('/v1/desktop/host', [...versions, `${DESKTOP_TOKEN_PREFIX}${id}`]);
+const agentWs = (id: string, secret: string, versions: string[]) =>
+  openDesktopWs(`/v1/desktop/${id}/agent`, [...versions, `${DESKTOP_SECRET_PREFIX}${secret}`]);
+const messages = (texts: string[]) => texts.map((t) => JSON.parse(t));
+const storedRec = (id: string) =>
+  runInDurableObject(desktopStub(id), async (_i, state) => state.storage.get<DesktopHubRecord>('rec'));
+
+/** Host accepts the session the agent just opened; resolves once the agent is told `ready`. */
+async function accept(host: Awaited<ReturnType<typeof hostWs>>, agent: Awaited<ReturnType<typeof agentWs>>, sessionId: string) {
+  await waitFor(() => messages(host.texts).some((m) => m.t === 'agent' && m.sessionId === sessionId));
+  host.ws.send(JSON.stringify({ t: 'accept', sessionId }));
+  await waitFor(() => messages(agent.texts).some((m) => m.t === 'ready'));
+}
+
+describe('mixed versions', () => {
+  it('a desktop offering 2 and 1 is answered with 2', async () => {
+    const host = await hostWs('desk-mv-2', V2);
+    expect(host.ws.protocol).toBe(DESKTOP_SUBPROTOCOL_2);
+    host.ws.close();
+  });
+
+  it('a desktop offering only 1 is answered with 1 and an unkeyed agent connects', async () => {
+    const host = await hostWs('desk-mv-1', V1);
+    expect(host.ws.protocol).toBe(DESKTOP_SUBPROTOCOL);
+    // A newer agent offers both: its own socket is answered with 2 whatever the desktop speaks.
+    const agent = await agentWs('desk-mv-1', 'sess-mv-1', V2);
+    expect(agent.ws.protocol).toBe(DESKTOP_SUBPROTOCOL_2);
+    await accept(host, agent, 'sess-mv-1');
+    expect(messages(host.texts)[0]).not.toHaveProperty('keyed');
+    agent.ws.send(new Uint8Array([1, 2]));
+    await waitFor(() => host.binaries.length === 1);
+    expect(Array.from(host.binaries[0]!)).toEqual([1, 2]);
+    host.ws.close();
+  });
+
+  it('an agent offering only 1 still connects to a version 2 desktop', async () => {
+    const host = await hostWs('desk-mv-old-agent', V2);
+    const agent = await agentWs('desk-mv-old-agent', 'sess-old-agent', V1);
+    expect(agent.ws.protocol).toBe(DESKTOP_SUBPROTOCOL);
+    await accept(host, agent, 'sess-old-agent');
+    expect(messages(host.texts)[0]).toMatchObject({ keyed: false, purpose: 'browser', channel: 1 });
+    agent.ws.send(new Uint8Array([5]));
+    await waitFor(() => host.binaries.length === 1);
+    expect(Array.from(host.binaries[0]!)).toEqual([0, 0, 0, 1, 5]);
+    host.ws.send(tagFrame(1, new Uint8Array([6])));
+    await waitFor(() => agent.binaries.length === 1);
+    expect(Array.from(agent.binaries[0]!)).toEqual([6]);
+    host.ws.close();
+  });
+
+  it('a keyed agent socket that does not offer 2 is refused with 400', async () => {
+    const host = await hostWs('desk-mv-keyed', V2);
+    const agent = await agentWs('desk-mv-keyed', 'keyed-v1', V1);
+    expect(agent.ws.status).toBe(400);
+    expect(host.texts).toEqual([]);
+    host.ws.close();
+  });
+
+  it('a keyed agent offering 2 is told a version 1 desktop is too old', async () => {
+    const host = await hostWs('desk-mv-tooold', V1);
+    const agent = await agentWs('desk-mv-tooold', 'keyed-tooold', V2);
+    expect(agent.ws.protocol).toBe(DESKTOP_SUBPROTOCOL_2);
+    await waitFor(() => agent.closeInfo() !== null);
+    expect(messages(agent.texts)).toContainEqual({ t: 'closed', error: 'desktop_too_old' });
+    host.ws.close();
+  });
+
+  it('a refusal is answered with the offered version', async () => {
+    const host = await hostWs('bad', [DESKTOP_SUBPROTOCOL_2]);
+    expect(host.ws.protocol).toBe(DESKTOP_SUBPROTOCOL_2);
+    const agent = await agentWs('desk-mv-refuse', 'bad', [DESKTOP_SUBPROTOCOL_2]);
+    expect(agent.ws.protocol).toBe(DESKTOP_SUBPROTOCOL_2);
+    await waitFor(() => host.closeInfo() !== null && agent.closeInfo() !== null);
+    expect([host.closeInfo()!.code, agent.closeInfo()!.code]).toEqual([4401, 4401]);
+  });
+
+  it('a desktop offering neither version is still answered with 1, as released relays do', async () => {
+    const host = await hostWs('desk-mv-none', []);
+    expect(host.ws.protocol).toBe(DESKTOP_SUBPROTOCOL);
+    expect(host.closeInfo()).toBeNull();
+    host.ws.close();
+  });
+});
+
+describe('DesktopHubDO version 2 and hibernation', () => {
+  it('hostProtocol survives hibernation', async () => {
+    const host = await hostWs('desk-hib-v2', V2);
+    await evictDurableObject(desktopStub('desk-hib-v2'));
+    const agent = await agentWs('desk-hib-v2', 'sess-hib-v2', V2);
+    await accept(host, agent, 'sess-hib-v2');
+    expect(messages(host.texts)[0]).toMatchObject({ channel: 1 });
+    await evictDurableObject(desktopStub('desk-hib-v2'));
+    agent.ws.send(new Uint8Array([7]));
+    await waitFor(() => host.binaries.length === 1);
+    expect(Array.from(host.binaries[0]!)).toEqual([0, 0, 0, 1, 7]);
+    host.ws.send(tagFrame(1, new Uint8Array([8])));
+    await waitFor(() => agent.binaries.length === 1);
+    expect(Array.from(agent.binaries[0]!)).toEqual([8]);
+    expect(await storedRec('desk-hib-v2')).toMatchObject({ hostProtocol: 2, nextChannel: 2 });
+    host.ws.close();
+  });
+
+  it('a keyed session admitted just before hibernation stays open past the admit deadline', async () => {
+    const id = 'desk-hib-admit';
+    // Stay inside one 30 s bucket, so only the new fields can make the object save `admitted`.
+    probe.offset = DESKTOP_LIMITS.heartbeatMs - (Date.now() % DESKTOP_LIMITS.heartbeatMs) + 100;
+    const host = await hostWs(id, V2);
+    const agent = await agentWs(id, 'keyed-admit', V2);
+    await accept(host, agent, 'keyed-admit');
+    expect(messages(host.texts)[0]).toMatchObject({ keyed: true, purpose: 'browser' });
+    const opened = () => probe.events.filter((e) => e.name === 'desktop_session_opened' && e.desktopId === id).length;
+    expect(opened()).toBe(0);
+    host.ws.send(JSON.stringify({ t: 'admitted', sessionId: 'keyed-admit' }));
+    await waitFor(() => opened() === 1);
+
+    await evictDurableObject(desktopStub(id));
+    probe.offset += DESKTOP_LIMITS.admitMs + 1;
+    await runDurableObjectAlarm(desktopStub(id));
+
+    // A second `admitted` must not open it again, and frames still flow.
+    host.ws.send(JSON.stringify({ t: 'admitted', sessionId: 'keyed-admit' }));
+    agent.ws.send(new Uint8Array([3]));
+    await waitFor(() => host.binaries.length === 1);
+    expect(agent.closeInfo()).toBeNull();
+    expect(opened()).toBe(1);
+    expect((await storedRec(id))?.session).toMatchObject({ admitted: true, acceptedAt: expect.any(Number) });
     host.ws.close();
   });
 });

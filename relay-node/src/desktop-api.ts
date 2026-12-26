@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type http from 'node:http';
-import { b64urlDecode, b64urlEncode } from '@velmlabs/unstuck-protocol';
+import { b64urlDecode, b64urlEncode, type DesktopPurpose } from '@velmlabs/unstuck-protocol';
 import { sameHash, type DesktopAuthorizer, type RelayEvent } from '@velmlabs/unstuck-relay-core';
 import type { DesktopStore } from './desktop-store';
 
@@ -38,7 +38,7 @@ export interface DesktopApi {
     fallbackRelayUrl: string,
     limit?: AuthFailureLimit,
   ): Promise<boolean>;
-  /** Activates a session's credential when the desktop accepts; revokes it and the connect secret at close. */
+  /** Activates a session's credential when the session opens; revokes it and the connect secret at close. */
   onEvent(ev: RelayEvent): void;
   /** Revokes a session's connect secret whose agent the hub refused (offline or busy). */
   forgetSession(sessionId: string): void;
@@ -60,6 +60,8 @@ interface PendingGrant {
   agentPublicKey: string;
   credential: string;
   profile?: string;
+  keyed?: boolean;
+  purpose?: DesktopPurpose;
   expiresAt: number;
   /** Set on first use. The secret then stays valid for the same session (grace reconnect) until the session closes. */
   attached: boolean;
@@ -184,6 +186,8 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
         agentPublicKey: grant.agentPublicKey,
         credential: grant.credential,
         ...(grant.profile !== undefined ? { profile: grant.profile } : {}),
+        ...(grant.keyed !== undefined ? { keyed: grant.keyed } : {}),
+        ...(grant.purpose !== undefined ? { purpose: grant.purpose } : {}),
       };
     },
   };
@@ -266,6 +270,20 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
           sendJson(res, 400, { error: 'invalid_profile' });
           return true;
         }
+        const { keyed, purpose } = body;
+        if (keyed !== undefined && typeof keyed !== 'boolean') {
+          sendJson(res, 400, { error: 'invalid_keyed' });
+          return true;
+        }
+        if (purpose !== undefined && purpose !== 'browser' && purpose !== 'computer-use') {
+          sendJson(res, 400, { error: 'invalid_purpose' });
+          return true;
+        }
+        // Computer use is only ever opened with a device key.
+        if (purpose === 'computer-use' && keyed !== true) {
+          sendJson(res, 400, { error: 'device_key_required' });
+          return true;
+        }
 
         const sessionId = `ds_${b64urlEncode(crypto.randomBytes(16))}`;
         const secret = b64urlEncode(crypto.randomBytes(32));
@@ -280,6 +298,8 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
           agentPublicKey: body.agentPublicKey,
           credential,
           ...(body.profile !== undefined ? { profile: body.profile } : {}),
+          ...(keyed !== undefined ? { keyed } : {}),
+          ...(purpose !== undefined ? { purpose } : {}),
           expiresAt: now() + CONNECT_GRANT_TTL_MS,
           attached: false,
         };
@@ -292,7 +312,7 @@ export function createDesktopApi(opts: DesktopApiOptions): DesktopApi {
             : fallbackRelayUrl;
 
         // The session credential is for the desktop (it arrives in the relay's `agent` message), not the agent.
-        sendJson(res, 200, { relayUrl, sessionId, secret, desktopPublicKey: desktop.publicKey });
+        sendJson(res, 200, { relayUrl, sessionId, secret, desktopPublicKey: desktop.publicKey, protocol: 2 });
         return true;
       }
 

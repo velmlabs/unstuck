@@ -1,5 +1,11 @@
 import { DurableObject } from 'cloudflare:workers';
-import { DESKTOP_ERRORS, DESKTOP_LIMITS, DESKTOP_SUBPROTOCOL, type DesktopError } from '@velmlabs/unstuck-protocol';
+import {
+  DESKTOP_ERRORS,
+  DESKTOP_LIMITS,
+  desktopSubprotocol,
+  type DesktopError,
+  type DesktopProtocolVersion,
+} from '@velmlabs/unstuck-protocol';
 import {
   DesktopHub,
   type DesktopAgentGrant,
@@ -15,6 +21,8 @@ type DesktopAttachment =
 export const H_DESKTOP_ID = 'x-unstuck-desktop-id';
 export const H_DESKTOP_ACCOUNT = 'x-unstuck-desktop-account';
 export const H_DESKTOP_GRANT = 'x-unstuck-desktop-grant';
+/** The protocol version the Worker chose for this socket: 1 or 2. */
+export const H_DESKTOP_PROTOCOL = 'x-unstuck-desktop-protocol';
 const OPEN = 1; // WebSocket.OPEN
 /** Persist forwarded-byte progress (usage, rate window) about once per MiB rather than on every frame. */
 const BYTES_BUCKET = 1024 * 1024;
@@ -58,8 +66,8 @@ export interface DesktopDoOptions<E> {
   now: () => number;
 }
 
-export const desktopUpgradeResponse = (client: WebSocket) =>
-  new Response(null, { status: 101, webSocket: client, headers: { 'Sec-WebSocket-Protocol': DESKTOP_SUBPROTOCOL } });
+export const desktopUpgradeResponse = (client: WebSocket, protocol: DesktopProtocolVersion) =>
+  new Response(null, { status: 101, webSocket: client, headers: { 'Sec-WebSocket-Protocol': desktopSubprotocol(protocol) } });
 
 /**
  * One Durable Object per paired Unstuck Desktop (hibernatable WebSocket API).
@@ -149,6 +157,8 @@ export function makeDesktopHubDO<E>(opts: DesktopDoOptions<E>) {
         r.desktopId,
         r.account,
         r.hostOnline,
+        r.hostProtocol,
+        r.nextChannel,
         Math.floor(r.hostLastSeen / bucket),
         s
           ? [
@@ -156,6 +166,8 @@ export function makeDesktopHubDO<E>(opts: DesktopDoOptions<E>) {
               s.account,
               s.keyName,
               s.accepted,
+              s.acceptedAt,
+              s.admitted,
               s.createdAt,
               s.agentDownSince,
               Math.floor(s.lastFrameAt / bucket),
@@ -195,6 +207,7 @@ export function makeDesktopHubDO<E>(opts: DesktopDoOptions<E>) {
       }
       if (path !== '/host' && path !== '/agent') return new Response('not found', { status: 404 });
       const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+      const protocol: DesktopProtocolVersion = req.headers.get(H_DESKTOP_PROTOCOL) === '2' ? 2 : 1;
 
       if (path === '/host') {
         const desktopId = req.headers.get(H_DESKTOP_ID) ?? '';
@@ -203,9 +216,9 @@ export function makeDesktopHubDO<E>(opts: DesktopDoOptions<E>) {
         this.ctx.acceptWebSocket(server);
         this.deactivateOthers('host', server);
         server.serializeAttachment({ role: 'host', active: true } satisfies DesktopAttachment);
-        hub.attachHost(this.wrap(server), desktopId, account, opts.now());
+        hub.attachHost(this.wrap(server), desktopId, account, opts.now(), protocol);
         await this.settle(hub, true);
-        return desktopUpgradeResponse(client);
+        return desktopUpgradeResponse(client, protocol);
       }
 
       // path === '/agent': Worker already authorized the secret and attached the verified grant.
@@ -218,7 +231,7 @@ export function makeDesktopHubDO<E>(opts: DesktopDoOptions<E>) {
         server.serializeAttachment({ role: 'agent', sessionId: grant.sessionId, active: true } satisfies DesktopAttachment);
       }
       await this.settle(hub);
-      return desktopUpgradeResponse(client);
+      return desktopUpgradeResponse(client, protocol);
     }
 
     override async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {

@@ -38,6 +38,7 @@ const relay = createRelayWorker({
         agentPublicKey: 'pk_test',
         credential: 'cred_test',
         profile: 'Default',
+        ...(secret.startsWith('keyed-') ? { keyed: true, purpose: 'browser' as const } : {}),
       };
     },
   },

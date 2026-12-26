@@ -64,6 +64,8 @@ export type RelayEvent =
    * Bytes forwarded (both directions) since the previous desktop_usage event of the same session: emitted every
    * DESKTOP_USAGE_STEP_BYTES (64 MiB) and once just before desktop_session_closed. Sum these for metering; the totals
    * in desktop_session_closed cover the same bytes, so never add both.
+   * A keyed session that is refused or never admitted can emit this and desktop_session_closed with bytes above 0
+   * without a desktop_session_opened.
    */
   | { name: 'desktop_usage'; desktopId: string; sessionId: string; account: string; at: number; bytes: number }
   | {

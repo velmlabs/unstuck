@@ -5,7 +5,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { WebSocket as WsClient } from 'ws';
-import { b64urlEncode, createDesktopEphemeralKey, DESKTOP_SUBPROTOCOL, RELAY_SUBPROTOCOL } from '@velmlabs/unstuck-protocol';
+import {
+  b64urlEncode,
+  createDesktopEphemeralKey,
+  DESKTOP_LIMITS,
+  DESKTOP_SUBPROTOCOL,
+  DESKTOP_SUBPROTOCOL_2,
+  RELAY_SUBPROTOCOL,
+  tagFrame,
+} from '@velmlabs/unstuck-protocol';
 import { createKeyAuthorizer, type RelayEvent } from '@velmlabs/unstuck-relay-core';
 import { createNodeRelay } from '../src/server';
 import { openDesktopStore } from '../src/desktop-store';
@@ -241,7 +249,7 @@ describe('desktop pairing and agent HTTP API', () => {
     expect(conn.relayUrl).toBe('wss://relay.example.com');
     expect(conn.desktopPublicKey).toBe(desktopPub);
     // The session credential goes to the desktop only (in the `agent` message), never to the agent
-    expect(Object.keys(conn).sort()).toEqual(['desktopPublicKey', 'relayUrl', 'secret', 'sessionId']);
+    expect(Object.keys(conn).sort()).toEqual(['desktopPublicKey', 'protocol', 'relayUrl', 'secret', 'sessionId']);
 
     // (d) Aborted WS upgrade (missing unstuck-desktop.1) is refused and does NOT consume the grant
     const badProtoHost = connectWs(`${s.ws}/v1/desktop/host`, [`dtok.${token}`]);
@@ -587,3 +595,131 @@ describe('desktop fixes', () => {
   });
 });
 
+
+const V1 = [DESKTOP_SUBPROTOCOL];
+const V2 = [DESKTOP_SUBPROTOCOL_2, DESKTOP_SUBPROTOCOL];
+
+/** A paired desktop with its host socket open, offering `versions`. */
+async function desk(versions: string[]) {
+  const s = await setup();
+  const { desktopId, code } = s.store!.add('Desk');
+  const { token } = s.store!.pair(code, await validPubKey())!;
+  const host = connectWs(`${s.ws}/v1/desktop/host`, [...versions, `dtok.${token}`]);
+  await host.opened;
+  const connect = async (extra: Record<string, unknown> = {}) =>
+    fetch(`${s.http}/v1/desktops/${desktopId}/connect`, {
+      method: 'POST',
+      headers: { authorization: 'Bearer secret-key-1234' },
+      body: JSON.stringify({ agentPublicKey: await validPubKey(), ...extra }),
+    });
+  const agent = (secret: string, offered: string[]) =>
+    connectWs(`${s.ws}/v1/desktop/${desktopId}/agent`, [...offered, `dsec.${secret}`]);
+  return { s, host, connect, agent };
+}
+
+type Conn = { secret: string; sessionId: string; protocol: number };
+
+describe('mixed versions', () => {
+  it('a desktop offering 2 and 1 is answered with 2', async () => {
+    const d = await desk(V2);
+    expect(d.host.negotiatedProtocol()).toBe(DESKTOP_SUBPROTOCOL_2);
+  });
+
+  it('a desktop offering only 1 is answered with 1 and an unkeyed agent connects', async () => {
+    const d = await desk(V1);
+    expect(d.host.negotiatedProtocol()).toBe(DESKTOP_SUBPROTOCOL);
+    const conn = (await (await d.connect()).json()) as Conn;
+    const agent = d.agent(conn.secret, V2);
+    await agent.opened;
+    expect(agent.negotiatedProtocol()).toBe(DESKTOP_SUBPROTOCOL_2);
+    await waitFor(() => d.host.messages.length === 1);
+    expect(texts(d.host.messages)[0]).not.toHaveProperty('keyed');
+    d.host.ws.send(JSON.stringify({ t: 'accept', sessionId: conn.sessionId }));
+    await waitFor(() => agent.messages.length === 1);
+    agent.ws.send(Buffer.from([1, 2]));
+    await waitFor(() => d.host.messages.length === 2);
+    expect(Array.from(d.host.messages[1] as Uint8Array)).toEqual([1, 2]);
+  });
+
+  it('an agent offering only 1 still connects to a version 2 desktop', async () => {
+    const d = await desk(V2);
+    const conn = (await (await d.connect()).json()) as Conn;
+    const agent = d.agent(conn.secret, V1);
+    await agent.opened;
+    expect(agent.negotiatedProtocol()).toBe(DESKTOP_SUBPROTOCOL);
+    await waitFor(() => d.host.messages.length === 1);
+    expect(texts(d.host.messages)[0]).toMatchObject({ keyed: false, purpose: 'browser', channel: 1 });
+    d.host.ws.send(JSON.stringify({ t: 'accept', sessionId: conn.sessionId }));
+    await waitFor(() => agent.messages.length === 1);
+    agent.ws.send(Buffer.from([5]));
+    await waitFor(() => d.host.messages.length === 2);
+    expect(Array.from(d.host.messages[1] as Uint8Array)).toEqual([0, 0, 0, 1, 5]);
+    // The largest chunk still fits with its tag.
+    d.host.ws.send(tagFrame(1, new Uint8Array(DESKTOP_LIMITS.chunkMax)));
+    await waitFor(() => agent.messages.length === 2);
+    expect((agent.messages[1] as Uint8Array).length).toBe(DESKTOP_LIMITS.chunkMax);
+  });
+
+  it('a keyed agent socket that does not offer 2 is refused with 400 and its secret is revoked', async () => {
+    const d = await desk(V2);
+    const conn = (await (await d.connect({ keyed: true })).json()) as Conn;
+    await expect(d.agent(conn.secret, V1).opened).rejects.toThrow(/400/);
+    const retry = d.agent(conn.secret, V2);
+    expect((await retry.closePromise).code).toBe(4401);
+    expect(d.host.messages).toEqual([]);
+  });
+});
+
+describe('keyed connect', () => {
+  it('connect passes keyed and purpose to the desktop', async () => {
+    const d = await desk(V2);
+    const res = await d.connect({ keyed: true, purpose: 'browser' });
+    expect(res.status).toBe(200);
+    const conn = (await res.json()) as Conn;
+    expect(conn.protocol).toBe(2);
+    const agent = d.agent(conn.secret, V2);
+    await agent.opened;
+    await waitFor(() => d.host.messages.length === 1);
+    const msg = texts(d.host.messages)[0];
+    expect(msg).toMatchObject({ t: 'agent', keyed: true, purpose: 'browser' });
+    // A keyed session's credential works only once the desktop admits the agent.
+    d.host.ws.send(JSON.stringify({ t: 'accept', sessionId: conn.sessionId }));
+    await waitFor(() => agent.messages.length === 1);
+    expect(d.s.desktops.isCredentialActive(msg.credential)).toBe(false);
+    d.host.ws.send(JSON.stringify({ t: 'admitted', sessionId: conn.sessionId }));
+    await waitFor(() => d.s.desktops.isCredentialActive(msg.credential));
+  });
+
+  it('computer use with a key reaches the desktop as such', async () => {
+    const d = await desk(V2);
+    const conn = (await (await d.connect({ keyed: true, purpose: 'computer-use' })).json()) as Conn;
+    await d.agent(conn.secret, V2).opened;
+    await waitFor(() => d.host.messages.length === 1);
+    expect(texts(d.host.messages)[0]).toMatchObject({ keyed: true, purpose: 'computer-use' });
+  });
+
+  it('connect for computer use without a key is refused', async () => {
+    const d = await desk(V2);
+    for (const extra of [{ purpose: 'computer-use' }, { purpose: 'computer-use', keyed: false }]) {
+      const res = await d.connect(extra);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: 'device_key_required' });
+    }
+  });
+
+  it('connect refuses another purpose and a keyed that is not a boolean', async () => {
+    const d = await desk(V2);
+    for (const [extra, error] of [
+      [{ purpose: 'shell' }, 'invalid_purpose'],
+      [{ purpose: null }, 'invalid_purpose'],
+      [{ purpose: ['computer-use'] }, 'invalid_purpose'],
+      [{ keyed: 'true' }, 'invalid_keyed'],
+      [{ keyed: 1, purpose: 'computer-use' }, 'invalid_keyed'],
+      [{ keyed: null }, 'invalid_keyed'],
+    ] as const) {
+      const res = await d.connect(extra);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error });
+    }
+  });
+});

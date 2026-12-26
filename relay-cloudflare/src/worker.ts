@@ -2,8 +2,10 @@ import {
   DESKTOP_SECRET_PREFIX,
   DESKTOP_TOKEN_PREFIX,
   KEY_SUBPROTOCOL_PREFIX,
+  pickDesktopProtocol,
   RELAY_CLOSE,
   SESSION_ID_RE,
+  type DesktopProtocolVersion,
 } from '@velmlabs/unstuck-protocol';
 import {
   createKeyAuthorizer,
@@ -20,6 +22,7 @@ import {
   H_DESKTOP_ACCOUNT,
   H_DESKTOP_GRANT,
   H_DESKTOP_ID,
+  H_DESKTOP_PROTOCOL,
   makeDesktopHubDO,
 } from './desktop-object';
 import { H_ACCOUNT, H_IP, H_KEY_HASH, H_SESSION, makeRelaySessionDO, upgradeResponse } from './durable-object';
@@ -75,11 +78,11 @@ function refuse(status: number, error: string): Response {
   return upgradeResponse(client);
 }
 
-function refuseDesktop(status: number, error: string): Response {
+function refuseDesktop(status: number, error: string, protocol: DesktopProtocolVersion): Response {
   const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
   server.accept();
   server.close(RELAY_CLOSE.refused(status), refusalReason(error));
-  return desktopUpgradeResponse(client);
+  return desktopUpgradeResponse(client, protocol);
 }
 
 /** The Cloudflare relay (relay spec §5). Unstuck Cloud imports this with its own authorize/onEvent. */
@@ -120,14 +123,21 @@ export function createRelayWorker<E extends RelayEnv = RelayEnv>(opts: RelayWork
       if (!opts.desktops || !env.DESKTOP_HUB) return new Response('not found', { status: 404 });
       if (req.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response('expected a WebSocket upgrade', { status: 426 });
       const offered = (req.headers.get('sec-websocket-protocol') ?? '').split(',').map((p) => p.trim());
+      // A desktop that offers neither version is answered with 1.
+      const protocol = pickDesktopProtocol(offered) ?? 1;
       const token = offered.find((p) => p.startsWith(DESKTOP_TOKEN_PREFIX))?.slice(DESKTOP_TOKEN_PREFIX.length) ?? '';
-      if (!token) return refuseDesktop(401, 'unauthorized');
+      if (!token) return refuseDesktop(401, 'unauthorized', protocol);
       const desktops = typeof opts.desktops === 'function' ? opts.desktops(env) : opts.desktops;
       const verdict = await desktops.host(token).catch(() => ({ ok: false, status: 403 }) as const);
-      if (!verdict.ok) return refuseDesktop(verdict.status, verdict.status === 401 ? 'unauthorized' : 'forbidden');
+      if (!verdict.ok) return refuseDesktop(verdict.status, verdict.status === 401 ? 'unauthorized' : 'forbidden', protocol);
       const stub = env.DESKTOP_HUB.get(env.DESKTOP_HUB.idFromName(verdict.desktopId));
       return stub.fetch('https://do/host', {
-        headers: { upgrade: 'websocket', [H_DESKTOP_ID]: verdict.desktopId, [H_DESKTOP_ACCOUNT]: verdict.account },
+        headers: {
+          upgrade: 'websocket',
+          [H_DESKTOP_ID]: verdict.desktopId,
+          [H_DESKTOP_ACCOUNT]: verdict.account,
+          [H_DESKTOP_PROTOCOL]: String(protocol),
+        },
       });
     }
 
@@ -137,17 +147,23 @@ export function createRelayWorker<E extends RelayEnv = RelayEnv>(opts: RelayWork
       if (req.headers.get('upgrade')?.toLowerCase() !== 'websocket') return new Response('expected a WebSocket upgrade', { status: 426 });
       const desktopId = desktopAgent[1]!;
       const offered = (req.headers.get('sec-websocket-protocol') ?? '').split(',').map((p) => p.trim());
+      const protocol = pickDesktopProtocol(offered) ?? 1;
       const secret = offered.find((p) => p.startsWith(DESKTOP_SECRET_PREFIX))?.slice(DESKTOP_SECRET_PREFIX.length) ?? '';
-      if (!secret) return refuseDesktop(401, 'unauthorized');
+      if (!secret) return refuseDesktop(401, 'unauthorized', protocol);
       const desktops = typeof opts.desktops === 'function' ? opts.desktops(env) : opts.desktops;
       const verdict = await desktops.agent(secret, desktopId).catch(
         () => ({ ok: false, status: 403, error: 'authorize_failed' }) as const,
       );
-      if (!verdict.ok) return refuseDesktop(verdict.status, verdict.error);
+      if (!verdict.ok) return refuseDesktop(verdict.status, verdict.error, protocol);
       const { ok: _ok, ...grant } = verdict;
+      if (grant.keyed && protocol !== 2) return new Response('a device key needs unstuck-desktop.2', { status: 400 });
       const stub = env.DESKTOP_HUB.get(env.DESKTOP_HUB.idFromName(desktopId));
       return stub.fetch('https://do/agent', {
-        headers: { upgrade: 'websocket', [H_DESKTOP_GRANT]: encodeURIComponent(JSON.stringify(grant)) },
+        headers: {
+          upgrade: 'websocket',
+          [H_DESKTOP_GRANT]: encodeURIComponent(JSON.stringify(grant)),
+          [H_DESKTOP_PROTOCOL]: String(protocol),
+        },
       });
     }
 

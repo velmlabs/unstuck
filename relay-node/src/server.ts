@@ -7,9 +7,10 @@ import { WebSocketServer, type WebSocket } from 'ws';
 import {
   DESKTOP_LIMITS,
   DESKTOP_SECRET_PREFIX,
-  DESKTOP_SUBPROTOCOL,
+  desktopSubprotocol,
   DESKTOP_TOKEN_PREFIX,
   KEY_SUBPROTOCOL_PREFIX,
+  pickDesktopProtocol,
   RELAY_CLOSE,
   RELAY_LIMITS,
   RELAY_SUBPROTOCOL,
@@ -223,8 +224,11 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
   const viewerWss = new WebSocketServer({ noServer: true, maxPayload: RELAY_LIMITS.viewerPayloadMax });
   const desktopWss = new WebSocketServer({
     noServer: true,
-    maxPayload: DESKTOP_LIMITS.chunkMax + 4,
-    handleProtocols: (protocols) => (protocols.has(DESKTOP_SUBPROTOCOL) ? DESKTOP_SUBPROTOCOL : false),
+    maxPayload: DESKTOP_LIMITS.chunkMax + 8, // a version 2 host frame carries a 4-byte channel tag
+    handleProtocols: (protocols) => {
+      const version = pickDesktopProtocol([...protocols]);
+      return version ? desktopSubprotocol(version) : false;
+    },
   });
   const refuseHttp = (socket: Duplex, status: number, text: string) =>
     socket.end(`HTTP/1.1 ${status} ${text}\r\nConnection: close\r\n${opts.hsts ? `Strict-Transport-Security: ${HSTS}\r\n` : ''}Content-Length: 0\r\n\r\n`);
@@ -239,7 +243,8 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
     if (pathname === '/v1/desktop/host') {
       if (!opts.desktops?.enabled) return refuseHttp(socket, 404, 'Not Found');
       const offered = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((x) => x.trim());
-      if (!offered.includes(DESKTOP_SUBPROTOCOL)) return refuseHttp(socket, 400, 'Bad Request');
+      const protocol = pickDesktopProtocol(offered);
+      if (!protocol) return refuseHttp(socket, 400, 'Bad Request');
       const token = offered.find((p) => p.startsWith(DESKTOP_TOKEN_PREFIX))?.slice(DESKTOP_TOKEN_PREFIX.length) ?? '';
       const verdict = token
         ? await opts.desktops.authorizer.host(token).catch(() => ({ ok: false, status: 403 }) as const)
@@ -249,7 +254,7 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
         if (!verdict.ok) return ws.close(RELAY_CLOSE.refused(verdict.status), refusalReason(verdict.status === 401 ? 'unauthorized' : 'forbidden'));
         const hub = getOrCreateHub(verdict.desktopId);
         const rs = toSocket(ws);
-        hub.attachHost(rs, verdict.desktopId, verdict.account, now());
+        hub.attachHost(rs, verdict.desktopId, verdict.account, now(), protocol);
         scheduleDesktop(verdict.desktopId);
         ws.on('message', (data: Buffer, isBinary: boolean) => {
           hub.onMessage('host', payload(data, isBinary), now(), rs);
@@ -266,11 +271,16 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
       if (!opts.desktops?.enabled) return refuseHttp(socket, 404, 'Not Found');
       const desktopId = decodeURIComponent(desktopAgent[1]!);
       const offered = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((x) => x.trim());
-      if (!offered.includes(DESKTOP_SUBPROTOCOL)) return refuseHttp(socket, 400, 'Bad Request');
+      const protocol = pickDesktopProtocol(offered);
+      if (!protocol) return refuseHttp(socket, 400, 'Bad Request');
       const secret = offered.find((p) => p.startsWith(DESKTOP_SECRET_PREFIX))?.slice(DESKTOP_SECRET_PREFIX.length) ?? '';
       const verdict = secret
         ? await opts.desktops.authorizer.agent(secret, desktopId).catch(() => ({ ok: false, status: 403, error: 'authorize_failed' }) as const)
         : ({ ok: false, status: 401, error: 'unauthorized' } as const);
+      if (verdict.ok && verdict.keyed && protocol !== 2) {
+        opts.desktops.forgetSession(verdict.sessionId);
+        return refuseHttp(socket, 400, 'Bad Request');
+      }
       return desktopWss.handleUpgrade(req, socket, head, (ws) => {
         ws.on('error', () => ws.terminate());
         if (!verdict.ok) return ws.close(RELAY_CLOSE.refused(verdict.status), refusalReason(verdict.error));
@@ -278,7 +288,8 @@ export async function createNodeRelay(opts: NodeRelayOptions): Promise<NodeRelay
         const hub = getOrCreateHub(desktopId);
         const rs = toSocket(ws);
         const attached = hub.attachAgent(rs, grant, now());
-        // The credential becomes valid when the desktop accepts (desktop_session_opened); a refused attach revokes the secret.
+        // The credential becomes valid at desktop_session_opened (unkeyed: the desktop accepted; keyed: it admitted the
+        // agent); a refused attach revokes the secret.
         if (attached !== 'ok') opts.desktops?.forgetSession(grant.sessionId);
         scheduleDesktop(desktopId);
         ws.on('message', (data: Buffer, isBinary: boolean) => {
