@@ -22,7 +22,8 @@ desktop. A person approves on the desktop what needs approval.
 
   goal "<text>"   Start a goal and wait for its result (Ctrl+C stops the goal)
   status          Show what the desktop is doing, and your goal
-  stop            Stop your goal, also one started from another shell
+  stop            Stop your goal. One of another shell only when that shell is gone: while it runs, press
+                  Ctrl+C there
   pause, resume   Pause your goal, or go on with it
   apps            List the apps on the desktop
 
@@ -54,6 +55,9 @@ const STATES: Record<CuState, string> = {
   off: 'off. Computer use is switched off on the desktop.',
   offline: 'offline. Computer use is not running on the desktop.',
 };
+
+/** A newer desktop can have more of them. */
+const isKnown = (state: string): state is CuState => Object.hasOwn(STATES, state);
 
 export interface ComputerCliDeps {
   open?: typeof openComputer;
@@ -154,7 +158,7 @@ export async function runComputerCli(
     say(`Device key confirmed: ${computer.words}. Compare them with the desktop's device list.`);
     return await run(computer);
   } catch (e) {
-    const code = e instanceof ComputerError ? `${e.code}: ` : '';
+    const code = e instanceof ComputerError ? `${plainText(e.code)}: ` : '';
     say(`${code}${errorLine((e as Error).message)}`);
     return 3;
   } finally {
@@ -215,7 +219,7 @@ export async function runComputerCli(
     const refusal = c.lastRefusal();
     if (json) return print(jsonLine({ ...c.status(), ...(last ? { lastResult: last } : {}), ...(refusal ? { lastRefusal: refusal } : {}) }));
     const own = goal?.mine ? goal : null;
-    print(`State: ${STATES[state]}\nPaused: ${paused ? 'yes' : 'no'}\nYour goal: ${own ? plainText(own.id) : 'none'}\n`);
+    print(`State: ${isKnown(state) ? STATES[state] : `${plainText(state)}.`}\nPaused: ${paused ? 'yes' : 'no'}\nYour goal: ${own ? plainText(own.id) : 'none'}\n`);
     if (own?.text) print(`Goal text: ${plainText(own.text)}\n`);
     if (last) print(`Your earlier goal: ${outcome(last)}\n${last.text ? `Its result: ${plainText(last.text)}\n` : ''}`);
     if (refusal) print(`${refusedLine(refusal)}\n`);

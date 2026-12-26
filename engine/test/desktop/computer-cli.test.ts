@@ -264,6 +264,20 @@ describe('unstuck desktop status, stop, pause, resume and apps', () => {
     }
   });
 
+  it('shows words that this version does not know, without what could steer the terminal', async () => {
+    const d = await desktopFor({
+      onOpen: (x) => x.tell({ ...READY, state: 'asleep\u0007\u001b[31m' }),
+      on: (m, x) => m.t === 'goal' && (x.tell({ t: 'refused', what: 'goal', id: m.id, error: 'later\u0007\u001b[31m' }), true),
+    });
+    const status = shell(d, ['status']);
+    expect(await status.code).toBe(0);
+    expect(status.out).toBe('State: asleep.\nPaused: no\nYour goal: none\n');
+    const goal = shell(d, ['goal', 'Write a note']);
+    expect(await goal.code).toBe(3);
+    expect(goal.err).toContain('later: The desktop refused this');
+    expect(goal.err).not.toMatch(/[\u001b\u0007]/);
+  });
+
   it('every command tells of a goal that was refused while nobody was connected', async () => {
     const refused = { t: 'refused', what: 'goal', id: 'goal_from_before', error: 'no_credits' } as const;
     const sentence = 'There are no Unstuck Cloud credits left, so the goal did not start. Add credits and try again.';

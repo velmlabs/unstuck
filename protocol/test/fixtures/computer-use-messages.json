@@ -61,7 +61,9 @@
     {"from": "desktop", "m": {"t": "refused", "device": "this-computer", "what": "goal", "id": "goal-0001", "error": "no_credits"}},
     {"from": "desktop", "m": {"t": "refused", "device": "this-computer", "what": "goal", "id": "goal-0001", "error": "cloud_unreachable"}},
     {"from": "desktop", "m": {"t": "refused", "device": "this-computer", "what": "goal", "id": "goal-0001", "error": "too_late"}},
-    {"from": "desktop", "m": {"t": "refused", "device": "this-computer", "what": "goal", "id": "goal-0001", "error": "bad_message"}}
+    {"from": "desktop", "m": {"t": "refused", "device": "this-computer", "what": "goal", "id": "goal-0001", "error": "bad_message"}},
+    {"from": "desktop", "m": {"t": "refused", "device": "this-computer", "what": "goal", "id": "goal-0001", "error": "a_word_from_later"}},
+    {"from": "desktop", "m": {"t": "status", "device": "this-computer", "state": "asleep", "paused": false, "goal": null}}
   ],
   "invalid": [
     {"from": "controller", "why": "null", "m": null},
@@ -118,7 +120,7 @@
     {"from": "desktop", "why": "no device", "m": {"t": "status", "state": "ready", "paused": false, "goal": null}},
     {"from": "desktop", "why": "an empty device", "m": {"t": "status", "device": "", "state": "ready", "paused": false, "goal": null}},
     {"from": "desktop", "why": "a device of 129 characters", "m": {"t": "status", "device": "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", "state": "ready", "paused": false, "goal": null}},
-    {"from": "desktop", "why": "an unknown state", "m": {"t": "status", "device": "this-computer", "state": "asleep", "paused": false, "goal": null}},
+    {"from": "desktop", "why": "a state of 129 characters", "m": {"t": "status", "device": "this-computer", "state": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "paused": false, "goal": null}},
     {"from": "desktop", "why": "no paused", "m": {"t": "status", "device": "this-computer", "state": "ready", "goal": null}},
     {"from": "desktop", "why": "no goal, not even null", "m": {"t": "status", "device": "this-computer", "state": "ready", "paused": false}},
     {"from": "desktop", "why": "a goal without mine", "m": {"t": "status", "device": "this-computer", "state": "ready", "paused": false, "goal": {"id": "goal-0001"}}},
@@ -132,7 +134,10 @@
     {"from": "desktop", "why": "a question whose picture is null", "m": {"t": "question", "device": "this-computer", "question": "q1", "kind": "approval", "text": "Send the mail?", "seconds": 120, "picture": null}},
     {"from": "desktop", "why": "an unknown way to close", "m": {"t": "question_closed", "device": "this-computer", "question": "q1", "how": "lost"}},
     {"from": "desktop", "why": "refused an unknown message", "m": {"t": "refused", "device": "this-computer", "what": "quit", "error": "busy"}},
-    {"from": "desktop", "why": "an unknown error", "m": {"t": "refused", "device": "this-computer", "what": "goal", "error": "broke"}},
+    {"from": "desktop", "why": "an error of 129 characters", "m": {"t": "refused", "device": "this-computer", "what": "goal", "error": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}},
+    {"from": "desktop", "why": "an empty error", "m": {"t": "refused", "device": "this-computer", "what": "goal", "error": ""}},
+    {"from": "desktop", "why": "an error that is no text", "m": {"t": "refused", "device": "this-computer", "what": "goal", "error": 5}},
+    {"from": "desktop", "why": "an empty state", "m": {"t": "status", "device": "this-computer", "state": "", "paused": false, "goal": null}},
     {"from": "desktop", "why": "an id that is null", "m": {"t": "refused", "device": "this-computer", "what": "goal", "id": null, "error": "busy"}},
     {"from": "desktop", "why": "a controller message is not a desktop message", "m": {"t": "goal", "device": "this-computer", "id": "goal-0001", "goal": "Open the calculator"}}
   ]

@@ -34,6 +34,11 @@ const REFUSALS: Record<CuError, string> = {
   too_late: 'That goal has already ended.',
   bad_message: 'The desktop could not read the message. Update Unstuck on both computers and try again.',
 };
+/** The desktop can be newer and give a reason that is not in the list. */
+const refusalText = (code: string): string =>
+  Object.hasOwn(REFUSALS, code)
+    ? REFUSALS[code as CuError]
+    : 'The desktop refused this for a reason that this version does not know. Update Unstuck and try again.';
 /** `not_yours` for a resume of one's own goal. */
 const PAUSED_BY_PERSON = 'A person paused this at the desktop. Only they can let it go on.';
 const NO_ANSWER = 'The desktop did not answer in time.';
@@ -58,7 +63,8 @@ export interface GoalResult {
 export interface ComputerRefusal {
   /** The goal's id. */
   goal?: string;
-  code: CuError;
+  /** One of `CuError`, or a word of a newer desktop. */
+  code: string;
   message: string;
 }
 
@@ -94,7 +100,8 @@ export interface RemoteComputer {
 
 export class ComputerError extends Error {
   constructor(
-    readonly code: CuError | DesktopBridgeErrorCode,
+    /** Or a word of a newer desktop. */
+    readonly code: CuError | DesktopBridgeErrorCode | (string & {}),
     message: string,
   ) {
     super(message);
@@ -192,7 +199,7 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
       // The desktop also says it of a goal that is not one's own.
       const isMine = status?.goal?.mine === true && status.goal.id === id;
       const byPerson = what === 'resume' && m.error === 'not_yours' && isMine;
-      throw new ComputerError(m.error, byPerson ? PAUSED_BY_PERSON : REFUSALS[m.error]);
+      throw new ComputerError(m.error, byPerson ? PAUSED_BY_PERSON : refusalText(m.error));
     }
   };
 
@@ -209,7 +216,7 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
       if (!following.has(m.goal)) lastResult = m;
     }
     if (m.t === 'refused' && m.what === 'goal' && (m.id === undefined ? following.size === 0 : !following.has(m.id))) {
-      lastRefusal = { ...(m.id !== undefined ? { goal: m.id } : {}), code: m.error, message: REFUSALS[m.error] };
+      lastRefusal = { ...(m.id !== undefined ? { goal: m.id } : {}), code: m.error, message: refusalText(m.error) };
     }
     for (const w of [...waiting]) w.hear(m);
     if (m.t === 'status') for (const cb of [...statusCallbacks]) callUser('onStatus', cb, m);

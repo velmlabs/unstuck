@@ -6,6 +6,8 @@ import { Value } from '@sinclair/typebox/value';
 export const THIS_COMPUTER = 'this-computer';
 export const CU_ERRORS = ['busy', 'off', 'not_yours', 'unknown_device', 'no_credits', 'cloud_unreachable', 'too_late', 'bad_message'] as const;
 export type CuError = (typeof CU_ERRORS)[number];
+/** What the desktop can say, and any other word: a newer desktop can have more. */
+type OrLater<T extends string> = T | (string & {});
 export type CuState = 'off' | 'offline' | 'ready' | 'working' | 'waiting' | 'busy';
 
 /** `id` names a goal: made by the controller, 8 to 64 of [A-Za-z0-9_-]. `question` names a question. */
@@ -19,7 +21,7 @@ export type ControllerMessage = { device: string } & (
 );
 
 export type DesktopMessage = { device: string } & (
-  | { t: 'status'; state: CuState; paused: boolean; goal: { id: string; mine: boolean; text?: string } | null }
+  | { t: 'status'; state: OrLater<CuState>; paused: boolean; goal: { id: string; mine: boolean; text?: string } | null }
   | { t: 'activity'; goal: string; at: number; text: string }
   | { t: 'result'; goal: string; ok: boolean; confirmed: boolean; cancelled: boolean; text: string; seconds: number }
   | { t: 'apps'; apps: { name: string; allowed: boolean; commands: boolean }[] }
@@ -33,7 +35,7 @@ export type DesktopMessage = { device: string } & (
       picture?: string;
     }
   | { t: 'question_closed'; question: string; how: 'answered' | 'resolved' | 'cancelled' | 'timed_out' }
-  | { t: 'refused'; what: ControllerMessage['t']; id?: string; error: CuError }
+  | { t: 'refused'; what: ControllerMessage['t']; id?: string; error: OrLater<CuError> }
 );
 
 const oneOf = <T extends string>(...values: T[]) => Type.Union(values.map((v) => Type.Literal(v)));
@@ -49,6 +51,8 @@ const sent = <P extends Parameters<typeof Type.Object>[0]>(properties: P) =>
   Type.Object({ device: Type.String(), ...properties }, { additionalProperties: false });
 const GoalId = Type.String({ pattern: '^[A-Za-z0-9_-]{8,64}$' });
 const Text = Type.String();
+/** From the desktop: one of a list that can grow. */
+const Word = Type.String({ minLength: 1, maxLength: 128 });
 
 const ControllerSchema = Type.Union([
   sent({ t: Type.Literal('goal'), id: GoalId, goal: Text }),
@@ -65,7 +69,7 @@ const told = <P extends Parameters<typeof Type.Object>[0]>(properties: P) => Typ
 const DesktopSchema = Type.Union([
   told({
     t: Type.Literal('status'),
-    state: oneOf('off', 'offline', 'ready', 'working', 'waiting', 'busy'),
+    state: Word,
     paused: Type.Boolean(),
     goal: Type.Union([Type.Object({ id: Text, mine: Type.Boolean(), text: Type.Optional(Text) }), Type.Null()]),
   }),
@@ -97,7 +101,7 @@ const DesktopSchema = Type.Union([
     t: Type.Literal('refused'),
     what: oneOf('goal', 'stop', 'pause', 'resume', 'apps', 'approve', 'answer'),
     id: Type.Optional(Text),
-    error: oneOf(...CU_ERRORS),
+    error: Word,
   }),
 ]);
 

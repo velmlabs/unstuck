@@ -59,7 +59,7 @@ export async function fakeComputer(o: FakeComputerOptions = {}) {
   let status: Status = { t: 'status', state: 'ready', paused: false, goal: null };
 
   const everyone = (m: Says) => sessions.forEach((s) => s.tell(m));
-  const become = (state: CuState, change: Partial<Status> = {}) => everyone((status = { ...status, state, ...change }));
+  const become = (state: Status['state'], change: Partial<Status> = {}) => everyone((status = { ...status, state, ...change }));
   const finish = (r: Partial<Extract<Says, { t: 'result' }>> = {}) => {
     const goal = status.goal!.id;
     everyone({ t: 'result', goal, ok: true, confirmed: true, cancelled: false, text: 'Done.', seconds: 3, ...r });

@@ -183,6 +183,21 @@ describe('goal', () => {
     expect(said.size).toBe(CU_ERRORS.length);
   });
 
+  it.each(['a_word_from_later', 'constructor'])('a refusal with a word that this version does not know rejects: %s', async (code) => {
+    const { computer } = await start({
+      on: (m, s) => m.t === 'goal' && (s.tell({ t: 'refused', what: 'goal', id: m.id, error: code }), true),
+      onOpen: (s) => {
+        s.tell({ t: 'status', state: 'asleep', paused: false, goal: null });
+        s.tell({ t: 'refused', what: 'goal', id: 'goal_from_before', error: code });
+      },
+    });
+    expect(computer.status().state).toBe('asleep');
+    const e = await error(computer.goal('Write a note'));
+    expect(e.code).toBe(code);
+    expect(e.message).toBe('The desktop refused this for a reason that this version does not know. Update Unstuck and try again.');
+    await until(() => expect(computer.lastRefusal()).toEqual({ goal: 'goal_from_before', code, message: e.message }));
+  });
+
   it('a goal that is empty or too long is refused here', async () => {
     const { desktop, computer } = await start();
     for (const text of ['', '  \n', 'x'.repeat(4001), 7 as unknown as string]) {
