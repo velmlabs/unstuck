@@ -4,6 +4,7 @@ pub mod cloud;
 pub mod computer_use;
 pub mod crypto;
 pub mod cu_devices;
+pub mod cu_link;
 pub mod cu_remote;
 pub mod cu_settings;
 pub mod devices;
@@ -23,7 +24,7 @@ use tauri_plugin_autostart::MacosLauncher;
 
 use crate::cloud::HttpClient;
 use crate::computer_use::CuEngines;
-use crate::cu_remote::CuRemote;
+use crate::cu_link::CuRemote;
 use crate::cu_settings::CuSwitch;
 use crate::devices::{DevicesState, DEVICES_FILE};
 use crate::install::InstallId;
@@ -120,7 +121,7 @@ pub fn run() {
                 app.state::<DevicesState>()
                     .load_from(dir.join(DEVICES_FILE));
             }
-            cu_remote::run(app.handle().clone());
+            cu_link::run(app.handle().clone());
             let sidecar = app.state::<SidecarManager>();
             sidecar.spawn_loop(app.handle().clone());
             cu_settings::start_in_background(app.handle().clone());

@@ -2,50 +2,47 @@
 //! what each device gets to know. An agent may start goals and stop its own; only a person answers questions, on this
 //! computer or on a phone.
 //!
-//! `RemoteControl` holds the rules and only says what has to be done. `CuRemote` keeps it behind one lock and does it.
+//! `RemoteControl` holds the rules and only says what has to be done. `CuRemote` in
+//! `cu_link.rs` keeps it behind one lock and does it.
 //! Nothing here may log a goal, a question or a message.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::{Duration, Instant};
 
 use rand_core::{OsRng, RngCore};
-use serde::Deserialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager};
 
-use crate::computer_use::{ComputerUseManager, CuEngines, HERE};
-use crate::cu_settings::GOAL_UNDER_WAY;
+use crate::computer_use::HERE;
 use crate::devices::DeviceKind;
-use crate::sidecar::{SidecarManager, MAX_LINE_BYTES};
+use crate::sidecar::MAX_LINE_BYTES;
 
 /// The only device a message can name today.
 const THIS_COMPUTER: &str = "this-computer";
-/// The relay drops a connection that is silent for 600 s. With `TICK` this stays under 240 s.
+/// The relay drops a connection that is silent for 600 s. With the `TICK` of `cu_link.rs` this stays under 240 s.
 const STATUS_EVERY: u64 = 200_000;
-const TICK: Duration = Duration::from_secs(30);
 /// Ids of finished goals kept for each device.
 const FINISHED_KEPT: usize = 1000;
 /// Room for what goes around a message on its way.
 const MAX_MESSAGE: usize = MAX_LINE_BYTES - 1024;
 
-/// How the engine begins a line about a question. The first two come before the question itself.
-const QUESTION_LINES: [&str; 5] = [
-    "Asks you: ",
-    "Needs you: ",
-    "You allowed: ",
-    "Your answer: ",
-    "The approval no longer counts: ",
-];
-/// The same, anywhere in a line or a result.
+/// How the engine begins the lines that come before a question and repeat it. An agent gets no such line, but later
+/// ones must not repeat it either.
+const QUESTION_LINES: [&str; 2] = ["Asks you: ", "Needs you: "];
+/// In a result these tell of a question.
 const QUESTION_WORDS: [&str; 2] = ["(approved by the owner", "the owner is needed: "];
+/// The engine cuts its lines here, without a sign.
+const LINE_CHARS: usize = 400;
+/// It cuts written answers here, also without a sign.
+const ANSWER_CHARS: usize = 500;
 /// The engine cuts its lines, so only the beginning of a question is looked for in them.
 const COMPARED_CHARS: usize = 60;
+/// So much of a question at a place where the engine has cut a text is taken for its beginning.
+const CUT_CHARS: usize = 4;
 const RESULT_HIDDEN: &str =
     "The computer shows how it ended: that repeats a question for a person.";
-const NOT_OPEN: &str = "that question is no longer open";
+const RESULT_ANSWERED: &str =
+    "The computer shows how it ended: a person answered a question on the way.";
+/// The engine says `failed` for other things as well.
+const NOT_PAUSED: &str = "it could not be paused";
 
 /// The engine's device for the one that a message names.
 fn engine_device(named: &str) -> Option<&'static str> {
@@ -169,7 +166,7 @@ fn parse(m: &Value) -> Option<(&str, Request<'_>)> {
 }
 
 #[derive(Clone)]
-struct Session {
+pub(crate) struct Session {
     device: String,
     kind: DeviceKind,
     /// The status it got last, and when.
@@ -179,11 +176,36 @@ struct Session {
 
 struct Running {
     goal: Goal,
+    /// Of the device that sent it.
+    kind: DeviceKind,
     /// The engine has it. Before that it can still be called off.
     sent: bool,
     since: u64,
     /// The beginnings of all questions of this goal, which its agent must not see.
     hidden: Vec<String>,
+    /// A person answered a question of it in words. What the engine says from then on can repeat that in other words.
+    answered: bool,
+    /// The engine could not be told to stop, so it has to be told again.
+    stop_again: bool,
+}
+
+/// Whoever may end a pause.
+#[derive(Clone, Copy, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+pub enum PausedBy {
+    Person,
+    /// The one whose goal is under way.
+    Agent,
+}
+
+/// What counts again when the engine could not be told of a pause or its end: `pause` and `resume_again`.
+type Before = (Option<PausedBy>, bool);
+
+/// A pause or its end that a session asked for last.
+struct Asked {
+    session: String,
+    goal: String,
+    before: Before,
 }
 
 struct Question {
@@ -205,15 +227,28 @@ pub struct RemoteControl {
     /// The engine runs and reaches the desktop.
     reachable: bool,
     paused: bool,
+    /// Whose pause it is. The engine keeps a pause over goals and over its own end, until it is told to go on.
+    pub(crate) pause: Option<PausedBy>,
+    /// The engine has said whether a pause from before was left. All later ones go through here.
+    pause_known: bool,
+    /// The pause of an agent is over, but the engine could not be told.
+    resume_again: bool,
+    asked: Option<Asked>,
+    /// Pauses that the engine has not confirmed: their sessions and goals.
+    pausing: Vec<(String, String)>,
     running: Option<Running>,
     question: Option<Question>,
-    sessions: BTreeMap<String, Session>,
+    pub(crate) sessions: BTreeMap<String, Session>,
     /// Sessions that asked for the list of apps.
     want_apps: BTreeSet<String>,
+    /// The window here asked for them too, so one `busy` can be the answer to the second of both.
+    apps_here: bool,
     /// How the last goal ended, for a device that was not connected then.
     missed: HashMap<String, Value>,
     /// Ids that a device cannot use again, so that a goal sent twice is not done twice.
     finished: HashMap<String, VecDeque<String>>,
+    /// The last result of each device, for when it sends that goal once more.
+    results: HashMap<String, Value>,
     /// Ids of sessions that came twice.
     ended: HashSet<String>,
     /// Ids of devices are never used again.
@@ -295,19 +330,19 @@ impl RemoteControl {
         let done = match request {
             Request::Goal { id, text } => self.goal(session, &from, id, text),
             Request::Stop { id } => self.may_control(&from, id).map(|()| self.stop()),
-            Request::Pause { id } => self
-                .may_control(&from, id)
-                .map(|()| vec![Effect::ToEngine(json!({ "t": "pause" }))]),
-            Request::Resume { id } => self
-                .may_control(&from, id)
-                .map(|()| vec![Effect::ToEngine(json!({ "t": "resume" }))]),
+            Request::Pause { id } => self.pause(session, &from, id, true),
+            Request::Resume { id } => self.pause(session, &from, id, false),
             Request::Apps => self.apps(session),
             Request::Approve { question, decision } => self
                 .answer(question, &["approval"])
                 .map(|()| json!({ "t": "approve", "id": question, "decision": decision }))
                 .map(|cmd| vec![Effect::ToEngine(cmd)]),
-            // The engine takes no empty answer, and the question would stay open.
-            Request::AnswerText { text, .. } if text.trim().is_empty() => Err("bad_message"),
+            // The engine takes no empty answer, and the question would stay open. A long one it would cut.
+            Request::AnswerText { text, .. }
+                if text.trim().is_empty() || text.chars().count() > ANSWER_CHARS =>
+            {
+                Err("bad_message")
+            }
             Request::AnswerText { question, text } => self
                 .answer(question, &["question"])
                 .map(|()| json!({ "t": "needs_you_answer", "id": question, "text": text }))
@@ -346,22 +381,30 @@ impl RemoteControl {
             }
             return Err("busy");
         }
+        // It did not get the result, or the connection broke before it knew.
+        let last = self.results.get(&from.device);
+        if let Some(result) = last.filter(|m| m["goal"] == id) {
+            return Ok(vec![to(session, result.clone())]);
+        }
         // The engine would refuse an empty one.
         if text.trim().is_empty() || self.has_finished(&from.device, id) {
             return Err("bad_message");
         }
-        self.begin(goal.clone(), false);
+        self.begin(goal.clone(), from.kind, false);
         let mut effects = vec![Effect::StartGoal(goal)];
         effects.extend(self.statuses());
         Ok(effects)
     }
 
-    fn begin(&mut self, goal: Goal, sent: bool) {
+    fn begin(&mut self, goal: Goal, kind: DeviceKind, sent: bool) {
         self.running = Some(Running {
             goal,
+            kind,
             sent,
             since: self.now,
             hidden: vec![],
+            answered: false,
+            stop_again: false,
         });
     }
 
@@ -389,6 +432,83 @@ impl RemoteControl {
             return self.end_goal(cancelled("It was stopped before it started."));
         }
         vec![Effect::ToEngine(json!({ "t": "stop_agent" }))]
+    }
+
+    /// `on` is false to go on. An agent ends only its own pause.
+    fn pause(
+        &mut self,
+        session: &str,
+        from: &Session,
+        id: &str,
+        on: bool,
+    ) -> Result<Vec<Effect>, &'static str> {
+        self.may_control(from, id)?;
+        let by = match from.kind {
+            DeviceKind::Phone => PausedBy::Person,
+            DeviceKind::Agent => PausedBy::Agent,
+        };
+        if !on && by == PausedBy::Agent && self.pause == Some(PausedBy::Person) {
+            return Err("not_yours");
+        }
+        self.asked = Some(Asked {
+            session: session.into(),
+            goal: id.into(),
+            before: self.set_pause(on.then_some(by)),
+        });
+        if on {
+            self.pausing.push((session.into(), id.into()));
+        }
+        let t = if on { "pause" } else { "resume" };
+        Ok(vec![Effect::ToEngine(json!({ "t": t }))])
+    }
+
+    /// The pause of a person stays theirs when an agent pauses as well.
+    fn set_pause(&mut self, by: Option<PausedBy>) -> Before {
+        let before = (self.pause, std::mem::take(&mut self.resume_again));
+        self.pause_known = true;
+        if by.is_none() || self.pause != Some(PausedBy::Person) {
+            self.pause = by;
+        }
+        before
+    }
+
+    /// Ends the pause of an agent, whose goal is over.
+    fn end_agents_pause(&mut self) -> Vec<Effect> {
+        self.pausing.clear();
+        self.asked = None;
+        if self.pause != Some(PausedBy::Agent) {
+            return vec![];
+        }
+        self.pause = None;
+        vec![Effect::ToEngine(json!({ "t": "resume" }))]
+    }
+
+    /// What the engine still has to be told, because it could not be told before.
+    fn again(&mut self) -> Vec<Effect> {
+        let mut effects = vec![];
+        if !self.on {
+            return effects;
+        }
+        if std::mem::take(&mut self.resume_again) {
+            effects.push(Effect::ToEngine(json!({ "t": "resume" })));
+        }
+        let running = self.running.as_mut();
+        if running.is_some_and(|r| std::mem::take(&mut r.stop_again)) {
+            effects.push(Effect::ToEngine(json!({ "t": "stop_agent" })));
+        }
+        effects
+    }
+
+    /// The engine could not write down that it is to pause.
+    fn pause_failed(&mut self) -> Vec<Effect> {
+        if !self.paused {
+            self.pause = None;
+        }
+        let asked = std::mem::take(&mut self.pausing);
+        asked
+            .iter()
+            .map(|(session, goal)| not_done(session, "pause", goal))
+            .collect()
     }
 
     fn apps(&mut self, session: &str) -> Result<Vec<Effect>, &'static str> {
@@ -420,10 +540,26 @@ impl RemoteControl {
         if !self.on {
             return vec![];
         }
+        let mut effects = self.engine_says(ev);
+        effects.extend(self.again());
+        effects
+    }
+
+    fn engine_says(&mut self, ev: &Value) -> Vec<Effect> {
         match ev["t"].as_str() {
             Some("status") => {
                 self.reachable = ev["state"] != "offline";
                 self.paused = ev["paused"] == true;
+                if self.paused {
+                    self.pausing.clear();
+                }
+                if !self.pause_known {
+                    // Nobody knows who paused then, so an agent may not end it.
+                    let left = self.paused && !self.resume_again;
+                    self.pause = left.then_some(PausedBy::Person);
+                    // When it is not reachable, this can be from before the engine has looked.
+                    self.pause_known = left || self.reachable;
+                }
                 let mut effects = self.statuses();
                 if !self.reachable && self.running.is_none() {
                     effects.extend(self.refuse_apps("off"));
@@ -458,7 +594,21 @@ impl RemoteControl {
                     self.answer_again();
                     vec![]
                 }
-                Some("busy") if self.running.is_some() => self.refuse_apps("busy"),
+                // With a goal, or while the engine connects. The window's own request can be the one in progress: then
+                // the list comes.
+                Some("busy") => {
+                    if std::mem::take(&mut self.apps_here) && self.running.is_none() {
+                        return vec![];
+                    }
+                    self.refuse_apps("busy")
+                }
+                Some("failed")
+                    if ev["detail"]
+                        .as_str()
+                        .is_some_and(|d| d.starts_with(NOT_PAUSED)) =>
+                {
+                    self.pause_failed()
+                }
                 // With a goal under way its result says it.
                 Some("device" | "failed") if self.running.is_none() => self.refuse_apps("off"),
                 _ => vec![],
@@ -524,6 +674,15 @@ impl RemoteControl {
         let Some(question) = self.question.take() else {
             return vec![];
         };
+        // The engine may not have come to say that it was answered.
+        let answered = question.answered || matches!(how, "answered" | "resolved");
+        if let Some(running) = self
+            .running
+            .as_mut()
+            .filter(|_| question.kind == "question")
+        {
+            running.answered |= answered;
+        }
         self.to_phones(
             &json!({ "t": "question_closed", "device": THIS_COMPUTER, "question": question.id, "how": how }),
         )
@@ -542,17 +701,21 @@ impl RemoteControl {
 
     fn activity(&mut self, ev: &Value) -> Vec<Effect> {
         let text = ev["text"].as_str().unwrap_or_default();
-        let about = QUESTION_LINES.iter().find_map(|l| text.strip_prefix(l));
-        self.hide(about.unwrap_or_default());
+        let asks = QUESTION_LINES.iter().find_map(|l| text.strip_prefix(l));
+        self.hide(asks.unwrap_or_default());
         let Some(running) = self.running.as_ref().filter(|r| r.sent) else {
             return vec![];
         };
         let m = json!({ "t": "activity", "device": THIS_COMPUTER, "goal": running.goal.id,
             "at": number(&ev["at"]), "text": text });
-        let hidden = self.question.is_some() || about.is_some() || running.hides(text);
+        let shown = running.for_agent(text).filter(|_| self.question.is_none());
         self.each(|s| match s.kind {
             DeviceKind::Phone => Some(m.clone()),
-            DeviceKind::Agent => (running.is_of(&s.device) && !hidden).then(|| m.clone()),
+            DeviceKind::Agent => {
+                let mut m = m.clone();
+                m["text"] = shown.clone().filter(|_| running.is_of(&s.device))?.into();
+                Some(m)
+            }
         })
     }
 
@@ -570,12 +733,14 @@ impl RemoteControl {
             .filter_map(known)
             .collect();
         let m = json!({ "t": "apps", "device": THIS_COMPUTER, "apps": apps });
+        self.apps_here = false;
         let asked = std::mem::take(&mut self.want_apps);
         asked.iter().map(|session| to(session, m.clone())).collect()
     }
 
     fn refuse_apps(&mut self, error: &str) -> Vec<Effect> {
         let m = json!({ "t": "refused", "device": THIS_COMPUTER, "what": "apps", "error": error });
+        self.apps_here = false;
         let asked = std::mem::take(&mut self.want_apps);
         asked.iter().map(|session| to(session, m.clone())).collect()
     }
@@ -586,12 +751,15 @@ impl RemoteControl {
         let Some(running) = self.running.take() else {
             return effects;
         };
+        effects.extend(self.end_agents_pause());
         let mut m = result;
         m["t"] = "result".into();
         m["device"] = THIS_COMPUTER.into();
         m["goal"] = running.goal.id.clone().into();
         let mut for_agent = m.clone();
-        if m["text"].as_str().is_some_and(|text| running.hides(text)) {
+        if running.answered {
+            for_agent["text"] = RESULT_ANSWERED.into();
+        } else if m["text"].as_str().is_some_and(|text| running.hides(text)) {
             for_agent["text"] = RESULT_HIDDEN.into();
         }
         effects.extend(self.each(|s| match s.kind {
@@ -599,8 +767,13 @@ impl RemoteControl {
             DeviceKind::Agent => running.is_of(&s.device).then(|| for_agent.clone()),
         }));
         if let Owner::Device(device) = &running.goal.owner {
-            self.keep_if_missed(device, for_agent);
+            let result = match running.kind {
+                DeviceKind::Phone => m,
+                DeviceKind::Agent => for_agent,
+            };
+            self.keep_if_missed(device, result.clone());
             if !self.removed.contains(device) {
+                self.results.insert(device.clone(), result);
                 let ids = self.finished.entry(device.clone()).or_default();
                 ids.push_back(running.goal.id);
                 if ids.len() > FINISHED_KEPT {
@@ -639,7 +812,8 @@ impl RemoteControl {
             text: text.into(),
             owner: Owner::Desktop,
         };
-        self.begin(goal.clone(), true);
+        // Whoever sits here is a person.
+        self.begin(goal.clone(), DeviceKind::Phone, true);
         Ok(goal)
     }
 
@@ -659,10 +833,10 @@ impl RemoteControl {
         let Some(running) = self.running.take_if(|r| r.goal.id == id) else {
             return vec![];
         };
-        let mut effects = vec![];
+        let mut effects = self.end_agents_pause();
         if let Owner::Device(device) = &running.goal.owner {
             let m = json!({ "t": "refused", "device": THIS_COMPUTER, "what": "goal", "id": id, "error": error });
-            effects = self.each(|s| (s.device == *device).then(|| m.clone()));
+            effects.extend(self.each(|s| (s.device == *device).then(|| m.clone())));
             self.keep_if_missed(device, m);
         }
         effects.extend(self.statuses());
@@ -683,16 +857,47 @@ impl RemoteControl {
         vec![]
     }
 
-    fn answer_again(&mut self) {
+    /// The person pauses or goes on, on this computer. Returns what `not_paused_here` needs when that was not sent.
+    pub fn local_pause(&mut self, on: bool) -> Before {
+        self.set_pause(on.then_some(PausedBy::Person))
+    }
+
+    pub fn not_paused_here(&mut self, before: Before) {
+        (self.pause, self.resume_again) = before;
+    }
+
+    /// The window here got the engine to look for the apps.
+    pub fn local_apps(&mut self) {
+        self.apps_here = true;
+    }
+
+    pub fn answer_again(&mut self) {
         if let Some(question) = &mut self.question {
             question.answered = false;
         }
     }
 
     /// The engine could not be given this.
-    fn not_sent(&mut self, cmd: &Value) -> Vec<Effect> {
+    pub fn not_sent(&mut self, cmd: &Value) -> Vec<Effect> {
         match cmd["t"].as_str() {
             Some("apps") => self.refuse_apps("off"),
+            Some("stop_agent") => {
+                if let Some(running) = &mut self.running {
+                    running.stop_again = true;
+                }
+                vec![]
+            }
+            Some(t @ ("pause" | "resume")) => {
+                let Some(asked) = self.asked.take() else {
+                    self.resume_again = true;
+                    return vec![];
+                };
+                (self.pause, self.resume_again) = asked.before;
+                if t == "pause" {
+                    self.pausing.pop();
+                }
+                vec![not_done(&asked.session, t, &asked.goal)]
+            }
             Some("approve" | "needs_you_answer") => {
                 self.answer_again();
                 vec![]
@@ -710,6 +915,8 @@ impl RemoteControl {
         self.reachable = false;
         self.paused = false;
         let mut effects = self.end_goal(cancelled("Computer use was switched off."));
+        self.pause = None;
+        self.pause_known = false;
         effects.extend(self.refuse_apps("off"));
         effects.extend(self.statuses());
         effects
@@ -719,6 +926,7 @@ impl RemoteControl {
         self.removed.insert(device.into());
         self.missed.remove(device);
         self.finished.remove(device);
+        self.results.remove(device);
         let gone: Vec<String> = self
             .sessions
             .iter()
@@ -745,7 +953,9 @@ impl RemoteControl {
                 session.told = Value::Null;
             }
         }
-        self.statuses()
+        let mut effects = self.statuses();
+        effects.extend(self.again());
+        effects
     }
 
     /// Messages that a device was not allowed to send.
@@ -803,11 +1013,155 @@ impl Running {
         matches!(&self.goal.owner, Owner::Device(owner) if owner == device)
     }
 
-    /// Whether this repeats a question of this goal.
+    /// Whether this repeats a question of this goal, or could go on with it where the engine has cut it.
     fn hides(&self, text: &str) -> bool {
+        let mut cuts: Vec<&str> = text.match_indices('…').map(|(at, _)| &text[..at]).collect();
+        if text.chars().count() >= LINE_CHARS {
+            cuts.push(text);
+        }
         QUESTION_WORDS.iter().any(|words| text.contains(words))
-            || self.hidden.iter().any(|hidden| text.contains(hidden))
+            || self.hidden.iter().any(|hidden| {
+                text.contains(hidden) || cuts.iter().any(|cut| ends_with_start_of(cut, hidden))
+            })
     }
+
+    /// What the agent of this goal gets to know of a line. `None` for all lines that are not known to be harmless.
+    fn for_agent(&self, text: &str) -> Option<String> {
+        let shown = match text.strip_prefix("Goal: ") {
+            // It is cut when it is long.
+            Some(goal) => (!goal.is_empty() && self.goal.text.starts_with(goal)).then_some(text)?,
+            None => harmless(text)?,
+        };
+        if !self.answered {
+            return (!self.hides(text)).then(|| shown.into());
+        }
+        let neutral = match shown.split(' ').next()? {
+            "Planned" => "Planned the next steps.",
+            "Planning" => shown,
+            "Did:" => "Did a step.",
+            _ => return None,
+        };
+        Some(neutral.into())
+    }
+}
+
+/// Whether `text` ends with the beginning of `hidden`.
+fn ends_with_start_of(text: &str, hidden: &str) -> bool {
+    let starts = hidden.char_indices().map(|(at, _)| at).skip(CUT_CHARS);
+    starts
+        .chain([hidden.len()])
+        .any(|at| text.ends_with(&hidden[..at]))
+}
+
+/// The part of the engine's line that tells what the agent did, in the forms that `words` in `host.rs` and `name` in
+/// `run.rs` of the engine give it. `None` for every other line: a new engine can have lines that nobody has looked at.
+fn harmless(text: &str) -> Option<&str> {
+    const AGAIN: &str = "Planning again.";
+    if text.starts_with("Planning again: ") {
+        return Some(AGAIN);
+    }
+    if let Some(steps) = text.strip_prefix("Planned ") {
+        let count = steps
+            .strip_suffix(" steps")
+            .or(steps.strip_suffix(" step"))?;
+        return is_number(count).then_some(text);
+    }
+    let did = text.strip_prefix("Did: ")?;
+    // What it looks for is in the words of the model.
+    let (did, shown) = match did.split_once(", looking for \"") {
+        Some((scroll, _)) if scroll.starts_with("scroll ") => {
+            (scroll, &text[..text.len() - did.len() + scroll.len()])
+        }
+        _ => (did, text),
+    };
+    let did = [" (nothing visible changed)", " (this only selected it)"]
+        .iter()
+        .find_map(|after| did.strip_suffix(after))
+        .unwrap_or(did);
+    let did = [
+        "closed a pop-up: ",
+        "refused notifications: ",
+        "the text was gone, so again: ",
+    ]
+    .iter()
+    .find_map(|before| did.strip_prefix(before))
+    .unwrap_or(did);
+    is_action(did).then_some(shown)
+}
+
+fn is_action(did: &str) -> bool {
+    let on_one = [
+        "tap ",
+        "press and hold ",
+        "double-click ",
+        "right-click ",
+        "point at ",
+    ];
+    if on_one
+        .iter()
+        .any(|before| did.strip_prefix(before).is_some_and(is_element))
+    {
+        return true;
+    }
+    if let Some(point) = did.strip_prefix("tap the point ") {
+        return point
+            .split_once(',')
+            .is_some_and(|(x, y)| is_number(x) && is_number(y));
+    }
+    let two = |rest: &str, between: &str, second: fn(&str) -> bool| {
+        rest.match_indices(between)
+            .any(|(at, _)| is_element(&rest[..at]) && second(&rest[at + between.len()..]))
+    };
+    let Some((verb, rest)) = did.split_once(' ') else {
+        return false;
+    };
+    match verb {
+        "drag" => two(rest, " to ", is_element),
+        "type" => two(rest, " into ", |to| to == "a text box" || is_quoted(to)),
+        "share" => two(rest, " to ", is_app),
+        "press" => !rest.contains(char::is_whitespace),
+        "scroll" => matches!(rest, "up" | "down" | "left" | "right"),
+        "hide" => rest == "the keyboard",
+        "open" => is_app(rest) || (rest.contains("://") && !rest.contains(char::is_whitespace)),
+        _ => false,
+    }
+}
+
+fn is_quoted(text: &str) -> bool {
+    text.len() > 1 && text.starts_with('"') && text.ends_with('"')
+}
+
+fn is_element(text: &str) -> bool {
+    let area = |rest: &str| {
+        let (kind, area) = rest.split_once(" at [")?;
+        let numbers = area.strip_suffix(']')?;
+        Some(!kind.contains(char::is_whitespace) && numbers.split(", ").all(is_number))
+    };
+    is_quoted(text)
+        || text
+            .strip_prefix("the unnamed ")
+            .and_then(area)
+            .unwrap_or(false)
+}
+
+/// The name of an app is short and has no marks that a sentence has.
+fn is_app(text: &str) -> bool {
+    !text.is_empty()
+        && text.split(' ').count() <= 4
+        && text
+            .chars()
+            .all(|c| c.is_alphanumeric() || " ._-+&".contains(c))
+}
+
+fn is_number(text: &str) -> bool {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
+}
+
+/// The engine could not be given what this session asked for.
+fn not_done(session: &str, what: &str, goal: &str) -> Effect {
+    let m = json!({ "t": "refused", "device": THIS_COMPUTER, "what": what, "id": goal, "error": "busy" });
+    to(session, m)
 }
 
 fn to(session: &str, m: Value) -> Effect {
@@ -829,221 +1183,13 @@ fn number(v: &Value) -> Value {
     }
 }
 
-/// What can take a while, so it is done without the lock.
-#[cfg_attr(test, derive(Debug, PartialEq))]
-enum Later {
-    /// For the process that holds the connections.
-    Line(Value),
-    Start(Goal),
-}
-
-/// The rules behind their one lock. Whatever goes to the engine is given to it under that lock, which does not block:
-/// so a stop can never reach a later goal than the one it was meant for. Everything else is done in order by a thread
-/// of its own (`run`), without the lock.
-pub struct CuRemote {
-    control: Mutex<RemoteControl>,
-    later: Sender<Later>,
-    waiting: Mutex<Option<Receiver<Later>>>,
-    since: Instant,
-}
-
-impl Default for CuRemote {
-    fn default() -> Self {
-        let (later, waiting) = channel();
-        Self {
-            control: Mutex::default(),
-            later,
-            waiting: Mutex::new(Some(waiting)),
-            since: Instant::now(),
-        }
-    }
-}
-
-impl CuRemote {
-    fn lock(&self) -> MutexGuard<'_, RemoteControl> {
-        let mut control = self.control.lock().unwrap_or_else(PoisonError::into_inner);
-        let statuses = control.tick(self.since.elapsed().as_millis() as u64);
-        self.say(statuses);
-        control
-    }
-
-    /// Everything but `ToEngine`. In order, since the caller holds the lock.
-    fn say(&self, effects: impl IntoIterator<Item = Effect>) {
-        for effect in effects {
-            let later = match effect {
-                Effect::ToSession { session, m } => {
-                    Later::Line(json!({ "t": "cu_out", "sessionId": session, "m": m }))
-                }
-                Effect::EndSession { session } => Later::Line(
-                    json!({ "t": "cu_end", "sessionId": session, "error": "desktop_stopped" }),
-                ),
-                Effect::StartGoal(goal) => Later::Start(goal),
-                Effect::ToEngine(_) => continue,
-            };
-            let _ = self.later.send(later);
-        }
-    }
-
-    fn act(
-        &self,
-        engine: &ComputerUseManager,
-        change: impl FnOnce(&mut RemoteControl) -> Vec<Effect>,
-    ) {
-        let mut control = self.lock();
-        for effect in change(&mut control) {
-            if let Effect::ToEngine(cmd) = effect {
-                if engine.send(cmd.clone()).is_err() {
-                    self.say(control.not_sent(&cmd));
-                }
-            } else {
-                self.say([effect]);
-            }
-        }
-    }
-
-    /// A `cu_*` line from the process that holds the connections.
-    fn sidecar_said(&self, engine: &ComputerUseManager, ev: &Value) {
-        let Some(session) = ev["sessionId"].as_str() else {
-            return;
-        };
-        self.act(engine, |control| match ev["t"].as_str() {
-            Some("cu_open") => match (
-                ev["deviceId"].as_str(),
-                DeviceKind::deserialize(&ev["kind"]),
-            ) {
-                (Some(device), Ok(kind)) => control.opened(session, device, kind),
-                _ => vec![],
-            },
-            Some("cu_in") => control.incoming(session, &ev["m"]),
-            Some("cu_close") => {
-                control.closed(session);
-                vec![]
-            }
-            _ => vec![],
-        });
-    }
-
-    pub fn sessions_lost(&self) {
-        self.lock().all_closed();
-    }
-
-    /// What the engine of this computer said, after its manager has recorded it.
-    pub fn engine_said(&self, engine: &ComputerUseManager, ev: &Value) {
-        self.act(engine, |control| {
-            let mut effects = if engine.goal_under_way() {
-                vec![]
-            } else {
-                control.engine_let_go(ev)
-            };
-            effects.extend(control.engine_event(ev));
-            effects
-        });
-    }
-
-    /// A command of the person at this computer, which was checked before.
-    pub fn from_desktop(&self, engine: &ComputerUseManager, cmd: Value) -> Result<(), String> {
-        let mut control = self.lock();
-        match cmd["t"].as_str() {
-            Some("goal") => {
-                let text = cmd["goal"].as_str().unwrap_or_default();
-                let goal = control.local_goal(text).map_err(|_| GOAL_UNDER_WAY)?;
-                let sent = engine.send(cmd);
-                self.say(match sent {
-                    Ok(()) => control.statuses(),
-                    Err(_) => control.goal_refused(&goal.id, "off"),
-                });
-                sent
-            }
-            Some("approve" | "needs_you_answer") => {
-                let id = cmd["id"].as_str().unwrap_or_default();
-                control.local_answer(id).map_err(|_| NOT_OPEN)?;
-                engine.send(cmd).inspect_err(|_| control.answer_again())
-            }
-            Some("stop_agent") => {
-                self.say(control.local_stop());
-                engine.send(cmd)
-            }
-            _ => engine.send(cmd),
-        }
-    }
-
-    /// Gives the engine a goal from another device, unless it was stopped meanwhile.
-    fn send_goal(&self, engine: &ComputerUseManager, goal: &Goal) {
-        let mut control = self.lock();
-        if !control.take_to_engine(goal) {
-            return;
-        }
-        if engine
-            .send(json!({ "t": "goal", "goal": goal.text }))
-            .is_err()
-        {
-            // One that runs is about to be started again, or does not read.
-            let error = if engine.is_running() { "busy" } else { "off" };
-            self.say(control.goal_refused(&goal.id, error));
-        }
-    }
-
-    pub fn switched(&self, on: bool) {
-        self.say(self.lock().switched(on));
-    }
-
-    pub fn device_removed(&self, engine: &ComputerUseManager, device: &str) {
-        self.act(engine, |control| control.device_removed(device));
-    }
-}
-
-/// Before the engine gets a goal from another device.
-fn start_goal(app: &AppHandle, goal: &Goal) {
-    app.state::<CuRemote>().send_goal(&here(app), goal);
-}
-
-fn here(app: &AppHandle) -> std::sync::Arc<ComputerUseManager> {
-    app.state::<CuEngines>().engine(HERE)
-}
-
-pub fn sidecar_said(app: &AppHandle, ev: &Value) {
-    app.state::<CuRemote>().sidecar_said(&here(app), ev);
-}
-
-pub fn device_removed(app: &AppHandle, device: &str) {
-    app.state::<CuRemote>().device_removed(&here(app), device);
-}
-
-/// Does what was left for later, until the app ends.
-pub fn run(app: AppHandle) {
-    let waiting = &app.state::<CuRemote>().waiting;
-    let taken = waiting
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
-    let Some(waiting) = taken else {
-        return;
-    };
-    thread::spawn(move || loop {
-        match waiting.recv_timeout(TICK) {
-            Ok(Later::Line(line)) => {
-                // Without that process there is no connection either.
-                let _ = app.state::<SidecarManager>().send(line);
-            }
-            Ok(Later::Start(goal)) => start_goal(&app, &goal),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-        // Sends the statuses that are due.
-        drop(app.state::<CuRemote>().lock());
-    });
-}
-
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::computer_use::CuSpawn;
-    use std::sync::Arc;
 
-    const AGENT: &str = "agent-aa";
+    pub const AGENT: &str = "agent-aa";
     const OTHER: &str = "agent-bb";
-    const PHONE: &str = "phone-cc";
-    const PATIENCE: Duration = Duration::from_secs(20);
+    pub const PHONE: &str = "phone-cc";
 
     fn ready() -> Value {
         engine_status("ready", Value::Null)
@@ -1065,18 +1211,18 @@ mod tests {
         c
     }
 
-    fn message(t: &str, more: Value) -> Value {
+    pub fn message(t: &str, more: Value) -> Value {
         let mut m = more;
         m["t"] = t.into();
         m["device"] = THIS_COMPUTER.into();
         m
     }
 
-    fn goal(id: &str) -> Value {
+    pub fn goal(id: &str) -> Value {
         message("goal", json!({ "id": id, "goal": "Share the note" }))
     }
 
-    fn with_id(t: &str, id: &str) -> Value {
+    pub fn with_id(t: &str, id: &str) -> Value {
         message(t, json!({ "id": id }))
     }
 
@@ -1131,7 +1277,7 @@ mod tests {
         json!({ "id": id, "mine": true, "text": "Share the note" })
     }
 
-    fn approval(id: &str) -> Value {
+    pub fn approval(id: &str) -> Value {
         json!({ "t": "approve_request", "id": id, "text": "Allow plan6 to tap \"Send\"?",
             "details": "secret details", "seconds": 600, "picture": "cGlj" })
     }
@@ -1409,6 +1555,15 @@ mod tests {
         assert_eq!(effects, vec![to("a", refused("goal", "goal-0001", "busy"))]);
 
         c.engine_event(&result(true, "Done"));
+        // The last one is told again, also when the connection broke before the first time arrived.
+        let again = said(&c.incoming("a", &goal("goal-0001")), "a");
+        assert_eq!(again.len(), 1);
+        assert_eq!(
+            (&again[0]["t"], &again[0]["text"]),
+            (&json!("result"), &json!("Done"))
+        );
+        start(&mut c, "a", "goal-0002");
+        c.engine_event(&result(true, "Done"));
         let again = c.incoming("a", &goal("goal-0001"));
         assert_eq!(
             again,
@@ -1541,6 +1696,7 @@ mod tests {
             "You allowed: something",
             "Did: tap \"Send\"",
             "Did: a thing (approved by the owner)",
+            "Done: tap \"Send\" (approved by the owner)",
         ] {
             let effects = c.engine_event(&line(repeats));
             assert_eq!(said(&effects, "a"), nothing, "{repeats}");
@@ -1582,7 +1738,16 @@ mod tests {
         let recorded = include_str!("../tests/fixtures/cu-recorded-run.jsonl").lines();
         let mut c = rig();
         let (mut agent, mut phone, mut goals) = (vec![], vec![], 0);
-        let mut secrets = vec!["The one about the budget".to_string()];
+        // The answer, and what tells of the question or of what came of it in other words.
+        let mut secrets: Vec<String> = [
+            "budget",
+            "about the move",
+            "owner",
+            "It seems",
+            "another window",
+        ]
+        .map(String::from)
+        .to_vec();
         for entry in recorded {
             let entry: Value = serde_json::from_str(entry).unwrap();
             let m = &entry["m"];
@@ -1612,7 +1777,7 @@ mod tests {
             agent.extend(said(&effects, "a"));
             phone.extend(said(&effects, "p"));
         }
-        assert_eq!(goals, 2);
+        assert_eq!(goals, 3);
         let mut shown = vec![];
         agent.iter().for_each(|m| texts(m, &mut shown));
         for secret in &secrets {
@@ -1623,12 +1788,14 @@ mod tests {
             (count(&agent, "question"), count(&phone, "question")),
             (0, 4)
         );
-        assert_eq!((count(&agent, "result"), count(&phone, "result")), (2, 2));
+        assert_eq!((count(&agent, "result"), count(&phone, "result")), (3, 3));
         // And it still learns what happens.
         assert!(shown.iter().any(|s| s == "Did: open notes"));
+        assert!(shown.iter().any(|s| s == "Planning again."));
         assert!(shown
             .iter()
-            .any(|s| s.starts_with("Done: The note Meeting is shared")));
+            .any(|s| s.starts_with("The note Meeting is shared")));
+        assert_eq!(agent.iter().filter(|m| m["ok"] == true).count(), 2);
         assert_eq!(agent.iter().filter(|m| m["state"] == "waiting").count(), 4);
     }
 
@@ -1638,7 +1805,7 @@ mod tests {
         start(&mut c, "a", "goal-0001");
         c.closed("a");
         assert_eq!(
-            said(&c.engine_event(&line("Did: x")), "a"),
+            said(&c.engine_event(&line("Did: open x")), "a"),
             [] as [Value; 0]
         );
         let back = c.opened("a2", AGENT, DeviceKind::Agent);
@@ -1896,7 +2063,7 @@ mod tests {
             assert_eq!(said(&effects, session), [status("ready", Value::Null)]);
         }
         assert_eq!(c.tick(STATUS_EVERY + 1), vec![]);
-        assert!(STATUS_EVERY + TICK.as_millis() as u64 <= 240_000);
+        assert!(STATUS_EVERY + crate::cu_link::TICK.as_millis() as u64 <= 240_000);
     }
 
     #[test]
@@ -1923,273 +2090,407 @@ mod tests {
         assert_eq!(said(&over, "a")[0]["seconds"], 0);
     }
 
-    /// With an engine: the stand-in for plan6.
-    struct Live {
-        engines: CuEngines,
-        remote: Arc<CuRemote>,
-        waiting: Receiver<Later>,
+    fn cmd(t: &str) -> Effect {
+        Effect::ToEngine(json!({ "t": t }))
     }
 
-    impl Live {
-        fn new() -> Self {
-            let remote = Arc::new(CuRemote::default());
-            let waiting = remote.waiting.lock().unwrap().take().unwrap();
-            Self {
-                engines: CuEngines::default(),
-                remote,
-                waiting,
-            }
-        }
+    fn count(effects: &[Effect], wanted: &Effect) -> usize {
+        effects.iter().filter(|e| *e == wanted).count()
+    }
 
-        fn engine(&self) -> Arc<ComputerUseManager> {
-            self.engines.engine(HERE)
-        }
-
-        fn switch_on(&self) {
-            self.remote.switched(true);
-            let (remote, engine) = (Arc::clone(&self.remote), self.engine());
-            let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-plan6.mjs");
-            let spawn = CuSpawn {
-                program: "node".into(),
-                args: vec![fake.into(), "host".into()],
-                env: vec![("PLAN6_FAKE_MS".into(), "10".into())],
-                path: None,
-                serial: None,
+    #[test]
+    fn an_agents_pause_ends_with_its_goal() {
+        // In every way in which a goal can end.
+        for end in ["result", "died", "off", "refused"] {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            assert_eq!(
+                c.incoming("a", &with_id("pause", "goal-0001")),
+                vec![cmd("pause")]
+            );
+            assert_eq!(
+                count(
+                    &c.incoming("a", &with_id("stop", "goal-0001")),
+                    &cmd("resume")
+                ),
+                0
+            );
+            let effects = match end {
+                "result" => c.engine_event(&result(false, "cancelled")),
+                "died" => c.engine_let_go(&engine_status("offline", Value::Null)),
+                "off" => c.switched(false),
+                _ => c.goal_refused("goal-0001", "off"),
             };
-            let say = move |ev: &Value| remote.engine_said(&engine, ev);
-            self.engines
-                .start_with(HERE, spawn, |_| Duration::ZERO, say);
+            assert_eq!(count(&effects, &cmd("resume")), 1, "{end}");
         }
-
-        fn switch_off(&self) {
-            self.remote.switched(false);
-            self.engine().stop(PATIENCE);
+        // Before the engine has the goal.
+        for removed in [false, true] {
+            let mut c = rig();
+            c.incoming("a", &goal("goal-0001"));
+            c.incoming("a", &with_id("pause", "goal-0001"));
+            let effects = match removed {
+                true => c.device_removed(AGENT),
+                false => c.incoming("a", &with_id("stop", "goal-0001")),
+            };
+            assert_eq!(count(&effects, &cmd("resume")), 1);
         }
+        let mut c = rig();
+        start(&mut c, "a", "goal-0001");
+        c.incoming("a", &with_id("pause", "goal-0001"));
+        assert_eq!(count(&c.device_removed(AGENT), &cmd("stop_agent")), 1);
+        let effects = c.engine_event(&result(false, "cancelled"));
+        assert_eq!(count(&effects, &cmd("resume")), 1);
+        // Once.
+        start(&mut c, "b", "goal-0002");
+        let effects = c.engine_event(&result(true, "Done"));
+        assert_eq!(count(&effects, &cmd("resume")), 0);
+    }
 
-        fn desktop(&self, cmd: Value) -> Result<(), String> {
-            self.remote.from_desktop(&self.engine(), cmd)
-        }
-
-        fn hear(&self, line: Value) {
-            self.remote.sidecar_said(&self.engine(), &line);
-        }
-
-        fn open(&self, session: &str, device: &str, kind: &str) {
-            self.hear(json!({ "t": "cu_open", "sessionId": session, "deviceId": device, "kind": kind, "name": "x" }));
-        }
-
-        fn send(&self, session: &str, m: Value) {
-            self.hear(json!({ "t": "cu_in", "sessionId": session, "m": m }));
-        }
-
-        fn goal(&self, session: &str, id: &str, text: &str) {
-            let mut m = goal(id);
-            m["goal"] = text.into();
-            self.send(session, m);
-        }
-
-        /// The next message for this session with these fields. Starts goals on the way, as the app does.
-        fn wait(&self, session: &str, fields: Value) -> Value {
-            let deadline = Instant::now() + PATIENCE;
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                match self.waiting.recv_timeout(left) {
-                    Ok(Later::Start(goal)) => self.remote.send_goal(&self.engine(), &goal),
-                    Ok(Later::Line(line)) => {
-                        let m = &line["m"];
-                        let mut fields = fields.as_object().unwrap().iter();
-                        if line["sessionId"] == session && fields.all(|(k, v)| m[k] == *v) {
-                            return m.clone();
-                        }
-                    }
-                    Err(_) => panic!("no {fields} for {session}"),
+    #[test]
+    fn a_persons_pause_is_not_an_agents_to_end() {
+        let not_yours = vec![to("a", refused("resume", "goal-0001", "not_yours"))];
+        let mut paused = ready();
+        paused["paused"] = json!(true);
+        for when in ["before the goal", "from a phone", "on top"] {
+            let mut c = rig();
+            if when == "before the goal" {
+                // It can be from before this app was started.
+                c.switched(false);
+                c.switched(true);
+                c.engine_event(&paused);
+            }
+            start(&mut c, "a", "goal-0001");
+            if when == "on top" {
+                c.incoming("a", &with_id("pause", "goal-0001"));
+            }
+            if when != "before the goal" {
+                assert_eq!(
+                    c.incoming("p", &with_id("pause", "goal-0001")),
+                    vec![cmd("pause")]
+                );
+            }
+            // To pause as well does not make it the agent's.
+            c.incoming("a", &with_id("pause", "goal-0001"));
+            assert_eq!(
+                c.incoming("a", &with_id("resume", "goal-0001")),
+                not_yours,
+                "{when}"
+            );
+            let effects = c.engine_event(&result(true, "Done"));
+            assert_eq!(count(&effects, &cmd("resume")), 0, "{when}");
+            start(&mut c, "a", "goal-0002");
+            assert_eq!(
+                c.incoming("p", &with_id("resume", "goal-0002")),
+                vec![cmd("resume")]
+            );
+            // From now on it can pause and go on by itself, however quickly.
+            for _ in 0..2 {
+                for t in ["pause", "resume"] {
+                    assert_eq!(c.incoming("a", &with_id(t, "goal-0002")), vec![cmd(t)]);
+                    c.engine_event(&paused);
                 }
             }
         }
     }
 
-    impl Drop for Live {
-        fn drop(&mut self) {
-            self.engine().stop(PATIENCE);
+    #[test]
+    fn a_stop_that_could_not_be_sent_is_sent_later() {
+        for removed in [false, true] {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            let effects = match removed {
+                true => c.device_removed(AGENT),
+                false => c.incoming("a", &with_id("stop", "goal-0001")),
+            };
+            assert_eq!(count(&effects, &cmd("stop_agent")), 1);
+            c.not_sent(&json!({ "t": "stop_agent" }));
+            assert_eq!(count(&c.tick(1), &cmd("stop_agent")), 1);
+            c.not_sent(&json!({ "t": "stop_agent" }));
+            assert_eq!(count(&c.engine_event(&line("x")), &cmd("stop_agent")), 1);
+            assert_eq!(count(&c.tick(2), &cmd("stop_agent")), 0);
+            // Not for the goal after it.
+            c.not_sent(&json!({ "t": "stop_agent" }));
+            let mut effects = c.engine_event(&result(true, "Done"));
+            start(&mut c, "b", "goal-0002");
+            effects.extend(c.tick(3));
+            assert_eq!(count(&effects, &cmd("stop_agent")), 0);
         }
-    }
-
-    fn has_node() -> bool {
-        let found = std::process::Command::new("node").arg("--version").output();
-        let found = found.is_ok_and(|o| o.status.success());
-        if !found {
-            eprintln!("skipped: `node` is not on the path, and the stand-in for plan6 needs it");
-        }
-        found
     }
 
     #[test]
-    fn a_goal_from_an_agent_runs_and_a_phone_allows_it() {
-        if !has_node() {
-            return;
+    fn a_pause_that_did_not_work_is_refused() {
+        let no_pause = json!({ "t": "error", "error": "failed", "detail": "it could not be paused: no space" });
+        let mut c = rig();
+        start(&mut c, "a", "goal-0001");
+        for (session, t) in [("a", "pause"), ("p", "pause"), ("p", "resume")] {
+            let busy = vec![to(session, refused(t, "goal-0001", "busy"))];
+            c.incoming(session, &with_id(t, "goal-0001"));
+            assert_eq!(c.not_sent(&json!({ "t": t })), busy, "{t}");
+            if t == "pause" {
+                c.incoming(session, &with_id(t, "goal-0001"));
+                assert_eq!(c.engine_event(&no_pause), busy);
+                assert_eq!(c.engine_event(&no_pause), vec![], "once");
+            }
         }
-        let live = Live::new();
-        live.open("a", AGENT, "agent");
-        live.wait("a", json!({ "state": "off" }));
-        live.switch_on();
-        live.open("p", PHONE, "phone");
-        live.wait("p", json!({ "state": "ready" }));
-        live.goal("a", "goal-0001", "Share the note");
-        let question = live.wait("p", json!({ "t": "question" }));
-        let typed = live.desktop(json!({ "t": "goal", "goal": "x" }));
-        assert_eq!(typed, Err(GOAL_UNDER_WAY.into()));
-        let id = &question["question"];
-        let yes = message("approve", json!({ "question": id, "decision": "once" }));
-        live.send("p", yes);
-        // The window here comes too late.
-        let late = live.desktop(json!({ "t": "approve", "id": id, "decision": "once" }));
-        assert_eq!(late, Err(NOT_OPEN.into()));
-        let result = live.wait("a", json!({ "t": "result", "goal": "goal-0001" }));
-        assert_eq!(result["ok"], true);
-        live.wait("a", json!({ "state": "ready" }));
+        // None of them counts, so there is nothing to take back.
+        let effects = c.engine_event(&result(true, "Done"));
+        assert_eq!(count(&effects, &cmd("resume")), 0);
+
+        // The end of a pause of an agent is not given up.
+        start(&mut c, "a", "goal-0002");
+        c.incoming("a", &with_id("pause", "goal-0002"));
+        c.engine_event(&result(true, "Done"));
+        c.not_sent(&json!({ "t": "resume" }));
+        assert_eq!(count(&c.tick(1), &cmd("resume")), 1);
+        assert_eq!(count(&c.tick(2), &cmd("resume")), 0);
     }
 
     #[test]
-    fn a_goal_typed_here_makes_others_wait_and_any_goal_can_be_controlled_here() {
-        if !has_node() {
-            return;
+    fn the_end_of_an_agents_pause_is_not_forgotten() {
+        for here in [true, false] {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            c.incoming("a", &with_id("pause", "goal-0001"));
+            c.engine_event(&result(true, "Done"));
+            c.not_sent(&json!({ "t": "resume" }));
+            // The engine still does not read when a person tries something.
+            if here {
+                let before = c.local_pause(false);
+                c.not_paused_here(before);
+            } else {
+                start(&mut c, "p", "goal-0002");
+                c.incoming("p", &with_id("pause", "goal-0002"));
+                c.not_sent(&json!({ "t": "pause" }));
+            }
+            assert_eq!(count(&c.tick(1), &cmd("resume")), 1);
         }
-        let live = Live::new();
-        live.switch_on();
-        live.open("a", AGENT, "agent");
-        live.open("p", PHONE, "phone");
-        live.wait("a", json!({ "state": "ready" }));
-        live.desktop(json!({ "t": "goal", "goal": "typed here" }))
-            .unwrap();
-        live.wait("a", json!({ "state": "busy" }));
-        live.goal("a", "goal-0001", "x");
-        live.wait("a", json!({ "t": "refused", "error": "busy" }));
-        let asked = live.wait("p", json!({ "t": "question" }));
-        let yes = json!({ "t": "approve", "id": asked["question"], "decision": "once" });
-        live.desktop(yes).unwrap();
-        live.wait("p", json!({ "t": "question_closed", "how": "answered" }));
-        live.wait("p", json!({ "t": "result", "ok": true }));
-
-        live.goal("a", "goal-0001", "x");
-        live.wait("p", json!({ "t": "question" }));
-        live.desktop(json!({ "t": "pause" })).unwrap();
-        live.wait("a", json!({ "paused": true }));
-        live.desktop(json!({ "t": "resume" })).unwrap();
-        live.wait("a", json!({ "paused": false }));
-        live.desktop(json!({ "t": "stop_agent" })).unwrap();
-        live.wait(
-            "a",
-            json!({ "t": "result", "goal": "goal-0001", "cancelled": true }),
-        );
-        // The engine takes no empty goal, and that leaves nothing under way.
-        live.desktop(json!({ "t": "goal", "goal": " " })).unwrap();
-        live.wait("a", json!({ "state": "busy" }));
-        live.wait("a", json!({ "state": "ready" }));
     }
 
     #[test]
-    fn off_and_on_again_leaves_nothing_behind() {
-        if !has_node() {
-            return;
+    fn only_known_lines_reach_an_agent() {
+        let shown = |text: &str| {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            let told = said(&c.engine_event(&line(text)), "a");
+            told.first()
+                .map(|m| m["text"].as_str().unwrap().to_string())
+        };
+        for text in [
+            "Goal: Share the note",
+            "Planned 1 step",
+            "Planned 12 steps",
+            "Did: open notes",
+            "Did: open Google Chrome",
+            "Did: open https://example.com/a?b=c,d",
+            "Did: tap \"Meeting\"",
+            "Did: tap \"Meeting\" (this only selected it)",
+            "Did: press and hold \"Say \"hi\"\" (nothing visible changed)",
+            "Did: double-click \"Meeting\"",
+            "Did: right-click the unnamed button at [1, 20, 3, 4]",
+            "Did: point at \"File\"",
+            "Did: drag \"a\" to the unnamed image at [-1, 2, 3, 4]",
+            "Did: type \"rina@example.com\" into \"Email address / Email address\"",
+            "Did: type \"x\" into a text box",
+            "Did: press ctrl+s",
+            "Did: tap the point 10,20",
+            "Did: scroll down",
+            "Did: hide the keyboard",
+            "Did: share \"Hello\" to com.example.app",
+            "Did: closed a pop-up: tap \"Close\"",
+            "Did: refused notifications: tap \"Don't allow\"",
+            "Did: the text was gone, so again: type \"x\" into \"To\"",
+        ] {
+            assert_eq!(shown(text).as_deref(), Some(text));
         }
-        let live = Live::new();
-        live.switch_on();
-        live.open("a", AGENT, "agent");
-        live.wait("a", json!({ "state": "ready" }));
-        live.goal("a", "goal-0001", "x");
-        live.wait("a", json!({ "state": "waiting" }));
-        live.switch_off();
-        live.wait(
-            "a",
-            json!({ "t": "result", "goal": "goal-0001", "ok": false }),
+        assert_eq!(
+            shown("Did: scroll down, looking for \"the one\"").as_deref(),
+            Some("Did: scroll down")
         );
-        live.wait("a", json!({ "state": "off" }));
-        live.goal("a", "goal-0002", "x");
-        live.wait("a", json!({ "t": "refused", "error": "off" }));
-        live.switch_on();
-        live.wait("a", json!({ "state": "ready" }));
-        live.goal("a", "goal-0002", "models");
-        live.wait(
-            "a",
-            json!({ "t": "result", "goal": "goal-0002", "ok": false }),
-        );
-
-        // A restart for new settings.
-        live.wait("a", json!({ "state": "ready" }));
-        assert!(live.engine().begin_restart());
-        live.goal("a", "goal-0003", "x");
-        live.wait(
-            "a",
-            json!({ "t": "refused", "id": "goal-0003", "error": "busy" }),
-        );
-        live.switch_on();
-        live.wait("a", json!({ "state": "offline" }));
-        live.wait("a", json!({ "state": "ready" }));
-        live.goal("a", "goal-0003", "models");
-        live.wait("a", json!({ "t": "result", "goal": "goal-0003" }));
+        for text in [
+            "Planning again: Before this: tap \"Send\". It seems that a part of the goal is still missing",
+            "Planning again: The owner dealt with a sign-in or security check.",
+            "Planning again: The owner answered a question.",
+        ] {
+            assert_eq!(shown(text).as_deref(), Some("Planning again."));
+        }
+        for text in [
+            "the answer came from another window, so notes was brought back",
+            "Asks you: tap \"Send\"",
+            "Needs you: sign in",
+            "You allowed: tap \"Send\"",
+            "The approval no longer counts: the screen changed",
+            "Not done: x",
+            "Waiting: the person uses the mouse",
+            "The decision model failed: x",
+            "Watched: someone — something",
+            "Done: x",
+            "Stopped: the owner did not approve: tap \"Send\"",
+            "Did: tap \"Send\" (approved by the owner)",
+            "Did: open notes (approved by the owner)",
+            "Did: open notes, which the person allowed",
+            "Did: press ctrl+s after the person said yes",
+            "Did: scroll to what the person asked for",
+            "Did: tap \"Send\" because the person agreed",
+            "Did: checked: the mail was sent",
+            "Did: picked from the owner's folders and put on the computer: x.jpg",
+            "Did: a thing of a later version",
+            "Goal: something else",
+            "Did: hide",
+            "Did: tap the unnamed button",
+            "Planned what the person said",
+            "A line of a later version",
+            "",
+        ] {
+            assert_eq!(shown(text), None, "{text}");
+        }
     }
 
     #[test]
-    fn an_engine_that_crashes_leaves_nothing_behind() {
-        if !has_node() {
-            return;
+    fn a_cut_line_does_not_begin_a_question() {
+        let question = "Open the letter from the bank and tell me the number";
+        let part = "Open the letter fr";
+        for text in [
+            // The engine cuts names at 80 characters and lines at 400.
+            format!("Did: tap \"{}{part}…\"", "x".repeat(62)),
+            format!("Did: type \"{}{part}…\" into \"To\"", "x".repeat(62)),
+            format!("Did: open https://e.com/{}Open", "x".repeat(372)),
+        ] {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            assert_eq!(said(&c.engine_event(&line(&text)), "a").len(), 1);
+            c.engine_event(&json!({ "t": "needs_you", "id": "q1", "kind": "takeover", "text": question, "seconds": 1 }));
+            c.engine_event(&closed("q1", "resolved"));
+            assert_eq!(
+                said(&c.engine_event(&line(&text)), "a"),
+                [] as [Value; 0],
+                "{text}"
+            );
         }
-        let live = Live::new();
-        live.switch_on();
-        live.open("a", AGENT, "agent");
-        live.wait("a", json!({ "state": "ready" }));
-        live.goal("a", "goal-0001", "crash");
-        let over = live.wait("a", json!({ "t": "result", "goal": "goal-0001" }));
-        assert_eq!(over["ok"], false);
-        assert_eq!(over["cancelled"], false);
-        live.wait("a", json!({ "state": "offline" }));
-        live.wait("a", json!({ "state": "ready" }));
-        // Also when it is typed here.
-        live.desktop(json!({ "t": "goal", "goal": "crash" }))
-            .unwrap();
-        live.wait("a", json!({ "state": "busy" }));
-        live.wait("a", json!({ "state": "offline" }));
-        live.wait("a", json!({ "state": "ready" }));
-        live.goal("a", "goal-0002", "models");
-        live.wait("a", json!({ "t": "result", "goal": "goal-0002" }));
     }
 
     #[test]
-    fn without_an_engine_nothing_waits_for_one() {
-        let live = Live::new();
-        live.remote.switched(true);
-        live.open("a", AGENT, "agent");
-        live.open("wrong", AGENT, "window");
-        live.wait("a", json!({ "state": "offline" }));
-        live.goal("a", "goal-0001", "x");
-        live.wait(
-            "a",
-            json!({ "t": "refused", "what": "goal", "error": "off" }),
+    fn after_a_written_answer_the_agent_gets_neutral_text_only() {
+        let ask = json!({ "t": "needs_you", "id": "q1", "kind": "question", "seconds": 60,
+            "text": "Which of the two do you want, the red one for 20 or the blue one for 30?" });
+        let mut c = rig();
+        start(&mut c, "a", "goal-0001");
+        c.engine_event(&ask);
+        c.engine_event(&closed("q1", "answered"));
+        let mut seen = vec![];
+        for text in [
+            "Planning again: The owner answered a question.",
+            "Planned 3 steps",
+            "Did: tap \"the blue one\"",
+            "Did: checked: the blue one is in the basket",
+        ] {
+            seen.extend(said(&c.engine_event(&line(text)), "a"));
+        }
+        let seen: Vec<_> = seen.iter().map(|m| m["text"].as_str().unwrap()).collect();
+        assert_eq!(
+            seen,
+            ["Planning again.", "Planned the next steps.", "Did a step."]
         );
-        live.send("a", message("apps", json!({})));
-        live.wait(
-            "a",
-            json!({ "t": "refused", "what": "apps", "error": "off" }),
+        let text = "Bought the blue one for 30, not the red one.";
+        let over = c.engine_event(&result(true, text));
+        let told = &said(&over, "a")[0];
+        assert!(!told["text"].as_str().unwrap().contains("blue"));
+        assert_eq!(
+            (
+                &told["ok"],
+                &told["confirmed"],
+                &told["cancelled"],
+                &told["seconds"]
+            ),
+            (&json!(true), &json!(true), &json!(false), &json!(2.5))
         );
-        assert!(live.desktop(json!({ "t": "goal", "goal": "x" })).is_err());
-        live.remote.engine_said(&live.engine(), &approval("q1"));
+        assert_eq!(said(&over, "p")[0]["text"], text);
+        // Only for that goal, and not for the other kinds.
+        start(&mut c, "a", "goal-0002");
+        c.engine_event(&approval("q2"));
+        c.engine_event(&closed("q2", "answered"));
+        assert_eq!(
+            said(&c.engine_event(&line("Did: open notes")), "a")[0]["text"],
+            "Did: open notes"
+        );
+        assert_eq!(
+            said(&c.engine_event(&result(true, text)), "a")[0]["text"],
+            text
+        );
+    }
+
+    #[test]
+    fn an_answer_that_the_engine_would_cut_is_refused() {
+        let mut c = rig();
+        c.local_goal("typed here").unwrap();
+        c.engine_event(&json!({ "t": "needs_you", "id": "q1", "kind": "question", "text": "Which?", "seconds": 60 }));
+        let answer =
+            |n: usize| message("answer", json!({ "question": "q1", "text": "é".repeat(n) }));
+        assert_eq!(
+            said(&c.incoming("p", &answer(501)), "p")[0]["error"],
+            "bad_message"
+        );
+        assert_eq!(to_engine(&c.incoming("p", &answer(500))).len(), 1);
+    }
+
+    #[test]
+    fn apps_asked_for_while_the_engine_connects_are_refused() {
+        let ask = message("apps", json!({}));
+        let mut c = rig();
         for _ in 0..2 {
-            let answer = json!({ "t": "approve", "id": "q1", "decision": "once" });
-            let failed = live.desktop(answer).unwrap_err();
-            assert_ne!(failed, NOT_OPEN, "it can be answered again");
+            assert_eq!(c.incoming("a", &ask), vec![cmd("apps")]);
+            assert_eq!(
+                said(&c.engine_event(&error("busy")), "a")[0]["error"],
+                "busy"
+            );
         }
-        live.remote.device_removed(&live.engine(), AGENT);
-        live.open("a2", AGENT, "agent");
-        let ended = |later: &Later| matches!(later, Later::Line(l) if l["t"] == "cu_end" && l["error"] == "desktop_stopped");
-        assert_eq!(live.waiting.try_iter().filter(ended).count(), 2);
+    }
 
-        live.open("p", PHONE, "phone");
-        live.hear(json!({ "t": "cu_close", "sessionId": "p" }));
-        live.open("p2", PHONE, "phone");
-        live.hear(json!({ "t": "cu_later", "sessionId": "p2" }));
-        live.hear(json!({ "t": "cu_close" }));
-        assert_eq!(live.remote.lock().sessions.len(), 1);
-        live.remote.sessions_lost();
-        assert!(live.remote.lock().sessions.is_empty());
+    #[test]
+    fn the_windows_own_request_for_apps_answers_the_others_too() {
+        let ask = message("apps", json!({}));
+        let busy =
+            json!({ "t": "refused", "device": THIS_COMPUTER, "what": "apps", "error": "busy" });
+        let mut c = rig();
+        c.local_apps();
+        c.incoming("a", &ask);
+        assert_eq!(c.engine_event(&error("busy")), vec![]);
+        let told = c.engine_event(&json!({ "t": "apps", "apps": [] }));
+        assert_eq!(said(&told, "a")[0]["t"], "apps");
+        // While the engine connects, both are refused.
+        c.local_apps();
+        c.incoming("a", &ask);
+        assert_eq!(c.engine_event(&error("busy")), vec![]);
+        assert_eq!(c.engine_event(&error("busy")), vec![to("a", busy)]);
+    }
+
+    #[test]
+    fn an_answer_counts_before_the_engine_says_so() {
+        let mut c = rig();
+        start(&mut c, "a", "goal-0001");
+        c.engine_event(&json!({ "t": "needs_you", "id": "q1", "kind": "question", "text": "Which?", "seconds": 60 }));
+        c.local_answer("q1").unwrap();
+        let over = c.engine_event(&result(true, "It was blue"));
+        assert_eq!(
+            said(&over, "a")
+                .iter()
+                .find(|m| m["t"] == "result")
+                .unwrap()["text"],
+            RESULT_ANSWERED
+        );
+    }
+
+    #[test]
+    fn a_phone_gets_its_own_result_later_as_it_is() {
+        let mut c = rig();
+        start(&mut c, "p", "goal-0001");
+        c.engine_event(&approval("q1"));
+        c.closed("p");
+        let text = "the owner did not approve: tap \"Send\"";
+        c.engine_event(&closed("q1", "answered"));
+        c.engine_event(&result(false, text));
+        assert_eq!(
+            said(&c.opened("p2", PHONE, DeviceKind::Phone), "p2")[1]["text"],
+            text
+        );
     }
 }

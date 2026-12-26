@@ -12,7 +12,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
 use crate::cu_devices;
-use crate::cu_remote::CuRemote;
+use crate::cu_link;
 use crate::secrets::{is_model_key_name, SecretsState, MODEL_KEY_NAME_RULE};
 use crate::sidecar::QUIT_TIMEOUT;
 
@@ -450,7 +450,6 @@ pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
 
 pub(crate) fn change_in_app(app: &AppHandle, next: &CuSettings) -> Result<(), String> {
     let engines = app.state::<CuEngines>();
-    let remote = app.state::<CuRemote>();
     let manager = engines.engine(HERE);
     let data_dir = data_dir(app)?;
     change_shared(
@@ -465,11 +464,11 @@ pub(crate) fn change_in_app(app: &AppHandle, next: &CuSettings) -> Result<(), St
                 &manager,
                 || app.state::<SecretsState>().model_key_env(),
                 |spawn| {
-                    remote.switched(true);
+                    cu_link::switched(app, true);
                     engines.start(app, HERE, cu_devices::HERE_NAME, spawn);
                 },
                 || {
-                    remote.switched(false);
+                    cu_link::switched(app, false);
                     manager.stop(QUIT_TIMEOUT);
                 },
             )
@@ -485,7 +484,7 @@ fn start_if_on(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     // Also when it does not start.
-    app.state::<CuRemote>().switched(true);
+    cu_link::switched(app, true);
     change_in_app(app, &settings)
         .map_err(|e| not_restarted(&app.state::<CuEngines>().engine(HERE), e))
 }

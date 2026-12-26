@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, EventTarget, Manager, State};
 
 use crate::adb::without_console;
-use crate::cu_remote::CuRemote;
+use crate::cu_link::{self, CuRemote};
 use crate::cu_settings::restart_in_background;
 use crate::devices::now_ms;
 use crate::sidecar::{
@@ -531,7 +531,7 @@ impl CuEngines {
 
 /// For the end of the app. Other devices are told first, and can start nothing more. Blocks.
 pub fn stop_all(app: &AppHandle, timeout: Duration) {
-    app.state::<CuRemote>().switched(false);
+    cu_link::switched(app, false);
     app.state::<CuEngines>().stop_all(timeout);
 }
 

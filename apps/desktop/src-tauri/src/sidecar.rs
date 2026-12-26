@@ -7,7 +7,7 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
-use crate::cu_remote::{self, CuRemote};
+use crate::cu_link;
 use crate::devices::{DevicesState, DEVICES_CHANGED};
 use crate::secrets::{SecretsState, StoredSidecarSecrets};
 use crate::settings::{AllowedKey, HostSettings, SettingsStore};
@@ -583,7 +583,7 @@ impl SidecarManager {
                     *slot = None;
                 }
                 inner.keepawake.set_active(false);
-                app.state::<CuRemote>().sessions_lost();
+                cu_link::sessions_lost(&app);
                 report(
                     &app,
                     &inner,
@@ -632,7 +632,7 @@ fn keep_prompt(prompts: &AuxiliaryPromptState, ev: &SidecarEvent) {
 fn handle_event(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
     // These hold what other devices send. No window gets them.
     if ev.is_computer_use() {
-        return cu_remote::sidecar_said(app, &ev.0);
+        return cu_link::sidecar_said(app, &ev.0);
     }
     inner.last.record(ev);
     if let Some(active) = ev.should_keep_awake() {
