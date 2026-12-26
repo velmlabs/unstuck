@@ -41,8 +41,10 @@ function fakeSource() {
   return { source, listeners, send, watched: () => source.watch.mock.calls.map(([on]) => on), drawn: () => source.drawn.mock.calls.map(([n]) => n) };
 }
 
-const show = (source: PictureSource, live = true) =>
-  act(async () => root.render(<LivePicture source={source} live={live} viewOnly label="This computer" />));
+let badge: string | null = null;
+const setBadge = (next: string | null) => void (badge = next);
+const show = (source: PictureSource, live = true, working = false) =>
+  act(async () => root.render(<LivePicture source={source} live={live} working={working} viewOnly label="This computer" onBadge={setBadge} />));
 const img = () => container.querySelector('img');
 const isOld = () => container.querySelector('.live-picture-old') !== null;
 const happens = (event: 'load' | 'error') => act(async () => void img()!.dispatchEvent(new Event(event)));
@@ -70,7 +72,7 @@ describe('LivePicture', () => {
     await act(async () =>
       root.render(
         <StrictMode>
-          <LivePicture source={f.source} live label="Phone" />
+          <LivePicture source={f.source} live working={false} label="Phone" onBadge={setBadge} />
         </StrictMode>,
       ),
     );
@@ -150,8 +152,10 @@ describe('LivePicture', () => {
     await happens('load');
     expect(isOld()).toBe(false);
     expect(container.querySelector('[role="status"]')).toBeNull();
-    expect(container.querySelector('.live-badge')!.textContent).toBe('Live');
+    expect(badge).toBe('Live');
     expect(f.watched()).toEqual([true]);
+    await act(async () => root.render(null));
+    expect(badge).toBeNull();
   });
 
   it('dims a picture that no other follows, before the device says that it is offline', async () => {
@@ -175,6 +179,25 @@ describe('LivePicture', () => {
     await f.send(5);
     await happens('load');
     expect(isOld()).toBe(false);
+  });
+
+  it('keeps the picture as it is during a goal, however long the next one takes', async () => {
+    vi.useFakeTimers();
+    const wait = (ms: number) => act(async () => void (await vi.advanceTimersByTimeAsync(ms)));
+    const f = fakeSource();
+    await show(f.source, true, true);
+    expect([badge, container.textContent]).toEqual([null, 'Waiting for the picture…View only']);
+    await f.send(1);
+    await happens('load');
+    await wait(14_999);
+    expect(badge).toBe('Live');
+    await wait(180_000);
+    expect([badge, isOld(), container.textContent]).toEqual(['Last picture', false, 'View only']);
+    await show(f.source, false, true);
+    expect([badge, isOld()]).toEqual([null, true]);
+    expect(container.textContent).toContain('Not connected');
+    await show(f.source);
+    expect([badge, isOld()]).toEqual([null, true]);
   });
 
   it('dims the last picture after the window was hidden, until the next one is shown', async () => {
@@ -207,7 +230,7 @@ describe('LivePicture', () => {
     await act(async () =>
       root.render(
         <WindowSeenContext.Provider value={windowSeen}>
-          <LivePicture source={f.source} live label="Phone" />
+          <LivePicture source={f.source} live working={false} label="Phone" onBadge={setBadge} />
         </WindowSeenContext.Provider>,
       ),
     );

@@ -118,7 +118,7 @@ export function useCuQuestion<L extends CuWindowLabel>(label: L, hub: CuHub, win
 }
 
 /** The window can appear, or change its question, under a click meant for something else. Too soon to be an answer. */
-const ANSWER_AFTER_MS = 800;
+export const ANSWER_AFTER_MS = 800;
 
 /** Sends one answer at a time, not at once after the question appeared, and says why when it could not be sent. */
 export function useCuAnswer() {

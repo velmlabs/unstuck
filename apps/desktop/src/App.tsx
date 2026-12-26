@@ -174,6 +174,7 @@ export function App({
   const [initialApprove, setInitialApprove] = useState<PendingApproval | null>(null);
   const [initialNeedsYou, setInitialNeedsYou] = useState<NeedsYouPrompt | null>(null);
   const [inboxState, setInboxState] = useState<InboxState>(EMPTY_INBOX_STATE);
+  const [cuDrafts] = useState(() => new Map<string, string>());
   const cuQuestions = useSyncExternalStore(computerUse?.subscribe ?? noCuUpdates, computerUse?.questions ?? noCuQuestions);
   const inboxPollerRef = useRef<InboxPoller | null>(null);
   const pendingPkceRef = useRef<PkceSession | null>(null);
@@ -566,6 +567,7 @@ export function App({
       settingsApi={cuSettings}
       devicesApi={cuDevices}
       onShowQuestion={({ device, question }) => void cuWindows?.open(windowOfQuestion(question), device)}
+      drafts={cuDrafts}
       onOpenLink={(url) => void openExternal?.(url)}
     />
   ) : null;

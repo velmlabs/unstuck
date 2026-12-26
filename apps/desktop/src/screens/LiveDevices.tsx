@@ -12,18 +12,21 @@ export interface LiveDevicesProps {
   /** Shows the window of that question again. */
   onShowQuestion: (open: CuOpenQuestion) => void;
   onOpenLink: (url: string) => void;
+  /** The goals that are being typed, by device. Only in memory. */
+  drafts: Map<string, string>;
 }
 
 /** The device that the person chose last. Kept while Unstuck is open. */
 const LAST_DEVICE = 'cu-device';
-const ADDING = 'add';
 
 /** This computer and the phones that the agent can work on: a card for each, and the one that is chosen. */
-export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOpenLink }: LiveDevicesProps) {
+export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOpenLink, drafts }: LiveDevicesProps) {
   const [devices, setDevices] = useState<CuDevice[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  /** The id of a device, or `ADDING`. */
   const [chosen, setChosen] = useState<string>();
+  const [adding, setAdding] = useState(false);
+  /** What is open now, for work that ends later. */
+  const shown = useRef<string>(undefined);
   const pane = useRef<HTMLDivElement>(null);
 
   const refresh = useCallback(async () => {
@@ -44,11 +47,21 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
   function choose(id: string) {
     sessionStorage.setItem(LAST_DEVICE, id);
     setChosen(id);
+    setAdding(false);
   }
 
-  const adding = chosen === ADDING;
+  function handleRemoved(id: string) {
+    drafts.delete(id);
+    setDevices((before) => before && before.filter((d) => d.id !== id));
+    if (shown.current === id) pane.current?.focus();
+    void refresh();
+  }
+
   // The chosen one may have been removed.
   const device = devices?.find((d) => d.id === chosen) ?? devices?.[0];
+  useEffect(() => {
+    shown.current = adding ? undefined : device?.id;
+  }, [adding, device?.id]);
 
   return (
     <>
@@ -66,7 +79,7 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
               </li>
             ))}
             <li>
-              <button type="button" className="device-add" aria-current={adding || undefined} onClick={() => setChosen(ADDING)}>
+              <button type="button" className="device-add" aria-current={adding || undefined} onClick={() => setAdding(true)}>
                 + Add a phone
               </button>
             </li>
@@ -77,9 +90,9 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
                 devices={devices}
                 api={devicesApi}
                 onOpenLink={onOpenLink}
-                onClose={() => setChosen(device.id)}
-                onAdded={async (id) => {
-                  await refresh();
+                onClose={() => setAdding(false)}
+                onChanged={refresh}
+                onAdded={(id) => {
                   choose(id);
                   pane.current?.focus();
                 }}
@@ -94,7 +107,8 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
                 devicesApi={devicesApi}
                 onShowQuestion={(question) => onShowQuestion({ device: device.id, question })}
                 onChanged={refresh}
-                onRemoved={() => pane.current?.focus()}
+                onRemoved={() => handleRemoved(device.id)}
+                drafts={drafts}
               />
             )}
           </div>

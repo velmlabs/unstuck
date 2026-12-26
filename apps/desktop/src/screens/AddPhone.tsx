@@ -1,13 +1,17 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { isNameTaken, NAME_TAKEN, suggestName, type CuDevice, type CuDevicesApi, type FoundPhone } from '../cu-devices';
 import { isMac } from '../platform';
+import { useWindowSeen } from '../window';
 
 export interface AddPhoneProps {
   devices: CuDevice[];
   api: CuDevicesApi;
   onOpenLink: (url: string) => void;
   onClose: () => void;
-  onAdded: (id: string) => Promise<void>;
+  /** The list of devices has changed. */
+  onChanged: () => Promise<void>;
+  /** Not when the person has left this page in the meantime. */
+  onAdded: (id: string) => void;
 }
 
 const LOOK_AGAIN_MS = 2000;
@@ -21,7 +25,9 @@ function sdkFolder(): string {
 
 const textOf = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
-export function AddPhone({ devices, api, onOpenLink, onClose, onAdded }: AddPhoneProps) {
+export function AddPhone({ devices, api, onOpenLink, onClose, onChanged, onAdded }: AddPhoneProps) {
+  const seen = useWindowSeen();
+  const isOpen = useRef(false);
   const [found, setFound] = useState<Awaited<ReturnType<CuDevicesApi['findPhones']>> | null>(null);
   const [findError, setFindError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -37,6 +43,12 @@ export function AddPhone({ devices, api, onOpenLink, onClose, onAdded }: AddPhon
   }, [api]);
 
   useEffect(() => {
+    isOpen.current = true;
+    return () => void (isOpen.current = false);
+  }, []);
+
+  useEffect(() => {
+    if (!seen) return;
     let left = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function look() {
@@ -56,7 +68,7 @@ export function AddPhone({ devices, api, onOpenLink, onClose, onAdded }: AddPhon
       left = true;
       clearTimeout(timer);
     };
-  }, [api]);
+  }, [api, seen]);
 
   async function attempt(work: () => Promise<void>) {
     setError(null);
@@ -69,6 +81,13 @@ export function AddPhone({ devices, api, onOpenLink, onClose, onAdded }: AddPhon
     attempt(async () => {
       await api.givePhoneConsent();
       setAgreed(true);
+    });
+
+  const add = (serial: string, name: string) =>
+    attempt(async () => {
+      const id = await api.addPhone(serial, name);
+      await onChanged();
+      if (isOpen.current) onAdded(id);
     });
 
   const shownError = error ?? findError;
@@ -136,7 +155,7 @@ export function AddPhone({ devices, api, onOpenLink, onClose, onAdded }: AddPhon
                 taken={taken}
                 disabled={!agreed || busy}
                 onName={(name) => setNames((before) => ({ ...before, [key]: name }))}
-                onAdd={(serial, name) => attempt(async () => onAdded(await api.addPhone(serial, name)))}
+                onAdd={add}
               />
             );
           })}

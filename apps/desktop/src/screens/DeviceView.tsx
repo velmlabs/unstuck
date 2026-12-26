@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
-import { LivePicture } from '../components/LivePicture';
+import { LivePicture, type LiveBadge } from '../components/LivePicture';
 import type { CuBridge, CuState } from '../computer-use';
 import { changeDevice, deviceLabel, isNameTaken, NAME_TAKEN, phoneSettingsApi, type CuDevice, type CuDevicesApi } from '../cu-devices';
 import type { CuSettingsApi } from '../cu-settings';
+import { ANSWER_AFTER_MS } from '../cu-question';
 import { isMac } from '../platform';
 import { CuSettings, CuSwitch, useCuSettings, type CuSettingsProps } from './CuSettings';
 import { DeviceBadge } from './LiveDevices';
@@ -19,10 +20,18 @@ export interface DeviceViewProps {
   /** Something about the device may have changed. */
   onChanged: () => Promise<void>;
   onRemoved: () => void;
+  /** The goals that are being typed, by device. */
+  drafts: Map<string, string>;
 }
 
 /** Kept while Unstuck is open. */
 const SHOW_PICTURE = 'cu-show-picture';
+
+/** What can get the focus. */
+const SETTINGS_BUTTON = '[data-focus="settings"]';
+const REMOVE_BUTTON = '[data-focus="remove"]';
+const SWITCH = '[role="switch"]';
+const GOAL_BOX = 'textarea';
 
 /** They only need an app to write in, or none. */
 const READY_MADE_GOALS = [
@@ -32,7 +41,7 @@ const READY_MADE_GOALS = [
 ];
 
 /** One device: what is on its screen, what it does, and its settings. */
-export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi, onShowQuestion, onChanged, onRemoved }: DeviceViewProps) {
+export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi, onShowQuestion, onChanged, onRemoved, drafts }: DeviceViewProps) {
   const state = useSyncExternalStore(bridge.subscribe, bridge.getState);
   const isPhone = device.kind === 'phone';
   const api = useMemo(
@@ -42,15 +51,20 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   const store = useCuSettings(api);
   const { settings, error: settingsError, busy } = store;
   const [view, setView] = useState<'goal' | 'settings'>('goal');
-  const [goal, setGoal] = useState('');
+  const [goal, setTyped] = useState(drafts.get(device.id) ?? '');
   const [showPicture, setShowPicture] = useState(() => sessionStorage.getItem(SHOW_PICTURE) === 'yes');
+  const [badge, setBadge] = useState<LiveBadge | null>(null);
+  /** What gets the focus next, because what had it is gone. */
+  const [focus, setFocus] = useState<{ on: string } | null>(null);
+  const root = useRef<HTMLElement | null>(null);
+  const startedAt = useRef(0);
   const [sendError, setSendError] = useState<string | null>(null);
   const { status, question, activity, result, error } = state;
   // A `ready` from before can still arrive after a goal was sent, so the status alone doesn't tell.
   const underWay = state.goalSent || Boolean(status?.goal);
   const enabled = settings?.enabled ?? device.enabled;
   const isOff = !enabled && !underWay;
-  const inSettings = view === 'settings' && settings !== null && !isOff;
+  const inSettings = view === 'settings' && settings !== null && (!isOff || isPhone);
   const isReady = status?.state === 'ready';
   const isLive = status !== null && status.state !== 'offline';
   // The engine of a phone that is only unplugged goes on looking for it.
@@ -64,6 +78,18 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
     if (wantsApps) void send(() => bridge.askApps());
   }, [wantsApps, bridge]);
 
+  useEffect(() => {
+    const active = document.activeElement;
+    // The person may be somewhere else by now.
+    if (!focus || (active && active !== document.body && !root.current?.contains(active))) return;
+    root.current?.querySelector<HTMLElement>(focus.on)?.focus();
+  }, [focus]);
+
+  function setGoal(text: string) {
+    drafts.set(device.id, text);
+    setTyped(text);
+  }
+
   async function change(work: () => Promise<void>): Promise<boolean> {
     const ok = await store.change(work);
     await onChanged();
@@ -75,7 +101,12 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
     setSendError(null);
     setView(next);
   }
-  const openSettings = settings && !inSettings && !isOff ? () => show('settings') : undefined;
+  const openSettings = settings && !inSettings && (!isOff || isPhone) ? () => show('settings') : undefined;
+
+  function leaveSettings() {
+    show('goal');
+    setFocus({ on: SETTINGS_BUTTON });
+  }
 
   async function send(action: () => Promise<void>): Promise<boolean> {
     setSendError(null);
@@ -91,6 +122,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   async function switchOn() {
     if (settings && (await change(() => api.set({ ...settings, enabled: true })))) {
       setView(settings.apps.length > 0 || isPhone ? 'goal' : 'settings');
+      setFocus({ on: SETTINGS_BUTTON });
     }
   }
 
@@ -101,7 +133,23 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
 
   async function handleStart(e: FormEvent) {
     e.preventDefault();
-    if (canStart && (await send(() => bridge.sendGoal(goal.trim())))) setGoal('');
+    if (!canStart) return;
+    startedAt.current = Date.now();
+    // Not on Stop: another press of the same key would end the goal.
+    setFocus({ on: GOAL_BOX });
+    if (await send(() => bridge.sendGoal(goal.trim()))) setGoal('');
+  }
+
+  /** Stop takes the place of Start, where a second click may still land. */
+  function handleStop() {
+    if (Date.now() - startedAt.current >= ANSWER_AFTER_MS) void send(() => bridge.stop());
+  }
+
+  async function handleRemove() {
+    if (await store.change(() => devicesApi.remove(device.id), true)) return onRemoved();
+    // Rust has switched it off.
+    await onChanged();
+    setFocus({ on: REMOVE_BUTTON });
   }
 
   /** Enter starts, as in a box of one line. */
@@ -130,11 +178,11 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
 
   if (inSettings) {
     return (
-      <div className="stack device-settings">
+      <div className="stack device-settings" ref={(el) => void (root.current = el)}>
         <div className="card stack">
           <div className="between">
             <h2 className="device-title">Settings of {device.name}</h2>
-            <button type="button" className="btn btn-sm" autoFocus onClick={() => show('goal')}>
+            <button type="button" className="btn btn-sm" autoFocus onClick={leaveSettings}>
               Back
             </button>
           </div>
@@ -157,47 +205,59 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
           goalUnderWay={underWay}
           busy={busy}
           onChange={change}
+          onSwitched={() => setFocus({ on: SWITCH })}
         />
         {isPhone ? (
           <RemovePhone
             name={device.name}
             busy={busy}
-            onRemove={async () => {
-              if (await change(() => devicesApi.remove(device.id))) onRemoved();
-            }}
+            onRemove={handleRemove}
           />
         ) : null}
       </div>
     );
   }
 
+  let screenTitle: ReactNode = null;
   let screen: ReactNode = null;
   if (isPhone) {
+    screenTitle = <span className="muted">Screen</span>;
     screen = isOff ? (
       <div className="live-picture phone-frame">
         <span className="live-picture-note">Off</span>
       </div>
     ) : (
-      <LivePicture source={bridge} live={isLive} phone label={device.name} />
+      <LivePicture source={bridge} live={isLive} working={underWay} phone label={device.name} onBadge={setBadge} />
     );
   } else if (!isOff) {
-    screen = (
-      <>
-        <label className="row">
-          <input type="checkbox" role="switch" checked={showPicture} onChange={(e) => switchPicture(e.target.checked)} />
-          Show live picture
-        </label>
-        {showPicture ? <LivePicture source={bridge} live={isLive} viewOnly label={device.name} /> : null}
-      </>
+    screenTitle = (
+      <label className="row">
+        <input type="checkbox" role="switch" checked={showPicture} onChange={(e) => switchPicture(e.target.checked)} />
+        Show live picture
+      </label>
     );
+    if (showPicture) {
+      screen = <LivePicture source={bridge} live={isLive} working={underWay} viewOnly label={device.name} onBadge={setBadge} />;
+    }
   }
+
+  const settingsButton = openSettings ? (
+    <button type="button" className="btn" data-focus="settings" onClick={openSettings}>
+      Settings
+    </button>
+  ) : (
+    <span />
+  );
 
   let work: ReactNode;
   if (isOff) {
     work = isPhone ? (
       <>
         <span>This phone is off. The agent can&apos;t see or use it.</span>
-        <CuSwitch phone on={false} disabled={busy || !settings} onChange={() => void switchOn()} />
+        <div className="between">
+          <CuSwitch phone on={false} disabled={busy || !settings} onChange={() => void switchOn()} />
+          {settingsButton}
+        </div>
       </>
     ) : (
       <FirstRun disabled={busy || !settings} onSwitchOn={switchOn} />
@@ -210,7 +270,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
         {isUnplugged ? (
           <div className="muted">
             This phone is not connected. Check its cable and unlock it. It comes back by itself.
-            {error?.detail ? <code className="error-detail">{error.detail}</code> : null}
+            {error?.detail && !/:\s*$/.test(error.detail) ? <code className="error-detail">{error.detail}</code> : null}
           </div>
         ) : null}
         {!isLive && !underWay && !isUnplugged ? (
@@ -239,13 +299,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
             onKeyDown={handleKey}
           />
           <div className="between">
-            {openSettings ? (
-              <button type="button" className="btn" onClick={openSettings}>
-                Settings
-              </button>
-            ) : (
-              <span />
-            )}
+            {settingsButton}
             <div className="row">
               {underWay ? (
                 <>
@@ -258,7 +312,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
                       Pause
                     </button>
                   )}
-                  <button type="button" className="btn btn-danger" onClick={() => void send(() => bridge.stop())}>
+                  <button type="button" className="btn btn-danger" onClick={handleStop}>
                     Stop
                   </button>
                 </>
@@ -286,12 +340,18 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   }
 
   return (
-    <section className={`card device-view${isPhone ? ' device-view-phone' : ''}`} aria-label={device.name}>
+    <section className={`card device-view${isPhone ? ' device-view-phone' : ''}`} aria-label={device.name} ref={(el) => void (root.current = el)}>
       <div className="device-view-head">
         <h2 className="device-title">{device.name}</h2>
         <DeviceBadge label={deviceLabel(enabled, state)} />
       </div>
-      {screen ? <div className="device-view-screen stack">{screen}</div> : null}
+      {screenTitle ? (
+        <div className="device-view-bar">
+          {screenTitle}
+          {badge ? <span className={badge === 'Live' ? 'live-badge' : 'live-badge live-badge-old'}>{badge}</span> : null}
+        </div>
+      ) : null}
+      {screen ? <div className="device-view-screen">{screen}</div> : null}
       <div className="device-view-work stack">
         {notices}
         {work}
@@ -399,20 +459,30 @@ function PhoneName({ name: stored, otherNames, disabled, onSave }: PhoneNameProp
 function RemovePhone({ name, busy, onRemove }: { name: string; busy: boolean; onRemove: () => Promise<void> }) {
   const [asking, setAsking] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
+  const cancel = useRef<HTMLButtonElement>(null);
+  const confirm = useRef<HTMLButtonElement>(null);
 
   function keep() {
     setAsking(false);
     button.current?.focus();
   }
 
+  function handleKey(e: KeyboardEvent) {
+    if (e.key === 'Escape') keep();
+    if (e.key !== 'Tab') return;
+    // The page behind the question is not for now.
+    e.preventDefault();
+    (document.activeElement === cancel.current ? confirm : cancel).current?.focus();
+  }
+
   return (
     <section className="card between">
       <span className="muted">The agent can no longer use this phone. You can add it again later.</span>
-      <button type="button" className="btn btn-danger" ref={button} disabled={busy} onClick={() => setAsking(true)}>
+      <button type="button" className="btn btn-danger" data-focus="remove" ref={button} disabled={busy} onClick={() => setAsking(true)}>
         Remove this phone
       </button>
       {asking ? (
-        <div className="modal-backdrop" onKeyDown={(e) => (e.key === 'Escape' ? keep() : undefined)}>
+        <div className="modal-backdrop" onKeyDown={handleKey}>
           <div className="card stack modal-card" role="dialog" aria-modal="true" aria-labelledby="remove-phone-title">
             <h2 id="remove-phone-title" className="cu-text" style={{ margin: 0 }}>
               Remove {name}?
@@ -422,12 +492,13 @@ function RemovePhone({ name, busy, onRemove }: { name: string; busy: boolean; on
               phone stay.
             </p>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" className="btn" autoFocus onClick={keep}>
+              <button type="button" className="btn" autoFocus ref={cancel} onClick={keep}>
                 Cancel
               </button>
               <button
                 type="button"
                 className="btn btn-danger"
+                ref={confirm}
                 onClick={() => {
                   setAsking(false);
                   void onRemove();

@@ -2,7 +2,7 @@
 // `createCuHub` under the same id.
 import type { TauriIpcDeps } from './bridge';
 import type { CuState } from './computer-use';
-import type { CuSettingsApi } from './cu-settings';
+import type { CuSettings, CuSettingsApi } from './cu-settings';
 
 export interface CuDevice {
   /** `here`, or `phone-` and 8 hex digits. */
@@ -69,17 +69,20 @@ async function findDevice(devices: CuDevicesApi, id: string): Promise<CuDevice> 
 
 /** The settings of a phone in the form of those of this computer: its own apps and limits, and the shared models. */
 export function phoneSettingsApi(id: string, shared: CuSettingsApi, devices: CuDevicesApi): CuSettingsApi {
+  /** The models as they were last read: only what the person changed since then is sent. */
+  let models = '';
+  const modelsOf = ({ planner, quick }: Pick<CuSettings, 'planner' | 'quick'>) => JSON.stringify([planner, quick]);
   return {
     ...shared,
     async get() {
       const [settings, { enabled, apps, max_steps, max_dollars }] = await Promise.all([shared.get(), findDevice(devices, id)]);
+      models = modelsOf(settings);
       return { ...settings, enabled, apps, max_steps, max_dollars };
     },
     async set({ planner, quick, enabled, apps, max_steps, max_dollars }) {
-      const settings = await shared.get();
-      if (JSON.stringify([planner, quick]) !== JSON.stringify([settings.planner, settings.quick])) {
+      if (modelsOf({ planner, quick }) !== models) {
         // The phones that are on start again with them.
-        await shared.set({ ...settings, planner, quick });
+        await shared.set({ ...(await shared.get()), planner, quick });
       } else {
         await changeDevice(devices, id, { enabled, apps, max_steps, max_dollars });
       }

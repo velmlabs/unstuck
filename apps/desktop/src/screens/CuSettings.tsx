@@ -38,10 +38,12 @@ export function useCuSettings(api: CuSettingsApi) {
   }, [read]);
 
   /** False when it was refused. Reads the settings again either way: an error does not tell what is stored. */
-  async function change(work: () => Promise<void>): Promise<boolean> {
+  async function change(work: () => Promise<void>, removes = false): Promise<boolean> {
     setBusy(true);
     setError(null);
     const ok = await attempt(work);
+    // There is nothing left to read or to change.
+    if (ok && removes) return true;
     await read();
     if (!ok) setRefused((n) => n + 1);
     setBusy(false);
@@ -78,9 +80,11 @@ export interface CuSettingsProps {
   /** A change is under way. */
   busy: boolean;
   onChange: (work: () => Promise<void>) => Promise<boolean>;
+  /** The switch was used, and may not be the same one any more. */
+  onSwitched: () => void;
 }
 
-export function CuSettings({ phone, settings, api, state, goalUnderWay, busy, onChange }: CuSettingsProps) {
+export function CuSettings({ phone, settings, api, state, goalUnderWay, busy, onChange, onSwitched }: CuSettingsProps) {
   const locked = goalUnderWay || busy;
   const save = (next: Partial<Settings>) => onChange(() => api.set({ ...settings, ...next }));
   const { planner, quick } = settings;
@@ -94,7 +98,7 @@ export function CuSettings({ phone, settings, api, state, goalUnderWay, busy, on
       ) : null}
 
       <section className="card stack">
-        <CuSwitch phone={phone} on={settings.enabled} disabled={locked} onChange={(enabled) => void save({ enabled })} />
+        <CuSwitch phone={phone} on={settings.enabled} disabled={locked} onChange={(enabled) => void save({ enabled }).then(onSwitched)} />
       </section>
 
       <section className="card stack">
