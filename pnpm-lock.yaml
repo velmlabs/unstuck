@@ -152,6 +152,9 @@ importers:
       '@types/ws':
         specifier: ^8.18.2
         version: 8.18.2
+      '@velmlabs/unstuck-relay':
+        specifier: workspace:*
+        version: link:../relay-node
       jsdom:
         specifier: ^25.0.1
         version: 25.0.1
