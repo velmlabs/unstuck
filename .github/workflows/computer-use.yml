@@ -46,7 +46,10 @@ jobs:
       - name: Install libxkbcommon
         if: runner.os == 'Linux'
         run: sudo apt-get update -q && sudo apt-get install -y -q libxkbcommon-dev
+      # The tests need the key of the example's model to be set. They never use it.
       - name: Test
+        env:
+          CLOUDFLARE_API_TOKEN: not-a-key
         run: cargo test --locked
       - name: Build
         run: cargo build --release --locked
