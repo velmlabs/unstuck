@@ -38,8 +38,11 @@ Tauri 2 desktop app (`sh.unstuck.desktop`) that hosts the `unstuck-engine deskto
   needs bash (on Windows that of Git), curl, `sha256sum` and a JDK (11 or newer). `pnpm desktop:dev` goes on without it when it can't be built, and phones are
   then not part of the app; an installer is never built without it. adb is not shipped. How people use it:
   [docs/computer-use.md](../../docs/computer-use.md).
-- **Computer-use engine**: `plan6` and `plan6-desktop` (`computer-use/`) are not in the installers yet;
-  `UNSTUCK_PLAN6_BIN` names one that you built.
+- **Computer-use engine**: `plan6` and `plan6-desktop` (`computer-use/`, a Cargo workspace of its own) go beside the
+  app's program, as external binaries like the engine; the app looks for the first there, and that one for the second.
+  The same command builds them (on Linux it needs `libxkbcommon-dev`), with the licence texts of their crates
+  (`computer-use-notices.txt`, in the app's resources). A debug build goes on without them, an installer is never built
+  without them. `UNSTUCK_PLAN6_BIN` names a `plan6` from elsewhere.
 
 ## Development
 
@@ -56,7 +59,7 @@ To use the staging Cloud in a debug build, set both `VITE_CLOUD_ORIGIN` (browser
 ## Releases
 
 `.github/workflows/desktop.yml` builds macOS arm64 and x64 `.dmg` (ad-hoc signed) and a Windows x64 NSIS `.exe`, with
-the engine built from the same commit, and creates a **draft** GitHub release with the installers and
+both engines built from the same commit, and creates a **draft** GitHub release with the installers and
 `SHA256SUMS.txt`.
 
 1. Set the version in `src-tauri/tauri.conf.json` (and `Cargo.toml`, `package.json`) and add
@@ -65,7 +68,8 @@ the engine built from the same commit, and creates a **draft** GitHub release wi
 3. Review the draft release and publish it.
 
 Before anything is uploaded, each build installs its own `.dmg` or `-setup.exe`, checks that the phone driver is where
-the app looks for it, launches the app and checks that it starts the engine and the engine keeps running
+the app looks for it and that the computer-use engine works (`plan6` finds `plan6-desktop` and lists the apps, without
+keys or a model), launches the app and checks that it starts the browser engine and that keeps running
 (`scripts/release/desktop-smoke.mjs`). If not, the build fails and no
 release is created.
 
@@ -88,7 +92,12 @@ release workflow signs with your Developer ID, notarizes with Apple and staples 
 | `APPLE_API_PRIVATE_KEY` | contents of the downloaded `AuthKey_<KeyID>.p8` |
 
 The engine sidecar needs JIT under the hardened runtime; `src-tauri/Entitlements.plist` grants it, and the workflow
-checks the signature, the entitlement, the stapled ticket and Gatekeeper (`spctl`) before releasing.
+checks the signature, the entitlement, the stapled ticket and Gatekeeper (`spctl`) before releasing. `plan6` and
+`plan6-desktop` are signed the same way. They need no entitlement, but Tauri has one set for every program in the app.
+
+For using the Mac itself, macOS ties the screen and accessibility permissions to the signature. An ad-hoc signature is
+different in every version, so people have to allow both again after each update
+([Apple](https://developer.apple.com/forums/thread/795739)). A Developer ID ends that. Phones don't need them.
 
 ### Updater (one-time owner setup)
 
@@ -105,4 +114,5 @@ the rolling `desktop-latest` release, which installed apps poll.
 Installed apps check 10 seconds after they start and every 4 hours (`src-tauri/src/updates.rs`). They download in the
 background and install on **Restart to update** or on quit, never while an agent is connected. The release workflow proves
 it on every platform: it builds the same app as version 0.0.1, installs it and lets it update itself to the release that
-was just built (`scripts/release/desktop-update-check.mjs`).
+was just built (`scripts/release/desktop-update-check.mjs`), with both engines running. The app stops them first; on
+Windows the installer also closes what is left of the computer-use engine (`src-tauri/installer-hooks.nsh`).

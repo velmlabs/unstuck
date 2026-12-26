@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { buildOldVersionConfig, checkUpdate, parseArgs, serveUpdate } from './desktop-update-check.mjs';
+import { appDataDir, buildOldVersionConfig, checkUpdate, parseArgs, serveUpdate } from './desktop-update-check.mjs';
 import { listProcesses } from './desktop-smoke.mjs';
 
 const KEY = 'dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEyMw==';
@@ -47,6 +47,11 @@ describe('desktop update check', () => {
     }
   });
 
+  it("knows the app's data folder", () => {
+    expect(appDataDir('win32', { APPDATA: '/Roaming' })).toBe('/Roaming/sh.unstuck.desktop');
+    expect(appDataDir('darwin', {}, '/me')).toBe('/me/Library/Application Support/sh.unstuck.desktop');
+  });
+
   it('names missing arguments', () => {
     expect(parseArgs(['--app', 'a', '--out', 'b'], ['app'])).toEqual({ app: 'a', out: 'b' });
     expect(() => parseArgs(['--app', 'a'], ['app', 'bundle'])).toThrow('missing --bundle');
@@ -55,23 +60,50 @@ describe('desktop update check', () => {
   // Shell scripts stand in for the app; the engine is a real process with the real engine's command line.
   describe.skipIf(process.platform === 'win32')('run', () => {
     const fast = { port: 0, timeoutMs: 2500, steadyMs: 300, pollMs: 100 };
+    const run = (f, more) => checkUpdate(f, { ...fast, processes, dataDir: path.join(dir, 'data'), ...more });
+    const PROGRAMS = ['plan6', 'plan6-desktop'];
     // Only this test's own processes, so tests running at the same time don't see each other's engines.
     const processes = () => listProcesses().filter((p) => p.command.includes(dir));
     function files(oldApp, newApp) {
       file('unstuck-engine', '#!/bin/sh\nsleep 30\n');
-      const expected = file('released', newApp);
+      fs.mkdirSync(path.join(dir, 'new'), { recursive: true });
+      const expected = file('new/unstuck-desktop', newApp);
+      for (const p of PROGRAMS) for (const to of [p, `new/${p}`]) file(to, `#!/bin/sh\n${p === 'plan6' ? '' : 'exec '}sleep 30\n`);
       const app = file('unstuck-desktop', oldApp);
       const bundle = file('bundle', 'x');
       file('bundle.sig', 'sig');
       return { app, expected, bundle, platform: 'darwin-aarch64', version: '0.2.0' };
     }
     const running = () => `#!/bin/sh\n"${dir}/unstuck-engine" desktop-host &\nwait\n`;
-    const swap = () => `cp "${dir}/released" "${dir}/next"; mv "${dir}/next" "${dir}/unstuck-desktop"`;
+    const replace = (names) => names.map((n) => `cp "${dir}/new/${n}" "${dir}/next"; mv "${dir}/next" "${dir}/${n}"`).join('\n');
+    const swap = () => replace([...PROGRAMS, 'unstuck-desktop']);
+    /** An old version whose computer-use engine runs until it updates. */
+    const old = (update) => `#!/bin/sh\n# old\ngrep -q '"enabled":true' "${dir}/data/computer-use.json" || exit 9\n"${dir}/plan6" --config x.toml host &\nsleep 0.8; kill $!\n${update}\n"${dir}/unstuck-desktop" >/dev/null 2>&1 &\n`;
 
     it('passes when the old version is replaced and reopens with an engine', async () => {
-      const f = files(`#!/bin/sh\n# old\n${swap()}\n"${dir}/unstuck-desktop" >/dev/null 2>&1 &\n`, running());
-      expect(await checkUpdate(f, { ...fast, processes })).toBeGreaterThan(0);
-      expect(processes()).toEqual([]);
+      expect(await run(files(old(swap()), running()))).toBeGreaterThan(0);
+      await expect.poll(processes).toEqual([]);
+      expect(fs.readdirSync(path.join(dir, 'data'))).toEqual([]);
+    });
+
+    it('sees on Windows that both programs were replaced', async () => {
+      const windows = (update) => ({ ...files(old(update), running()), platform: 'windows-x86_64' });
+      expect(await run(windows(swap()))).toBeGreaterThan(0);
+      fs.rmSync(path.join(dir, 'new'), { recursive: true });
+      await expect(run(windows(replace(['plan6', 'unstuck-desktop'])))).rejects.toThrow(/left an old plan6-desktop/);
+    });
+
+    it('fails when the computer-use engine did not run before the update', async () => {
+      const f = files(old(swap()).replace('host &', 'other &'), running());
+      await expect(run(f)).rejects.toThrow(/computer-use engine was not running/);
+    });
+
+    it("never touches a person's own settings", async () => {
+      const f = files(old(swap()), running());
+      fs.mkdirSync(path.join(dir, 'data'));
+      const own = file('data/computer-use.json', '{}');
+      await expect(run(f)).rejects.toThrow(/EEXIST/);
+      expect(fs.readFileSync(own, 'utf8')).toBe('{}');
     });
 
     it.each([
@@ -79,14 +111,14 @@ describe('desktop update check', () => {
       ['not installed', () => '#!/bin/sh\nexit 0\n', /was not installed/],
       ['does not open', () => `#!/bin/sh\n# old\n${swap()}\n`, /did not open/],
     ])('fails when %s', async (_, oldApp, message) => {
-      await expect(checkUpdate(files(oldApp(), running()), { ...fast, processes })).rejects.toThrow(message);
+      await expect(run(files(oldApp(), running()))).rejects.toThrow(message);
     });
 
     it('fails when there is nothing to update or the app cannot start', async () => {
-      await expect(checkUpdate(files(running(), running()), { ...fast, processes })).rejects.toThrow('already the new version');
+      await expect(run(files(running(), running()))).rejects.toThrow('already the new version');
       const f = files('old', running());
       fs.chmodSync(f.app, 0o644);
-      await expect(checkUpdate(f, { ...fast, processes })).rejects.toThrow(/EACCES/);
+      await expect(run(f)).rejects.toThrow(/EACCES/);
     });
   });
 });

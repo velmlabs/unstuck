@@ -32,10 +32,13 @@
     "targets": "all",
     "createUpdaterArtifacts": false,
     "externalBin": [
-      "binaries/unstuck-engine"
+      "binaries/unstuck-engine",
+      "binaries/plan6",
+      "binaries/plan6-desktop"
     ],
     "resources": {
-      "binaries/driver.jar": "driver.jar"
+      "binaries/driver.jar": "driver.jar",
+      "binaries/computer-use-notices.txt": "computer-use-notices.txt"
     },
     "icon": [
       "icons/32x32.png",
@@ -46,6 +49,11 @@
     ],
     "macOS": {
       "entitlements": "Entitlements.plist"
+    },
+    "windows": {
+      "nsis": {
+        "installerHooks": "installer-hooks.nsh"
+      }
     }
   },
   "plugins": {

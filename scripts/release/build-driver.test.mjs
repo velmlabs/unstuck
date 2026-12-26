@@ -120,6 +120,6 @@ describe('the desktop release', () => {
 
   it('puts it into every installer under the name that the app looks for', () => {
     const conf = JSON.parse(fs.readFileSync(path.join(root, 'apps/desktop/src-tauri/tauri.conf.json'), 'utf8'));
-    expect(conf.bundle.resources).toEqual({ 'binaries/driver.jar': 'driver.jar' });
+    expect(conf.bundle.resources['binaries/driver.jar']).toBe('driver.jar');
   });
 });

@@ -4,7 +4,13 @@ An agent works for you in the apps on an Android phone or on this computer. You 
 
 It is all on one page: **Devices**. **This computer** is the first device; the others are the phones you add.
 
-**The released installers don't have it yet.** They don't contain the engine, so **This computer** can't be switched on and phones can't be added. To try it, [build it yourself](#build-it-yourself).
+**Not in version 0.1.10 or earlier.** Your version has it when **Devices** lists **This computer** and you can switch it on. If it can't, [build it yourself](#build-it-yourself).
+
+## This computer
+
+- **macOS** 14 or newer. macOS asks you to allow Unstuck twice, for **Accessibility** (to click and read) and **Screen & System Audio Recording** (to see). Switch both on in System Settings › Privacy & Security, then quit Unstuck and open it again. **You have to do this again after each update** for as long as Unstuck is not signed with an Apple Developer ID: macOS then takes every version for a different app. If a switch is on but nothing works, remove Unstuck from that list and allow it again. Phones need neither permission.
+- **Windows** 10 or 11: nothing to allow.
+- **Linux:** only with X11, not with Wayland. There is no Linux installer; build it yourself.
 
 ## Add a phone
 
@@ -78,23 +84,12 @@ These stay on this computer: the live picture, and the logs and pictures of ques
 
 ## Build it yourself
 
-You need what [Unstuck Desktop](../apps/desktop/README.md#development) needs, and for phones also a JDK (11 or newer), bash, curl and `sha256sum`. On Windows, Git for Windows has the last three. If your Mac has no `sha256sum`: `brew install coreutils`.
+You need what [Unstuck Desktop](../apps/desktop/README.md#development) needs, on Linux also `libxkbcommon-dev`, and for phones a JDK (11 or newer), bash, curl and `sha256sum`. On Windows, Git for Windows has the last three. If your Mac has no `sha256sum`: `brew install coreutils`.
 
 ```bash
 pnpm install
-cd computer-use && cargo build --release --locked && cd ..   # on Linux, install libxkbcommon-dev first
 pnpm --filter @velmlabs/unstuck-engine build
-UNSTUCK_PLAN6_BIN="$PWD/computer-use/target/release/plan6" pnpm desktop:dev
-```
-
-On Windows, in PowerShell:
-
-```powershell
-pnpm install
-cd computer-use; cargo build --release --locked; cd ..
-pnpm --filter @velmlabs/unstuck-engine build
-$env:UNSTUCK_PLAN6_BIN = "$PWD\computer-use\target\release\plan6.exe"
 pnpm desktop:dev
 ```
 
-`desktop:dev` also builds `driver.jar`, the program that the engine puts on a phone. Without a JDK the app starts all the same, but phones can't be added. `UNSTUCK_PLAN6_DRIVER` names a `driver.jar` from elsewhere.
+`desktop:dev` also builds the engine (`plan6` and `plan6-desktop`; some minutes the first time) and `driver.jar`, the program that the engine puts on a phone. When one of them can't be built, the app starts all the same and the **Devices** page says what it can't use. `UNSTUCK_PLAN6_BIN` names a `plan6` from elsewhere, with its `plan6-desktop` beside it, and `UNSTUCK_PLAN6_DRIVER` a `driver.jar`.

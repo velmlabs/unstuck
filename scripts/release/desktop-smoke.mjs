@@ -1,9 +1,13 @@
 #!/usr/bin/env node
-// Release check: makes sure that an installed Unstuck Desktop has the phone driver where the app looks for it, launches
-// the app, and makes sure it starts its bundled engine and the engine keeps running. Usage: node scripts/release/desktop-smoke.mjs <path to the app executable>
-import { execFileSync, spawn } from 'node:child_process';
+// Release check: makes sure that an installed Unstuck Desktop has the phone driver and the computer-use engine where the
+// app looks for them and that this engine works, launches the app, and makes sure it starts its bundled browser engine
+// and that keeps running. No keys, no model. Usage: node scripts/release/desktop-smoke.mjs <path to the app executable>
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { PROGRAMS } from './build-computer-use.mjs';
 import { isDriver } from './build-driver.mjs';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -57,10 +61,52 @@ export function driverPath(appPath, platform = process.platform) {
   return path.resolve(path.dirname(appPath), folder, 'driver.jar');
 }
 
+/** Where the installed app looks for the computer-use engine, and the engine for its other half: beside the app's own program. */
+export function programPaths(appPath, platform = process.platform) {
+  return PROGRAMS.map((name) => path.join(path.dirname(appPath), platform === 'win32' ? `${name}.exe` : name));
+}
+
+// `plan6` refuses to start without a planner and a list of apps.
+const SETTINGS = `
+[desktop]
+connect = "here"
+[planner]
+api = "openai"
+url = "http://127.0.0.1:9"
+model = "none"
+key_env = "NO_KEY"
+price_in = 1
+price_out = 1
+[rules]
+apps = ["none"]
+max_steps = 1
+max_dollars = 1
+`;
+
+/**
+ * Has `plan6` start the `plan6-desktop` beside it and list the apps. A computer without a desktop, or one that doesn't
+ * allow it yet, is fine too: `plan6-desktop` gives the reason, so both programs work.
+ */
+export function checkComputerUse(appPath, { timeoutMs = 60_000 } = {}) {
+  const programs = programPaths(appPath);
+  for (const file of programs) if (!fs.existsSync(file)) throw new Error(`a computer-use program is not in the installed app: ${file}`);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'plan6-check-'));
+  try {
+    const settings = path.join(dir, 'plan6.toml');
+    fs.writeFileSync(settings, `runs = ${JSON.stringify(path.join(dir, 'runs'))}\n${SETTINGS}`);
+    const run = spawnSync(programs[0], ['--config', settings, 'apps'], { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', stdio: ['ignore', 'pipe', 'pipe'] });
+    if (run.status === 0 || /did not start: (?!no answer|unexpected answer|\{)/.test(run.stderr ?? '')) return;
+    throw new Error(`the computer-use engine does not work: ${run.error?.message ?? `exit code ${run.status ?? run.signal}`}\n${run.stderr ?? ''}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 /** Resolves with the engine's pid once the same engine process has run for `steadyMs`; rejects with the reason if not. */
 export async function smoke(appPath, { timeoutMs = 90_000, steadyMs = 10_000, pollMs = 1000 } = {}) {
   const driver = driverPath(appPath);
   if (!isDriver(driver)) throw new Error(`the phone driver is not in the installed app: ${driver}`);
+  checkComputerUse(appPath);
   let output = '';
   let ended = null;
   const app = spawn(appPath, [], { stdio: ['ignore', 'pipe', 'pipe'] });
@@ -101,7 +147,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(2);
   }
   try {
-    console.log(`OK: ${appPath} has the phone driver and started its engine (pid ${await smoke(appPath)}) and it kept running`);
+    console.log(`OK: ${appPath} has the phone driver and a computer-use engine that works, and started its browser engine (pid ${await smoke(appPath)}), which kept running`);
     process.exit(0);
   } catch (e) {
     console.error(`::error::${e.message}`);

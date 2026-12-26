@@ -1,6 +1,7 @@
 # Builds Unstuck Desktop installers (.dmg for macOS arm64 and x64, ad-hoc signed; NSIS .exe for Windows x64) with the
-# engine sidecar and the phone driver (driver.jar) built from the same commit, and publishes them as a DRAFT GitHub release with SHA256SUMS.txt (and the
-# Tauri updater manifest desktop-latest.json when updater signing is configured).
+# engine sidecar, the computer-use engine (plan6, plan6-desktop) and the phone driver (driver.jar) built from the same
+# commit, and publishes them as a DRAFT GitHub release with SHA256SUMS.txt (and the Tauri updater manifest
+# desktop-latest.json when updater signing is configured).
 #
 # Cut a release:   git tag desktop-v0.1.0 && git push origin desktop-v0.1.0
 #                  (needs .github/release-notes/desktop-v0.1.0.md and the same version in apps/desktop/src-tauri/tauri.conf.json)
@@ -31,7 +32,7 @@ concurrency:
   cancel-in-progress: false
 jobs:
   # The engine sidecars are built once on Linux for every desktop target (Bun cross-compiles them), the same proven
-  # path as the npm release, and so is driver.jar, which is the same file for every system; the macOS and Windows jobs only build the Tauri app around them.
+  # path as the npm release, and so is driver.jar, which is the same file for every system; the macOS and Windows jobs build the computer-use engine and the Tauri app around them.
   engines:
     if: github.event_name != 'release'
     runs-on: ubuntu-24.04
@@ -148,6 +149,15 @@ jobs:
             codesign --force -s - "$dest"
           fi
           cp release/engines/driver.jar apps/desktop/src-tauri/binaries/driver.jar
+      # Native: it uses the system's own libraries for the screen and the mouse. The same Rust as in computer-use.yml.
+      - name: Build the computer-use engine (this commit)
+        shell: bash
+        env:
+          RUSTUP_TOOLCHAIN: 1.97.0
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.97.0 --profile minimal --target "$TRIPLE"
+          node scripts/release/build-computer-use.mjs "$TRIPLE" apps/desktop/src-tauri/binaries
       - name: Configure updater (only when signing secrets exist)
         id: updater
         shell: bash
@@ -206,6 +216,14 @@ jobs:
           bundle_dir="apps/desktop/src-tauri/target/${TRIPLE}/release/bundle/macos"
           for app in "$bundle_dir"/*.app; do
             codesign --verify --deep --strict "$app"
+            for program in plan6 plan6-desktop; do
+              codesign --verify --strict "$app/Contents/MacOS/$program"
+              if [[ "$DEVELOPER_ID" == "true" ]]; then
+                signature="$(codesign -dv --verbose=2 "$app/Contents/MacOS/$program" 2>&1)"
+                grep -q "Authority=Developer ID Application" <<< "$signature" || { echo "::error::$program is not signed with a Developer ID"; exit 1; }
+                grep -q "flags=.*runtime" <<< "$signature" || { echo "::error::$program lacks the hardened runtime"; exit 1; }
+              fi
+            done
             if [[ "$DEVELOPER_ID" == "true" ]]; then
               codesign -dv "$app" 2>&1 | grep -q "Authority=Developer ID Application" || { echo "::error::$app is not signed with a Developer ID"; exit 1; }
               codesign -d --entitlements - "$app/Contents/MacOS/unstuck-engine" 2>/dev/null | grep -q allow-jit || { echo "::error::engine sidecar lacks the JIT entitlement"; exit 1; }
@@ -220,7 +238,7 @@ jobs:
         if: matrix.triple == 'aarch64-apple-darwin'
         working-directory: apps/desktop/src-tauri
         run: cargo test --lib
-      # Launch what people download, not the build folder: the app must find its engine where the installer puts it.
+      # Launch what people download, not the build folder: the app must find its engines where the installer puts them.
       - name: Check the installed app starts its engine (macOS)
         if: runner.os == 'macOS'
         shell: bash
@@ -293,11 +311,11 @@ jobs:
         run: |
           set -euo pipefail
           installed="$RUNNER_TEMP/installed/Unstuck.app"
-          cp "$installed/Contents/MacOS/unstuck-desktop" "$RUNNER_TEMP/released-app"
+          cp -R "$installed/Contents/MacOS" "$RUNNER_TEMP/released"
           rm -rf "$installed"
           ditto "apps/desktop/src-tauri/target/${TRIPLE}/release/bundle/macos/Unstuck.app" "$installed"
           node scripts/release/desktop-update-check.mjs run --app "$installed/Contents/MacOS/unstuck-desktop" \
-            --expected "$RUNNER_TEMP/released-app" --bundle "dist-desktop/Unstuck_${UPDATER_TARGET}.app.tar.gz" --platform "$UPDATER_TARGET" \
+            --expected "$RUNNER_TEMP/released/unstuck-desktop" --bundle "dist-desktop/Unstuck_${UPDATER_TARGET}.app.tar.gz" --platform "$UPDATER_TARGET" \
             --version "$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
       - name: Check an older version updates itself to this one (Windows)
         if: runner.os == 'Windows' && steps.updater.outputs.config != ''
@@ -305,13 +323,14 @@ jobs:
         timeout-minutes: 6
         run: |
           $app = "$env:LOCALAPPDATA/Unstuck/unstuck-desktop.exe"
-          Copy-Item $app "$env:RUNNER_TEMP/released-app.exe"
+          $released = New-Item -ItemType Directory "$env:RUNNER_TEMP/released"
+          foreach ($name in 'unstuck-desktop', 'plan6', 'plan6-desktop') { Copy-Item "$env:LOCALAPPDATA/Unstuck/$name.exe" $released }
           $setup = Get-ChildItem "apps/desktop/src-tauri/target/$env:TRIPLE/release/bundle/nsis/*_0.0.1_*-setup.exe"
           $install = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
           if ($install.ExitCode -ne 0) { throw "installer exited with $($install.ExitCode)" }
           $version = (Get-Content apps/desktop/src-tauri/tauri.conf.json | ConvertFrom-Json).version
           $bundle = Get-ChildItem "dist-desktop/*-setup.exe"
-          node scripts/release/desktop-update-check.mjs run --app $app --expected "$env:RUNNER_TEMP/released-app.exe" --bundle $bundle.FullName --platform $env:UPDATER_TARGET --version $version
+          node scripts/release/desktop-update-check.mjs run --app $app --expected "$env:RUNNER_TEMP/released/unstuck-desktop.exe" --bundle $bundle.FullName --platform $env:UPDATER_TARGET --version $version
           exit $LASTEXITCODE
 
   release:

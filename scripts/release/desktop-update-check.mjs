@@ -3,14 +3,17 @@
 //
 //   desktop-update-check.mjs config --out <file>    Tauri config for the older version: 0.0.1, looking for updates here.
 //                                                   Build it with UNSTUCK_UPDATE_CHECK_BUILD=1, so it doesn't wait for a click.
-//   desktop-update-check.mjs run --app <installed 0.0.1 executable> --expected <copy of the released executable>
+//   desktop-update-check.mjs run --app <installed 0.0.1 executable>
+//                                --expected <copy of the released executable, with plan6 and plan6-desktop beside it>
 //                                --bundle <update file> --platform <darwin-aarch64|...> --version <the released version>
 import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { buildLatestJson, buildUpdaterConfig } from './desktop-manifest.mjs';
-import { isEngine, kill, listProcesses } from './desktop-smoke.mjs';
+import { isEngine, kill, listProcesses, programPaths } from './desktop-smoke.mjs';
 import { sha256 } from './manifest.mjs';
 
 export const FEED_PORT = 47831;
@@ -49,14 +52,35 @@ export function serveUpdate({ bundle, platform, version, port = FEED_PORT }) {
   });
 }
 
-/** Resolves once the updated app's engine has run for `steadyMs`; rejects with the step that did not happen. */
+export function appDataDir(platform = process.platform, env = process.env, home = os.homedir()) {
+  return path.join(platform === 'win32' ? env.APPDATA : path.join(home, 'Library/Application Support'), 'sh.unstuck.desktop');
+}
+
+// Switches computer use on, so that the app starts its engine. That needs keys only for a goal.
+const MODEL = { url: 'http://127.0.0.1:9', model: 'none', key_env: 'NO_KEY', price_in: 1 };
+const COMPUTER_USE = { enabled: true, apps: [], max_steps: 1, max_dollars: 1, planner: { ...MODEL, api: 'openai', price_out: 1 }, quick: MODEL };
+const isComputerUse = (p) => /plan6(\.exe)?"?\s+--config\s.*\shost/.test(p.command);
+
+/**
+ * Resolves once the updated app's engine has run for `steadyMs`; rejects with the step that did not happen. Until the update, the
+ * computer-use engine runs as well, and a `plan6-desktop` that nobody stops, as one that is busy when the app closes.
+ */
 export async function checkUpdate(
   { app: appPath, expected, bundle, platform, version },
-  { port = FEED_PORT, timeoutMs = 180_000, steadyMs = 10_000, pollMs = 1000, processes = listProcesses } = {},
+  { port = FEED_PORT, timeoutMs = 180_000, steadyMs = 10_000, pollMs = 1000, processes = listProcesses, dataDir = appDataDir() } = {},
 ) {
   const want = sha256(expected);
   if (sha256(appPath) === want) throw new Error('the installed app is already the new version: nothing to update');
+  const programs = programPaths(appPath);
+  const released = programPaths(expected).map(sha256);
+  // Both versions have the same programs. Windows runs one with a byte too much just as well.
+  if (platform.startsWith('windows')) for (const file of programs) fs.appendFileSync(file, '\0');
+  fs.mkdirSync(dataDir, { recursive: true });
+  const settings = path.join(dataDir, 'computer-use.json');
+  fs.writeFileSync(settings, JSON.stringify(COMPUTER_USE), { flag: 'wx' });
   const server = await serveUpdate({ bundle, platform, version, port });
+  const busy = spawn(programs[1], [], { stdio: ['pipe', 'ignore', 'ignore'] });
+  busy.on('error', () => {}); // the smoke check tells why
   const before = new Set(processes().filter(isEngine).map((p) => p.pid));
   let output = '';
   let exited = false;
@@ -81,14 +105,21 @@ export async function checkUpdate(
   const deadline = Date.now() + timeoutMs;
   let engine;
   let since = 0;
+  let sawComputerUse = false;
   try {
     for (;;) {
       await sleep(pollMs);
+      sawComputerUse ||= !exited && processes().some((p) => isComputerUse(p) && p.ppid === old.pid);
       const updated = exited && isNew();
       const found = updated ? processes().find((p) => isEngine(p) && !before.has(p.pid)) : undefined;
       if (found && found.pid !== engine?.pid) since = Date.now();
       engine = found;
-      if (engine && Date.now() - since >= steadyMs) return engine.pid;
+      if (engine && Date.now() - since >= steadyMs) {
+        if (!sawComputerUse) throw new Error('the computer-use engine was not running before the update');
+        const stale = programs.find((file, i) => sha256(file) !== released[i]);
+        if (stale) throw new Error(`the update left an old ${path.basename(stale)}`);
+        return engine.pid;
+      }
       if (spawnError || Date.now() > deadline) {
         const step =
           spawnError ??
@@ -103,6 +134,8 @@ export async function checkUpdate(
   } finally {
     server.close();
     server.closeAllConnections();
+    busy.kill('SIGKILL');
+    fs.rmSync(settings, { force: true });
     if (!exited && old.pid) kill(old.pid);
     // The updated app is the engine's parent; stop both.
     for (const p of processes().filter((e) => isEngine(e) && !before.has(e.pid))) {

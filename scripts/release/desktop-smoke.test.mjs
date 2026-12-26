@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { driverPath, findEngine, parsePs, parseWindowsProcesses, smoke } from './desktop-smoke.mjs';
+import { checkComputerUse, driverPath, findEngine, parsePs, parseWindowsProcesses, programPaths, smoke } from './desktop-smoke.mjs';
 
 const base = fs.mkdtempSync(path.join(os.tmpdir(), 'desktop-smoke-'));
 const dir = path.join(base, 'bin'); // the phone driver goes beside it, as in an installed app
@@ -49,12 +49,53 @@ describe('process lists', () => {
   });
 });
 
+// `plan6` starts the `plan6-desktop` beside it, as the real one does.
+const PLAN6 = `[ "$1 $3" = "--config apps" ] && grep -q '^connect = "here"' "$2" || exit 9
+why=$("$(dirname "$0")/plan6-desktop") && echo Notes && exit 0
+echo "plan6: the driver did not start: \${why:-no answer}" >&2; exit 2`;
+function computerUse() {
+  script('plan6', PLAN6);
+  script('plan6-desktop', 'exit 0');
+}
+
+describe('the computer-use engine in the installed app', () => {
+  const app = path.join(dir, 'app');
+  const check = (more) => () => checkComputerUse(app, more);
+  beforeEach(computerUse);
+
+  it('is beside the app', () => {
+    expect(programPaths('/usr/bin/unstuck-desktop', 'linux')).toEqual(['/usr/bin/plan6', '/usr/bin/plan6-desktop']);
+    expect(programPaths('/Unstuck/unstuck-desktop.exe', 'win32')).toEqual(['/Unstuck/plan6.exe', '/Unstuck/plan6-desktop.exe']);
+  });
+
+  it('passes when it lists the apps, or says itself why this computer has none', () => {
+    expect(check()).not.toThrow();
+    script('plan6-desktop', 'echo "there is no X11 desktop here"; exit 1');
+    expect(check()).not.toThrow();
+  });
+
+  it.each(['plan6', 'plan6-desktop'])('fails without %s, or with a broken one', (name) => {
+    fs.writeFileSync(path.join(dir, name), 'junk');
+    expect(check()).toThrow(/does not work/);
+    fs.rmSync(path.join(dir, name));
+    expect(check()).toThrow(new RegExp(`not in the installed app: .*${name}$`));
+  });
+
+  it('fails when it says nothing, or never ends', () => {
+    script('plan6-desktop', 'exit 1');
+    expect(check()).toThrow(/no answer/);
+    script('plan6', 'exec sleep 30');
+    expect(check({ timeoutMs: 300 })).toThrow(/ETIMEDOUT/);
+  });
+});
+
 describe('smoke', () => {
   const fast = { timeoutMs: 4000, steadyMs: 600, pollMs: 100 };
   const jar = driverPath(path.join(dir, 'app'));
   beforeEach(() => {
     fs.mkdirSync(path.dirname(jar), { recursive: true });
     fs.writeFileSync(jar, 'PK\x03\x04 classes.dex');
+    computerUse();
   });
 
   it('knows where each installer puts the phone driver', () => {
@@ -70,6 +111,12 @@ describe('smoke', () => {
     await expect(smoke(app, fast)).rejects.toThrow(/phone driver .*driver\.jar/);
     fs.rmSync(jar);
     await expect(smoke(app, fast)).rejects.toThrow(/phone driver .*driver\.jar/);
+  });
+
+  it('fails when a computer-use program is missing', async () => {
+    const app = script('good-app', `"${dir}/unstuck-engine" desktop-host &\nwait`);
+    fs.rmSync(path.join(dir, 'plan6-desktop'));
+    await expect(smoke(app, fast)).rejects.toThrow(/computer-use program .*plan6-desktop/);
   });
 
   it('passes when the engine keeps running, then stops the app and the engine', async () => {

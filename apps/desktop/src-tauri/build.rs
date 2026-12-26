@@ -44,31 +44,63 @@ const COMMANDS: &[&str] = &[
     "devices_only_keyed",
 ];
 
-const DRIVER: &str = "binaries/driver.jar";
+/// What a debug build can do without: the phone driver, and the computer-use engine with its notices.
+const DRIVER: &str = "driver.jar";
+const ENGINE: [&str; 2] = ["plan6", "plan6-desktop"];
+const NOTICES: &str = "computer-use-notices.txt";
 
-/// A debug build goes on without the phone driver, for people who don't work on phones: the app then says that phones
-/// are not part of this build. Everything that is given to others needs it, and Tauri stops when it is missing.
-fn allow_missing_driver() {
-    // The folder, so that a driver that comes later is noticed. The engine is in it too.
+/// A debug build goes on without the phone driver or the computer-use engine, for people who don't work on them: the
+/// app then says what is not part of this build. Everything that is given to others needs them, and Tauri stops when
+/// one is missing.
+fn allow_missing_computer_use() {
+    // The folder, so that a file that comes later is noticed. The browser engine is in it too.
     println!("cargo:rerun-if-changed=binaries");
-    let is_debug = std::env::var("PROFILE").is_ok_and(|p| p == "debug");
-    if !is_debug || std::path::Path::new(DRIVER).exists() {
+    if !std::env::var("PROFILE").is_ok_and(|p| p == "debug") {
         return;
     }
-    // One from an earlier build, which Tauri put beside the program (target/debug).
-    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-    let _ = std::fs::remove_file(out.join("../../../driver.jar"));
-    println!("cargo:warning={DRIVER} is missing, so phones are not part of this build");
+    let target = std::env::var("TARGET").unwrap();
+    let ext = if target.contains("windows") {
+        ".exe"
+    } else {
+        ""
+    };
+    let there = |name: &str| std::path::Path::new("binaries").join(name).exists();
     let mut config: serde_json::Value = std::env::var("TAURI_CONFIG")
         .ok()
         .and_then(|c| serde_json::from_str(&c).ok())
         .unwrap_or_else(|| serde_json::json!({}));
-    config["bundle"]["resources"] = serde_json::Value::Null;
+    let mut missing = Vec::new();
+    if !there(DRIVER) {
+        missing.push(DRIVER.to_string());
+        config["bundle"]["resources"][format!("binaries/{DRIVER}")] = serde_json::Value::Null;
+    }
+    // One is of no use without the other.
+    if !there(NOTICES)
+        || !ENGINE
+            .iter()
+            .all(|name| there(&format!("{name}-{target}{ext}")))
+    {
+        missing.extend(ENGINE.map(|name| format!("{name}{ext}")));
+        config["bundle"]["resources"][format!("binaries/{NOTICES}")] = serde_json::Value::Null;
+        config["bundle"]["externalBin"] = serde_json::json!(["binaries/unstuck-engine"]);
+    }
+    if missing.is_empty() {
+        return;
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    for file in &missing {
+        // One from an earlier build, which Tauri put beside the program (target/debug).
+        let _ = std::fs::remove_file(out.join("../../..").join(file));
+    }
+    println!(
+        "cargo:warning={} missing in binaries, so computer use is not complete in this build",
+        missing.join(", ")
+    );
     std::env::set_var("TAURI_CONFIG", config.to_string());
 }
 
 fn main() {
-    allow_missing_driver();
+    allow_missing_computer_use();
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),

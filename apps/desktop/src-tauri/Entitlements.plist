@@ -3,6 +3,8 @@
 <!--
   Hardened-runtime entitlements for the Developer ID (notarized) build. The engine sidecar is a Bun-compiled binary,
   which needs JIT and executable memory under the hardened runtime (the set Bun documents for codesigned binaries).
+  Tauri signs every program in the app with this one set, so the computer-use engine (plan6, plan6-desktop) gets it as
+  well, although it needs none of it. For the screen and the mouse it needs the person's yes, not an entitlement.
   The app is not sandboxed: it launches Chrome and the engine and talks to the relay.
 -->
 <plist version="1.0">

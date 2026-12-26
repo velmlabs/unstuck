@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 // Stages the compiled `unstuck-engine` binary into `src-tauri/binaries/unstuck-engine-<target-triple>`
-// as required by Tauri's `bundle.externalBin` configuration, and the phone driver into `src-tauri/binaries/driver.jar`
-// (`bundle.resources`). With --dev it goes on without the phone driver when that can't be built.
+// as required by Tauri's `bundle.externalBin` configuration, builds the computer-use engine (`plan6` and
+// `plan6-desktop`) into the same folder, and the phone driver into `src-tauri/binaries/driver.jar`
+// (`bundle.resources`). With --dev it goes on without one of the last two when that can't be built.
 import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildComputerUse } from '../../../scripts/release/build-computer-use.mjs';
 import { buildDriver } from '../../../scripts/release/build-driver.mjs';
 
 const desktopDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -46,10 +48,15 @@ if (!ext) {
 }
 console.log(`staged ${path.relative(repoRoot, source)} -> ${path.relative(repoRoot, dest)}`);
 
-try {
-  buildDriver({ out: path.join(destDir, 'driver.jar') });
-} catch (e) {
-  console.error(e.message);
-  if (!process.argv.includes('--dev')) process.exit(1);
-  console.error('Going on without it: phones are not part of this build, everything else works.');
+for (const [build, without] of [
+  [() => buildComputerUse({ triple, out: destDir }), 'computer use is'],
+  [() => buildDriver({ out: path.join(destDir, 'driver.jar') }), 'phones are'],
+]) {
+  try {
+    build();
+  } catch (e) {
+    console.error(e.message);
+    if (!process.argv.includes('--dev')) process.exit(1);
+    console.error(`Going on without it: ${without} not part of this build, everything else works.`);
+  }
 }
