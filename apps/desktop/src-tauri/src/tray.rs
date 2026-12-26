@@ -1,10 +1,12 @@
 use std::sync::Mutex;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, State, Wry};
 
+use crate::computer_use::ComputerUseManager;
 use crate::sidecar::SidecarManager;
 use crate::windows;
 
@@ -153,11 +155,13 @@ pub fn dispatch_menu_action(app: &AppHandle, action: TrayMenuAction) {
             let _ = sidecar.send(serde_json::json!({ "t": "open_agent_browser" }));
         }
         TrayMenuAction::Quit => {
-            // Let the engine close Chrome cleanly, then exit (kill after the timeout).
+            // Let both engines end cleanly (one has to close Chrome), then exit (kill after the timeout).
             let app = app.clone();
             std::thread::spawn(move || {
                 app.state::<SidecarManager>()
                     .quit_and_wait(crate::sidecar::QUIT_TIMEOUT);
+                app.state::<ComputerUseManager>()
+                    .stop(Duration::from_secs(5));
                 app.exit(0);
             });
         }

@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod cloud;
+pub mod computer_use;
 pub mod crypto;
 pub mod install;
 pub mod secrets;
@@ -16,6 +17,7 @@ use tauri::Manager;
 use tauri_plugin_autostart::MacosLauncher;
 
 use crate::cloud::HttpClient;
+use crate::computer_use::ComputerUseManager;
 use crate::install::InstallId;
 use crate::secrets::SecretsState;
 use crate::settings::{SettingsStore, SETTINGS_FILE};
@@ -44,6 +46,7 @@ pub fn run() {
         .manage(HttpClient::default())
         .manage(InstallId::default())
         .manage(SidecarManager::new())
+        .manage(ComputerUseManager::new())
         .manage(TrayManager::new())
         .manage(AuxiliaryPromptState::default())
         .manage(UpdateManager::default())
@@ -103,6 +106,8 @@ pub fn run() {
             // Covers exits that did not go through the tray's Quit (e.g. Cmd+Q).
             app.state::<SidecarManager>()
                 .quit_and_wait(Duration::from_secs(2));
+            app.state::<ComputerUseManager>()
+                .stop(Duration::from_secs(5));
             updates::install_on_quit(app);
         }
     });
