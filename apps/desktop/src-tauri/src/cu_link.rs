@@ -10,10 +10,13 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, Runtime};
 
+use crate::cloud::{cloud_origin, HttpClient};
 use crate::computer_use::{ComputerUseManager, CuEngines, HERE};
 use crate::cu_remote::{Effect, Goal, RemoteControl};
 use crate::cu_settings::GOAL_UNDER_WAY;
 use crate::devices::DeviceKind;
+use crate::runs::{self, CloudRuns, RunMeter, RunRefusal};
+use crate::secrets::SecretsState;
 use crate::sidecar::SidecarManager;
 
 pub const TICK: Duration = Duration::from_secs(30);
@@ -32,6 +35,9 @@ enum Later {
 /// of its own (`run`), without the lock.
 pub struct CuRemote {
     control: Mutex<RemoteControl>,
+    /// The goal that the engine got from another device, when Unstuck Cloud counts it. Only used under the lock of
+    /// `control`.
+    counted: Mutex<Option<(Goal, RunMeter<CloudRuns>)>>,
     later: Sender<Later>,
     waiting: Mutex<Option<Receiver<Later>>>,
     since: Instant,
@@ -42,6 +48,7 @@ impl Default for CuRemote {
         let (later, waiting) = channel();
         Self {
             control: Mutex::default(),
+            counted: Mutex::default(),
             later,
             waiting: Mutex::new(Some(waiting)),
             since: Instant::now(),
@@ -58,7 +65,11 @@ impl CuRemote {
         control
     }
 
-    /// In order, since the caller holds the lock.
+    fn counted(&self) -> MutexGuard<'_, Option<(Goal, RunMeter<CloudRuns>)>> {
+        self.counted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// In order, since the caller holds the lock. Every change of the goal under way comes through here.
     fn carry_out(
         &self,
         engine: &ComputerUseManager,
@@ -83,6 +94,11 @@ impl CuRemote {
                 Effect::StartGoal(goal) => Later::Start(goal),
             };
             let _ = self.later.send(later);
+        }
+        let over =
+            |(goal, _): &mut (Goal, RunMeter<CloudRuns>)| control.goal_under_way() != Some(goal);
+        if let Some((_, run)) = self.counted().take_if(over) {
+            run.ended();
         }
     }
 
@@ -125,6 +141,9 @@ impl CuRemote {
     /// What the engine of this computer said, after its manager has recorded it.
     pub fn engine_said(&self, engine: &ComputerUseManager, ev: &Value) {
         self.act(engine, |control| {
+            if let Some((_, run)) = self.counted().as_mut() {
+                run.engine_said(ev);
+            }
             let mut effects = if engine.goal_under_way() {
                 vec![]
             } else {
@@ -177,18 +196,31 @@ impl CuRemote {
         }
     }
 
-    /// Gives the engine a goal from another device, unless it was stopped meanwhile.
-    fn send_goal(&self, engine: &ComputerUseManager, goal: &Goal) {
+    /// Gives the engine a goal from another device, unless it was stopped meanwhile or its run was refused. `run` is
+    /// `None` when nobody counts it.
+    fn send_goal(
+        &self,
+        engine: &ComputerUseManager,
+        goal: &Goal,
+        run: Result<Option<RunMeter<CloudRuns>>, RunRefusal>,
+    ) {
         let mut control = self.lock(engine);
         if !control.take_to_engine(goal) {
+            if let Ok(Some(run)) = run {
+                run.ended();
+            }
             return;
         }
-        if engine
-            .send(json!({ "t": "goal", "goal": goal.text }))
-            .is_err()
-        {
-            // One that runs is about to be started again, or does not read.
-            let error = if engine.is_running() { "busy" } else { "off" };
+        let sent = match run {
+            Err(refusal) => Err(refusal.error()),
+            Ok(run) => {
+                *self.counted() = run.map(|run| (goal.clone(), run));
+                let sent = engine.send(json!({ "t": "goal", "goal": goal.text }));
+                // One that runs is about to be started again, or does not read.
+                sent.map_err(|_| if engine.is_running() { "busy" } else { "off" })
+            }
+        };
+        if let Err(error) = sent {
             let effects = control.goal_refused(&goal.id, error);
             self.carry_out(engine, &mut control, effects);
         }
@@ -205,7 +237,9 @@ impl CuRemote {
 
 /// Before the engine gets a goal from another device. This has a thread of its own, so it can wait for the network.
 fn start_goal<R: Runtime>(app: &AppHandle<R>, goal: &Goal) {
-    app.state::<CuRemote>().send_goal(&here(app), goal);
+    let (secrets, http) = (app.state::<SecretsState>(), app.state::<HttpClient>());
+    let run = runs::reserve(&secrets, &http.0, cloud_origin(), runs::TIMES);
+    app.state::<CuRemote>().send_goal(&here(app), goal, run);
 }
 
 fn here<R: Runtime>(app: &AppHandle<R>) -> Arc<ComputerUseManager> {
@@ -277,36 +311,40 @@ fn serve(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::computer_use::CuSpawn;
     use crate::cu_remote::tests::{approval, goal, message, with_id, AGENT, PHONE};
+    use crate::secrets::tests::signed_out;
 
-    const PATIENCE: Duration = Duration::from_secs(20);
+    pub const PATIENCE: Duration = Duration::from_secs(20);
 
     /// With an engine: the stand-in for plan6.
-    struct Live {
+    pub struct Live {
         engines: CuEngines,
         remote: Arc<CuRemote>,
         waiting: Receiver<Later>,
+        /// How the run of a goal is reserved. Without a change nobody counts it, as with a relay of one's own.
+        pub reserve: Box<dyn Fn() -> Result<Option<RunMeter<CloudRuns>>, RunRefusal>>,
     }
 
     impl Live {
-        fn new() -> Self {
+        pub fn new() -> Self {
             let remote = Arc::new(CuRemote::default());
             let waiting = remote.waiting.lock().unwrap().take().unwrap();
             Self {
                 engines: CuEngines::default(),
                 remote,
                 waiting,
+                reserve: Box::new(|| Ok(None)),
             }
         }
 
-        fn engine(&self) -> Arc<ComputerUseManager> {
+        pub fn engine(&self) -> Arc<ComputerUseManager> {
             self.engines.engine(HERE)
         }
 
-        fn switch_on(&self) {
+        pub fn switch_on(&self) {
             self.remote.switched(&self.engine(), true);
             let (remote, engine) = (Arc::clone(&self.remote), self.engine());
             let say = move |ev: &Value| remote.engine_said(&engine, ev);
@@ -314,12 +352,12 @@ mod tests {
                 .start_with(HERE, fake_engine(), |_| Duration::ZERO, say);
         }
 
-        fn switch_off(&self) {
+        pub fn switch_off(&self) {
             self.remote.switched(&self.engine(), false);
             self.engine().stop(PATIENCE);
         }
 
-        fn desktop(&self, cmd: Value) -> Result<(), String> {
+        pub fn desktop(&self, cmd: Value) -> Result<(), String> {
             self.remote.from_desktop(&self.engine(), cmd)
         }
 
@@ -327,27 +365,40 @@ mod tests {
             self.remote.sidecar_said(&self.engine(), &line);
         }
 
-        fn open(&self, session: &str, device: &str, kind: &str) {
+        pub fn open(&self, session: &str, device: &str, kind: &str) {
             self.hear(json!({ "t": "cu_open", "sessionId": session, "deviceId": device, "kind": kind, "name": "x" }));
         }
 
-        fn send(&self, session: &str, m: Value) {
+        pub fn send(&self, session: &str, m: Value) {
             self.hear(json!({ "t": "cu_in", "sessionId": session, "m": m }));
         }
 
-        fn goal(&self, session: &str, id: &str, text: &str) {
+        pub fn goal(&self, session: &str, id: &str, text: &str) {
             let mut m = goal(id);
             m["goal"] = text.into();
             self.send(session, m);
         }
 
+        /// The goal that is to be started next.
+        pub fn starting(&self) -> impl FnOnce(Result<Option<RunMeter<CloudRuns>>, RunRefusal>) {
+            let goal = self.waiting.iter().find_map(|later| match later {
+                Later::Start(goal) => Some(goal),
+                Later::Line(_) => None,
+            });
+            let (remote, engine, goal) = (Arc::clone(&self.remote), self.engine(), goal.unwrap());
+            move |run| remote.send_goal(&engine, &goal, run)
+        }
+
         /// The next message for this session with these fields. Starts goals on the way, as the app does.
-        fn wait(&self, session: &str, fields: Value) -> Value {
+        pub fn wait(&self, session: &str, fields: Value) -> Value {
             let deadline = Instant::now() + PATIENCE;
             loop {
                 let left = deadline.saturating_duration_since(Instant::now());
                 match self.waiting.recv_timeout(left) {
-                    Ok(Later::Start(goal)) => self.remote.send_goal(&self.engine(), &goal),
+                    Ok(Later::Start(goal)) => {
+                        self.remote
+                            .send_goal(&self.engine(), &goal, (self.reserve)())
+                    }
                     Ok(Later::Line(line)) => {
                         let m = &line["m"];
                         let mut fields = fields.as_object().unwrap().iter();
@@ -378,7 +429,7 @@ mod tests {
         }
     }
 
-    fn has_node() -> bool {
+    pub fn has_node() -> bool {
         let found = std::process::Command::new("node").arg("--version").output();
         let found = found.is_ok_and(|o| o.status.success());
         if !found {
@@ -576,7 +627,7 @@ mod tests {
                 move |line| drop(sent.send(line)),
                 move |goal| {
                     let _ = wait.lock().unwrap().recv();
-                    r.send_goal(&e, &goal);
+                    r.send_goal(&e, &goal, Ok(None));
                 },
                 || {},
             )
@@ -606,6 +657,8 @@ mod tests {
         }
         let app = tauri::test::mock_app();
         app.manage(SidecarManager::default());
+        app.manage(signed_out());
+        app.manage(HttpClient::default());
         app.manage(CuRemote::default());
         app.manage(CuEngines::default());
         let app = app.handle();

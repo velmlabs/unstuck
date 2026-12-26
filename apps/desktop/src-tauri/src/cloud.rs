@@ -94,7 +94,13 @@ pub fn build_cloud_url(origin: &str, method: &str, path_and_query: &str) -> Resu
             return Err(format!("cloud query not allowed: {path}"));
         }
     }
+    url_at(origin, path_and_query)
+}
+
+/// The address of this path, and never one with another origin.
+pub(crate) fn url_at(origin: &str, path_and_query: &str) -> Result<Url, String> {
     let url = Url::parse(&format!("{origin}{path_and_query}")).map_err(|e| e.to_string())?;
+    let path = path_and_query.split('?').next().unwrap_or_default();
     if url.origin().ascii_serialization() != origin || url.path() != path {
         return Err("cloud URL mismatch".to_string());
     }
@@ -407,6 +413,14 @@ mod tests {
                 build_cloud_url(CLOUD_ORIGIN, m, p).is_err(),
                 "{m} {p} should be refused"
             );
+        }
+    }
+
+    #[test]
+    fn an_address_keeps_its_origin_and_path() {
+        assert!(url_at(CLOUD_ORIGIN, "/api/v1/desktop/runs/a_b-1/ended").is_ok());
+        for path in [".evil.example/x", "@evil.example/x", "/a/../b", "/a#b"] {
+            assert!(url_at(CLOUD_ORIGIN, path).is_err(), "{path}");
         }
     }
 

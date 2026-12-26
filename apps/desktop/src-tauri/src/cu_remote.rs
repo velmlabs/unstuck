@@ -817,6 +817,11 @@ impl RemoteControl {
         Ok(goal)
     }
 
+    /// The goal that has the computer now.
+    pub fn goal_under_way(&self) -> Option<&Goal> {
+        self.running.as_ref().map(|r| &r.goal)
+    }
+
     /// Whether the goal of a `StartGoal` is still wanted. If so the caller sends it to the engine now.
     pub fn take_to_engine(&mut self, goal: &Goal) -> bool {
         match &mut self.running {

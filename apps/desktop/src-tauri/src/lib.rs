@@ -9,6 +9,7 @@ pub mod cu_remote;
 pub mod cu_settings;
 pub mod devices;
 pub mod install;
+pub mod runs;
 pub mod secrets;
 pub mod settings;
 pub mod sidecar;
