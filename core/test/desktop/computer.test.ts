@@ -146,16 +146,24 @@ describe('goal', () => {
     expect(desktop.received).toEqual([]);
   });
 
-  it('a stop that the desktop refuses after an abort rejects, and does not claim that the goal ended', async () => {
-    const { computer } = await start({
-      on: (m, s) => m.t === 'stop' && (s.tell({ t: 'refused', what: 'stop', id: m.id, error: 'too_late' }), true),
-    });
-    const stop = new AbortController();
-    const goal = error(computer.goal('Long work', { signal: stop.signal }));
-    stop.abort();
-    const e = await goal;
-    expect(e.code).toBe('too_late');
-    expect(e.message).toContain(GOAL_MAY_STILL_RUN);
+  it('a stop that the desktop refuses after an abort rejects, and says either that the goal ended or that it may run', async () => {
+    for (const code of ['too_late', 'off'] as const) {
+      const { computer } = await start({
+        on: (m, s) => m.t === 'stop' && (s.tell({ t: 'refused', what: 'stop', id: m.id, error: code }), true),
+      });
+      const stop = new AbortController();
+      const goal = error(computer.goal('Long work', { signal: stop.signal }));
+      stop.abort();
+      const e = await goal;
+      expect(e.code).toBe(code);
+      if (code === 'too_late') {
+        expect(e.message).toMatch(/already ended/);
+        expect(e.message).not.toMatch(/still/);
+      } else {
+        expect(e.message).toContain(GOAL_MAY_STILL_RUN);
+        expect(e.message).not.toMatch(/ended/);
+      }
+    }
   });
 
   it('no_credits, busy and off reject with a plain sentence', async () => {
@@ -246,6 +254,90 @@ describe('stop, pause, resume, apps and status', () => {
     expect(desktop.received.every((m) => 'id' in m && m.id === id)).toBe(true);
   });
 
+  it('resume right behind pause is sent too', async () => {
+    const { desktop, computer } = await start();
+    const goal = computer.goal('Long work');
+    await until(() => expect(computer.status().state).toBe('working'));
+    await Promise.all([computer.pause(), computer.resume()]);
+    expect(desktop.received.map((m) => m.t)).toEqual(['goal', 'pause', 'resume']);
+    await until(() => expect(computer.status().paused).toBe(false));
+    await computer.resume(); // all is confirmed, so there is nothing to say
+    expect(desktop.received).toHaveLength(3);
+    await computer.stop();
+    await goal;
+  });
+
+  it('resume is sent after a pause that was not answered, and after a refused one it is not needed', async () => {
+    let refuse = false;
+    const { desktop, computer } = await start({
+      onOpen: (s) => s.tell(OWN),
+      on: (m, s) => {
+        if (refuse && m.t === 'pause') s.tell({ t: 'refused', what: 'pause', id: m.id, error: 'off' });
+        if (m.t === 'resume') s.tell(OWN);
+        return true;
+      },
+    });
+    refuse = true;
+    expect((await error(computer.pause())).code).toBe('off');
+    await computer.resume();
+    expect(desktop.received.map((m) => m.t)).toEqual(['pause']);
+
+    refuse = false;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const pause = error(computer.pause());
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect((await pause).code).toBe('desktop_offline');
+    vi.useRealTimers();
+    await computer.resume();
+    expect(desktop.received.map((m) => m.t)).toEqual(['pause', 'pause', 'resume']);
+  });
+
+  it('a resume that changes nothing on the desktop ends well, although the desktop says nothing', async () => {
+    const { desktop, computer } = await start({ onOpen: (s) => s.tell(OWN), on: () => true });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const pause = error(computer.pause());
+    const resume = computer.resume();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect((await pause).code).toBe('desktop_offline');
+    await resume;
+    vi.useRealTimers();
+    await until(() => expect(desktop.received.map((m) => m.t)).toEqual(['pause', 'resume']));
+  });
+
+  it('two pauses in a row are both confirmed by one status', async () => {
+    const { desktop, computer } = await start();
+    const goal = computer.goal('Long work');
+    await until(() => expect(computer.status().state).toBe('working'));
+    await Promise.all([computer.pause(), computer.pause()]);
+    await computer.pause();
+    await until(() => expect(desktop.received.map((m) => m.t)).toEqual(['goal', 'pause', 'pause']));
+    await settle();
+    expect(desktop.received).toHaveLength(3);
+    await computer.stop();
+    await goal;
+  });
+
+  it('a pause that a person made is theirs to end', async () => {
+    const { computer } = await start({
+      onOpen: (s) => s.tell({ ...OWN, paused: true }),
+      on: (m, s) => m.t === 'resume' && (s.tell({ t: 'refused', what: 'resume', id: m.id, error: 'not_yours' }), true),
+    });
+    const e = await error(computer.resume());
+    expect(e.code).toBe('not_yours');
+    expect(e.message).toBe('A person paused this at the desktop. Only they can let it go on.');
+  });
+
+  it('stop with two unanswered goals names the older one', async () => {
+    const { desktop, computer } = await start({ on: () => true });
+    const goals = [error(computer.goal('One')), error(computer.goal('Two'))];
+    const stop = error(computer.stop());
+    await until(() => expect(desktop.received).toHaveLength(3));
+    const [one, , stopped] = desktop.received as { id: string }[];
+    expect(stopped!.id).toBe(one!.id);
+    computer.close();
+    await Promise.all([...goals, stop]);
+  });
+
   it('stop right behind goal names the new goal', async () => {
     const { desktop, computer } = await start();
     const goal = computer.goal('Long work');
@@ -316,10 +408,13 @@ describe('stop, pause, resume, apps and status', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const asked = [error(computer.stop()), error(computer.apps())];
     await vi.advanceTimersByTimeAsync(10_000);
-    for (const e of await Promise.all(asked)) {
+    const [stop, apps] = await Promise.all(asked);
+    for (const e of [stop!, apps!]) {
       expect(e.code).toBe('desktop_offline');
       expect(e.message).toContain('did not answer');
     }
+    expect(stop!.message).toMatch(/The stop was sent.*may still take effect.*status/);
+    expect(apps!.message).not.toContain('stop');
   });
 
   it('lists the apps, or says why not', async () => {
@@ -349,5 +444,27 @@ describe('stop, pause, resume, apps and status', () => {
       },
     });
     expect(computer.lastResult()).toMatchObject({ goal: 'goal_from_before', text: 'Written.' });
+    expect(computer.lastRefusal()).toBeNull();
+  });
+
+  it('keeps the refusal of a goal that did not start while nobody was connected, apart from a new goal', async () => {
+    const { desktop, computer } = await start({
+      onOpen: (s) => {
+        s.tell({ t: 'status', state: 'ready', paused: false, goal: null });
+        s.tell({ t: 'refused', what: 'goal', id: 'goal_from_before', error: 'no_credits' });
+        s.tell({ t: 'refused', what: 'stop', id: 'goal_from_before', error: 'too_late' });
+      },
+    });
+    const goal = computer.goal('Next');
+    await until(() => expect(computer.status().state).toBe('working'));
+    desktop.finish();
+    expect((await goal).ok).toBe(true);
+    expect(computer.lastRefusal()).toEqual({ goal: 'goal_from_before', code: 'no_credits', message: expect.stringContaining('credits') });
+  });
+
+  it('a refused goal of its own is not kept as an earlier one', async () => {
+    const { computer } = await start({ on: (_m, s) => (s.tell({ t: 'refused', what: 'goal', error: 'off' }), true) });
+    await error(computer.goal('Next'));
+    expect(computer.lastRefusal()).toBeNull();
   });
 });

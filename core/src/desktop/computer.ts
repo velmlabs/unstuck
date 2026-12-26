@@ -34,6 +34,9 @@ const REFUSALS: Record<CuError, string> = {
   too_late: 'That goal has already ended.',
   bad_message: 'The desktop could not read the message. Update Unstuck on both computers and try again.',
 };
+/** `not_yours` for a resume of one's own goal. */
+const PAUSED_BY_PERSON = 'A person paused this at the desktop. Only they can let it go on.';
+const NO_ANSWER = 'The desktop did not answer in time.';
 const DESKTOP_BUSY = 'Another connection to this desktop is open. Try again when it has closed, or use Stop on the desktop.';
 
 export type ComputerStatus = Extract<DesktopMessage, { t: 'status' }>;
@@ -51,6 +54,14 @@ export interface GoalResult {
   seconds: number;
 }
 
+/** A goal that the desktop did not start. */
+export interface ComputerRefusal {
+  /** The goal's id. */
+  goal?: string;
+  code: CuError;
+  message: string;
+}
+
 export interface GoalOptions {
   onActivity?(line: { at: number; text: string }): void;
   /** Stops the goal; it then resolves with `cancelled`. */
@@ -66,6 +77,8 @@ export interface RemoteComputer {
   onStatus(cb: (status: ComputerStatus) => void): () => void;
   /** The last result of a goal that this object did not start, such as one that ended while nobody was connected. */
   lastResult(): ComputerResult | null;
+  /** The same for a goal that the desktop refused. */
+  lastRefusal(): ComputerRefusal | null;
   /**
    * Resolves when the goal ends, also without success; rejects when the desktop refuses it or the connection is lost (the
    * goal may then go on). While the status says `waiting`, a person has to answer on the desktop.
@@ -130,6 +143,9 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
   const following = new Set<string>();
   let status: ComputerStatus | undefined;
   let lastResult: ComputerResult | null = null;
+  let lastRefusal: ComputerRefusal | null = null;
+  /** The pauses and resumes that the desktop has not confirmed, oldest first; one that timed out may still take effect. */
+  let unconfirmed: { id: string; paused: boolean }[] = [];
   let endedGoal: string | undefined;
   let lost: ComputerError | null = null;
 
@@ -140,7 +156,7 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
   };
 
   /** Settles with the first value that `read` returns, with what it throws, or when the connection or the time ends. */
-  const until = <T>(read: (m: DesktopMessage) => T | undefined, timeoutMs?: number) =>
+  const until = <T>(read: (m: DesktopMessage) => T | undefined, timeoutMs?: number, noAnswer = NO_ANSWER) =>
     new Promise<T>((resolve, reject) => {
       if (lost) return reject(lost);
       const settle = (act: () => void) => {
@@ -162,7 +178,7 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
       const timer =
         timeoutMs === undefined
           ? undefined
-          : setTimeout(() => w.lost(new ComputerError('desktop_offline', 'The desktop did not answer in time.')), timeoutMs);
+          : setTimeout(() => w.lost(new ComputerError('desktop_offline', noAnswer)), timeoutMs);
       waiting.add(w);
     });
 
@@ -172,16 +188,25 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
 
   /** Throws when `m` refuses what was asked. */
   const checkRefusal = (m: DesktopMessage, what: ControllerMessage['t'], id?: string) => {
-    if (m.t === 'refused' && m.what === what && (m.id === undefined || m.id === id)) throw new ComputerError(m.error, REFUSALS[m.error]);
+    if (m.t === 'refused' && m.what === what && (m.id === undefined || m.id === id)) {
+      throw new ComputerError(m.error, what === 'resume' && m.error === 'not_yours' ? PAUSED_BY_PERSON : REFUSALS[m.error]);
+    }
   };
 
   conn.onMessage((plain) => {
     const m = plain.k === 'cu' ? parseDesktopMessage(plain.m) : null;
     if (m?.device !== THIS_COMPUTER) return;
-    if (m.t === 'status') status = m;
+    if (m.t === 'status') {
+      status = m;
+      unconfirmed = unconfirmed.filter((u) => u.id === m.goal?.id || following.has(u.id)); // the goals that are not over
+      while (unconfirmed[0]?.id === m.goal?.id && unconfirmed[0]?.paused === m.paused) unconfirmed.shift();
+    }
     if (m.t === 'result') {
       endedGoal = m.goal;
       if (!following.has(m.goal)) lastResult = m;
+    }
+    if (m.t === 'refused' && m.what === 'goal' && (m.id === undefined ? following.size === 0 : !following.has(m.id))) {
+      lastRefusal = { ...(m.id !== undefined ? { goal: m.id } : {}), code: m.error, message: REFUSALS[m.error] };
     }
     for (const w of [...waiting]) w.hear(m);
     if (m.t === 'status') for (const cb of [...statusCallbacks]) callUser('onStatus', cb, m);
@@ -195,10 +220,10 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
     throw e;
   }
 
-  /** One's own goal: the one in the status unless it just ended, else one that the status does not show yet. */
+  /** One's own goal: the one in the status unless it just ended, else the oldest that the status does not show yet. */
   const ownGoal = (): string => {
     const shown = status!.goal;
-    const id = shown?.mine && shown.id !== endedGoal ? shown.id : [...following].at(-1);
+    const id = shown?.mine && shown.id !== endedGoal ? shown.id : [...following][0];
     if (id === undefined) throw new ComputerError('not_yours', 'You have no goal running on this desktop.');
     return id;
   };
@@ -218,7 +243,10 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
   const setPaused = async (paused: boolean) => {
     const t = paused ? 'pause' : 'resume';
     const id = ownGoal();
-    if (status!.goal?.id === id && status!.paused === paused) return;
+    const isSo = () => status!.goal?.id === id && status!.paused === paused;
+    if (unconfirmed.length === 0 && isSo()) return;
+    const asked = { id, paused };
+    unconfirmed.push(asked);
     const hasEnded = watchForEnd(id);
     const done = until((m) => {
       checkRefusal(m, t, id);
@@ -226,7 +254,16 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
       return (m.t === 'status' && m.goal?.id === id && m.paused === paused) || undefined;
     }, ANSWER_MS);
     send({ device: THIS_COMPUTER, t, id });
-    await done;
+    try {
+      await done;
+    } catch (e) {
+      const silent = (e as ComputerError).code === 'desktop_offline';
+      // The desktop tells its status only when it changes, so silence is also the answer to what was so already.
+      const already = silent && !lost && isSo();
+      // One that got no answer may still take effect.
+      if (!silent || already) unconfirmed = unconfirmed.filter((u) => u !== asked);
+      if (!already) throw e;
+    }
   };
 
   return {
@@ -234,6 +271,7 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
     words: conn.words!, // there is always a key here
     status: () => status!,
     lastResult: () => lastResult,
+    lastRefusal: () => lastRefusal,
 
     onStatus(cb) {
       statusCallbacks.add(cb);
@@ -253,7 +291,8 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
       const result = until<GoalResult>((m) => {
         checkRefusal(m, 'goal', id);
         if (signal?.aborted && m.t === 'refused' && m.what === 'stop' && m.id === id) {
-          throw new ComputerError(m.error, `The desktop did not stop the goal. ${GOAL_MAY_STILL_RUN}`);
+          const ended = 'The goal had already ended when it was to be stopped, but its result did not arrive.';
+          throw new ComputerError(m.error, m.error === 'too_late' ? ended : `The desktop did not stop the goal. ${GOAL_MAY_STILL_RUN}`);
         }
         if (m.t === 'activity' && m.goal === id) callUser('onActivity', onActivity, { at: m.at, text: m.text });
         if (m.t !== 'result' || m.goal !== id) return undefined;
@@ -278,7 +317,7 @@ export async function openComputer(o: Omit<DesktopConnectOptions, 'purpose' | 'p
       const done = until((m) => {
         checkRefusal(m, 'stop', id);
         return hasEnded(m) || undefined;
-      }, ANSWER_MS);
+      }, ANSWER_MS, `${NO_ANSWER} The stop was sent and may still take effect: check the status.`);
       send({ device: THIS_COMPUTER, t: 'stop', id });
       await done;
     },

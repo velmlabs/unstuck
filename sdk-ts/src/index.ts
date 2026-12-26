@@ -14,6 +14,7 @@ export {
   ComputerError,
   type ComputerApp,
   type ComputerOptions,
+  type ComputerRefusal,
   type ComputerResult,
   type ComputerStatus,
   type GoalOptions,

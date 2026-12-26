@@ -5,6 +5,7 @@ import { optionEnv, validateOptions, type UnstuckOptions } from './options';
 export {
   ComputerError,
   type ComputerApp,
+  type ComputerRefusal,
   type ComputerResult,
   type ComputerStatus,
   type GoalOptions,

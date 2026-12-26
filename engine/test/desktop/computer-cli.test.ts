@@ -243,6 +243,62 @@ describe('unstuck desktop status, stop, pause, resume and apps', () => {
     expect(await goal.code).toBe(1);
   });
 
+  it('a result that comes instead of the answer is printed when pause, resume, stop or apps fail', async () => {
+    for (const command of ['pause', 'resume', 'stop', 'apps'] as const) {
+      const d = await desktopFor({
+        onOpen: (x) => x.tell({ ...OWN, paused: command === 'resume' }),
+        on: (m, x) => {
+          x.tell(EARLIER);
+          if (m.t === 'apps') x.tell({ t: 'refused', what: 'apps', error: 'off' });
+          x.tell(READY);
+          return true;
+        },
+      });
+      const s = shell(d, [command]);
+      expect(await s.code).toBe(command === 'stop' ? 0 : 3);
+      expect(s.out + s.err).toContain('Written.\n');
+      expect((s.out + s.err).match(/Written\./g)).toHaveLength(1);
+      if (command === 'pause' || command === 'resume') {
+        expect(s.err).toContain('too_late: That goal has already ended.\nYour earlier goal: Done in 9 s.');
+      }
+    }
+  });
+
+  it('every command tells of a goal that was refused while nobody was connected', async () => {
+    const refused = { t: 'refused', what: 'goal', id: 'goal_from_before', error: 'no_credits' } as const;
+    const sentence = 'There are no Unstuck Cloud credits left, so the goal did not start. Add credits and try again.';
+    const say: FakeComputerOptions = { onOpen: (x) => (x.tell(READY), x.tell(refused)) };
+    const status = shell(await desktopFor(say), ['status']);
+    expect(await status.code).toBe(0);
+    expect(status.out).toBe(`State: ready.\nPaused: no\nYour goal: none\nYour earlier goal: refused. ${sentence}\n`);
+    const json = shell(await desktopFor(say), ['status', '--json']);
+    await json.code;
+    expect(json.json()).toEqual([
+      { device: 'this-computer', ...READY, lastRefusal: { goal: 'goal_from_before', code: 'no_credits', message: sentence } },
+    ]);
+    for (const [args, code] of [[['stop'], 1], [['pause'], 1], [['resume'], 1], [['apps'], 0], [['goal', 'Next'], 0]] as const) {
+      const d = await desktopFor(say);
+      const s = shell(d, [...args]);
+      if (args[0] === 'goal') {
+        await running(d);
+        d.finish();
+      }
+      expect(await s.code).toBe(code);
+      expect(s.err).toContain(`Your earlier goal: refused. ${sentence}\n`);
+    }
+  });
+
+  it('stop does not take the result of an earlier goal for its own', async () => {
+    const d = await desktopFor({
+      onOpen: (x) => (x.tell({ ...EARLIER, goal: 'goal_long_ago' }), x.tell(OWN)),
+      on: (_m, x) => (x.tell(READY), true),
+    });
+    const s = shell(d, ['stop']);
+    expect(await s.code).toBe(0);
+    expect(s.out).toBe('Stopped.\n');
+    expect(s.err).toContain('Your earlier goal: Done in 9 s.');
+  });
+
   it('stop --json without a result prints the status', async () => {
     const s = shell(await desktopFor({ onOpen: (x) => x.tell(OWN), on: (_m, x) => (x.tell(READY), true) }), ['stop', '--json']);
     expect(await s.code).toBe(0);

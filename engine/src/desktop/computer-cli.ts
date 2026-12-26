@@ -6,6 +6,7 @@ import {
   checkGoal,
   openComputer,
   readDeviceKey,
+  type ComputerRefusal,
   type ComputerStatus,
   type GoalResult,
   type RemoteComputer,
@@ -83,6 +84,8 @@ function outcome(r: GoalResult): string {
   return `Done in ${time}${r.confirmed ? '' : ' The desktop could not check the result.'}`;
 }
 
+const refusedLine = (r: ComputerRefusal): string => `Your earlier goal: refused. ${r.message}`;
+
 /** `unstuck desktop <goal|status|stop|pause|resume|apps>`; the exit codes are in COMPUTER_USAGE. */
 export async function runComputerCli(
   argv: string[],
@@ -140,6 +143,8 @@ export async function runComputerCli(
 
   const json = values.json ?? false;
   let computer: RemoteComputer | undefined;
+  /** The goal whose result was printed as the command's own. */
+  let printed: string | undefined;
   try {
     computer = await (deps.open ?? openComputer)({
       ...endpoint,
@@ -153,6 +158,7 @@ export async function runComputerCli(
     say(`${code}${errorLine((e as Error).message)}`);
     return 3;
   } finally {
+    if (computer && command !== 'status') sayEarlierGoal(computer);
     computer?.close();
   }
 
@@ -163,18 +169,17 @@ export async function runComputerCli(
       if (json) print(jsonLine({ t: 'apps', apps }));
       else if (apps.length === 0) print('No apps found.\n');
       else for (const a of apps) print(`${plainText(a.name)}: ${a.allowed ? 'allowed' : 'not allowed'}${a.commands ? ', can run commands' : ''}\n`);
-      sayEarlierResult(c);
       return 0;
     }
 
-    if (!c.status().goal?.mine && !c.lastResult()) await new Promise((r) => setTimeout(r, deps.earlierResultMs ?? 300));
+    if (!c.status().goal?.mine && !c.lastResult() && !c.lastRefusal()) await new Promise((r) => setTimeout(r, deps.earlierResultMs ?? 300));
     if (command === 'status') {
       printStatus(c);
       return 0;
     }
-    if (!c.status().goal?.mine) {
+    const own = c.status().goal;
+    if (!own?.mine) {
       say('You have no goal running on this desktop.');
-      sayEarlierResult(c);
       return 1;
     }
     await c[command]();
@@ -182,7 +187,9 @@ export async function runComputerCli(
       print(json ? jsonLine(c.status()) : command === 'pause' ? 'Paused.\n' : 'Resumed.\n');
       return 0;
     }
-    const result = c.lastResult();
+    const last = c.lastResult();
+    const result = last?.goal === own.id ? last : null;
+    printed = result?.goal;
     if (json) print(jsonLine(result ?? c.status()));
     else if (result) printResult(result);
     else print('Stopped.\n');
@@ -194,20 +201,24 @@ export async function runComputerCli(
     say(outcome(r));
   }
 
-  /** The desktop sends the result of a goal that ended meanwhile only once, so no command may swallow it. */
-  function sayEarlierResult(c: RemoteComputer): void {
+  /** The desktop tells only once how a goal ended that nobody was connected for, so no command may swallow it. */
+  function sayEarlierGoal(c: RemoteComputer): void {
+    const refusal = c.lastRefusal();
+    if (refusal) say(refusedLine(refusal));
     const r = c.lastResult();
-    if (r) say(`Your earlier goal: ${outcome(r)}${r.text ? `\n${plainText(r.text, true)}` : ''}`);
+    if (r && r.goal !== printed) say(`Your earlier goal: ${outcome(r)}${r.text ? `\n${plainText(r.text, true)}` : ''}`);
   }
 
   function printStatus(c: RemoteComputer): void {
     const { state, paused, goal } = c.status();
     const last = c.lastResult();
-    if (json) return print(jsonLine({ ...c.status(), ...(last ? { lastResult: last } : {}) }));
+    const refusal = c.lastRefusal();
+    if (json) return print(jsonLine({ ...c.status(), ...(last ? { lastResult: last } : {}), ...(refusal ? { lastRefusal: refusal } : {}) }));
     const own = goal?.mine ? goal : null;
     print(`State: ${STATES[state]}\nPaused: ${paused ? 'yes' : 'no'}\nYour goal: ${own ? plainText(own.id) : 'none'}\n`);
     if (own?.text) print(`Goal text: ${plainText(own.text)}\n`);
     if (last) print(`Your earlier goal: ${outcome(last)}\n${last.text ? `Its result: ${plainText(last.text)}\n` : ''}`);
+    if (refusal) print(`${refusedLine(refusal)}\n`);
   }
 
   async function runGoal(c: RemoteComputer, goal: string): Promise<number> {
@@ -257,7 +268,6 @@ export async function runComputerCli(
     } finally {
       clearTimeout(timer);
       for (const sig of STOP_SIGNALS) signals.off(sig, onSignal);
-      sayEarlierResult(c);
     }
   }
 }
