@@ -152,30 +152,63 @@ pub fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
     })
 }
 
-/// In-memory settings plus the file they persist to (`None` in tests).
+#[derive(Default)]
+struct SettingsFile {
+    /// `None` in tests.
+    path: Option<PathBuf>,
+    /// What is there could not be used. It is kept aside before anything is written.
+    damaged: bool,
+    /// The last save failed, so the file is older than the settings in memory.
+    behind: bool,
+}
+
+/// In-memory settings plus the file they persist to.
 #[derive(Default)]
 pub struct SettingsStore {
-    path: Mutex<Option<PathBuf>>,
+    file: Mutex<SettingsFile>,
     current: Mutex<HostSettings>,
 }
 
-impl SettingsStore {
-    pub fn load_from(&self, path: PathBuf) {
-        let loaded = std::fs::read_to_string(&path)
+fn aside(path: &Path) -> PathBuf {
+    path.with_extension("broken.json")
+}
+
+/// `None` when settings were saved but cannot be used any more.
+fn read_stored(path: &Path) -> Option<HostSettings> {
+    match std::fs::read(path) {
+        Ok(raw) => serde_json::from_slice::<serde_json::Value>(&raw)
             .ok()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-            .map(|v| HostSettings::from_stored(&v))
-            .unwrap_or_default();
-        if let Ok(mut g) = self.current.lock() {
-            *g = loaded;
+            .filter(|v| v.is_object())
+            .map(|v| HostSettings::from_stored(&v)),
+        // With a damaged file aside and no new one, a save was cut off halfway.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !aside(path).exists() => {
+            Some(HostSettings::default())
         }
-        if let Ok(mut g) = self.path.lock() {
-            *g = Some(path);
+        Err(_) => None,
+    }
+}
+
+impl SettingsStore {
+    /// After a damaged file only agents with a device key are accepted: nobody knows whether that was switched on.
+    pub fn load_from(&self, path: PathBuf) {
+        let stored = read_stored(&path);
+        let damaged = stored.is_none();
+        if damaged {
+            eprintln!("unstuck-desktop: the settings are damaged; only agents with a device key are accepted");
         }
+        *self.lock() = stored.unwrap_or_else(|| HostSettings {
+            only_keyed: true,
+            ..HostSettings::default()
+        });
+        *self.file() = SettingsFile {
+            path: Some(path),
+            damaged,
+            behind: false,
+        };
     }
 
     pub fn get(&self) -> HostSettings {
-        self.current.lock().map(|g| g.clone()).unwrap_or_default()
+        self.lock().clone()
     }
 
     pub fn set(&self, next: HostSettings) {
@@ -220,22 +253,43 @@ impl SettingsStore {
         self.current.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn file(&self) -> MutexGuard<'_, SettingsFile> {
+        self.file.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Holds the lock until the file is written, so that an older version cannot be written last.
     fn change(&self, work: impl FnOnce(&mut HostSettings)) -> HostSettings {
         let mut current = self.lock();
         let before = current.clone();
         work(&mut current);
-        if *current != before {
-            let _ = self.save(&current);
+        if *current != before || self.file().behind {
+            if let Err(e) = self.save(&current) {
+                eprintln!("unstuck-desktop: the settings could not be saved: {e}");
+            }
         }
         current.clone()
     }
 
     fn save(&self, settings: &HostSettings) -> std::io::Result<()> {
-        let path = self.path.lock().ok().and_then(|g| g.clone());
-        let Some(path) = path else { return Ok(()) };
-        write_atomic(&path, &serde_json::to_string_pretty(settings)?)
+        let mut file = self.file();
+        let Some(path) = &file.path else {
+            return Ok(());
+        };
+        let saved = write_settings(path, settings, file.damaged);
+        file.behind = saved.is_err();
+        file.damaged &= saved.is_err();
+        saved
     }
+}
+
+fn write_settings(path: &Path, settings: &HostSettings, damaged: bool) -> std::io::Result<()> {
+    if damaged {
+        match std::fs::rename(path, aside(path)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    write_atomic(path, &serde_json::to_string_pretty(settings)?)
 }
 
 #[cfg(test)]
@@ -335,12 +389,138 @@ mod tests {
     fn only_keyed_stays_as_it_was_when_it_cannot_be_saved() {
         let dir = std::env::temp_dir().join(format!("unstuck-unsaved-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        // A folder with something in it where the file should be.
-        std::fs::create_dir_all(dir.join(SETTINGS_FILE).join("x")).unwrap();
         let store = SettingsStore::default();
         store.load_from(dir.join(SETTINGS_FILE));
+        // A folder with something in it where the file should be.
+        std::fs::create_dir_all(dir.join(SETTINGS_FILE).join("x")).unwrap();
         assert!(store.set_only_keyed(true).is_err());
         assert!(!store.get().only_keyed);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A data folder of its own, gone at the end.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("unstuck-settings-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join(SETTINGS_FILE)
+        }
+
+        fn aside(&self) -> PathBuf {
+            self.0.join("host-settings.broken.json")
+        }
+
+        /// The app, started (again).
+        fn start(&self) -> SettingsStore {
+            let store = SettingsStore::default();
+            store.load_from(self.file());
+            store
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn grant(key_id: &str) -> AllowedKey {
+        AllowedKey {
+            key_id: key_id.into(),
+            profile_id: "p".into(),
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_turns_only_keyed_on_and_is_kept_aside() {
+        for (name, damaged) in [
+            ("cut", &b"{\"onlyKeyed\": tr"[..]),
+            ("empty", b""),
+            ("bytes", b"\xff\xfe"),
+            ("list", b"[]"),
+        ] {
+            let folder = Folder::new(name);
+            std::fs::write(folder.file(), damaged).unwrap();
+            let store = folder.start();
+            let safe = HostSettings {
+                only_keyed: true,
+                ..HostSettings::default()
+            };
+            assert_eq!(store.get(), safe, "{name}");
+            // Also after another start without a change in between.
+            assert_eq!(folder.start().get(), safe, "{name}");
+
+            store.allow(grant("k"));
+            assert_eq!(std::fs::read(folder.aside()).unwrap(), damaged);
+            assert!(folder.start().get().only_keyed);
+            // The person can turn it off again.
+            store.set_only_keyed(false).unwrap();
+            assert!(!folder.start().get().only_keyed);
+            assert_eq!(folder.start().get().allowed_keys, [grant("k")]);
+            assert_eq!(std::fs::read(folder.aside()).unwrap(), damaged);
+        }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_counts_as_damaged() {
+        let folder = Folder::new("unreadable");
+        std::fs::create_dir_all(folder.file().join("x")).unwrap();
+        let store = folder.start();
+        assert!(store.get().only_keyed);
+        store.set_only_keyed(true).unwrap();
+        assert!(folder.aside().join("x").is_dir());
+        assert!(folder.start().get().only_keyed);
+    }
+
+    #[test]
+    fn a_damaged_file_stays_when_nothing_can_be_written() {
+        let folder = Folder::new("stays");
+        std::fs::write(folder.file(), b"{").unwrap();
+        let store = folder.start();
+        // In the way of the new file.
+        let new = folder.file().with_extension("new");
+        std::fs::create_dir_all(&new).unwrap();
+        assert!(store.set_only_keyed(false).is_err());
+        assert!(store.get().only_keyed);
+        assert!(folder.start().get().only_keyed);
+
+        std::fs::remove_dir_all(&new).unwrap();
+        store.set_only_keyed(false).unwrap();
+        assert_eq!(std::fs::read(folder.aside()).unwrap(), b"{");
+        assert!(!folder.start().get().only_keyed);
+    }
+
+    #[test]
+    fn a_missing_file_means_off() {
+        let folder = Folder::new("missing");
+        assert_eq!(folder.start().get(), HostSettings::default());
+    }
+
+    #[test]
+    fn a_failed_save_is_tried_again_on_the_next_call() {
+        let folder = Folder::new("retry");
+        let store = folder.start();
+        store.allow(grant("device:ab2c3d4e"));
+        let new = folder.file().with_extension("new");
+        std::fs::create_dir_all(&new).unwrap();
+        store.forget_device("ab2c3d4e");
+        assert_eq!(folder.start().get().allowed_keys.len(), 1);
+
+        std::fs::remove_dir_all(&new).unwrap();
+        // Nothing differs in memory.
+        store.forget_device("ab2c3d4e");
+        assert!(folder.start().get().allowed_keys.is_empty());
+        // Saved: from now on nothing is written without a change.
+        std::fs::remove_file(folder.file()).unwrap();
+        store.forget_device("ab2c3d4e");
+        assert!(!folder.file().exists());
     }
 }

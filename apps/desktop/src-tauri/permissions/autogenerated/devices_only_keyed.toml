@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-devices-only-keyed"
+description = "Enables the devices_only_keyed command without any pre-configured scope."
+commands.allow = ["devices_only_keyed"]
+
+[[permission]]
+identifier = "deny-devices-only-keyed"
+description = "Denies the devices_only_keyed command without any pre-configured scope."
+commands.deny = ["devices_only_keyed"]

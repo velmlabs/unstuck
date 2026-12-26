@@ -32,6 +32,7 @@ const COMMANDS: &[&str] = &[
     "devices_add_agent",
     "devices_remove",
     "devices_set_only_keyed",
+    "devices_only_keyed",
 ];
 
 fn main() {

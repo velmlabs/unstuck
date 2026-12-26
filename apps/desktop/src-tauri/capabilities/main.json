@@ -38,6 +38,7 @@
     "allow-devices-list",
     "allow-devices-add-agent",
     "allow-devices-remove",
-    "allow-devices-set-only-keyed"
+    "allow-devices-set-only-keyed",
+    "allow-devices-only-keyed"
   ]
 }

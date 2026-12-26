@@ -88,6 +88,7 @@ pub fn run() {
             devices::devices_add_agent,
             devices::devices_remove,
             devices::devices_set_only_keyed,
+            devices::devices_only_keyed,
         ])
         .setup(|app| {
             // The updater is only configured when the build had a signing public key

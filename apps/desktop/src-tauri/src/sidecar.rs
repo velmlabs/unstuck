@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -411,9 +411,35 @@ impl Inner {
     }
 }
 
+type Work = Box<dyn FnOnce() + Send>;
+
+/// Does work away from the caller's thread, in the order in which it was given.
+struct InOrder(mpsc::Sender<Work>);
+
+impl Default for InOrder {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel::<Work>();
+        std::thread::spawn(move || {
+            for work in rx {
+                // One that fails must not end the ones after it.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            }
+        });
+        Self(tx)
+    }
+}
+
+impl InOrder {
+    fn run(&self, work: impl FnOnce() + Send + 'static) {
+        let _ = self.0.send(Box::new(work));
+    }
+}
+
 #[derive(Default)]
 pub struct SidecarManager {
     inner: Arc<Inner>,
+    /// `settings` messages: these can wait for the secure store or for a change that is being saved.
+    settings_work: InOrder,
 }
 
 impl SidecarManager {
@@ -650,12 +676,12 @@ fn boot_commands(app: &AppHandle) -> Vec<serde_json::Value> {
     ]
 }
 
+/// Runs on the main thread, which is what keeps messages in order.
 #[tauri::command]
 pub fn sidecar_send(
     app: AppHandle,
     window: tauri::Window,
     state: State<'_, SidecarManager>,
-    settings: State<'_, SettingsStore>,
     cmd: serde_json::Value,
 ) -> Result<(), String> {
     let t = cmd
@@ -666,14 +692,25 @@ pub fn sidecar_send(
         return Err(format!("message '{t}' is not allowed from this window"));
     }
     if t == "settings" {
-        let mut next = HostSettings::from_command(&cmd)?;
-        // The window has its own copy, which can still hold pairs of a device that was removed.
-        next.allowed_keys
-            .retain(|pair| !is_for_a_removed_device(&app, pair));
-        settings.set_from_window(next);
-        return state.send_latest(|| vec![settings.get().to_command()]);
+        let next = HostSettings::from_command(&cmd)?;
+        state
+            .settings_work
+            .run(move || apply_window_settings(&app, next));
+        return Ok(());
     }
     state.send(cmd)
+}
+
+/// An engine that is not running gets the settings when it starts.
+fn apply_window_settings(app: &AppHandle, mut next: HostSettings) {
+    // The window has its own copy, which can still hold pairs of a device that was removed.
+    next.allowed_keys
+        .retain(|pair| !is_for_a_removed_device(app, pair));
+    let settings = app.state::<SettingsStore>();
+    settings.set_from_window(next);
+    let _ = app
+        .state::<SidecarManager>()
+        .send_latest(|| vec![settings.get().to_command()]);
 }
 
 /// Where pages an agent downloads are saved: the app's own folder, never the user's Downloads, so a remote agent
@@ -1077,6 +1114,30 @@ mod tests {
             NEEDS_YOU_WINDOW_LABEL,
         ] {
             assert!(!allowed_for_window(window, "devices"));
+        }
+    }
+    #[test]
+    fn work_in_order_leaves_the_caller_and_keeps_its_order() {
+        let in_order = InOrder::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        // The first one is slow: the caller goes on, and the others wait for it.
+        let first = tx.clone();
+        in_order.run(move || {
+            wait.recv().unwrap();
+            first.send((0, std::thread::current().id())).unwrap();
+        });
+        in_order.run(|| panic!("one that fails does not end the others"));
+        for i in 1..50 {
+            let tx = tx.clone();
+            in_order.run(move || tx.send((i, std::thread::current().id())).unwrap());
+        }
+        assert!(rx.try_recv().is_err());
+        go.send(()).unwrap();
+        for i in 0..50 {
+            let (n, thread) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(n, i);
+            assert_ne!(thread, std::thread::current().id());
         }
     }
 }

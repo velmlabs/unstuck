@@ -36,14 +36,14 @@ pub enum DeviceKind {
     Agent,
 }
 
-/// What a window may know of a device.
+/// What a window may know of a device. Without `kind` and `words` its key could not be read: it is not accepted now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceView {
     pub id: String,
     pub name: String,
-    pub kind: DeviceKind,
-    pub words: String,
+    pub kind: Option<DeviceKind>,
+    pub words: Option<String>,
     pub created_at: u64,
     pub last_used_at: Option<u64>,
 }
@@ -122,22 +122,22 @@ struct Entry {
 }
 
 impl Entry {
-    fn view(&self) -> Option<DeviceView> {
-        let (kind, key) = self.key.as_ref()?;
+    fn view(&self) -> DeviceView {
+        let key = self.key.as_ref();
         let Record {
             id,
             name,
             created_at,
             last_used_at,
         } = self.record.clone();
-        Some(DeviceView {
+        DeviceView {
             id,
             name,
-            kind: *kind,
-            words: device_words(key),
+            kind: key.map(|(kind, _)| *kind),
+            words: key.map(|(_, key)| device_words(key)),
             created_at,
             last_used_at,
-        })
+        }
     }
 }
 
@@ -194,6 +194,17 @@ impl<B: SecretBackend> DeviceStore<B> {
         Ok((path, entries))
     }
 
+    /// Like `open`, but asks again for keys that were refused before. Also says whether a device can now be used.
+    fn open_again<'a>(
+        &self,
+        state: &'a mut State,
+    ) -> Result<(&'a Path, &'a mut Vec<Entry>, bool), String> {
+        let first = state.entries.is_none();
+        let (path, entries) = self.open(state)?;
+        let more = !first && self.read_keys(entries);
+        Ok((path, entries, more))
+    }
+
     /// An error only when the file is there but cannot be read, so that it is not written over.
     fn load(&self, path: &Path) -> Result<Vec<Entry>, String> {
         let unreadable = |e: std::io::Error| format!("The list of devices could not be read: {e}");
@@ -208,30 +219,43 @@ impl<B: SecretBackend> DeviceStore<B> {
         };
 
         let mut entries: Vec<Entry> = Vec::new();
-        let mut refused = false;
         for record in records {
-            if !is_device_id(&record.id) || entries.iter().any(|e| e.record.id == record.id) {
-                continue;
+            if is_device_id(&record.id) && entries.iter().all(|e| e.record.id != record.id) {
+                entries.push(Entry { record, key: None });
             }
-            // A store that refuses the first key is locked: asking for each one would ask the person each time.
-            let key = if refused {
-                None
-            } else {
-                match self.secrets.device_key(&record.id) {
-                    Ok(None) => continue,
-                    Ok(Some((_, key))) if entries.iter().any(|e| has_key(e, &key)) => continue,
-                    Ok(key) => key,
-                    Err(e) => {
-                        eprintln!("unstuck-desktop: the key of a device could not be read: {e}");
-                        refused = entries.iter().all(|e| e.key.is_none());
-                        None
-                    }
-                }
-            };
-            entries.push(Entry { record, key });
         }
+        self.read_keys(&mut entries);
         entries.truncate(MAX_DEVICES);
         Ok(entries)
+    }
+
+    /// Reads the keys that are still missing and drops the devices that have none. Returns whether it got any.
+    fn read_keys(&self, entries: &mut Vec<Entry>) -> bool {
+        let mut got_any = false;
+        let mut i = 0;
+        while let Some(entry) = entries.get(i) {
+            if entry.key.is_none() {
+                match self.secrets.device_key(&entry.record.id) {
+                    Ok(Some((kind, key))) if !entries.iter().any(|e| has_key(e, &key)) => {
+                        entries[i].key = Some((kind, key));
+                        got_any = true;
+                    }
+                    Ok(_) => {
+                        entries.remove(i);
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("unstuck-desktop: the key of a device could not be read: {e}");
+                        // A store that refuses the first key is locked: asking for each one would ask the person each time.
+                        if !got_any {
+                            break;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        got_any
     }
 
     /// Works on the devices; `other` when they cannot be read.
@@ -254,7 +278,7 @@ impl<B: SecretBackend> DeviceStore<B> {
     ) -> Result<(DeviceView, [u8; 32]), String> {
         let name = clean_name(name)?;
         let mut state = self.lock();
-        let (path, entries) = self.open(&mut state)?;
+        let (path, entries, _) = self.open_again(&mut state)?;
         if entries.len() >= MAX_DEVICES {
             return Err(format!(
                 "You can have at most {MAX_DEVICES} devices. Remove one first."
@@ -275,7 +299,7 @@ impl<B: SecretBackend> DeviceStore<B> {
             },
             key: Some((kind, key)),
         };
-        let view = entry.view().expect("it has a key");
+        let view = entry.view();
         entries.push(entry);
         let saved = self
             .secrets
@@ -289,11 +313,11 @@ impl<B: SecretBackend> DeviceStore<B> {
         Ok((view, key))
     }
 
-    /// The devices that are accepted.
-    pub fn list(&self) -> Vec<DeviceView> {
-        self.read(Vec::new(), |entries| {
-            entries.iter().filter_map(Entry::view).collect()
-        })
+    /// All devices, and whether one can now be used that the engine was not told about.
+    pub fn list(&self) -> Result<(Vec<DeviceView>, bool), String> {
+        let mut state = self.lock();
+        let (_, entries, more) = self.open_again(&mut state)?;
+        Ok((entries.iter().map(Entry::view).collect(), more))
     }
 
     /// The device is out also when this returns an error, which says what is left of it.
@@ -373,6 +397,18 @@ fn save(path: &Path, entries: &[Entry]) -> Result<(), String> {
     write_atomic(path, &raw).map_err(|e| e.to_string())
 }
 
+/// `tell` passes the devices to the engine.
+fn list_devices<B: SecretBackend>(
+    devices: &DeviceStore<B>,
+    tell: impl FnOnce(),
+) -> Result<Vec<DeviceView>, String> {
+    let (list, more) = devices.list()?;
+    if more {
+        tell();
+    }
+    Ok(list)
+}
+
 fn new_agent<B: SecretBackend>(
     devices: &DeviceStore<B>,
     name: &str,
@@ -441,15 +477,19 @@ async fn in_background<T: Send + 'static>(
 
 #[tauri::command]
 pub async fn devices_list(app: AppHandle) -> Result<Vec<DeviceView>, String> {
-    in_background(app, |app| Ok(app.state::<DevicesState>().list())).await
+    in_background(app, |app| {
+        list_devices(&app.state::<DevicesState>(), || tell_engine(app))
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn devices_add_agent(app: AppHandle, name: String) -> Result<NewAgent, String> {
     in_background(app, move |app| {
-        let new = new_agent(&app.state::<DevicesState>(), &name, now_ms())?;
+        let new = new_agent(&app.state::<DevicesState>(), &name, now_ms());
+        // Also after an error: keys that were refused before may have been read on the way.
         tell_engine(app);
-        Ok(new)
+        new
     })
     .await
 }
@@ -477,6 +517,12 @@ pub async fn devices_set_only_keyed(app: AppHandle, on: bool) -> Result<(), Stri
         Ok(())
     })
     .await
+}
+
+/// The switch as it is enforced.
+#[tauri::command]
+pub async fn devices_only_keyed(app: AppHandle) -> Result<bool, String> {
+    in_background(app, |app| Ok(app.state::<SettingsStore>().get().only_keyed)).await
 }
 
 #[cfg(test)]
@@ -566,8 +612,12 @@ mod tests {
         }
     }
 
+    fn listed<B: SecretBackend>(store: &DeviceStore<B>) -> Vec<DeviceView> {
+        store.list().unwrap().0
+    }
+
     fn ids<B: SecretBackend>(store: &DeviceStore<B>) -> Vec<String> {
-        store.list().into_iter().map(|d| d.id).collect()
+        listed(store).into_iter().map(|d| d.id).collect()
     }
 
     fn grant(key_id: &str) -> AllowedKey {
@@ -608,11 +658,11 @@ mod tests {
         let store = computer.start();
         let (phone, _) = store.add("My phone", DeviceKind::Phone, 1).unwrap();
         let (agent, key) = store.add("Posting agent", DeviceKind::Agent, 2).unwrap();
-        assert_eq!(agent.words, device_words(&key));
+        assert_eq!(agent.words, Some(device_words(&key)));
         assert_eq!((agent.created_at, agent.last_used_at), (2, None));
 
         let again = computer.start();
-        assert!(again.list() == [phone.clone(), agent.clone()]);
+        assert!(listed(&again) == [phone.clone(), agent.clone()]);
         let told = again.for_engine();
         assert_eq!(told.len(), 2);
         assert_eq!(
@@ -622,7 +672,7 @@ mod tests {
         assert_eq!(told[0]["kind"], "phone");
         // The file holds nothing of the key.
         assert!(!computer.stored().contains(&b64url(&key)));
-        assert!(!computer.stored().contains(&agent.words));
+        assert!(!computer.stored().contains(&device_words(&key)));
     }
 
     #[test]
@@ -643,11 +693,11 @@ mod tests {
             let value = computer.backend.inner.get(SERVICE_NAME, &entry).unwrap();
             assert!(value.unwrap().len() < 1280);
         }
-        let mut listed = ids(&store);
-        listed.sort();
-        listed.dedup();
-        assert_eq!(listed.len(), 32);
-        assert_eq!(computer.start().list().len(), 32);
+        let mut all = ids(&store);
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 32);
+        assert_eq!(listed(&computer.start()).len(), 32);
     }
 
     #[test]
@@ -655,19 +705,19 @@ mod tests {
         let computer = Computer::new("sign-out");
         let store = computer.start();
         store.add("Agent", DeviceKind::Agent, 1).unwrap();
-        let before = store.list();
+        let before = listed(&store);
 
         let secrets = computer.secrets();
         secrets.set(KEY_DESKTOP_TOKEN, "old account").unwrap();
         secrets.clear_all().unwrap();
         assert_eq!(secrets.get(KEY_DESKTOP_TOKEN).unwrap(), None);
         assert_eq!(computer.backend.inner.raw_keys().len(), 1);
-        assert!(computer.start().list() == before);
+        assert!(listed(&computer.start()) == before);
         secrets
             .replace_all(&[(KEY_DESKTOP_TOKEN, "new account"), (KEY_MODE, MODE_CLOUD)])
             .unwrap();
-        assert!(computer.start().list() == before);
-        assert!(store.list() == before);
+        assert!(listed(&computer.start()) == before);
+        assert!(listed(&store) == before);
     }
 
     #[test]
@@ -703,17 +753,89 @@ mod tests {
         computer.backend.no_get.store(true, Ordering::SeqCst);
         computer.backend.gets.store(0, Ordering::SeqCst);
         let refused = computer.start();
-        assert!(refused.list().is_empty());
         assert!(refused.for_engine().is_empty());
         assert_eq!(computer.backend.gets.load(Ordering::SeqCst), 1);
         // Their "always allow" pairs stay as well.
         assert!(!refused.is_gone(&first));
         // Saving keeps the ones that could not be read.
         let third = refused.add("c", DeviceKind::Agent, 2).unwrap().0.id;
-        assert_eq!(ids(&refused), [third.as_str()]);
+        assert_eq!(refused.for_engine().len(), 1);
+        assert_eq!(refused.for_engine()[0]["id"], third);
 
         computer.backend.no_get.store(false, Ordering::SeqCst);
         assert_eq!(ids(&computer.start()), [first, second, third]);
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_read_is_shown_as_such_and_can_be_removed() {
+        let computer = Computer::new("shown");
+        let store = computer.start();
+        let first = store.add("a", DeviceKind::Agent, 1).unwrap().0;
+        let second = store.add("b", DeviceKind::Agent, 1).unwrap().0;
+
+        computer.backend.no_get.store(true, Ordering::SeqCst);
+        let refused = computer.start();
+        let unreadable = |device: &DeviceView| DeviceView {
+            kind: None,
+            words: None,
+            ..device.clone()
+        };
+        assert_eq!(listed(&refused), [unreadable(&first), unreadable(&second)]);
+        assert_eq!(serde_json::json!(listed(&refused))[0]["words"], json!(null));
+
+        refused.remove(&first.id).unwrap();
+        assert_eq!(listed(&refused), [unreadable(&second)]);
+        computer.backend.no_get.store(false, Ordering::SeqCst);
+        assert_eq!(listed(&computer.start()), [second]);
+    }
+
+    #[test]
+    fn a_refused_key_is_asked_for_again_and_then_told_to_the_engine() {
+        let computer = Computer::new("again");
+        let store = computer.start();
+        let first = store.add("a", DeviceKind::Agent, 1).unwrap().0;
+        let second = store.add("b", DeviceKind::Agent, 1).unwrap().0;
+        let gone = store.add("c", DeviceKind::Agent, 1).unwrap().0;
+
+        computer.backend.no_get.store(true, Ordering::SeqCst);
+        let refused = computer.start();
+        assert!(refused.for_engine().is_empty());
+        let told = std::cell::Cell::new(0);
+        let list = || list_devices(&refused, || told.set(told.get() + 1)).unwrap();
+        // Still locked: one question for each look at the list, and nothing to tell.
+        computer.backend.gets.store(0, Ordering::SeqCst);
+        assert_eq!(list().len(), 3);
+        assert_eq!(computer.backend.gets.load(Ordering::SeqCst), 1);
+        assert_eq!(told.get(), 0);
+
+        computer.backend.no_get.store(false, Ordering::SeqCst);
+        let entry = format!("device-key.{}", gone.id);
+        let inner = &computer.backend.inner;
+        inner.delete(SERVICE_NAME, &entry).unwrap();
+        assert_eq!(list(), [first, second]);
+        assert_eq!(told.get(), 1);
+        assert_eq!(refused.for_engine().len(), 2);
+        assert!(refused.is_gone(&gone.id));
+
+        // All known: the store is left alone.
+        computer.backend.gets.store(0, Ordering::SeqCst);
+        assert_eq!(list().len(), 2);
+        assert_eq!(told.get(), 1);
+        assert_eq!(computer.backend.gets.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn adding_also_asks_again_for_refused_keys() {
+        let computer = Computer::new("add-again");
+        let old = computer.start().add("a", DeviceKind::Agent, 1).unwrap().0;
+        computer.backend.no_get.store(true, Ordering::SeqCst);
+        let store = computer.start();
+        assert!(store.for_engine().is_empty());
+        computer.backend.no_get.store(false, Ordering::SeqCst);
+        store.add("b", DeviceKind::Agent, 2).unwrap();
+        let told = store.for_engine();
+        assert_eq!(told.len(), 2);
+        assert_eq!(told[0]["id"], old.id);
     }
 
     #[test]
@@ -723,7 +845,7 @@ mod tests {
         std::fs::write(computer.file(), b"[{\"id\": \xff").unwrap();
 
         let store = computer.start();
-        assert!(store.list().is_empty());
+        assert!(listed(&store).is_empty());
         assert!(store.for_engine().is_empty());
         assert!(store.is_gone(&old.id));
         let aside = std::fs::read(computer.dir.join("devices.broken.json")).unwrap();
@@ -737,7 +859,9 @@ mod tests {
         let computer = Computer::new("unreadable");
         std::fs::create_dir_all(computer.file()).unwrap();
         let store = computer.start();
-        assert!(store.list().is_empty());
+        let error = store.list().unwrap_err();
+        assert!(error.contains("could not be read"), "{error}");
+        assert!(list_devices(&store, || {}).is_err());
         assert!(!store.is_gone("aaaaaaaa"));
         assert!(store.add("a", DeviceKind::Agent, 1).is_err());
         assert!(computer.file().is_dir());
@@ -846,10 +970,10 @@ mod tests {
         assert!(error.contains("could not be deleted"), "{error}");
         assert_eq!(told.borrow()[0]["devices"], json!([]));
         assert!(settings.get().allowed_keys.is_empty());
-        assert!(store.list().is_empty());
+        assert!(listed(&store).is_empty());
         // The key is still there after a restart, but nothing uses it.
         let again = computer.start();
-        assert!(again.list().is_empty() && again.for_engine().is_empty());
+        assert!(listed(&again).is_empty() && again.for_engine().is_empty());
         assert_eq!(computer.backend.inner.raw_keys().len(), 1);
     }
 
@@ -868,7 +992,7 @@ mod tests {
         computer.backend.no_delete.store(true, Ordering::SeqCst);
         let error = store.remove(&second).unwrap_err();
         assert!(error.contains("restart"), "{error}");
-        assert!(store.list().is_empty());
+        assert!(listed(&store).is_empty());
 
         std::fs::remove_dir_all(computer.file()).unwrap();
         std::fs::write(computer.file(), saved).unwrap();
@@ -881,14 +1005,14 @@ mod tests {
         let store = computer.start();
         computer.backend.no_set.store(true, Ordering::SeqCst);
         assert!(store.add("a", DeviceKind::Agent, 1).is_err());
-        assert!(store.list().is_empty());
-        assert!(computer.start().list().is_empty());
+        assert!(listed(&store).is_empty());
+        assert!(listed(&computer.start()).is_empty());
 
         // The key is saved, the name is not.
         computer.backend.no_set.store(false, Ordering::SeqCst);
         std::fs::create_dir_all(computer.file().join("in the way")).unwrap();
         assert!(store.add("a", DeviceKind::Agent, 1).is_err());
-        assert!(store.list().is_empty());
+        assert!(listed(&store).is_empty());
         assert_eq!(computer.backend.inner.set_count(), 1);
         assert!(computer.backend.inner.raw_keys().is_empty());
     }
@@ -897,7 +1021,7 @@ mod tests {
     fn nothing_is_added_before_the_folder_is_known() {
         let computer = Computer::new("no-folder");
         let store = DeviceStore::new(computer.secrets());
-        assert!(store.list().is_empty());
+        assert!(store.list().is_err());
         assert!(store.add("a", DeviceKind::Agent, 1).is_err());
         assert!(computer.backend.inner.raw_keys().is_empty());
         store.load_from(computer.file());
@@ -909,7 +1033,7 @@ mod tests {
         let computer = Computer::new("used");
         let store = computer.start();
         let id = store.add("a", DeviceKind::Agent, 1).unwrap().0.id;
-        let used = |store: &DeviceStore<_>| store.list()[0].last_used_at;
+        let used = |store: &DeviceStore<_>| listed(store)[0].last_used_at;
 
         store.mark_used(&id, 1000);
         assert_eq!(used(&computer.start()), Some(1000));
@@ -939,9 +1063,9 @@ mod tests {
             s.spawn(|| store.remove(&gone).unwrap());
             s.spawn(|| store.mark_used(&old, 5));
         });
-        assert_eq!(store.list().len(), 9);
-        let again = computer.start().list();
-        assert!(again == store.list());
+        assert_eq!(listed(&store).len(), 9);
+        let again = listed(&computer.start());
+        assert!(again == listed(&store));
         assert_eq!(again[0].last_used_at, Some(5));
     }
 
@@ -952,6 +1076,7 @@ mod tests {
             "devices-add-agent",
             "devices-remove",
             "devices-set-only-keyed",
+            "devices-only-keyed",
         ];
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
         let mut seen = 0;
@@ -988,7 +1113,7 @@ mod tests {
                 "createdAt": 7, "lastUsedAt": null,
             })
         );
-        let list = serde_json::to_string(&store.list()).unwrap();
+        let list = serde_json::to_string(&listed(&store)).unwrap();
         assert!(!list.contains(&secret));
         assert_eq!(json!(DEVICES_CHANGED), "devices-changed");
     }
