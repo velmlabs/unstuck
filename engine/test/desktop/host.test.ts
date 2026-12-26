@@ -9,6 +9,7 @@ import { WebSocket } from 'ws';
 import {
   DESKTOP_LIMITS,
   DESKTOP_SUBPROTOCOL,
+  DESKTOP_SUBPROTOCOL_2,
   DESKTOP_TOKEN_PREFIX,
   desktopHandshakeInit,
   exportDevicePublicKey,
@@ -31,6 +32,9 @@ class FakeHostSocket implements HostSocket {
   private closeHandlers: Array<(code: number, reason: string) => void> = [];
   private errHandlers: Array<(err: Error) => void> = [];
 
+  protocol(): string {
+    return DESKTOP_SUBPROTOCOL;
+  }
   send(data: string | Uint8Array): void {
     if (typeof data === 'string') this.sentText.push(JSON.parse(data));
     else this.sentBinary.push(new Uint8Array(data));
@@ -256,7 +260,7 @@ describe('runDesktopHost', () => {
     await vi.waitFor(() => expect(h.sockets).toHaveLength(1));
 
     expect(h.sockets[0]!.url).toBe('wss://relay.unstuck.sh/v1/desktop/host');
-    expect(h.sockets[0]!.protocols).toEqual([DESKTOP_SUBPROTOCOL, `${DESKTOP_TOKEN_PREFIX}secret-desktop-token-xyz`]);
+    expect(h.sockets[0]!.protocols).toEqual([DESKTOP_SUBPROTOCOL_2, DESKTOP_SUBPROTOCOL, `${DESKTOP_TOKEN_PREFIX}secret-desktop-token-xyz`]);
 
     h.sockets[0]!.sock.emitOpen();
     await vi.waitFor(() => expect(h.out.some((m) => m.t === 'status' && m.state === 'ready')).toBe(true));
@@ -337,6 +341,7 @@ describe('runDesktopHost', () => {
       keyHint: 'uk_unknown',
       profileId: 'agent',
       profileName: 'Agent',
+      keyed: false,
     });
 
     // A second agent arriving while waiting is refused desktop_busy
@@ -878,6 +883,7 @@ describe('runDesktopHost', () => {
     const closed: Array<{ code?: number; reason?: string }> = [];
     const fakeWs = Object.assign(emitter, {
       readyState: WebSocket.CONNECTING as number,
+      protocol: '',
       send: (d: string | Uint8Array) => sent.push(d),
       close: (code?: number, reason?: string) => closed.push({ code, reason }),
     });
@@ -894,7 +900,9 @@ describe('runDesktopHost', () => {
     expect(sent).toHaveLength(0);
 
     fakeWs.readyState = WebSocket.OPEN;
+    fakeWs.protocol = DESKTOP_SUBPROTOCOL_2;
     emitter.emit('open');
+    expect(sock.protocol()).toBe(DESKTOP_SUBPROTOCOL_2);
     sock.send('hello');
     expect(sent).toEqual(['hello']);
 

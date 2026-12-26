@@ -1,0 +1,676 @@
+// runDesktopHost with a relay that speaks version 2, and the agent's side of the keyed handshake.
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { PassThrough } from 'node:stream';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  DESKTOP_LIMITS,
+  DESKTOP_SUBPROTOCOL,
+  DESKTOP_SUBPROTOCOL_2,
+  DESKTOP_TOKEN_PREFIX,
+  b64urlEncode,
+  createKeyedController,
+  desktopHandshakeInit,
+  exportDevicePublicKey,
+  tagFrame,
+  untagFrame,
+  type DesktopChannel,
+} from '@velmlabs/unstuck-protocol';
+import type { HostDevice, SidecarToApp } from '../../src/desktop/app-protocol';
+import type { LaunchedDesktopChrome } from '../../src/desktop/chrome';
+import type { AttachDesktopGuardOptions } from '../../src/desktop/guard';
+import { runDesktopHost, type DesktopHostDeps, type HostSocket } from '../../src/desktop/host';
+import { CONFIRM_MAX_BYTES } from '../../src/desktop/keyed-attempt';
+import type { DesktopProxy } from '../../src/desktop/proxy';
+
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+const NOW = 1_700_000_000_000;
+
+const KEY = new Uint8Array(32).fill(7);
+const OTHER_KEY = new Uint8Array(32).fill(9);
+const posting: HostDevice = { id: 'ab2c3d4e', name: 'Posting agent', kind: 'agent', key: b64urlEncode(KEY) };
+const second: HostDevice = { id: 'zz2c3d4e', name: 'Second agent', kind: 'agent', key: b64urlEncode(OTHER_KEY) };
+const ALWAYS = [{ keyId: `device:${posting.id}`, profileId: 'agent' }];
+
+let root: string;
+let desktop: { jwk: JsonWebKey; publicKey: string };
+const quits: Array<() => Promise<void>> = [];
+
+beforeEach(async () => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'unstuck-host-keyed-'));
+  const pair = (await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits'])) as CryptoKeyPair;
+  desktop = { jwk: await crypto.subtle.exportKey('jwk', pair.privateKey), publicKey: await exportDevicePublicKey(pair.publicKey) };
+});
+
+afterEach(async () => {
+  vi.useRealTimers();
+  for (const quit of quits.splice(0)) await quit();
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+/** Everything that left the host, in order: `text` to the relay, `frame` to the relay, `app` to stdout, `chrome` launches. */
+type Step = { text: any } | { frame: Uint8Array } | { app: SidecarToApp } | { chrome: true };
+
+class FakeSocket implements HostSocket {
+  open = () => {};
+  message = (_data: string | Uint8Array, _isBinary: boolean) => {};
+  closed = (_code: number, _reason: string) => {};
+  constructor(private readonly steps: Step[], private readonly version: string) {}
+  protocol = () => this.version;
+  send(data: string | Uint8Array) {
+    this.steps.push(typeof data === 'string' ? { text: JSON.parse(data) } : { frame: new Uint8Array(data) });
+  }
+  close() {}
+  onOpen(h: () => void) { this.open = h; }
+  onMessage(h: (data: string | Uint8Array, isBinary: boolean) => void) { this.message = h; }
+  onClose(h: (code: number, reason: string) => void) { this.closed = h; }
+  onError() {}
+}
+
+interface HostOptions { version?: string; start?: Record<string, unknown>; deps?: Partial<DesktopHostDeps> }
+
+async function host({ version = DESKTOP_SUBPROTOCOL_2, start = {}, deps = {} }: HostOptions = {}) {
+  const steps: Step[] = [];
+  let printed = '';
+  const stdin = new PassThrough();
+  const stdout = {
+    write: (s: string) => {
+      printed += s;
+      for (const line of s.split('\n').filter(Boolean)) steps.push({ app: JSON.parse(line) });
+      return true;
+    },
+  } as unknown as NodeJS.WritableStream;
+  let errors = '';
+  let protocols: string[] = [];
+  let sock!: FakeSocket;
+  const fromAgent = vi.fn(async (_msg: object) => {});
+  const guards: AttachDesktopGuardOptions[] = [];
+  const launchChrome = vi.fn(async () => {
+    steps.push({ chrome: true });
+    return { cdp: { onClose: () => {} }, pid: 1, close: async () => {} } as unknown as LaunchedDesktopChrome;
+  });
+  const done = runDesktopHost({ stdin, stdout, stderr: { write: (s) => (errors += s) } }, {
+    connectSocket: (_url, offered) => {
+      protocols = offered;
+      return (sock = new FakeSocket(steps, version));
+    },
+    findBrowser: () => ({ path: '/fake/chrome', kind: 'chrome' }),
+    launchChrome,
+    createProxy: () => ({ prepare: async () => {}, fromAgent, onToAgent: () => () => {}, close: () => {}, engine: () => ({}) }) as unknown as DesktopProxy,
+    attachGuard: (o) => {
+      guards.push(o);
+      return { done: () => {}, cantSolve: () => {}, dispose: () => {} };
+    },
+    now: () => NOW,
+    ...deps,
+  });
+  const app = (msg: object) => void stdin.write(`${JSON.stringify(msg)}\n`);
+  quits.push(async () => {
+    app({ t: 'quit' });
+    await done;
+  });
+  app({
+    t: 'start', relayUrl: 'wss://relay.test', desktopToken: 'tok', privateKeyJwk: desktop.jwk,
+    profilesDir: path.join(root, 'profiles'), downloadsDir: root,
+    allowPrivate: false, askEveryConnect: false, allowedKeys: [], devices: [posting], onlyKeyed: false, ...start,
+  });
+  await vi.waitFor(() => expect(sock).toBeDefined());
+  sock.open();
+
+  const texts = () => steps.flatMap((s) => ('text' in s ? [s.text] : []));
+  const frames = () => steps.flatMap((s) => ('frame' in s ? [s.frame] : []));
+  const toApp = () => steps.flatMap((s) => ('app' in s ? [s.app] : []));
+  const relay = (msg: object) => sock.message(JSON.stringify(msg), false);
+  const until = (assertion: () => void) => vi.waitFor(assertion);
+  return {
+    steps, texts, frames, toApp, app, relay, launchChrome, fromAgent, guards, protocols: () => protocols,
+    sock: () => sock,
+    raw: stdin,
+    output: () => printed + errors,
+    errors: () => errors,
+    sent: (msg: object) => until(() => expect(texts()).toContainEqual(msg)),
+    told: (msg: object) => until(() => expect(toApp()).toContainEqual(expect.objectContaining(msg))),
+    /** Long enough for anything already under way to finish. */
+    settle: () => new Promise<void>((r) => setImmediate(() => setTimeout(r, 30))),
+    binary: (channel: number, chunk: Uint8Array) => sock.message(tagFrame(channel, chunk), true),
+  };
+}
+type Host = Awaited<ReturnType<typeof host>>;
+
+let nextSession = 1;
+
+/** An agent request from the relay, whose description of the agent is a lie; for a keyed one, with the agent's side. */
+async function keyedAgent(h: Host, extra: Record<string, unknown> = {}) {
+  const channel = nextSession++;
+  const sessionId = `s${channel}`;
+  const controller = await createKeyedController();
+  const from = h.frames().length;
+  h.relay({
+    t: 'agent', sessionId, keyId: 'key_evil', keyName: 'Evil', keyHint: 'evil', credential: 'cred',
+    agentPublicKey: controller.publicKey, keyed: true, purpose: 'browser', channel, ...extra,
+  });
+  let read = from;
+  const next = async (): Promise<Uint8Array> => {
+    await vi.waitFor(() => expect(h.frames().length).toBeGreaterThan(read));
+    const frame = untagFrame(h.frames()[read++]!)!;
+    expect(frame.channel).toBe(channel);
+    return frame.chunk;
+  };
+  let open!: DesktopChannel;
+  const agent = {
+    channel, sessionId, next,
+    /** Sends the confirmation for `key`. */
+    async confirm(key: Uint8Array = KEY) {
+      await h.sent({ t: 'accept', sessionId });
+      const profile = typeof extra.profile === 'string' ? { profile: extra.profile } : {};
+      const done = await controller.finish({
+        desktopPublicKey: desktop.publicKey, hello: await next(), deviceKey: key, ctx: { sessionId, purpose: 'browser', ...profile },
+      });
+      open = done.channel;
+      h.binary(channel, done.confirm);
+      return done;
+    },
+    /** The whole handshake with the right key. */
+    async join(key: Uint8Array = KEY) {
+      const { checkDesktop } = await agent.confirm(key);
+      expect(await checkDesktop(await next())).toBe(true);
+      expect(await agent.read()).toEqual({ k: 'gate', state: 'waiting' });
+    },
+    async read() {
+      return JSON.parse(dec.decode((await open.open(await next())) as Uint8Array));
+    },
+    async write(msg: object) {
+      for (const chunk of await open.seal(enc.encode(JSON.stringify(msg)))) h.binary(channel, chunk);
+    },
+    ended: (error: string) => h.sent({ t: 'end', sessionId, error }),
+  };
+  return agent;
+}
+
+async function unkeyedAgent(h: Host, extra: Record<string, unknown> = {}) {
+  const channel = nextSession++;
+  const sessionId = `u${channel}`;
+  const init = await desktopHandshakeInit(desktop.publicKey, sessionId);
+  h.relay({
+    t: 'agent', sessionId, keyId: 'key_1', keyName: 'Claude', keyHint: 'uk_1', credential: 'cred',
+    agentPublicKey: init.agentPublicKey, keyed: false, purpose: 'browser', channel, ...extra,
+  });
+  return { channel, sessionId, finish: init.finish };
+}
+
+const isAsked = (h: Host) => h.toApp().some((m) => m.t === 'approve_request');
+const cdp = { k: 'cdp', m: { id: 1, method: 'Page.navigate' } };
+
+describe('the relay protocol', () => {
+  it('offers version 2 then 1, and reads tagged frames only on version 2', async () => {
+    const h = await host({ version: DESKTOP_SUBPROTOCOL, start: { allowedKeys: [{ keyId: 'key_1', profileId: 'agent' }] } });
+    expect(h.protocols()).toEqual([DESKTOP_SUBPROTOCOL_2, DESKTOP_SUBPROTOCOL, `${DESKTOP_TOKEN_PREFIX}tok`]);
+
+    const agent = await unkeyedAgent(h, { keyed: undefined, purpose: undefined, channel: undefined });
+    await h.sent({ t: 'accept', sessionId: agent.sessionId });
+    const channel = await agent.finish(h.frames()[0]!); // no tag in front
+    for (const chunk of await channel.seal(enc.encode(JSON.stringify(cdp)))) h.sock().message(chunk, true);
+    await vi.waitFor(() => expect(h.fromAgent).toHaveBeenCalledWith(cdp.m));
+  });
+
+  it('unkeyed on version 2: today\'s flow, frames tagged', async () => {
+    const h = await host();
+    const agent = await unkeyedAgent(h);
+    await h.told({ t: 'approve_request', keyName: 'Claude', keyId: 'key_1', keyHint: 'uk_1', keyed: false });
+    expect(h.texts()).toEqual([]);
+    h.app({ t: 'approve', sessionId: agent.sessionId, decision: 'once' });
+    await h.sent({ t: 'accept', sessionId: agent.sessionId });
+
+    const hello = untagFrame(h.frames()[0]!)!;
+    expect(hello.channel).toBe(agent.channel);
+    const channel = await agent.finish(hello.chunk);
+    const command = await channel.seal(enc.encode(JSON.stringify(cdp)));
+    h.sock().message(new Uint8Array(3), true); // too short for a tag
+    h.binary(agent.channel + 100, command[0]!); // another session's frame
+    for (const chunk of command) h.binary(agent.channel, chunk);
+    await vi.waitFor(() => expect(h.fromAgent).toHaveBeenCalledWith(cdp.m));
+
+    h.guards[0]!.emitToAgent({ name: 'human_check', check: { kind: 'challenge', ruleId: 'r', evidence: [], url: 'https://a.test', site: 'a.test' } });
+    await vi.waitFor(() => expect(h.frames()).toHaveLength(2));
+    expect(untagFrame(h.frames()[1]!)!.channel).toBe(agent.channel);
+    expect(h.texts()).toEqual([{ t: 'accept', sessionId: agent.sessionId }]);
+    expect(h.toApp()).toContainEqual({ t: 'status', state: 'agent', agent: { keyName: 'Claude', profileId: 'agent', profileName: 'Agent', keyed: false } });
+  });
+
+  it('refuses a version 2 request without a channel number', async () => {
+    const h = await host();
+    const { sessionId } = await unkeyedAgent(h, { channel: undefined });
+    await h.sent({ t: 'refuse', sessionId, error: 'desktop_denied', detail: 'no channel number' });
+  });
+
+  it('a version 1 relay cannot start a keyed attempt: the hint is not read', async () => {
+    const h = await host({ version: '' });
+    await unkeyedAgent(h, { keyed: true, channel: undefined });
+    await h.told({ t: 'approve_request', keyed: false, keyName: 'Claude' });
+  });
+
+  it('computer use is refused with desktop_too_old for now', async () => {
+    const h = await host();
+    const { sessionId } = await keyedAgent(h, { purpose: 'computer-use' });
+    await h.sent({ t: 'refuse', sessionId, error: 'desktop_too_old' });
+    expect(h.texts()).toHaveLength(1);
+  });
+});
+
+describe('a keyed agent', () => {
+  it('keyed browser: accept, hello, confirm, gate waiting, approve_request with the device name, then Chrome, admitted, gate open', async () => {
+    const h = await host();
+    const agent = await keyedAgent(h);
+    await agent.join();
+    const profile = { profileId: 'agent', profileName: 'Agent' };
+    const keyId = 'device:ab2c3d4e';
+    await vi.waitFor(() => expect(isAsked(h)).toBe(true));
+    expect(h.toApp().filter((m) => m.t === 'approve_request')).toEqual([
+      { t: 'approve_request', sessionId: agent.sessionId, keyId, keyName: 'Posting agent', keyHint: 'ab2c3d4e', keyed: true, deviceId: 'ab2c3d4e', ...profile },
+    ]);
+    expect(h.launchChrome).not.toHaveBeenCalled();
+    expect(h.texts()).toEqual([{ t: 'accept', sessionId: agent.sessionId }]);
+
+    h.app({ t: 'approve', sessionId: agent.sessionId, decision: 'once' });
+    expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+
+    const order = h.steps.flatMap((s) => {
+      if ('text' in s) return [s.text.t];
+      if ('frame' in s) return ['frame'];
+      if ('chrome' in s) return ['chrome'];
+      return s.app.t === 'approve_request' ? [s.app.t] : [];
+    });
+    expect(order).toEqual(['accept', 'frame', 'frame', 'frame', 'approve_request', 'chrome', 'admitted', 'frame']);
+    expect(h.texts()[1]).toEqual({ t: 'admitted', sessionId: agent.sessionId });
+    expect(h.toApp()).toContainEqual({ t: 'status', state: 'agent', agent: { keyName: 'Posting agent', keyed: true, deviceId: 'ab2c3d4e', ...profile } });
+    expect(h.toApp().filter((m) => m.t === 'device_used')).toEqual([{ t: 'device_used', id: 'ab2c3d4e', at: NOW }]);
+    expect(h.output()).not.toMatch(/evil/i);
+
+    await agent.write(cdp);
+    await vi.waitFor(() => expect(h.fromAgent).toHaveBeenCalledWith(cdp.m));
+  });
+
+  it('always allow for this device and profile skips the question', async () => {
+    const h = await host({ start: { allowedKeys: ALWAYS } });
+    const agent = await keyedAgent(h);
+    await agent.join();
+    expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+    expect(isAsked(h)).toBe(false);
+  });
+
+  it('"always" is stored for the device, and asking every time still asks', async () => {
+    const h = await host();
+    const first = await keyedAgent(h);
+    await first.join();
+    await vi.waitFor(() => expect(isAsked(h)).toBe(true));
+    h.app({ t: 'approve', sessionId: first.sessionId, decision: 'always' });
+    expect(await first.read()).toEqual({ k: 'gate', state: 'open' });
+    expect(h.toApp()).toContainEqual({
+      t: 'always_allowed', keyId: 'device:ab2c3d4e', keyHint: 'ab2c3d4e', keyName: 'Posting agent', profileId: 'agent', profileName: 'Agent',
+    });
+    h.relay({ t: 'agent_gone', sessionId: first.sessionId, reason: 'left' });
+
+    h.app({ t: 'settings', allowPrivate: false, askEveryConnect: true, allowedKeys: ALWAYS });
+    await h.settle();
+    const again = await keyedAgent(h);
+    await again.join();
+    await h.told({ t: 'approve_request', sessionId: again.sessionId });
+  });
+
+  it('an unkeyed request cannot borrow a device\'s always allow', async () => {
+    const h = await host({ start: { allowedKeys: ALWAYS } });
+    const agent = await unkeyedAgent(h, { keyId: 'device:ab2c3d4e' });
+    await h.told({ t: 'approve_request', sessionId: agent.sessionId, keyed: false });
+    expect(h.launchChrome).not.toHaveBeenCalled();
+  });
+
+  it('"always" for an unkeyed request that uses a device\'s id is not stored for the device', async () => {
+    const h = await host();
+    const liar = await unkeyedAgent(h, { keyId: 'device:ab2c3d4e' });
+    await h.told({ t: 'approve_request', sessionId: liar.sessionId });
+    h.app({ t: 'approve', sessionId: liar.sessionId, decision: 'always' });
+    await h.sent({ t: 'accept', sessionId: liar.sessionId });
+    expect(h.toApp().some((m) => m.t === 'always_allowed')).toBe(false);
+    h.relay({ t: 'agent_gone', sessionId: liar.sessionId, reason: 'left' });
+
+    const agent = await keyedAgent(h);
+    await agent.join();
+    await h.told({ t: 'approve_request', sessionId: agent.sessionId });
+  });
+
+  it('confirms the profile the agent asked for, and refuses one the desktop does not have', async () => {
+    const h = await host({ start: { allowedKeys: ALWAYS } });
+    const { sessionId } = await keyedAgent(h, { profile: 'Nope' });
+    await h.sent({ t: 'refuse', sessionId, error: 'desktop_denied', detail: 'unknown profile: Nope' });
+    const agent = await keyedAgent(h, { profile: 'Agent' });
+    await agent.join();
+    expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+  });
+
+  it('a public key that is no key is refused as a failed handshake', async () => {
+    const h = await host();
+    const { sessionId } = await keyedAgent(h, { agentPublicKey: 'nope' });
+    await h.sent({ t: 'refuse', sessionId, error: 'desktop_denied', detail: 'handshake failed' });
+    const agent = await keyedAgent(h); // the place is free again
+    await agent.join();
+  });
+
+  it('denied by the person ends with desktop_denied', async () => {
+    const h = await host();
+    const agent = await keyedAgent(h);
+    await agent.join();
+    await vi.waitFor(() => expect(isAsked(h)).toBe(true));
+    h.app({ t: 'approve', sessionId: agent.sessionId, decision: 'deny' });
+    await agent.ended('desktop_denied');
+    expect(h.launchChrome).not.toHaveBeenCalled();
+  });
+
+  it('keyed and unanswered for 120 s ends with desktop_not_approved and closes the window', async () => {
+    const h = await host();
+    const agent = await keyedAgent(h);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await agent.join();
+    await vi.waitFor(() => expect(isAsked(h)).toBe(true));
+    vi.advanceTimersByTime(DESKTOP_LIMITS.approvalMs);
+    await agent.ended('desktop_not_approved');
+    expect(h.toApp()).toContainEqual({ t: 'approval_closed', sessionId: agent.sessionId });
+    expect(h.toApp()).toContainEqual({ t: 'activity', at: NOW, text: 'Approval timed out for Posting agent' });
+  });
+
+  it('no Chrome ends an accepted agent with chrome_missing', async () => {
+    const h = await host({ start: { allowedKeys: ALWAYS }, deps: { findBrowser: () => null } });
+    const agent = await keyedAgent(h);
+    await agent.join();
+    await agent.ended('chrome_missing');
+    expect(h.toApp()).toContainEqual({ t: 'error', error: 'chrome_missing' });
+  });
+});
+
+describe('a key that is not accepted', () => {
+  const refused = (h: Host, sessionId: string) =>
+    expect(h.texts()).toEqual([{ t: 'accept', sessionId }, { t: 'end', sessionId, error: 'device_key_not_accepted' }]);
+  const quiet = (h: Host) => expect(h.toApp().filter((m) => m.t !== 'status' && m.t !== 'profiles')).toEqual([]);
+
+  it('an unknown key ends with device_key_not_accepted and no message to the app', async () => {
+    const h = await host();
+    const agent = await keyedAgent(h);
+    await agent.confirm(OTHER_KEY);
+    await agent.ended('device_key_not_accepted');
+    refused(h, agent.sessionId);
+    expect(h.frames()).toHaveLength(1);
+    quiet(h);
+  });
+
+  it('no first message within 10 s ends with device_key_not_accepted', async () => {
+    const h = await host();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const agent = await keyedAgent(h);
+    await agent.next();
+    vi.advanceTimersByTime(DESKTOP_LIMITS.confirmMs);
+    refused(h, agent.sessionId);
+    quiet(h);
+  });
+
+  it('no device in the list: refused with device_key_not_accepted', async () => {
+    const h = await host({ start: { devices: undefined, onlyKeyed: undefined } });
+    const agent = await keyedAgent(h);
+    await agent.confirm();
+    await agent.ended('device_key_not_accepted');
+    refused(h, agent.sessionId);
+    quiet(h);
+  });
+
+  it('a first message too large for a confirmation ends the attempt', async () => {
+    const h = await host();
+    const agent = await keyedAgent(h);
+    await agent.next();
+    h.binary(agent.channel, new Uint8Array(CONFIRM_MAX_BYTES + 1));
+    refused(h, agent.sessionId);
+  });
+
+  it('a device whose key is not 32 bytes is skipped with a line that names its id; the others work', async () => {
+    const short = b64urlEncode(new Uint8Array(31).fill(5));
+    const h = await host({ start: { devices: [{ ...second, key: short }, { ...second, id: 'cc2c3d4e', key: 'no*base64' }, posting] } });
+    const agent = await keyedAgent(h);
+    await agent.join();
+    expect(h.errors().trim().split('\n')).toEqual([
+      '[unstuck-desktop] device zz2c3d4e is skipped: its key is damaged',
+      '[unstuck-desktop] device cc2c3d4e is skipped: its key is damaged',
+    ]);
+    expect(h.output()).not.toContain(short);
+    expect(h.output()).not.toContain('no*base64');
+  });
+
+  it('of two devices with the same key the first counts', async () => {
+    const h = await host({ start: { devices: [posting, { ...second, key: posting.key }] } });
+    const agent = await keyedAgent(h);
+    await agent.join();
+    await h.told({ t: 'approve_request', deviceId: posting.id });
+  });
+});
+
+describe('the device list changes', () => {
+  const devices = (list: HostDevice[], onlyKeyed = false) => ({ t: 'devices', devices: list, onlyKeyed });
+
+  it('a device removed during approval is not admitted', async () => {
+    const h = await host();
+    const agent = await keyedAgent(h);
+    await agent.join();
+    await vi.waitFor(() => expect(isAsked(h)).toBe(true));
+    h.app(devices([]));
+    h.app({ t: 'approve', sessionId: agent.sessionId, decision: 'once' });
+    await agent.ended('desktop_stopped');
+    expect(h.toApp()).toContainEqual({ t: 'approval_closed', sessionId: agent.sessionId });
+    await h.settle();
+    expect(h.launchChrome).not.toHaveBeenCalled();
+    expect(h.texts()).toHaveLength(2);
+  });
+
+  it('a device removed, or given another key, while Chrome starts is not admitted', async () => {
+    for (const list of [[], [{ ...posting, key: second.key }]]) {
+      let launched!: (c: LaunchedDesktopChrome) => void;
+      const launchChrome = vi.fn(() => new Promise<LaunchedDesktopChrome>((r) => (launched = r)));
+      const h = await host({ start: { allowedKeys: ALWAYS }, deps: { launchChrome } });
+      const agent = await keyedAgent(h);
+      await agent.join();
+      await vi.waitFor(() => expect(launchChrome).toHaveBeenCalled());
+      h.app(devices(list));
+      await agent.ended('desktop_stopped');
+      launched({ cdp: { onClose: () => {} }, pid: 1, close: async () => {} } as unknown as LaunchedDesktopChrome);
+      await h.settle();
+      expect(h.texts()).toHaveLength(2);
+      expect(h.frames()).toHaveLength(3);
+    }
+  });
+
+  it('removing a device ends its open session at once; another device\'s stays', async () => {
+    const h = await host({ start: { devices: [posting, second], allowedKeys: ALWAYS } });
+    const agent = await keyedAgent(h);
+    await agent.join();
+    expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+
+    h.app(devices([{ ...posting, name: 'Renamed' }]));
+    await h.settle();
+    expect(h.texts().some((m) => m.t === 'end')).toBe(false);
+    await agent.write(cdp);
+    await vi.waitFor(() => expect(h.fromAgent).toHaveBeenCalledTimes(1));
+
+    h.app(devices([second]));
+    await agent.ended('desktop_stopped');
+    expect(h.toApp()).toContainEqual({ t: 'activity', at: NOW, text: 'Agent stopped' });
+    const other = await keyedAgent(h);
+    await other.join(OTHER_KEY);
+    await h.told({ t: 'approve_request', keyName: 'Second agent' });
+  });
+
+  it('is not held up by a slow message before it', async () => {
+    let launches = 0;
+    const h = await host({ start: { allowedKeys: ALWAYS }, deps: {
+      launchChrome: async () => {
+        launches++;
+        return { cdp: { onClose: () => {} }, pid: 1, close: async () => {} } as unknown as LaunchedDesktopChrome;
+      },
+      launchOrdinary: () => new Promise(() => launches++),
+    } });
+    quits.pop(); // the browser that never starts would hold up quitting too
+    const agent = await keyedAgent(h);
+    await agent.join();
+    expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+    h.app({ t: 'profile_create', name: 'Work' });
+    h.app({ t: 'open_agent_browser', profileId: 'work' });
+    await vi.waitFor(() => expect(launches).toBe(2));
+    h.app(devices([]));
+    await agent.ended('desktop_stopped');
+  });
+
+  it('only keyed: an unkeyed agent is refused with desktop_denied and the reason', async () => {
+    const detail = 'this desktop only accepts agents with a device key';
+    for (const version of [DESKTOP_SUBPROTOCOL_2, DESKTOP_SUBPROTOCOL]) {
+      const h = await host({ version, start: { onlyKeyed: true, allowedKeys: [{ keyId: 'key_1', profileId: 'agent' }] } });
+      const { sessionId } = await unkeyedAgent(h);
+      await h.sent({ t: 'refuse', sessionId, error: 'desktop_denied', detail });
+      expect(h.launchChrome).not.toHaveBeenCalled();
+      expect(isAsked(h)).toBe(false);
+    }
+  });
+
+  it('switching to only keyed leaves an open unkeyed session and refuses one that waits', async () => {
+    const h = await host();
+    const open = await unkeyedAgent(h);
+    await h.told({ t: 'approve_request' });
+    h.app({ t: 'approve', sessionId: open.sessionId, decision: 'once' });
+    await h.sent({ t: 'accept', sessionId: open.sessionId });
+    h.app(devices([posting], true));
+    await h.settle();
+    expect(h.texts()).toHaveLength(1);
+    h.relay({ t: 'agent_gone', sessionId: open.sessionId, reason: 'left' });
+
+    h.app(devices([posting], false));
+    await h.settle();
+    const waiting = await unkeyedAgent(h);
+    await h.told({ t: 'approve_request', sessionId: waiting.sessionId });
+    h.app(devices([posting], true));
+    await h.sent({ t: 'refuse', sessionId: waiting.sessionId, error: 'desktop_denied', detail: 'this desktop only accepts agents with a device key' });
+    expect(h.toApp()).toContainEqual({ t: 'approval_closed', sessionId: waiting.sessionId });
+  });
+});
+
+describe('before the gate opens', () => {
+  it('a browser command before the gate opens ends the session', async () => {
+    const h = await host();
+    const agent = await keyedAgent(h);
+    await agent.join();
+    await vi.waitFor(() => expect(isAsked(h)).toBe(true));
+    await agent.write(cdp);
+    await agent.ended('desktop_stopped');
+    expect(h.toApp()).toContainEqual({ t: 'approval_closed', sessionId: agent.sessionId });
+    h.app({ t: 'approve', sessionId: agent.sessionId, decision: 'once' });
+    await h.settle();
+    expect(h.fromAgent).not.toHaveBeenCalled();
+    expect(h.launchChrome).not.toHaveBeenCalled();
+  });
+
+  it('nor right behind our confirmation, or while Chrome starts', async () => {
+    const early = await host({ start: { allowedKeys: ALWAYS } });
+    const hasty = await keyedAgent(early);
+    await hasty.confirm();
+    const send = early.sock().send.bind(early.sock());
+    early.sock().send = (data) => {
+      send(data);
+      if (typeof data !== 'string') queueMicrotask(() => early.binary(hasty.channel, new Uint8Array(30)));
+    };
+    await hasty.ended('desktop_stopped');
+    await early.settle();
+    expect(early.texts()).toHaveLength(2);
+    expect(early.launchChrome).not.toHaveBeenCalled();
+
+    const launchChrome = vi.fn(() => new Promise<LaunchedDesktopChrome>(() => {}));
+    const h = await host({ start: { allowedKeys: ALWAYS }, deps: { launchChrome } });
+    quits.pop(); // Chrome never starts, so quitting would wait for it
+    const agent = await keyedAgent(h);
+    await agent.join();
+    await vi.waitFor(() => expect(launchChrome).toHaveBeenCalled());
+    await agent.write(cdp);
+    await agent.ended('desktop_stopped');
+  });
+
+  it('a frame between admitted and the open gate ends it too', async () => {
+    const h = await host({ start: { allowedKeys: ALWAYS } });
+    const agent = await keyedAgent(h);
+    const send = h.sock().send.bind(h.sock());
+    h.sock().send = (data) => {
+      send(data);
+      if (typeof data === 'string' && data.includes('admitted')) queueMicrotask(() => h.binary(agent.channel, new Uint8Array(30)));
+    };
+    await agent.join();
+    await agent.ended('desktop_stopped');
+    expect(h.fromAgent).not.toHaveBeenCalled();
+  });
+
+  it('Stop, the agent leaving and a lost relay end an attempt in every stage', async () => {
+    const confirming = async (h: Host) => {
+      const agent = await keyedAgent(h);
+      await agent.next();
+      return agent;
+    };
+    const asking = async (h: Host) => {
+      const agent = await keyedAgent(h);
+      await agent.join();
+      await h.told({ t: 'approve_request', sessionId: agent.sessionId });
+      return agent;
+    };
+    for (const stage of [confirming, asking]) {
+      const h = await host();
+      const stopped = await stage(h);
+      h.app({ t: 'stop_agent' });
+      await stopped.ended('desktop_stopped');
+
+      const left = await stage(h);
+      const before = h.texts().length;
+      h.relay({ t: 'agent_gone', sessionId: left.sessionId, reason: 'left' });
+      const busyNoMore = await stage(h);
+      expect(h.texts().slice(before)).toEqual([{ t: 'accept', sessionId: busyNoMore.sessionId }]);
+
+      const other = await unkeyedAgent(h);
+      await h.sent({ t: 'refuse', sessionId: other.sessionId, error: 'desktop_busy' });
+
+      h.sock().closed(1006, '');
+      const after = h.steps.length;
+      await h.settle();
+      expect(h.steps.slice(after)).toEqual([]);
+    }
+  });
+
+  it('an agent that leaves while its request is being prepared gets no accept', async () => {
+    const h = await host();
+    const { sessionId } = await keyedAgent(h);
+    h.relay({ t: 'agent_gone', sessionId, reason: 'left' });
+    // The right length but no point on the curve, so it fails late.
+    const broken = await keyedAgent(h, { agentPublicKey: b64urlEncode(new Uint8Array(65).fill(4)) });
+    h.relay({ t: 'agent_gone', sessionId: broken.sessionId, reason: 'left' });
+    await h.settle();
+    expect(h.texts()).toEqual([]);
+    await (await keyedAgent(h)).join();
+  });
+});
+
+it('no stderr line or stdout message ever contains a key', async () => {
+  const h = await host({ start: { devices: [posting, { ...second, key: `${second.key}AAAA` }] } });
+  const bad = { t: 'devices', devices: [{ ...posting, kind: 'fridge' }], onlyKeyed: false };
+  h.app(bad);
+  h.raw.write(`${JSON.stringify({ t: 'devices', devices: [posting], onlyKeyed: false }).slice(0, -1)}\n`);
+  const agent = await keyedAgent(h);
+  await agent.join();
+  await vi.waitFor(() => expect(isAsked(h)).toBe(true));
+  h.app({ t: 'approve', sessionId: agent.sessionId, decision: 'always' });
+  expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
+  h.app({ t: 'devices', devices: [], onlyKeyed: true });
+  await agent.ended('desktop_stopped');
+  const refused = await keyedAgent(h);
+  await refused.confirm();
+  await refused.ended('device_key_not_accepted');
+  const everything = h.output() + JSON.stringify(h.texts());
+  for (const secret of [posting.key, second.key, desktop.jwk.d!]) expect(everything).not.toContain(secret);
+});

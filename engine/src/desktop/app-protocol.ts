@@ -1,5 +1,5 @@
 // Sidecar stdio JSON-lines protocol between the Desktop app and `unstuck-engine desktop-host`.
-import { DESKTOP_ERRORS, type CheckKind, type DesktopError } from '@velmlabs/unstuck-protocol';
+import { DESKTOP_ERRORS, DEVICE_KEY_ID_RE, type CheckKind, type DesktopError, type DeviceKind } from '@velmlabs/unstuck-protocol';
 
 export type ApproveDecision = 'once' | 'always' | 'deny';
 export type NeedsYouOutcome = 'done' | 'cant_solve';
@@ -16,6 +16,9 @@ export interface SidecarAgentInfo {
   keyName: string;
   profileId: string;
   profileName: string;
+  /** Connected with a device key; the name and `deviceId` then come from the device list. */
+  keyed: boolean;
+  deviceId?: string;
   site?: string;
   tabs?: SidecarTabInfo[];
 }
@@ -32,7 +35,19 @@ export interface SidecarProfileSiteInfo {
   cookieCount: number;
 }
 
-/** An "Always allow" grant: this key may connect to this profile without a prompt (when askEveryConnect is off). */
+/** A device that may control this computer. Holds a secret: never log one or a message with one. */
+export interface HostDevice {
+  id: string;
+  name: string;
+  kind: DeviceKind;
+  /** 32 bytes, base64url. */
+  key: string;
+}
+
+/**
+ * An "Always allow" grant: this key may connect to this profile without a prompt (when askEveryConnect is off).
+ * For an agent with a device key, `keyId` is `device:<device id>`.
+ */
 export interface AllowedKey {
   keyId: string;
   profileId: string;
@@ -49,6 +64,10 @@ export type AppToSidecar =
       allowPrivate: boolean;
       askEveryConnect: boolean;
       allowedKeys: AllowedKey[];
+      /** Missing: none. */
+      devices?: HostDevice[];
+      /** Refuse agents without a device key. Missing: false. */
+      onlyKeyed?: boolean;
     }
   | { t: 'approve'; sessionId: string; decision: ApproveDecision }
   | { t: 'stop_agent' }
@@ -62,6 +81,8 @@ export type AppToSidecar =
   | { t: 'profile_clear_site'; id: string; domain: string }
   | { t: 'needs_you_answer'; outcome: NeedsYouOutcome }
   | { t: 'settings'; allowPrivate: boolean; askEveryConnect: boolean; allowedKeys: AllowedKey[] }
+  /** The whole list, each time it or the switch changes. */
+  | { t: 'devices'; devices: HostDevice[]; onlyKeyed: boolean }
   | { t: 'quit' };
 
 export type SidecarToApp =
@@ -76,7 +97,11 @@ export type SidecarToApp =
       keyHint: string;
       profileId: string;
       profileName: string;
+      keyed: boolean;
+      deviceId?: string;
     }
+  /** An agent proved that it holds this device's key. */
+  | { t: 'device_used'; id: string; at: number }
   /** The request is over: answered (in any window), timed out, or the agent left. */
   | { t: 'approval_closed'; sessionId: string }
   | { t: 'needs_you'; site: string; kind: CheckKind }
@@ -100,6 +125,26 @@ function isAllowedKeys(v: unknown): v is AllowedKey[] {
   return Array.isArray(v) && v.every((x) => isObj(x) && isNonEmptyString(x.keyId) && isNonEmptyString(x.profileId));
 }
 
+function isDevices(v: unknown): v is HostDevice[] {
+  return (
+    Array.isArray(v) &&
+    v.every(
+      (x) =>
+        isObj(x) &&
+        typeof x.id === 'string' &&
+        DEVICE_KEY_ID_RE.test(x.id) &&
+        typeof x.name === 'string' &&
+        (x.kind === 'phone' || x.kind === 'agent') &&
+        typeof x.key === 'string',
+    )
+  );
+}
+
+/** `keyed` and, when there is one, `deviceId`. */
+function hasKeyedFields(v: Record<string, unknown>): boolean {
+  return typeof v.keyed === 'boolean' && (v.deviceId === undefined || typeof v.deviceId === 'string');
+}
+
 function isTabInfo(v: unknown): v is SidecarTabInfo {
   return isObj(v) && typeof v.id === 'string' && typeof v.title === 'string' && typeof v.url === 'string';
 }
@@ -107,6 +152,7 @@ function isTabInfo(v: unknown): v is SidecarTabInfo {
 function isAgentInfo(v: unknown): v is SidecarAgentInfo {
   if (!isObj(v)) return false;
   if (typeof v.keyName !== 'string' || typeof v.profileId !== 'string' || typeof v.profileName !== 'string') return false;
+  if (!hasKeyedFields(v)) return false;
   if (v.site !== undefined && typeof v.site !== 'string') return false;
   if (v.tabs !== undefined && (!Array.isArray(v.tabs) || !v.tabs.every(isTabInfo))) return false;
   return true;
@@ -145,7 +191,9 @@ export function parseAppToSidecar(raw: string): AppToSidecar | null {
         !isNonEmptyString(v.downloadsDir) ||
         typeof v.allowPrivate !== 'boolean' ||
         typeof v.askEveryConnect !== 'boolean' ||
-        !isAllowedKeys(v.allowedKeys)
+        !isAllowedKeys(v.allowedKeys) ||
+        (v.devices !== undefined && !isDevices(v.devices)) ||
+        (v.onlyKeyed !== undefined && typeof v.onlyKeyed !== 'boolean')
       ) {
         return null;
       }
@@ -198,6 +246,14 @@ export function parseAppToSidecar(raw: string): AppToSidecar | null {
         allowedKeys: v.allowedKeys.map(({ keyId, profileId }) => ({ keyId, profileId })),
       };
 
+    case 'devices':
+      if (!isDevices(v.devices) || typeof v.onlyKeyed !== 'boolean') return null;
+      return {
+        t: 'devices',
+        devices: v.devices.map(({ id, name, kind, key }) => ({ id, name, kind, key })),
+        onlyKeyed: v.onlyKeyed,
+      };
+
     default:
       return null;
   }
@@ -233,10 +289,15 @@ export function parseSidecarToApp(raw: string): SidecarToApp | null {
         typeof v.keyName !== 'string' ||
         typeof v.keyHint !== 'string' ||
         !isNonEmptyString(v.profileId) ||
-        typeof v.profileName !== 'string'
+        typeof v.profileName !== 'string' ||
+        !hasKeyedFields(v)
       ) {
         return null;
       }
+      return v as SidecarToApp;
+
+    case 'device_used':
+      if (!isNonEmptyString(v.id) || typeof v.at !== 'number') return null;
       return v as SidecarToApp;
 
     case 'approval_closed':

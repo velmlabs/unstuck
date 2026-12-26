@@ -5,14 +5,23 @@ import { WebSocket } from 'ws';
 import {
   DESKTOP_LIMITS,
   DESKTOP_SUBPROTOCOL,
+  DESKTOP_SUBPROTOCOL_2,
   DESKTOP_TOKEN_PREFIX,
+  b64urlDecode,
+  b64urlEncode,
   desktopHandshakeAccept,
+  keyedDesktopAccept,
   parseDesktopPlaintext,
   parseRelayToHost,
+  pickDesktopProtocol,
+  tagFrame,
+  untagFrame,
   type DesktopChannel,
   type DesktopError,
   type DesktopPlaintext,
+  type DesktopProtocolVersion,
   type HostToRelay,
+  type KeyedDevice,
   type RelayToHost,
 } from '@velmlabs/unstuck-protocol';
 import {
@@ -20,6 +29,7 @@ import {
   serializeSidecarMessage,
   type AllowedKey,
   type AppToSidecar,
+  type HostDevice,
   type SidecarToApp,
 } from './app-protocol';
 import {
@@ -35,6 +45,7 @@ import {
 } from './chrome';
 import { clearProfileSiteByPath, inspectProfileSites } from './cookies';
 import { attachDesktopGuard, type AttachDesktopGuardOptions, type DesktopGuard } from './guard';
+import { KeyedAttempt, sameDevice } from './keyed-attempt';
 import { createProfileRegistry, type ProfileEntry, type ProfileRegistry } from './profiles';
 import { createDesktopProxy, type DesktopProxy, type DesktopProxyOptions } from './proxy';
 
@@ -43,6 +54,9 @@ const BACKOFF_INITIAL_MS = 1_000;
 export const SEEN_AGENT_KEYS_MAX = 4096;
 const BACKOFF_MAX_MS = 30_000;
 const AUTH_REVOKED_CODES = new Set([4401, 4403]);
+/** "Always allow" for a device is stored under this and its id. A key id that a relay sends never counts as one. */
+const DEVICE_KEY_ID_PREFIX = 'device:';
+const ONLY_KEYED = 'this desktop only accepts agents with a device key';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -54,6 +68,8 @@ export interface DesktopHostIO {
 }
 
 export interface HostSocket {
+  /** The subprotocol the relay chose, once open; '' if none. */
+  protocol(): string;
   send(data: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
   onOpen(h: () => void): void;
@@ -85,12 +101,18 @@ function viewerBaseFromRelay(relayUrl: string): string {
 const allowedKeyOf = (keyId: string, profileId: string): string => `${keyId}\u0000${profileId}`;
 const allowedKeySet = (keys: AllowedKey[]): Set<string> => new Set(keys.map((k) => allowedKeyOf(k.keyId, k.profileId)));
 
+/** Our public key as the relay knows it, from the private one's JWK. */
+function publicKeyOf(jwk: JsonWebKey): string {
+  return b64urlEncode(new Uint8Array([4, ...b64urlDecode(jwk.x!)!, ...b64urlDecode(jwk.y!)!]));
+}
+
 function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
 export interface WebSocketLike {
   readonly readyState: number;
+  readonly protocol: string;
   send(data: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
   on(event: 'open', listener: () => void): unknown;
@@ -101,6 +123,7 @@ export interface WebSocketLike {
 
 export function wrapWebSocket(ws: WebSocketLike): HostSocket {
   return {
+    protocol: () => ws.protocol,
     send(data) {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(data);
@@ -141,32 +164,59 @@ function defaultConnectSocket(url: string, protocols: string[]): HostSocket {
 
 type AgentRequest = Extract<RelayToHost, { t: 'agent' }>;
 
-interface PendingApproval {
+interface Device extends KeyedDevice {
+  name: string;
+}
+
+/** An encrypted channel on the relay socket it was made on. */
+interface Link {
+  channel: DesktopChannel;
+  /** Seals and sends in order. Never rejects: a socket that closes takes the session with it. */
+  send(plain: DesktopPlaintext): Promise<void>;
+  /** Resolves when everything given to `send` so far has left. */
+  idle(): Promise<void>;
+}
+
+/** Who wants to connect, as shown to the person. With a device key all of it comes from the device list, not the relay. */
+interface Agent {
   req: AgentRequest;
+  sock: HostSocket;
   profile: ProfileEntry;
+  keyId: string;
+  keyName: string;
+  keyHint: string;
+  /** The device that proved its key. The relay already has our `accept` then, and the agent waits inside the link. */
+  keyed?: { device: Device; link: Link };
+}
+
+/** A keyed attempt until the person is asked or Chrome starts. */
+interface Confirming {
+  req: AgentRequest;
+  /** Null until the hello is ready. */
+  attempt: KeyedAttempt<Device> | null;
+  /** Set once the key is confirmed. */
+  device: Device | null;
+}
+
+interface PendingApproval {
+  agent: Agent;
   timer: ReturnType<typeof setTimeout>;
 }
 
 interface StartingSession {
-  sessionId: string;
-  keyName: string;
-  profileId: string;
-  sock: HostSocket;
+  agent: Agent;
   cancelled: boolean;
 }
 
 interface ActiveSession {
-  sessionId: string;
-  keyName: string;
-  profileId: string;
-  profileName: string;
-  channel: DesktopChannel;
+  agent: Agent;
+  link: Link;
   proxy: DesktopProxy;
   guard: DesktopGuard;
+  /** False until a keyed agent was told that it may send. */
+  gateOpen: boolean;
   site?: string;
   needsYou: boolean;
-  sendQueue: Promise<void>;
-  enqueueSend(plain: DesktopPlaintext): Promise<void>;
 }
 
 export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): Promise<number> {
@@ -196,14 +246,20 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
   let relayUrl = '';
   let desktopToken = '';
   let privateKey: CryptoKey | null = null;
+  let publicKey = '';
   let downloadsDir = '';
   let allowPrivate = false;
   let askEveryConnect = false;
   let allowedKeys = new Set<string>();
+  let devices: Device[] = [];
+  let onlyKeyed = false;
   const seenAgentKeys = new Set<string>();
   let registry: ProfileRegistry | null = null;
 
   let socket: HostSocket | null = null;
+  let relayVersion: DesktopProtocolVersion = 1;
+  // At most one of these four is set: one agent at a time.
+  let confirming: Confirming | null = null;
   let pendingApproval: PendingApproval | null = null;
   let startingSession: StartingSession | null = null;
   let activeSession: ActiveSession | null = null;
@@ -229,6 +285,40 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     socket.send(JSON.stringify(msg));
   };
 
+  /** The number that tags this agent's frames, or undefined on a version 1 relay, which has no tags. */
+  const tagOf = (req: AgentRequest): number | undefined => (relayVersion === 2 ? req.channel : undefined);
+
+  const sendChunk = (sock: HostSocket, req: AgentRequest, chunk: Uint8Array): void => {
+    if (socket !== sock || !wsOpen) return;
+    const tag = tagOf(req);
+    sock.send(tag === undefined ? chunk : tagFrame(tag, chunk));
+  };
+
+  const createLink = (sock: HostSocket, req: AgentRequest, channel: DesktopChannel): Link => {
+    let queue: Promise<void> = Promise.resolve();
+    return {
+      channel,
+      send(plain) {
+        queue = queue
+          .then(async () => {
+            if (socket !== sock || !wsOpen) return;
+            for (const chunk of await channel.seal(enc.encode(JSON.stringify(plain)))) sendChunk(sock, req, chunk);
+          })
+          .catch(() => {
+            // Socket closed mid-send; teardown handles cleanup.
+          });
+        return queue;
+      },
+      idle: () => queue,
+    };
+  };
+
+  /** Tells the relay that an agent does not get in. After our `accept` that is an `end`, which has no detail. */
+  const turnAway = ({ req, keyed }: Agent, error: DesktopError, detail?: string): void => {
+    if (keyed) sendRelay({ t: 'end', sessionId: req.sessionId, error });
+    else sendRelay({ t: 'refuse', sessionId: req.sessionId, error, ...(detail ? { detail } : {}) });
+  };
+
   const emitProfiles = (): void => {
     if (!registry) return;
     emit({ t: 'profiles', profiles: registry.listProfiles() });
@@ -238,17 +328,32 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     emit({ t: 'status', state: wsOpen ? 'ready' : 'offline' });
   };
 
+  const keyedFields = ({ keyed }: Agent) => ({ keyed: keyed !== undefined, ...(keyed ? { deviceId: keyed.device.id } : {}) });
+
   const emitAgentStatus = (session: ActiveSession): void => {
     emit({
       t: 'status',
       state: session.needsYou ? 'needs_you' : 'agent',
       agent: {
-        keyName: session.keyName,
-        profileId: session.profileId,
-        profileName: session.profileName,
+        keyName: session.agent.keyName,
+        profileId: session.agent.profile.id,
+        profileName: session.agent.profile.name,
+        ...keyedFields(session.agent),
         ...(session.site ? { site: session.site } : {}),
       },
     });
+  };
+
+  const clearConfirming = (): Confirming | null => {
+    const c = confirming;
+    c?.attempt?.dispose();
+    confirming = null;
+    return c;
+  };
+
+  const endConfirming = (error: DesktopError): void => {
+    const c = clearConfirming();
+    if (c) sendRelay({ t: 'end', sessionId: c.req.sessionId, error });
   };
 
   const clearPendingApproval = (): PendingApproval | null => {
@@ -256,7 +361,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     if (!p) return null;
     clearTimeout(p.timer);
     pendingApproval = null;
-    emit({ t: 'approval_closed', sessionId: p.req.sessionId });
+    emit({ t: 'approval_closed', sessionId: p.agent.req.sessionId });
     return p;
   };
 
@@ -266,9 +371,17 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     st.cancelled = true;
     startingSession = null;
     if (notifyEnd) {
-      sendRelay({ t: 'end', sessionId: st.sessionId, error: 'desktop_stopped' });
+      sendRelay({ t: 'end', sessionId: st.agent.req.sessionId, error: 'desktop_stopped' });
     }
     return true;
+  };
+
+  /** Turns away the agent that waits to get in, whatever it waits for. */
+  const endWaiting = (error: DesktopError, detail?: string): void => {
+    endConfirming(error);
+    const agent = clearPendingApproval()?.agent ?? startingSession?.agent;
+    cancelStartingSession(false);
+    if (agent) turnAway(agent, error, detail);
   };
 
   const stopActiveSession = async (reason: DesktopError, notifyRelay: boolean): Promise<void> => {
@@ -278,9 +391,9 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     session.guard.dispose();
     session.proxy.close(reason);
     // Flush any encrypted error replies queued by proxy.close(reason) before sending relay `end`.
-    await session.sendQueue;
+    await session.link.idle();
     if (notifyRelay) {
-      sendRelay({ t: 'end', sessionId: session.sessionId, error: reason });
+      sendRelay({ t: 'end', sessionId: session.agent.req.sessionId, error: reason });
     }
     emitIdleStatus();
     emitProfiles();
@@ -327,7 +440,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
   /** Opens a profile for the person: ordinary Chrome, unless an agent is using it. */
   const openForPerson = (profileId: string): Promise<{ error: string } | null> =>
     inBrowserQueue(async () => {
-      if (quitting || activeSession?.profileId === profileId || startingSession?.profileId === profileId) return null;
+      if (quitting || activeSession?.agent.profile.id === profileId || startingSession?.agent.profile.id === profileId) return null;
       const controlled = browsers.get(profileId);
       if (controlled) {
         browsers.delete(profileId);
@@ -337,7 +450,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     });
 
   const profileCdp = (id: string) =>
-    activeSession?.profileId === id ? activeSession.proxy.engine() : browsers.get(id)?.cdp ?? null;
+    activeSession?.agent.profile.id === id ? activeSession.proxy.engine() : browsers.get(id)?.cdp ?? null;
 
   /** Runs a cookie task on a profile. Ordinary Chrome holds the profile, so it is closed for it and opened again. */
   const withProfileFree = <T>(profileId: string, fn: () => Promise<T>): Promise<T> =>
@@ -370,7 +483,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
           if (browsers.get(profile.id) === launched) {
             browsers.delete(profile.id);
             emitProfiles();
-            if (activeSession?.profileId === profile.id) {
+            if (activeSession?.agent.profile.id === profile.id) {
               void stopActiveSession('desktop_stopped', true);
             }
           }
@@ -385,133 +498,132 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       }
     });
 
-  const startSession = async (req: AgentRequest, profile: ProfileEntry): Promise<void> => {
+  /** The older handshake, without a device key. Null when the agent's key is no good. */
+  const unkeyedHandshake = async ({ req, sock }: Agent): Promise<{ link: Link; hello: Uint8Array } | null> => {
+    try {
+      const { channel, hello } = await desktopHandshakeAccept(privateKey!, req.agentPublicKey, req.sessionId);
+      return { link: createLink(sock, req, channel), hello };
+    } catch {
+      return null;
+    }
+  };
+
+  /**
+   * Starts Chrome and opens the session. An agent that is no longer welcome after a wait was cancelled when the list
+   * changed (see applyDevices), so `aborted` covers it.
+   */
+  const startSession = async (agent: Agent): Promise<void> => {
     if (!socket || !wsOpen || quitting) return;
-    const starting: StartingSession = {
-      sessionId: req.sessionId,
-      keyName: req.keyName,
-      profileId: profile.id,
-      sock: socket,
-      cancelled: false,
-    };
+    const { profile } = agent;
+    const starting: StartingSession = { agent, cancelled: false };
     startingSession = starting;
-    const aborted = () => starting.cancelled || socket !== starting.sock || quitting || !wsOpen;
+    const aborted = () => starting.cancelled || socket !== agent.sock || quitting || !wsOpen;
 
     try {
-      const browser = await ensureChrome(profile, req.keyName);
+      const browser = await ensureChrome(profile, agent.keyName);
       if (aborted()) return;
       if ('error' in browser) {
         const detail = browser.error === 'chrome_missing' ? undefined : browser.error;
-        sendRelay({
-          t: 'refuse',
-          sessionId: req.sessionId,
-          error: 'chrome_missing',
-          ...(detail ? { detail } : {}),
-        });
+        turnAway(agent, 'chrome_missing', detail);
         emit({ t: 'error', error: 'chrome_missing', ...(detail ? { detail } : {}) });
         return;
       }
 
-      let channel: DesktopChannel;
-      let hello: Uint8Array;
-      try {
-        ({ channel, hello } = await desktopHandshakeAccept(privateKey!, req.agentPublicKey, req.sessionId));
-      } catch {
-        if (!aborted()) {
-          sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: 'handshake failed' });
-        }
+      if (agent.keyed) {
+        await openSession(agent, browser, agent.keyed.link, null, aborted);
         return;
       }
-
+      const handshake = await unkeyedHandshake(agent);
       if (aborted()) return;
-
-      const proxy = createProxy({
-        chrome: browser.cdp,
-        downloadsDir,
-        allowPrivate: () => allowPrivate,
-      });
-      try {
-        // Downloads folder and the network guard on every target, before the agent can send anything.
-        await proxy.prepare();
-      } catch (err) {
-        proxy.close('desktop_stopped');
-        if (!aborted()) {
-          sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: `browser setup failed: ${errorText(err)}` });
-        }
-        return;
-      }
-      if (aborted()) {
-        proxy.close('desktop_stopped');
-        return;
-      }
-
-      const session: ActiveSession = {
-        sessionId: req.sessionId,
-        keyName: req.keyName,
-        profileId: profile.id,
-        profileName: profile.name,
-        channel,
-        proxy,
-        guard: null as unknown as DesktopGuard,
-        needsYou: false,
-        sendQueue: Promise.resolve(),
-        enqueueSend(plain: DesktopPlaintext): Promise<void> {
-          const next = session.sendQueue
-            .then(async () => {
-              if (!socket || !wsOpen) return;
-              const chunks = await channel.seal(enc.encode(JSON.stringify(plain)));
-              for (const chunk of chunks) {
-                socket.send(chunk);
-              }
-            })
-            .catch(() => {
-              // Socket closed mid-send; teardown handles cleanup.
-            });
-          session.sendQueue = next;
-          return next;
-        },
-      };
-
-      proxy.onToAgent((cdpMsg) => {
-        void session.enqueueSend({ k: 'cdp', m: cdpMsg });
-      });
-
-      const viewerBase = deps.viewerBase ?? viewerBaseFromRelay(relayUrl);
-      session.guard = attachGuard({
-        proxy,
-        credential: req.credential,
-        relayUrl,
-        viewerBase,
-        now,
-        onNeedsYou: ({ site, kind }) => {
-          if (activeSession !== session) return;
-          session.needsYou = true;
-          session.site = site;
-          emitAgentStatus(session);
-          emit({ t: 'needs_you', site, kind });
-          emit({ t: 'activity', at: now(), text: `Needs you on ${site} (${kind})` });
-        },
-        onResolved: ({ outcome }) => {
-          if (activeSession !== session) return;
-          session.needsYou = false;
-          emitAgentStatus(session);
-          emit({ t: 'activity', at: now(), text: outcome === 'done' ? 'Check resolved' : 'Check failed' });
-        },
-        emitToAgent: (ev) => {
-          void session.enqueueSend({ k: 'event', ...ev });
-        },
-      });
-
-      activeSession = session;
-      sendRelay({ t: 'accept', sessionId: req.sessionId });
-      // The hello (our fresh key for this session) is the first binary frame, before any encrypted chunk.
-      socket!.send(hello);
-      emitAgentStatus(session);
-      emit({ t: 'activity', at: now(), text: `${req.keyName} connected (${profile.name})` });
-      emitProfiles();
+      if (handshake) await openSession(agent, browser, handshake.link, handshake.hello, aborted);
+      else turnAway(agent, 'desktop_denied', 'handshake failed');
     } finally {
       if (startingSession === starting) startingSession = null;
     }
+  };
+
+  /** Puts the agent at the other end of `link` in front of the browser. `hello`: still to be sent, for an unkeyed one. */
+  const openSession = async (
+    agent: Agent,
+    browser: LaunchedDesktopChrome,
+    link: Link,
+    hello: Uint8Array | null,
+    aborted: () => boolean,
+  ): Promise<void> => {
+    const { req, profile } = agent;
+    const proxy = createProxy({
+      chrome: browser.cdp,
+      downloadsDir,
+      allowPrivate: () => allowPrivate,
+    });
+    try {
+      // Downloads folder and the network guard on every target, before the agent can send anything.
+      await proxy.prepare();
+    } catch (err) {
+      proxy.close('desktop_stopped');
+      if (!aborted()) turnAway(agent, 'desktop_denied', `browser setup failed: ${errorText(err)}`);
+      return;
+    }
+    if (aborted()) {
+      proxy.close('desktop_stopped');
+      return;
+    }
+
+    const session: ActiveSession = {
+      agent,
+      link,
+      proxy,
+      guard: null as unknown as DesktopGuard,
+      gateOpen: hello !== null,
+      needsYou: false,
+    };
+
+    if (hello) {
+      sendRelay({ t: 'accept', sessionId: req.sessionId });
+      // The hello (our fresh key for this session) is the first binary frame, before any encrypted chunk.
+      sendChunk(agent.sock, req, hello);
+    } else {
+      sendRelay({ t: 'admitted', sessionId: req.sessionId });
+      // Queued before the proxy or the guard can send anything: the agent takes nothing else until the gate is open.
+      void link.send({ k: 'gate', state: 'open' }).then(() => {
+        session.gateOpen = true;
+      });
+    }
+
+    proxy.onToAgent((cdpMsg) => {
+      void link.send({ k: 'cdp', m: cdpMsg });
+    });
+
+    const viewerBase = deps.viewerBase ?? viewerBaseFromRelay(relayUrl);
+    session.guard = attachGuard({
+      proxy,
+      credential: req.credential,
+      relayUrl,
+      viewerBase,
+      now,
+      onNeedsYou: ({ site, kind }) => {
+        if (activeSession !== session) return;
+        session.needsYou = true;
+        session.site = site;
+        emitAgentStatus(session);
+        emit({ t: 'needs_you', site, kind });
+        emit({ t: 'activity', at: now(), text: `Needs you on ${site} (${kind})` });
+      },
+      onResolved: ({ outcome }) => {
+        if (activeSession !== session) return;
+        session.needsYou = false;
+        emitAgentStatus(session);
+        emit({ t: 'activity', at: now(), text: outcome === 'done' ? 'Check resolved' : 'Check failed' });
+      },
+      emitToAgent: (ev) => {
+        void link.send({ k: 'event', ...ev });
+      },
+    });
+
+    activeSession = session;
+    emitAgentStatus(session);
+    emit({ t: 'activity', at: now(), text: `${agent.keyName} connected (${profile.name})` });
+    emitProfiles();
   };
 
   const handleAgentRequest = (req: AgentRequest): void => {
@@ -525,7 +637,22 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       seenAgentKeys.delete(seenAgentKeys.values().next().value!);
     }
 
-    if (activeSession || pendingApproval || startingSession) {
+    // Before the busy check: trying again later would not help.
+    if (req.purpose === 'computer-use') {
+      sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_too_old' });
+      return;
+    }
+    const keyed = relayVersion === 2 && req.keyed === true;
+    if (onlyKeyed && !keyed) {
+      sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: ONLY_KEYED });
+      return;
+    }
+    if (relayVersion === 2 && req.channel === undefined) {
+      sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: 'no channel number' });
+      return;
+    }
+
+    if (activeSession || confirming || pendingApproval || startingSession) {
       sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_busy' });
       return;
     }
@@ -541,34 +668,136 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       return;
     }
 
-    if (allowedKeys.has(allowedKeyOf(req.keyId, profile.id)) && !askEveryConnect) {
-      void startSession(req, profile);
+    if (keyed) {
+      void confirmKey(req, profile, socket!);
+      return;
+    }
+    const { keyId, keyName, keyHint } = req;
+    askOrStart({ req, sock: socket!, profile, keyId, keyName, keyHint });
+  };
+
+  /** Accepts a keyed attempt and finds out whose key it is. Refusals stay between us and the relay: nobody to name yet. */
+  const confirmKey = async (req: AgentRequest, profile: ProfileEntry, sock: HostSocket): Promise<void> => {
+    const { sessionId } = req;
+    const mine: Confirming = { req, attempt: null, device: null };
+    confirming = mine;
+    let accepted: Awaited<ReturnType<typeof keyedDesktopAccept>>;
+    try {
+      accepted = await keyedDesktopAccept({
+        desktopPrivateKey: privateKey!,
+        desktopPublicKey: publicKey,
+        controllerPublicKey: req.agentPublicKey,
+        ctx: { sessionId, purpose: 'browser', ...(req.profile !== undefined ? { profile: req.profile } : {}) },
+      });
+    } catch {
+      if (confirming !== mine) return;
+      confirming = null;
+      sendRelay({ t: 'refuse', sessionId, error: 'desktop_denied', detail: 'handshake failed' });
+      return;
+    }
+    if (confirming !== mine) return;
+
+    sendRelay({ t: 'accept', sessionId });
+    mine.attempt = new KeyedAttempt<Device>({
+      accepted,
+      devices: () => devices,
+      send: (chunk) => sendChunk(sock, req, chunk),
+      onRefused: () => endConfirming('device_key_not_accepted'),
+      onDevice: async (device, channel) => {
+        mine.device = device;
+        emit({ t: 'device_used', id: device.id, at: now() });
+        const link = createLink(sock, req, channel);
+        await link.send({ k: 'gate', state: 'waiting' });
+        if (confirming !== mine) return;
+        confirming = null;
+        askOrStart({
+          req,
+          sock,
+          profile,
+          keyId: DEVICE_KEY_ID_PREFIX + device.id,
+          keyName: device.name,
+          keyHint: device.id,
+          keyed: { device, link },
+        });
+      },
+    });
+  };
+
+  /** "Always allow" can apply: not for a relay that names a device without its key. */
+  const canBeRemembered = (agent: Agent): boolean => agent.keyed !== undefined || !agent.keyId.startsWith(DEVICE_KEY_ID_PREFIX);
+
+  const askOrStart = (agent: Agent): void => {
+    const { req, profile, keyId, keyName, keyHint } = agent;
+    if (!askEveryConnect && canBeRemembered(agent) && allowedKeys.has(allowedKeyOf(keyId, profile.id))) {
+      void startSession(agent);
       return;
     }
 
     const timer = setTimeout(() => {
-      if (pendingApproval?.req.sessionId !== req.sessionId) return;
+      if (pendingApproval?.agent !== agent) return;
       clearPendingApproval();
-      sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_not_approved' });
-      emit({ t: 'activity', at: now(), text: `Approval timed out for ${req.keyName}` });
+      turnAway(agent, 'desktop_not_approved');
+      emit({ t: 'activity', at: now(), text: `Approval timed out for ${keyName}` });
     }, DESKTOP_LIMITS.approvalMs);
 
-    pendingApproval = { req, profile, timer };
+    pendingApproval = { agent, timer };
     emit({
       t: 'approve_request',
       sessionId: req.sessionId,
-      keyId: req.keyId,
-      keyName: req.keyName,
-      keyHint: req.keyHint,
+      keyId,
+      keyName,
+      keyHint,
       profileId: profile.id,
       profileName: profile.name,
+      ...keyedFields(agent),
     });
   };
 
-  const handleBinaryFromRelay = async (chunk: Uint8Array): Promise<void> => {
+  /**
+   * Takes over the device list and ends whoever is no longer welcome, in the same turn. So whatever waits for a key,
+   * a person or Chrome never goes on with an older list.
+   */
+  const applyDevices = (list: HostDevice[], only: boolean): void => {
+    onlyKeyed = only;
+    devices = list.flatMap(({ id, name, key: encoded }) => {
+      const key = b64urlDecode(encoded);
+      if (key?.length === 32) return [{ id, name, key }];
+      log(`device ${id} is skipped: its key is damaged`);
+      return [];
+    });
+    const removed = (device: Device | null | undefined) => !!device && !devices.some((d) => sameDevice(d, device));
+
+    const waiting = pendingApproval?.agent ?? startingSession?.agent;
+    if (removed(confirming?.device ?? waiting?.keyed?.device)) endWaiting('desktop_stopped');
+    else if (onlyKeyed && waiting && !waiting.keyed) endWaiting('desktop_denied', ONLY_KEYED);
+
+    // An open session without a key stays.
+    if (removed(activeSession?.agent.keyed?.device)) {
+      void stopActiveSession('desktop_stopped', true);
+      emit({ t: 'activity', at: now(), text: 'Agent stopped' });
+    }
+  };
+
+  const handleBinaryFromRelay = async (frame: Uint8Array): Promise<void> => {
+    const tagged = relayVersion === 2 ? untagFrame(frame) : { channel: undefined, chunk: frame };
+    if (!tagged) return;
+    const { chunk } = tagged;
+    const isFor = (req: AgentRequest | undefined) => req !== undefined && tagOf(req) === tagged.channel;
+
     const session = activeSession;
-    if (!session) return;
-    const opened = await session.channel.open(chunk);
+    if (!session) {
+      const waiting = pendingApproval?.agent ?? startingSession?.agent;
+      if (isFor(confirming?.req) && !confirming!.device) confirming!.attempt?.frame(chunk);
+      // An agent whose key is confirmed sends nothing until the gate opens.
+      else if (isFor(confirming?.req) || (waiting?.keyed && isFor(waiting.req))) endWaiting('desktop_stopped');
+      return;
+    }
+    if (!isFor(session.agent.req)) return;
+    if (!session.gateOpen) {
+      await stopActiveSession('desktop_stopped', true);
+      return;
+    }
+    const opened = await session.link.channel.open(chunk);
     if (activeSession !== session) return;
     if (opened === 'pending') return;
     if (opened === null) {
@@ -595,11 +824,12 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
   const connect = (): void => {
     if (quitting || authRevoked || !started) return;
     const url = hostSocketUrl(relayUrl);
-    const sock = connectSocket(url, [DESKTOP_SUBPROTOCOL, `${DESKTOP_TOKEN_PREFIX}${desktopToken}`]);
+    const sock = connectSocket(url, [DESKTOP_SUBPROTOCOL_2, DESKTOP_SUBPROTOCOL, `${DESKTOP_TOKEN_PREFIX}${desktopToken}`]);
     socket = sock;
 
     sock.onOpen(() => {
       wsOpen = true;
+      relayVersion = pickDesktopProtocol([sock.protocol()]) ?? 1;
       backoffMs = BACKOFF_INITIAL_MS;
       emit({ t: 'status', state: 'ready' });
     });
@@ -616,11 +846,13 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       } else if (parsed.t === 'agent') {
         handleAgentRequest(parsed);
       } else if (parsed.t === 'agent_gone') {
-        if (pendingApproval?.req.sessionId === parsed.sessionId) {
+        if (confirming?.req.sessionId === parsed.sessionId) {
+          clearConfirming();
+        } else if (pendingApproval?.agent.req.sessionId === parsed.sessionId) {
           clearPendingApproval();
-        } else if (startingSession?.sessionId === parsed.sessionId) {
+        } else if (startingSession?.agent.req.sessionId === parsed.sessionId) {
           cancelStartingSession(false);
-        } else if (activeSession?.sessionId === parsed.sessionId) {
+        } else if (activeSession?.agent.req.sessionId === parsed.sessionId) {
           void stopActiveSession('desktop_stopped', false);
           emit({ t: 'activity', at: now(), text: `Agent disconnected (${parsed.reason})` });
         }
@@ -631,6 +863,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       if (socket !== sock) return;
       socket = null;
       wsOpen = false;
+      clearConfirming();
       clearPendingApproval();
       cancelStartingSession(false);
       void stopActiveSession('desktop_stopped', false);
@@ -661,6 +894,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
         clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      endConfirming('desktop_stopped');
       clearPendingApproval();
       cancelStartingSession(true);
       await stopActiveSession('desktop_stopped', true);
@@ -694,6 +928,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
           false,
           ['deriveBits'],
         );
+        publicKey = publicKeyOf(msg.privateKeyJwk);
       } catch {
         emit({ t: 'error', error: 'auth_revoked', detail: 'invalid private key' });
         return;
@@ -704,8 +939,9 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       allowPrivate = msg.allowPrivate;
       askEveryConnect = msg.askEveryConnect;
       allowedKeys = allowedKeySet(msg.allowedKeys);
+      applyDevices(msg.devices ?? [], msg.onlyKeyed ?? false);
       registry = createProfileRegistry(msg.profilesDir, {
-        isActive: (id) => activeSession?.profileId === id || browsers.has(id) || ordinary.has(id),
+        isActive: (id) => activeSession?.agent.profile.id === id || browsers.has(id) || ordinary.has(id),
       });
       started = true;
       emitProfiles();
@@ -717,31 +953,33 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
 
     switch (msg.t) {
       case 'approve': {
-        if (!pendingApproval || pendingApproval.req.sessionId !== msg.sessionId) return;
-        const { req, profile } = clearPendingApproval()!;
+        if (!pendingApproval || pendingApproval.agent.req.sessionId !== msg.sessionId) return;
+        const { agent } = clearPendingApproval()!;
+        const { profile, keyId, keyHint, keyName } = agent;
         if (msg.decision === 'deny') {
-          sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied' });
+          turnAway(agent, 'desktop_denied');
           return;
         }
-        if (msg.decision === 'always') {
-          allowedKeys.add(allowedKeyOf(req.keyId, profile.id));
+        if (msg.decision === 'always' && canBeRemembered(agent)) {
+          allowedKeys.add(allowedKeyOf(keyId, profile.id));
           emit({
             t: 'always_allowed',
-            keyId: req.keyId,
-            keyHint: req.keyHint,
-            keyName: req.keyName,
+            keyId,
+            keyHint,
+            keyName,
             profileId: profile.id,
             profileName: profile.name,
           });
         }
-        void startSession(req, profile);
+        void startSession(agent);
         return;
       }
 
       case 'stop_agent': {
+        endConfirming('desktop_stopped');
         const pending = clearPendingApproval();
         if (pending) {
-          sendRelay({ t: 'refuse', sessionId: pending.req.sessionId, error: 'desktop_stopped' });
+          turnAway(pending.agent, 'desktop_stopped');
         }
         if (cancelStartingSession(true)) {
           emit({ t: 'activity', at: now(), text: 'Agent stopped' });
@@ -884,6 +1122,11 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
         allowedKeys = allowedKeySet(msg.allowedKeys);
         return;
       }
+
+      case 'devices': {
+        applyDevices(msg.devices, msg.onlyKeyed);
+        return;
+      }
     }
   };
 
@@ -893,6 +1136,11 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     if (!trimmed) return;
     const parsed = parseAppToSidecar(trimmed);
     if (!parsed) return;
+    // Not behind a message that waits for a browser: a removed device is out at once.
+    if (parsed.t === 'devices' && started) {
+      applyDevices(parsed.devices, parsed.onlyKeyed);
+      return;
+    }
     lineQueue = lineQueue.then(() => handleAppMessage(parsed));
   });
 
