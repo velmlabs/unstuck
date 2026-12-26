@@ -141,7 +141,7 @@ export interface CuBridge {
   watch(on: boolean): Promise<void>;
   /** The receipt for a picture that is on the screen. */
   drawn(n: number): Promise<void>;
-  /** Only pictures that are newer than the last one. */
+  /** Each picture once. */
   onPicture(cb: (picture: CuPicture) => void): () => void;
   approve(id: string, decision: 'once' | 'deny'): Promise<void>;
   answer(id: string, reply: { text: string } | { outcome: 'done' | 'cant_solve' }): Promise<void>;
@@ -163,7 +163,8 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
   let watching = false;
   /** The engine did not take the end of it. */
   let stopFailed = false;
-  let newest = 0;
+  /** The number of the last picture. */
+  let last = 0;
 
   function setState(next: CuState): void {
     if (next === state) return;
@@ -174,13 +175,14 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
   const apply = (event: CuEvent): void => {
     if (event.t === 'status') {
       // All pictures from before have arrived now.
-      if (!event.watching) newest = 0;
+      if (!event.watching) last = 0;
       // It fails when the engine has just ended. The first status of the next one brings it here again.
       if (event.watching !== watching) sayWatchAgain();
     } else if (event.t === 'picture') {
       if (stopFailed) sayWatchAgain();
-      if (event.n <= newest) return;
-      newest = event.n;
+      // Everything arrives in order, so a lower number is not a late picture but a new count.
+      if (event.n === last) return;
+      last = event.n;
     }
     setState(reduceCuEvent(state, event));
     for (const listener of eventListeners) listener(event);
@@ -189,7 +191,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
   async function sayWatch(): Promise<void> {
     const on = watching;
     stopFailed = false;
-    if (on) newest = 0;
+    if (on) last = 0;
     try {
       await transport.send({ t: 'watch', on });
     } catch (e) {

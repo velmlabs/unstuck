@@ -261,27 +261,27 @@ describe('createCuBridge', () => {
   const picture = (n: number, jpeg = `${n}`): Plan6ToApp => ({ t: 'picture', n, w: 2, h: 3, jpeg });
   const watched = (on: boolean): CuEvent => ({ ...status('ready'), watching: on });
 
-  it('never goes back to an older picture, and counts afresh when the engine does', async () => {
+  it('drops only a picture that came twice: a lower number is a new count', async () => {
     const f = fake();
     const bridge = createCuBridge(f.transport);
     await bridge.start();
     const seen: string[] = [];
     bridge.onPicture((p) => seen.push(p.jpeg));
     await bridge.watch(true);
-    f.emit(watched(true), picture(5), picture(4), picture(5, 'twice'), picture(1));
-    expect(seen).toEqual(['5']);
+    f.emit(watched(true), picture(5), picture(5, 'twice'), picture(1), picture(2));
+    expect(seen).toEqual(['5', '1', '2']);
 
-    // Picture 1 can be too long to be sent. One from before is still on its way.
+    // One from before is still on its way.
     await bridge.watch(false);
     await bridge.watch(true);
-    f.emit(picture(6), watched(false), watched(true), picture(2), picture(3));
-    expect(seen).toEqual(['5', '6', '2', '3']);
+    f.emit(picture(3), watched(false), watched(true), picture(3, 'same number'));
+    expect(seen.slice(3)).toEqual(['3', 'same number']);
 
     await bridge.watch(true);
-    f.emit(picture(2, 'asked again'));
+    f.emit(picture(3, 'asked again'));
     // The engine ends and starts again.
-    f.emit(status('offline'), status('ready'), watched(true), picture(2, 'new engine'));
-    expect(seen.slice(4)).toEqual(['asked again', 'new engine']);
+    f.emit(status('offline'), status('ready'), watched(true), picture(3, 'new engine'));
+    expect(seen.slice(5)).toEqual(['asked again', 'new engine']);
   });
 
   it('stops a live picture that nobody watches, as after the page was loaded again', async () => {
