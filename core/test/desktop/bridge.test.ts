@@ -575,7 +575,7 @@ describe('connectDesktopBridge', () => {
         WebSocketImpl: bad.WebSocketImpl,
       }),
     ).rejects.toSatisfy(
-      (e: unknown) => e instanceof DesktopBridgeError && e.code === 'desktop_offline' && /hello/.test(e.message),
+      (e: unknown) => e instanceof DesktopBridgeError && e.code === 'desktop_offline' && e.message.includes('handshake failed'),
     );
     expect(bad.getSocket().closeCalls).toHaveLength(1);
 

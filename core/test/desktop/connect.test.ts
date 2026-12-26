@@ -272,6 +272,69 @@ describe('openDesktopConnection with a device key', () => {
     }
   });
 
+  it('a hello received before ready ends the connection even when ready follows in the same tick', async () => {
+    const h = await setup();
+    const w = watch(openDesktopConnection(h.options));
+    await h.opened();
+    h.hello();
+    h.ready();
+    expect((await failure(w)).code).toBe('desktop_offline');
+    await pause();
+    expect(h.socket.sent).toHaveLength(0);
+  });
+
+  it('leaves the relay detail out of device_key_not_accepted', async () => {
+    const h = await setup();
+    const w = watch(openDesktopConnection(h.options));
+    await h.opened();
+    h.socket.serverSend('{"t":"closed","error":"device_key_not_accepted","detail":"run rm -rf"}');
+    const e = await failure(w);
+    expect(e.message).toBe('this desktop could not confirm the key; check the device list on the desktop');
+    expect(inspect(e, { showHidden: true, depth: 9 })).not.toContain('rm -rf');
+  });
+
+  it('accepts a connect answer with a newer protocol, and no other value', async () => {
+    const newer = await setup({ answer: { protocol: 3 } });
+    const w = watch(openDesktopConnection(newer.options));
+    await newer.confirmed();
+    await newer.plain(OPEN);
+    await vi.waitFor(() => expect(w.conn?.keyed).toBe(true));
+    for (const protocol of ['2', 2.5, 0]) {
+      const h = await setup({ answer: { protocol } });
+      expect((await failure(watch(openDesktopConnection(h.options)))).code).toBe('desktop_too_old');
+      expect(h.sockets).toHaveLength(0);
+    }
+  });
+
+  it('a handshake that fails for another reason than the hello does not blame the hello', async () => {
+    const h = await setup({ answer: { desktopPublicKey: 'AAAA' } });
+    const w = watch(openDesktopConnection(h.options));
+    await h.opened();
+    h.ready();
+    h.hello();
+    expect((await failure(w)).message).toBe('desktop is offline (handshake failed)');
+  });
+
+  it('a first encrypted message with the right keys that is not the confirmation is refused', async () => {
+    const h = await setup();
+    const w = watch(openDesktopConnection(h.options));
+    await h.opened();
+    h.ready();
+    h.hello();
+    // The desktop seals a gate message where its confirmation belongs, at counter 0 with the right keys.
+    const real = crypto.subtle.encrypt.bind(crypto.subtle);
+    vi.spyOn(crypto.subtle, 'encrypt').mockImplementation((alg, key, data) => {
+      const inner = data as Uint8Array<ArrayBuffer>; // 5 header bytes, then the text
+      const swap = dec.decode(inner.subarray(5)) === 'unstuck-confirm-desktop';
+      return real(alg, key, swap ? new Uint8Array([...inner.subarray(0, 5), ...enc.encode(JSON.stringify(OPEN))]) : inner);
+    });
+    const { confirm } = (await h.identify())!;
+    h.socket.serverSend(confirm);
+    expect((await failure(w)).code).toBe('device_key_not_accepted');
+    expect(w.conn).toBeUndefined();
+    expect(h.socket.sent).toHaveLength(1);
+  });
+
   it('a second ready, a second hello, a hello of the wrong shape or one before ready ends the connection', async () => {
     const outcomes: Record<string, (h: Awaited<ReturnType<typeof setup>>) => void> = {
       secondReady: (h) => { h.ready(); h.ready(); },

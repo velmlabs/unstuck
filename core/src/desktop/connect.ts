@@ -90,7 +90,8 @@ const DESKTOP_ERROR_LABELS: Record<DesktopError, string> = {
 };
 
 export function formatDesktopError(code: DesktopError, detail?: string): string {
-  if (!detail) return DESKTOP_ERROR_LABELS[code];
+  // A dishonest relay could write instructions an AI agent reads, so this one never quotes it.
+  if (!detail || code === 'device_key_not_accepted') return DESKTOP_ERROR_LABELS[code];
   if (code === 'desktop_busy') return `desktop is busy (in use by ${detail})`;
   if (code === 'desktop_required') return `multiple desktops are online (${detail}); specify { desktop: '<name>' }`;
   return `${DESKTOP_ERROR_LABELS[code]} (${detail})`;
@@ -111,9 +112,11 @@ export class DesktopBridgeError extends Error {
 }
 
 function desktopError(code: DesktopError, detail?: string): DesktopBridgeError {
-  // A relay can forge device_key_not_accepted, so it never means that the key is bad.
-  const hint = code === 'device_key_not_accepted' ? '; check the device list on the desktop' : '';
-  return new DesktopBridgeError(code, formatDesktopError(code, detail) + hint, detail);
+  // A relay can forge device_key_not_accepted, so it never means that the key is bad, and its detail is dropped.
+  if (code === 'device_key_not_accepted') {
+    return new DesktopBridgeError(code, `${formatDesktopError(code)}; check the device list on the desktop`);
+  }
+  return new DesktopBridgeError(code, formatDesktopError(code, detail), detail);
 }
 
 /**
@@ -259,7 +262,8 @@ export async function openDesktopConnection(opts: DesktopConnectOptions): Promis
   });
   if (!connectRes.ok) await throwHttpError(connectRes, 'connect desktop');
   const grant = (await connectRes.json()) as ConnectResponse;
-  if (keyed && grant.protocol !== 2) throw desktopError('desktop_too_old');
+  // Any newer relay will do: the subprotocol check below still guards what is spoken.
+  if (keyed && !(Number.isInteger(grant.protocol) && grant.protocol! >= 2)) throw desktopError('desktop_too_old');
 
   // 3. Open agent WebSocket to <relayUrl>/v1/desktop/<desktopId>/agent with subprotocols.
   const wsUrl = `${grant.relayUrl.replace(/\/+$/, '')}/v1/desktop/${encodeURIComponent(chosen.id)}/agent`;
@@ -317,12 +321,11 @@ export async function openDesktopConnection(opts: DesktopConnectOptions): Promis
   };
 
   const onHello = async (hello: Uint8Array): Promise<void> => {
-    if (keyed && !isReady) return failConnect('desktop_offline', 'unexpected message from the desktop');
     let result: Handshake;
     try {
       result = await handshake.finish(grant, hello);
     } catch {
-      return failConnect('desktop_offline', 'invalid desktop hello');
+      return failConnect('desktop_offline', 'handshake failed'); // not always the hello's fault
     }
     if (closed) return;
     hs = result;
@@ -354,6 +357,7 @@ export async function openDesktopConnection(opts: DesktopConnectOptions): Promis
   };
 
   ws.onopen = () => {
+    // Most WebSocket clients refuse a wrong subprotocol themselves; this covers the ones that don't.
     if (keyed && ws.protocol !== subprotocol) fail(desktopError('desktop_too_old'));
   };
 
@@ -371,6 +375,8 @@ export async function openDesktopConnection(opts: DesktopConnectOptions): Promis
       }
       return;
     }
+    // With a key, `ready` comes first. Judged on receipt: a `ready` right behind must not excuse an early hello.
+    if (keyed && !isReady) return failConnect('desktop_offline', 'unexpected message from the desktop');
     recvQueue = recvQueue
       .then(() => onBinary(data))
       .catch(() => fail(desktopError('desktop_offline', 'channel read failed')));
