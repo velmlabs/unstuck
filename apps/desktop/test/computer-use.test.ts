@@ -1,13 +1,16 @@
 // @vitest-environment node
 import { readFileSync } from 'node:fs';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   MAX_CU_ACTIVITY,
   createCuBridge,
+  createCuHub,
   createCuState,
   createCuTransport,
   reduceCuEvent,
+  type CuDeviceEvent,
   type CuEvent,
+  type CuHubTransport,
   type CuState,
   type CuTransport,
 } from '../src/computer-use';
@@ -145,9 +148,25 @@ describe('reduceCuEvent', () => {
 });
 
 describe('createCuTransport', () => {
-  const bad = [{ t: 'status' }, { t: 'later_type' }, { t: 'error', error: 'other', detail: 'x' }, { t: 'error', error: 'settings' }, null];
+  /** As Rust sends it: the `device` of a status goes on as `platform`. */
+  const tagged = (device: string, event: CuEvent) => {
+    const { device: platform, ...rest } = event as Status;
+    return platform ? { ...rest, device, platform } : { ...event, device };
+  };
+  const bad = [
+    status('ready'),
+    { ...tagged('here', status('ready')), device: 7 },
+    { ...tagged('here', status('ready')), platform: 'toaster' },
+    { device: 'here', t: 'status' },
+    { device: 'here', t: 'later_type' },
+    { device: 'here', t: 'error', error: 'other', detail: 'x' },
+    { device: 'here', t: 'error', error: 'settings' },
+    { t: 'closed', id: '1', how: 'answered' },
+    'text',
+    null,
+  ];
 
-  it('sends through cu_send and passes on only events it knows, from plan6', async () => {
+  it('sends through cu_send and passes on only events it knows, from plan6, with their device', async () => {
     let emit: (event: { payload: unknown }) => void = () => {};
     const invoke = vi.fn(async () => undefined);
     const listen = vi.fn(async (_name: string, handler: typeof emit) => {
@@ -156,26 +175,154 @@ describe('createCuTransport', () => {
     });
     const transport = createCuTransport({ invoke: invoke as never, listen: listen as never });
 
-    await transport.send({ t: 'stop_agent' });
-    expect(invoke).toHaveBeenCalledWith('cu_send', { cmd: { t: 'stop_agent' } });
+    await transport.send('phone-1', { t: 'stop_agent' });
+    expect(invoke).toHaveBeenCalledWith('cu_send', { device: 'phone-1', cmd: { t: 'stop_agent' } });
 
-    const received: CuEvent[] = [];
+    const received: CuDeviceEvent[] = [];
     await transport.listen((event) => received.push(event));
     expect(listen).toHaveBeenCalledWith('plan6', expect.any(Function));
-    for (const payload of [...bad, status('ready'), settings]) emit({ payload });
-    expect(received).toEqual([status('ready'), settings]);
+    for (const payload of [...bad, tagged('here', status('ready')), tagged('phone-1', settings)]) emit({ payload });
+    expect(received).toEqual([
+      { device: 'here', event: status('ready') },
+      { device: 'phone-1', event: settings },
+    ]);
   });
 
   it('reads the snapshot and drops what it does not know', async () => {
-    const invoke = vi.fn(async () => [status('offline'), ...bad, settings]);
+    const invoke = vi.fn(async () => [tagged('here', status('offline')), ...bad, tagged('phone-1', ask)]);
     const transport = createCuTransport({ invoke: invoke as never, listen: async () => () => {} });
-    expect(await transport.snapshot!()).toEqual([status('offline'), settings]);
+    expect(await transport.snapshot!()).toEqual([
+      { device: 'here', event: status('offline') },
+      { device: 'phone-1', event: ask },
+    ]);
     expect(invoke).toHaveBeenCalledWith('cu_snapshot');
   });
 
   it('takes a snapshot that is not a list as empty', async () => {
     const transport = createCuTransport({ invoke: (async () => null) as never, listen: async () => () => {} });
     expect(await transport.snapshot!()).toEqual([]);
+  });
+});
+
+describe('createCuHub', () => {
+  function fakeHub(snapshot?: () => Promise<CuDeviceEvent[]>) {
+    const sent: [string, AppToPlan6][] = [];
+    let handler: ((event: CuDeviceEvent) => void) | null = null;
+    const unlisten = vi.fn();
+    const transport: CuHubTransport = {
+      send: async (device, cmd) => void sent.push([device, cmd]),
+      async listen(h) {
+        handler = h;
+        return unlisten;
+      },
+      ...(snapshot ? { snapshot } : {}),
+    };
+    return { transport, sent, unlisten, emit: (device: string, ...events: CuEvent[]) => events.forEach((event) => handler!({ device, event })) };
+  }
+  const settled = () => new Promise((done) => setTimeout(done));
+  const picture = (n: number): Plan6ToApp => ({ t: 'picture', n, w: 2, h: 3, jpeg: `${n}` });
+
+  it('keeps two devices apart: state, pictures, commands and Stop', async () => {
+    const f = fakeHub();
+    const hub = createCuHub(f.transport);
+    const here = hub.device('here');
+    const phone = hub.device('phone-1');
+    expect(hub.device('phone-1')).toBe(phone);
+    const seen: string[] = [];
+    here.onPicture((p) => seen.push(`here ${p.n}`));
+    phone.onPicture((p) => seen.push(`phone ${p.n}`));
+    await hub.start();
+    await settled();
+    f.emit('here', status('agent', 'a'), picture(3));
+    f.emit('phone-1', status('ready'), picture(3), { t: 'activity', at: 1, text: 'on the phone' });
+    // Each counts for itself.
+    f.emit('here', picture(3));
+    expect(seen).toEqual(['here 3', 'phone 3']);
+    expect(here.getState()).toMatchObject({ status: { state: 'agent' }, activity: [] });
+    expect(phone.getState()).toMatchObject({ status: { state: 'ready' }, activity: [{ text: 'on the phone' }] });
+
+    f.sent.length = 0;
+    await phone.stop();
+    await phone.watch(true);
+    await phone.drawn(3);
+    expect(f.sent).toEqual([
+      ['phone-1', { t: 'stop_agent' }],
+      ['phone-1', { t: 'watch', on: true }],
+      ['phone-1', { t: 'drawn', n: 3 }],
+    ]);
+    // Only the phone is asked for its picture again.
+    f.emit('phone-1', status('ready'));
+    f.emit('here', status('ready'));
+    expect(f.sent.slice(3)).toEqual([['phone-1', { t: 'watch', on: true }]]);
+  });
+
+  it('lists the open questions of all devices, first come first', async () => {
+    const f = fakeHub();
+    const hub = createCuHub(f.transport);
+    const changed = vi.fn();
+    const off = hub.subscribe(changed);
+    await hub.start();
+    f.emit('phone-1', ask);
+    f.emit('here', ask, status('ready'));
+    await settled();
+    expect(hub.questions()).toEqual([
+      { device: 'phone-1', question: ask },
+      { device: 'here', question: ask },
+    ]);
+    expect(changed).toHaveBeenCalledTimes(2);
+    const before = hub.questions();
+    f.emit('phone-1', { t: 'activity', at: 1, text: 'x' }, closed('other'));
+    expect(hub.questions()).toBe(before);
+    // The same id on the other device is another question.
+    f.emit('phone-1', closed('1'));
+    expect(hub.questions()).toEqual([{ device: 'here', question: ask }]);
+    expect(hub.questions()[0]).toBe(before[1]);
+    off();
+    f.emit('here', need);
+    expect(hub.questions()).toEqual([{ device: 'here', question: need }]);
+    expect(changed).toHaveBeenCalledTimes(3);
+  });
+
+  it('finds what each device said before the page was there, also of one nobody has asked for', async () => {
+    const f = fakeHub(async () => [
+      { device: 'here', event: status('ready') },
+      { device: 'phone-1', event: { ...status('needs_you', 'x'), watching: true } },
+      { device: 'phone-1', event: ask },
+    ]);
+    const hub = createCuHub(f.transport);
+    await hub.start();
+    await settled();
+    expect(hub.questions()).toEqual([{ device: 'phone-1', question: ask }]);
+    expect(hub.device('here').getState().status?.state).toBe('ready');
+    // Nobody looks at its picture any more.
+    expect(f.sent).toEqual([['phone-1', { t: 'watch', on: false }]]);
+  });
+
+  it('passes on every event with its device', async () => {
+    const f = fakeHub();
+    const hub = createCuHub(f.transport, { controlsPicture: false });
+    const seen: CuDeviceEvent[] = [];
+    const off = hub.onEvent((event) => seen.push(event));
+    await hub.start();
+    f.emit('phone-1', { ...status('ready'), watching: true });
+    await settled();
+    off();
+    f.emit('phone-1', ask);
+    expect(seen).toEqual([{ device: 'phone-1', event: { ...status('ready'), watching: true } }]);
+    expect(f.sent).toEqual([]);
+  });
+
+  it('goes on without a snapshot, and stops listening', async () => {
+    const f = fakeHub(() => Promise.reject(new Error('not allowed')));
+    const hub = createCuHub(f.transport);
+    await hub.start();
+    f.emit('here', status('ready'));
+    await settled();
+    expect(hub.device('here').getState().status?.state).toBe('ready');
+    hub.dispose();
+    expect(f.unlisten).toHaveBeenCalledTimes(1);
+    f.emit('here', status('offline'));
+    expect(hub.device('here').getState().status?.state).toBe('ready');
   });
 });
 
@@ -342,6 +489,75 @@ describe('createCuBridge', () => {
     running = true;
     f.emit(status('ready'));
     expect(f.sent).toEqual([{ t: 'watch', on: true }]);
+  });
+
+  describe('while the device is offline', () => {
+    const on = { t: 'watch', on: true };
+    const offline: CuEvent = { ...status('offline'), watching: true };
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+
+    async function watching(options?: Parameters<typeof createCuBridge>[1]) {
+      const f = fake();
+      const bridge = createCuBridge(f.transport, options);
+      await bridge.start();
+      await bridge.watch(true);
+      f.emit(watched(true));
+      f.sent.length = 0;
+      return { ...f, bridge };
+    }
+
+    it('asks for the picture every 3 seconds, because the engine looks for a lost device only then', async () => {
+      const f = await watching();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(f.sent).toEqual([]);
+      f.emit(offline);
+      await vi.advanceTimersByTimeAsync(2999);
+      expect(f.sent).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(f.sent).toEqual([on]);
+      // The engine says that it did not find it. That starts no second clock.
+      f.emit(failure('device'), offline);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(f.sent).toEqual([on, on]);
+      f.emit(watched(true));
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(f.sent).toEqual([on, on]);
+    });
+
+    it('stops when nobody looks any more, and starts when somebody does', async () => {
+      const f = await watching();
+      f.emit(offline);
+      await f.bridge.watch(false);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(f.sent).toEqual([{ t: 'watch', on: false }]);
+      f.sent.length = 0;
+      await f.bridge.watch(true);
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(f.sent).toEqual([on, on]);
+      f.bridge.dispose();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(f.sent).toEqual([on, on]);
+    });
+
+    it('goes on when the engine does not take it, and leaves it to the main window', async () => {
+      const f = fake();
+      const send = vi.fn(async () => {
+        throw new Error('computer use is not running');
+      });
+      const bridge = createCuBridge({ ...f.transport, send });
+      await bridge.start();
+      f.emit(offline);
+      await bridge.watch(true).catch(() => undefined);
+      send.mockClear();
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(send).toHaveBeenCalledTimes(2);
+
+      const other = await watching({ controlsPicture: false });
+      other.emit(offline);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(other.sent).toEqual([]);
+    });
   });
 
   it('leaves a question open after an answer, until the engine closes it', async () => {

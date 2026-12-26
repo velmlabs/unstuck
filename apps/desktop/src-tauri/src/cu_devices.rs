@@ -1,0 +1,1022 @@
+//! The devices that computer use can work on: this computer (`here`), whose settings are in `computer-use.json`, and
+//! the Android phones and emulators that the person added, which are kept here. Each has its own engine, folder, apps
+//! and limits; the models and their keys are shared. The serial of a phone never goes to a window again once the phone
+//! was added.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager};
+
+use crate::adb::{self, PhoneState};
+use crate::computer_use::{CuEngines, CuSpawn, HERE};
+use crate::cu_settings::{
+    self, alone_in_background, change_in_app, data_dir, engine_dir, find_file, installed_program,
+    text, write_engine_settings, CuSettings, Target, GOAL_UNDER_WAY, NO_PROGRAM,
+};
+use crate::devices::clean_name;
+use crate::secrets::SecretsState;
+use crate::settings::write_atomic;
+use crate::sidecar::QUIT_TIMEOUT;
+
+const PHONES_FILE: &str = "computer-use-phones.json";
+pub const HERE_NAME: &str = "This computer";
+/// The program that the engine puts on a phone, as `computer-use/android/driver/build.sh` calls it.
+const DRIVER: &str = "driver.jar";
+const DRIVER_VARIABLE: &str = "UNSTUCK_PLAN6_DRIVER";
+
+const NO_DEVICE: &str = "There is no such device.";
+const NO_DRIVER: &str = "Phones are not part of this build yet.";
+const NO_ADB: &str =
+    "Unstuck needs adb to reach a phone. Install the Android SDK Platform-Tools first.";
+const NO_CONSENT: &str =
+    "Agree first that text and pictures of the phone's screen are sent to the model service.";
+const NOT_READY: &str = "This phone is not connected, or it has not allowed this computer yet.";
+
+/// What the person can change about a device.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeviceSettings {
+    pub id: String,
+    /// That of this computer is always `HERE_NAME`.
+    pub name: String,
+    /// The only apps the agent may use there.
+    pub apps: Vec<String>,
+    pub max_steps: u32,
+    /// For each goal.
+    pub max_dollars: f64,
+    /// A phone's engine runs only while this is true.
+    pub enabled: bool,
+}
+
+/// Not `Debug`, so that the serial is not printed.
+#[derive(Clone, Serialize, Deserialize)]
+struct Phone {
+    #[serde(flatten)]
+    settings: DeviceSettings,
+    serial: String,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Phones {
+    /// The person agreed that text and pictures of a phone's screen go to the model service. Asked once for all phones.
+    consent: bool,
+    phones: Vec<Phone>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Here,
+    Phone,
+}
+
+/// What a window may know of a device.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Device {
+    pub kind: Kind,
+    #[serde(flatten)]
+    pub settings: DeviceSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FoundPhone {
+    #[serde(flatten)]
+    pub phone: adb::Phone,
+    pub added: bool,
+}
+
+/// The only answer with serials in it: the person has to choose one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FoundPhones {
+    /// Whether there is an `adb` on this computer.
+    pub adb: bool,
+    pub phones: Vec<FoundPhone>,
+}
+
+/// It becomes the name of a folder.
+fn is_phone_id(id: &str) -> bool {
+    id.strip_prefix("phone-").is_some_and(|hex| {
+        hex.len() == 8 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+fn new_id() -> String {
+    format!("phone-{:08x}", OsRng.next_u32())
+}
+
+impl Phones {
+    /// An error only when the file is there but cannot be read, so that it is not written over.
+    fn load(data_dir: &Path) -> Result<Self, String> {
+        let path = data_dir.join(PHONES_FILE);
+        let unreadable = |e: std::io::Error| format!("The list of phones could not be read: {e}");
+        let raw = match std::fs::read(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            raw => raw.map_err(unreadable)?,
+        };
+        let Ok(read) = serde_json::from_slice::<Self>(&raw) else {
+            eprintln!("unstuck-desktop: the list of phones is damaged; it is kept aside");
+            std::fs::rename(&path, path.with_extension("broken.json")).map_err(unreadable)?;
+            return Ok(Self::default());
+        };
+        let mut list = Self {
+            consent: read.consent,
+            phones: Vec::new(),
+        };
+        for phone in read.phones {
+            if is_phone_id(&phone.settings.id)
+                && adb::is_serial(&phone.serial)
+                && list.get(&phone.settings.id).is_none()
+                && !list.has_serial(&phone.serial)
+            {
+                list.phones.push(phone);
+            }
+        }
+        Ok(list)
+    }
+
+    fn save(&self, data_dir: &Path) -> Result<(), String> {
+        let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        write_atomic(&data_dir.join(PHONES_FILE), &raw)
+            .map_err(|e| format!("The list of phones could not be saved: {e}"))
+    }
+
+    fn get(&self, id: &str) -> Option<&Phone> {
+        self.phones.iter().find(|p| p.settings.id == id)
+    }
+
+    fn get_mut(&mut self, id: &str) -> Result<&mut Phone, String> {
+        let phone = self.phones.iter_mut().find(|p| p.settings.id == id);
+        phone.ok_or_else(|| NO_DEVICE.into())
+    }
+
+    fn has_serial(&self, serial: &str) -> bool {
+        self.phones.iter().any(|p| p.serial == serial)
+    }
+}
+
+/// The settings of a phone with the models that all devices share.
+fn with_models(phone: &DeviceSettings, data_dir: &Path) -> CuSettings {
+    let phone = phone.clone();
+    CuSettings {
+        enabled: phone.enabled,
+        apps: phone.apps,
+        max_steps: phone.max_steps,
+        max_dollars: phone.max_dollars,
+        ..cu_settings::load(data_dir)
+    }
+}
+
+/// What a phone needs on this computer.
+struct Tools {
+    program: PathBuf,
+    /// A full path.
+    driver: PathBuf,
+    adb: PathBuf,
+}
+
+impl Tools {
+    fn find() -> Result<Self, String> {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let folder = exe.parent().ok_or(NO_DRIVER)?;
+        Ok(Self {
+            program: installed_program().ok_or(NO_PROGRAM)?,
+            driver: find_driver(folder, std::env::var_os(DRIVER_VARIABLE)).ok_or(NO_DRIVER)?,
+            adb: adb::find().ok_or(NO_ADB)?,
+        })
+    }
+}
+
+fn find_driver(folder: &Path, named: Option<OsString>) -> Option<PathBuf> {
+    std::path::absolute(find_file(folder, DRIVER, named)?).ok()
+}
+
+/// Writes the settings file of a phone's engine and says how to start it.
+fn phone_spawn(
+    phone: &Phone,
+    data_dir: &Path,
+    tools: Tools,
+    path: Option<OsString>,
+    keys: impl FnOnce() -> Vec<(String, String)>,
+) -> Result<CuSpawn, String> {
+    let file = write_engine_settings(
+        &with_models(&phone.settings, data_dir),
+        &engine_dir(data_dir, &phone.settings.id),
+        &Target::Phone {
+            serial: &phone.serial,
+            driver: &tools.driver,
+        },
+    )?;
+    // The engine calls `adb` by its name.
+    let folder = tools.adb.parent().map(PathBuf::from);
+    let path = path.unwrap_or_default();
+    let path = std::env::join_paths(folder.into_iter().chain(std::env::split_paths(&path)))
+        .map_err(|_| "The folder of adb has a name that cannot be used.")?;
+    Ok(CuSpawn {
+        program: tools.program,
+        args: vec!["--config".into(), text(&file)?.into(), "host".into()],
+        env: keys(),
+        path: Some(path),
+        serial: Some(phone.serial.clone()),
+    })
+}
+
+/// All devices, this computer first.
+fn list(data_dir: &Path) -> Result<Vec<Device>, String> {
+    let here = cu_settings::load(data_dir);
+    let here = Device {
+        kind: Kind::Here,
+        settings: DeviceSettings {
+            id: HERE.into(),
+            name: HERE_NAME.into(),
+            apps: here.apps,
+            max_steps: here.max_steps,
+            max_dollars: here.max_dollars,
+            enabled: here.enabled,
+        },
+    };
+    let phones = Phones::load(data_dir)?.phones.into_iter();
+    let phones = phones.map(|phone| Device {
+        kind: Kind::Phone,
+        settings: phone.settings,
+    });
+    Ok(std::iter::once(here).chain(phones).collect())
+}
+
+fn found(data_dir: &Path, adb: Option<&Path>) -> Result<FoundPhones, String> {
+    let list = Phones::load(data_dir)?;
+    let phones = adb.map(adb::list).unwrap_or_default().into_iter();
+    Ok(FoundPhones {
+        adb: adb.is_some(),
+        phones: phones
+            .map(|phone| FoundPhone {
+                added: list.has_serial(&phone.serial),
+                phone,
+            })
+            .collect(),
+    })
+}
+
+fn agree(data_dir: &Path) -> Result<(), String> {
+    let list = Phones::load(data_dir)?;
+    Phones {
+        consent: true,
+        ..list
+    }
+    .save(data_dir)
+}
+
+/// Adds a phone, switched on and without apps. When its engine cannot be prepared, nothing is added.
+fn add(
+    data_dir: &Path,
+    serial: &str,
+    name: &str,
+    prepare: impl FnOnce(&Phone) -> Result<CuSpawn, String>,
+    start: impl FnOnce(&Phone, CuSpawn),
+) -> Result<String, String> {
+    if !adb::is_serial(serial) {
+        return Err("This phone has a serial number that cannot be used.".into());
+    }
+    let name = clean_name(name)?;
+    let mut list = Phones::load(data_dir)?;
+    if !list.consent {
+        return Err(NO_CONSENT.into());
+    }
+    if list.has_serial(serial) {
+        return Err("This phone is in the list already.".into());
+    }
+    let id = std::iter::repeat_with(new_id)
+        .find(|id| list.get(id).is_none())
+        .expect("there are more ids than phones");
+    let CuSettings {
+        apps,
+        max_steps,
+        max_dollars,
+        ..
+    } = CuSettings::default();
+    let phone = Phone {
+        settings: DeviceSettings {
+            id: id.clone(),
+            name,
+            apps,
+            max_steps,
+            max_dollars,
+            enabled: true,
+        },
+        serial: serial.into(),
+    };
+    list.phones.push(phone.clone());
+    let prepared = prepare(&phone).and_then(|spawn| list.save(data_dir).map(|()| spawn));
+    match prepared {
+        Ok(spawn) => start(&phone, spawn),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(engine_dir(data_dir, &id));
+            return Err(e);
+        }
+    }
+    Ok(id)
+}
+
+/// Like `change` in cu_settings.rs, for a phone. Blocks.
+fn change_phone(
+    data_dir: &Path,
+    next: DeviceSettings,
+    goal_under_way: bool,
+    prepare: impl FnOnce(&Phone) -> Result<CuSpawn, String>,
+    start: impl FnOnce(&Phone, CuSpawn),
+    stop: impl FnOnce(),
+) -> Result<(), String> {
+    let mut list = Phones::load(data_dir)?;
+    let phone = list.get_mut(&next.id)?;
+    let checked = clean_name(&next.name).and_then(|name| {
+        let next = DeviceSettings {
+            name,
+            ..next.clone()
+        };
+        with_models(&next, data_dir).check().map(|()| next)
+    });
+    if !next.enabled {
+        match &checked {
+            Ok(next) => phone.settings = next.clone(),
+            Err(_) => phone.settings.enabled = false,
+        }
+        let saved = list.save(data_dir);
+        // After saving, since it can take seconds, but also when saving failed.
+        stop();
+        return saved.and(checked.map(|_| ()));
+    }
+    if goal_under_way {
+        return Err(GOAL_UNDER_WAY.into());
+    }
+    phone.settings = checked?;
+    let phone = phone.clone();
+    let spawn = prepare(&phone)?;
+    list.save(data_dir)?;
+    start(&phone, spawn);
+    Ok(())
+}
+
+/// Forgets a phone and deletes its folder, whatever its engine is doing. When that fails the phone stays in the list,
+/// switched off, so that it can be tried again. Blocks.
+fn remove(data_dir: &Path, id: &str, stop: impl FnOnce()) -> Result<(), String> {
+    let mut list = Phones::load(data_dir)?;
+    list.get_mut(id)?.settings.enabled = false;
+    let saved = list.save(data_dir);
+    stop();
+    saved?;
+    match std::fs::remove_dir_all(engine_dir(data_dir, id)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("Not everything could be deleted: {e}"));
+        }
+        _ => {}
+    }
+    list.phones.retain(|p| p.settings.id != id);
+    list.save(data_dir)
+}
+
+/// Only devices in the list get as far as a path.
+pub(crate) fn check_known(data_dir: &Path, id: &str) -> Result<(), String> {
+    if id == HERE || Phones::load(data_dir)?.get(id).is_some() {
+        return Ok(());
+    }
+    Err(NO_DEVICE.into())
+}
+
+/// `phone_spawn` with what this computer has.
+fn prepare_in_app(app: &AppHandle, data_dir: &Path, phone: &Phone) -> Result<CuSpawn, String> {
+    phone_spawn(
+        phone,
+        data_dir,
+        Tools::find()?,
+        std::env::var_os("PATH"),
+        || app.state::<SecretsState>().model_key_env(),
+    )
+}
+
+fn start_in_app(app: &AppHandle, phone: &Phone, spawn: CuSpawn) {
+    let DeviceSettings { id, name, .. } = &phone.settings;
+    app.state::<CuEngines>().start(app, id, name, spawn);
+}
+
+fn start_phone(app: &AppHandle, data_dir: &Path, phone: &Phone) -> Result<(), String> {
+    if phone.settings.enabled {
+        let spawn = prepare_in_app(app, data_dir, phone)?;
+        start_in_app(app, phone, spawn);
+    }
+    Ok(())
+}
+
+pub(crate) fn start_phone_if_on(app: &AppHandle, id: &str) -> Result<(), String> {
+    let data_dir = data_dir(app)?;
+    start_phone(app, &data_dir, Phones::load(&data_dir)?.get_mut(id)?)
+}
+
+/// Starts the engines (again) of all phones that are switched on. One that cannot be started says why on its page.
+pub(crate) fn start_phones(app: &AppHandle) {
+    let started = data_dir(app).and_then(|data_dir| {
+        for phone in Phones::load(&data_dir)?.phones {
+            if let Err(e) = start_phone(app, &data_dir, &phone) {
+                let DeviceSettings { id, name, .. } = &phone.settings;
+                app.state::<CuEngines>().not_started(app, id, name, &e);
+            }
+        }
+        Ok(())
+    });
+    if let Err(e) = started {
+        eprintln!("unstuck-desktop: the phones were not started: {e}");
+    }
+}
+
+// All commands here are for the main window only (capabilities/main.json).
+
+#[tauri::command]
+pub async fn cu_devices(app: AppHandle) -> Result<Vec<Device>, String> {
+    alone_in_background(app, |app| list(&data_dir(app)?)).await
+}
+
+/// Not `alone`, since adb can take seconds: a change of a device does not wait for it.
+#[tauri::command]
+pub async fn cu_find_phones(app: AppHandle) -> Result<FoundPhones, String> {
+    tauri::async_runtime::spawn_blocking(move || found(&data_dir(&app)?, adb::find().as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Whether the person has agreed that text and pictures of a phone's screen are sent to the model service.
+#[tauri::command]
+pub async fn cu_phone_consent(app: AppHandle) -> Result<bool, String> {
+    alone_in_background(app, |app| Ok(Phones::load(&data_dir(app)?)?.consent)).await
+}
+
+/// The person has read that and agreed. No phone can be added before.
+#[tauri::command]
+pub async fn cu_give_phone_consent(app: AppHandle) -> Result<(), String> {
+    alone_in_background(app, |app| agree(&data_dir(app)?)).await
+}
+
+/// Returns the id of the new device. Its engine is started.
+#[tauri::command]
+pub async fn cu_add_phone(app: AppHandle, serial: String, name: String) -> Result<String, String> {
+    alone_in_background(app, move |app| {
+        let data_dir = data_dir(app)?;
+        // Only what the person can have chosen from: adb would connect to any address.
+        let adb = adb::find().ok_or(NO_ADB)?;
+        let listed = adb::list(&adb).into_iter().find(|p| p.serial == serial);
+        if !listed.is_some_and(|p| p.state == PhoneState::Ready) {
+            return Err(NOT_READY.into());
+        }
+        add(
+            &data_dir,
+            &serial,
+            &name,
+            |phone| prepare_in_app(app, &data_dir, phone),
+            |phone, spawn| start_in_app(app, phone, spawn),
+        )
+    })
+    .await
+}
+
+/// Changes the apps, the limits, the name (of a phone) or whether it is on. Its engine is started again.
+#[tauri::command]
+pub async fn cu_change_device(app: AppHandle, device: DeviceSettings) -> Result<(), String> {
+    alone_in_background(app, move |app| {
+        let data_dir = data_dir(app)?;
+        if device.id == HERE {
+            return change_in_app(app, &with_models(&device, &data_dir));
+        }
+        check_known(&data_dir, &device.id)?;
+        let engine = app.state::<CuEngines>().engine(&device.id);
+        change_phone(
+            &data_dir,
+            device,
+            engine.goal_under_way(),
+            |phone| prepare_in_app(app, &data_dir, phone),
+            |phone, spawn| start_in_app(app, phone, spawn),
+            || engine.stop(QUIT_TIMEOUT),
+        )
+    })
+    .await
+}
+
+/// Also ends a goal that is under way there, and deletes the logs and pictures of that phone.
+#[tauri::command]
+pub async fn cu_remove_device(app: AppHandle, id: String) -> Result<(), String> {
+    alone_in_background(app, move |app| {
+        remove(&data_dir(app)?, &id, || {
+            app.state::<CuEngines>().remove(&id);
+        })
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::computer_use::ComputerUseManager;
+    use serde_json::{json, Value};
+    use std::cell::{Cell, RefCell};
+    use std::sync::mpsc::{channel, Receiver};
+    use std::time::Duration;
+
+    const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-plan6.mjs");
+    const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// A folder of its own that goes away with the test.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("phones {name} é {}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        /// A folder in which the person has agreed to what is sent.
+        fn agreed(name: &str) -> Self {
+            let folder = Self::new(name);
+            agree(&folder.0).unwrap();
+            folder
+        }
+
+        fn tools(&self) -> Tools {
+            Tools {
+                program: "plan6".into(),
+                driver: self.0.join(DRIVER),
+                adb: self.0.join("sdk").join("adb"),
+            }
+        }
+
+        fn prepare(&self, phone: &Phone) -> Result<CuSpawn, String> {
+            phone_spawn(
+                phone,
+                &self.0,
+                self.tools(),
+                Some("/usr/bin".into()),
+                || vec![("CLOUDFLARE_API_TOKEN".into(), "sk-secret".into())],
+            )
+        }
+
+        fn add(&self, serial: &str, name: &str) -> Result<String, String> {
+            add(&self.0, serial, name, |p| self.prepare(p), |_, _| {})
+        }
+
+        fn of(&self, id: &str) -> PathBuf {
+            self.0.join("computer-use").join(id)
+        }
+
+        fn settings(&self, id: &str) -> DeviceSettings {
+            let all = list(&self.0).unwrap();
+            all.into_iter()
+                .find(|d| d.settings.id == id)
+                .unwrap()
+                .settings
+        }
+
+        fn toml(&self, id: &str) -> toml::Table {
+            let file = self.of(id).join("plan6.toml");
+            std::fs::read_to_string(file).unwrap().parse().unwrap()
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn old_settings_are_those_of_this_computer() {
+        let folder = Folder::new("old");
+        let old = json!({
+            "enabled": true, "apps": ["TextEdit"], "max_steps": 7, "max_dollars": 1.5,
+            "planner": { "api": "openai", "url": "https://a.example", "model": "m", "key_env": "A_API_KEY",
+                "price_in": 1.0, "price_out": 2.0 },
+            "quick": { "url": "https://b.example", "model": "q", "key_env": "B_API_KEY", "price_in": 1.0 },
+        })
+        .to_string();
+        let file = folder.0.join("computer-use.json");
+        std::fs::write(&file, &old).unwrap();
+        assert_eq!(
+            serde_json::to_value(list(&folder.0).unwrap()).unwrap(),
+            json!([{ "id": "here", "kind": "here", "name": "This computer", "apps": ["TextEdit"], "max_steps": 7,
+                "max_dollars": 1.5, "enabled": true }])
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+        // What comes back from the page has everything, and leaves the models alone.
+        assert_eq!(
+            with_models(&folder.settings("here"), &folder.0),
+            cu_settings::load(&folder.0)
+        );
+    }
+
+    #[test]
+    fn phones_survive_a_restart_and_show_no_serial() {
+        let folder = Folder::agreed("restart");
+        let usb = folder.add("R58M123", " My \u{7}phone ").unwrap();
+        let wifi = folder.add("192.168.1.5:5555", "Pixel 7").unwrap();
+        assert!(is_phone_id(&usb) && is_phone_id(&wifi) && usb != wifi);
+        let shown = serde_json::to_value(list(&folder.0).unwrap()).unwrap();
+        assert_eq!(shown[0]["id"], "here");
+        assert_eq!(
+            shown[1],
+            json!({ "id": usb, "kind": "phone", "name": "My phone", "apps": [], "max_steps": 60,
+                "max_dollars": 0.25, "enabled": true })
+        );
+        assert_eq!(shown[2]["name"], "Pixel 7");
+        let shown = shown.to_string();
+        assert!(
+            !shown.contains("R58M123") && !shown.contains("192.168"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_phone_is_added_only_after_the_person_agreed_to_what_is_sent() {
+        let folder = Folder::new("consent");
+        assert_eq!(folder.add("A", "Phone"), Err(NO_CONSENT.into()));
+        assert!(!Phones::load(&folder.0).unwrap().consent);
+        assert!(!folder.of("").exists());
+        agree(&folder.0).unwrap();
+        assert!(Phones::load(&folder.0).unwrap().consent);
+        let id = folder.add("A", "Phone").unwrap();
+        // Once is enough, also after the last phone was removed.
+        remove(&folder.0, &id, || {}).unwrap();
+        folder.add("A", "Phone").unwrap();
+        // This computer has a question of its own.
+        assert!(!folder.settings("here").enabled);
+    }
+
+    #[test]
+    fn a_wrong_serial_or_one_that_is_there_already_is_refused() {
+        let folder = Folder::agreed("serials");
+        for serial in ["", "-s", "a b", "a\n", "a\u{1b}"] {
+            assert!(folder.add(serial, "Phone").is_err(), "{serial:?}");
+        }
+        assert!(folder.add("A", " \n ").is_err());
+        folder.add("A", "Phone").unwrap();
+        let error = folder.add("A", "Again").unwrap_err();
+        assert!(error.contains("already"), "{error}");
+        assert_eq!(list(&folder.0).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn nothing_is_added_when_the_engine_cannot_be_prepared() {
+        let folder = Folder::agreed("unprepared");
+        let started = Cell::new(false);
+        let added = add(
+            &folder.0,
+            "A",
+            "Phone",
+            |phone| folder.prepare(phone).and(Err(NO_DRIVER.into())),
+            |_, _| started.set(true),
+        );
+        assert_eq!(added, Err(NO_DRIVER.into()));
+        assert!(!started.get());
+        assert_eq!(list(&folder.0).unwrap().len(), 1);
+        assert_eq!(std::fs::read_dir(folder.of("")).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_damaged_list_is_kept_aside_and_wrong_phones_are_left_out() {
+        let folder = Folder::agreed("damaged");
+        let id = folder.add("A", "Phone").unwrap();
+        let file = folder.0.join(PHONES_FILE);
+        let good: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        let mut list = good.clone();
+        let phones = list["phones"].as_array_mut().unwrap();
+        for (id, serial) in [
+            ("../../elsewhere", "B"),
+            ("here", "C"),
+            ("phone-0123456G", "D"),
+            ("phone-01234567", "-s"),
+            ("phone-01234567", "A"),
+            (id.as_str(), "E"),
+        ] {
+            let mut phone = phones[0].clone();
+            phone["id"] = json!(id);
+            phone["serial"] = json!(serial);
+            phones.push(phone);
+        }
+        std::fs::write(&file, list.to_string()).unwrap();
+        let read = Phones::load(&folder.0).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), good);
+
+        std::fs::write(&file, "[1").unwrap();
+        let read = Phones::load(&folder.0).unwrap();
+        assert!(read.phones.is_empty() && !read.consent);
+        assert!(folder.0.join("computer-use-phones.broken.json").is_file());
+
+        // What cannot be read is not written over.
+        let _ = std::fs::remove_file(&file);
+        std::fs::create_dir(&file).unwrap();
+        assert!(agree(&folder.0).is_err());
+    }
+
+    #[test]
+    fn the_engine_of_a_phone_gets_its_own_file_folder_apps_and_adb() {
+        let folder = Folder::agreed("toml");
+        let mut shared = CuSettings {
+            apps: vec!["TextEdit".into()],
+            ..CuSettings::default()
+        };
+        shared.planner.model = "shared".into();
+        std::fs::write(
+            folder.0.join("computer-use.json"),
+            serde_json::to_string(&shared).unwrap(),
+        )
+        .unwrap();
+        let a = folder.add("emulator-5554", "A").unwrap();
+        let b = folder.add("192.168.1.5:5555", "B").unwrap();
+        let mut next = folder.settings(&a);
+        next.apps = vec!["com.android.settings".into()];
+        next.max_steps = 9;
+        let started = RefCell::new(None);
+        change_phone(
+            &folder.0,
+            next.clone(),
+            false,
+            |p| folder.prepare(p),
+            |_, spawn| {
+                started.replace(Some(spawn));
+            },
+            || panic!("the start stops the engine from before"),
+        )
+        .unwrap();
+        assert_eq!(folder.settings(&a), next);
+
+        let toml = folder.toml(&a);
+        assert_eq!(
+            toml["driver"].as_str(),
+            Some(folder.0.join("driver.jar").to_str().unwrap())
+        );
+        let phone = json!({ "connect": "adb", "serial": "emulator-5554" });
+        assert_eq!(serde_json::to_value(&toml["phone"]).unwrap(), phone);
+        assert!(!toml.contains_key("desktop"));
+        assert_eq!(
+            toml["runs"].as_str(),
+            Some(folder.of(&a).join("runs").to_str().unwrap())
+        );
+        assert_eq!(toml["planner"]["model"].as_str(), Some("shared"));
+        let rules =
+            json!({ "apps": ["com.android.settings"], "max_steps": 9, "max_dollars": 0.25 });
+        assert_eq!(serde_json::to_value(&toml["rules"]).unwrap(), rules);
+        let other = folder.toml(&b);
+        assert_eq!(other["phone"]["serial"].as_str(), Some("192.168.1.5:5555"));
+        assert_ne!(other["runs"], toml["runs"]);
+        assert_ne!(other["rules"]["apps"], toml["rules"]["apps"]);
+
+        let spawn = started.into_inner().expect("started");
+        assert_eq!(spawn.program, Path::new("plan6"));
+        let file = folder.of(&a).join("plan6.toml");
+        assert_eq!(spawn.args, ["--config", file.to_str().unwrap(), "host"]);
+        assert_eq!(spawn.env[0].1, "sk-secret");
+        assert_eq!(spawn.serial.as_deref(), Some("emulator-5554"));
+        let path: Vec<_> = std::env::split_paths(&spawn.path.unwrap()).collect();
+        assert_eq!(path, [folder.0.join("sdk"), "/usr/bin".into()]);
+    }
+
+    #[test]
+    fn the_settings_of_a_phone_have_the_fields_of_the_example() {
+        let folder = Folder::agreed("example");
+        let id = folder.add("emulator-5554", "Phone").unwrap();
+        let mut ours = folder.toml(&id);
+        let mut example: toml::Table =
+            include_str!("../../../../computer-use/plan6.android.example.toml")
+                .parse()
+                .unwrap();
+        ours.remove("runs");
+        for t in [&mut example, &mut ours] {
+            t.remove("driver").unwrap();
+            let rules = t["rules"].as_table_mut().unwrap();
+            rules.remove("apps");
+            rules.remove("links");
+        }
+        assert_eq!(ours, example);
+    }
+
+    #[test]
+    fn the_driver_is_beside_the_app_or_where_the_environment_says() {
+        let folder = Folder::new("driver");
+        assert_eq!(find_driver(&folder.0, None), None);
+        let beside = folder.0.join("driver.jar");
+        std::fs::write(&beside, "").unwrap();
+        assert_eq!(find_driver(&folder.0, None), Some(beside));
+        assert_eq!(
+            find_driver(&folder.0, Some(folder.0.join("no").into())),
+            None
+        );
+        // The tests run in the folder of Cargo.toml.
+        let named = find_driver(&folder.0, Some("Cargo.toml".into())).unwrap();
+        assert!(named.is_absolute() && named.ends_with("Cargo.toml"));
+    }
+
+    fn change(
+        folder: &Folder,
+        next: &DeviceSettings,
+        goal_under_way: bool,
+    ) -> (Result<(), String>, bool, bool) {
+        let (started, stopped) = (Cell::new(false), Cell::new(false));
+        let changed = change_phone(
+            &folder.0,
+            next.clone(),
+            goal_under_way,
+            |p| folder.prepare(p),
+            |_, _| started.set(true),
+            || {
+                assert!(!folder.settings(&next.id).enabled, "saved first");
+                stopped.set(true);
+            },
+        );
+        (changed, started.get(), stopped.get())
+    }
+
+    #[test]
+    fn a_phone_is_changed_and_switched_off_like_this_computer() {
+        let folder = Folder::agreed("change");
+        let id = folder.add("A", "Phone").unwrap();
+        let first = folder.settings(&id);
+        let busy = Err(GOAL_UNDER_WAY.to_string());
+
+        let renamed = DeviceSettings {
+            name: "Mine".into(),
+            ..first.clone()
+        };
+        assert_eq!(change(&folder, &renamed, true), (busy, false, false));
+        assert_eq!(folder.settings(&id), first);
+        assert_eq!(change(&folder, &renamed, false), (Ok(()), true, false));
+        assert_eq!(folder.settings(&id), renamed);
+
+        let everything = DeviceSettings {
+            apps: vec!["*".into()],
+            ..renamed.clone()
+        };
+        let (refused, started, _) = change(&folder, &everything, false);
+        assert!(refused.is_err() && !started);
+        assert_eq!(folder.settings(&id), renamed);
+
+        // Off always works, also during a goal and with settings that are not kept.
+        let off = |from: &DeviceSettings| DeviceSettings {
+            enabled: false,
+            ..from.clone()
+        };
+        let (refused, started, stopped) = change(&folder, &off(&everything), true);
+        assert!(refused.is_err() && !started && stopped);
+        assert_eq!(folder.settings(&id), off(&renamed));
+        assert_eq!(change(&folder, &renamed, false), (Ok(()), true, false));
+        assert_eq!(change(&folder, &off(&renamed), true), (Ok(()), false, true));
+        assert_eq!(folder.settings(&id), off(&renamed));
+
+        for unknown in ["phone-00000000", "here", "../x", ""] {
+            let next = DeviceSettings {
+                id: unknown.into(),
+                ..renamed.clone()
+            };
+            let changed = change_phone(
+                &folder.0,
+                next,
+                false,
+                |_| panic!(),
+                |_, _| panic!(),
+                || panic!(),
+            );
+            assert_eq!(changed, Err(NO_DEVICE.into()), "{unknown}");
+            assert_eq!(
+                remove(&folder.0, unknown, || panic!()),
+                Err(NO_DEVICE.into())
+            );
+            assert_eq!(check_known(&folder.0, unknown).is_ok(), unknown == "here");
+        }
+        assert_eq!(check_known(&folder.0, &id), Ok(()));
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_deleted_keeps_the_phone_in_the_list() {
+        let folder = Folder::agreed("stuck");
+        let id = folder.add("A", "Phone").unwrap();
+        // A file where the folder should be.
+        std::fs::remove_dir_all(folder.of(&id)).unwrap();
+        std::fs::write(folder.of(&id), "").unwrap();
+        let stopped = Cell::new(false);
+        assert!(remove(&folder.0, &id, || stopped.set(true)).is_err());
+        assert!(stopped.get());
+        assert!(!folder.settings(&id).enabled);
+
+        std::fs::remove_file(folder.of(&id)).unwrap();
+        assert_eq!(remove(&folder.0, &id, || {}), Ok(()));
+        assert_eq!(list(&folder.0).unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn found_phones_say_whether_they_were_added() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::agreed("found");
+        let nothing = json!({ "adb": false, "phones": [] });
+        let look = |adb| serde_json::to_value(found(&folder.0, adb).unwrap()).unwrap();
+        assert_eq!(look(None), nothing);
+
+        folder.add("A", "Phone").unwrap();
+        let adb = folder.0.join("adb");
+        let text = "#!/bin/sh\necho List of devices attached\necho A device model:Pixel_7\necho B unauthorized\n";
+        std::fs::write(&adb, text).unwrap();
+        std::fs::set_permissions(&adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            look(Some(&adb)),
+            json!({ "adb": true, "phones": [
+                { "serial": "A", "model": "Pixel 7", "state": "ready", "added": true },
+                { "serial": "B", "model": "Phone", "state": "unauthorized", "added": false },
+            ] })
+        );
+    }
+
+    fn has_node() -> bool {
+        let found = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok();
+        if !found {
+            eprintln!("skipped: `node` is not on the path, and the stand-in for plan6 needs it");
+        }
+        found
+    }
+
+    fn wait_for(events: &Receiver<Value>, t: &str) {
+        while events.recv_timeout(PATIENCE).expect(t)["t"] != t {}
+    }
+
+    #[test]
+    fn removing_a_phone_during_a_goal_stops_its_engine_and_deletes_its_folder() {
+        if !has_node() {
+            return;
+        }
+        let folder = Folder::agreed("remove");
+        let engines = CuEngines::default();
+        let (tx, events) = channel();
+        let id = add(
+            &folder.0,
+            "A",
+            "Phone",
+            |phone| folder.prepare(phone),
+            |phone, mut spawn| {
+                spawn.program = "node".into();
+                spawn.args.insert(0, FAKE.into());
+                spawn.path = None;
+                engines.start_with(
+                    &phone.settings.id,
+                    spawn,
+                    |_| Duration::ZERO,
+                    move |ev| {
+                        let _ = tx.send(ev.clone());
+                    },
+                );
+            },
+        )
+        .unwrap();
+        let kept = folder.add("B", "Other").unwrap();
+        wait_for(&events, "status");
+        engines
+            .send(&id, json!({ "t": "goal", "goal": "x" }))
+            .unwrap();
+        wait_for(&events, "approve_request");
+        std::fs::create_dir_all(folder.of(&id).join("runs")).unwrap();
+
+        let engine: std::sync::Arc<ComputerUseManager> = engines.engine(&id);
+        assert!(engine.is_running() && engine.goal_under_way());
+        assert_eq!(remove(&folder.0, &id, || engines.remove(&id)), Ok(()));
+        // The question is closed, so its window goes too.
+        wait_for(&events, "closed");
+        assert!(!engine.is_running());
+        assert!(!folder.of(&id).exists());
+        assert!(folder.of(&kept).join("plan6.toml").exists());
+        let left: Vec<_> = list(&folder.0).unwrap();
+        assert_eq!(left[1].settings.id, kept);
+        assert_eq!(left.len(), 2);
+    }
+
+    #[test]
+    fn only_the_main_window_may_use_the_device_commands() {
+        let commands = [
+            "devices",
+            "find-phones",
+            "phone-consent",
+            "give-phone-consent",
+            "add-phone",
+            "change-device",
+            "remove-device",
+            "snapshot",
+        ];
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
+        for file in std::fs::read_dir(folder).unwrap() {
+            let raw = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            let capability: Value = serde_json::from_str(&raw).unwrap();
+            let main = capability["windows"] == json!(["main"]);
+            let permissions = capability["permissions"].as_array().unwrap();
+            for command in commands {
+                let allowed = permissions.contains(&json!(format!("allow-cu-{command}")));
+                assert_eq!(allowed, main, "{command} in {}", capability["identifier"]);
+            }
+        }
+    }
+}

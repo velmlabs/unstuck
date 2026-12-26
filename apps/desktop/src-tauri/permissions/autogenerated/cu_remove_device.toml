@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-remove-device"
+description = "Enables the cu_remove_device command without any pre-configured scope."
+commands.allow = ["cu_remove_device"]
+
+[[permission]]
+identifier = "deny-cu-remove-device"
+description = "Denies the cu_remove_device command without any pre-configured scope."
+commands.deny = ["cu_remove_device"]

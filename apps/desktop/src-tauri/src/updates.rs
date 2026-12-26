@@ -9,7 +9,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
 
-use crate::computer_use::ComputerUseManager;
+use crate::computer_use::CuEngines;
 use crate::cu_settings;
 use crate::sidecar::{SidecarManager, QUIT_TIMEOUT};
 
@@ -237,24 +237,21 @@ async fn check_and_download(
     Ok(())
 }
 
-/// Whether an agent uses the browser, or this computer.
-fn agent_at_work(browser: &SidecarManager, computer: &ComputerUseManager) -> bool {
+/// Whether an agent uses the browser, this computer or a phone.
+fn agent_at_work(browser: &SidecarManager, computer: &CuEngines) -> bool {
     browser.agent_connected() || computer.goal_under_way()
 }
 
 /// Installs the ready version and opens it. The work happens on its own thread: it stops both engines first (Windows
 /// can't replace a running program) and brings them back if the install fails.
 fn install_and_restart(app: &AppHandle) -> Result<(), String> {
-    let agent = agent_at_work(
-        &app.state::<SidecarManager>(),
-        &app.state::<ComputerUseManager>(),
-    );
+    let agent = agent_at_work(&app.state::<SidecarManager>(), &app.state::<CuEngines>());
     let (update, bytes) = app
         .state::<UpdateManager>()
         .change(app, |u| u.take(agent))?;
     let app = app.clone();
     std::thread::spawn(move || {
-        app.state::<ComputerUseManager>().stop(QUIT_TIMEOUT);
+        app.state::<CuEngines>().stop_all(QUIT_TIMEOUT);
         let sidecar = app.state::<SidecarManager>();
         sidecar.quit_and_wait(QUIT_TIMEOUT);
         // On Windows a successful install ends this process; the installer opens the new version.
@@ -265,6 +262,7 @@ fn install_and_restart(app: &AppHandle) -> Result<(), String> {
                 app.state::<UpdateManager>()
                     .change(&app, |u| u.install_failed(e.to_string()));
                 sidecar.resume(app.clone());
+                app.state::<CuEngines>().reopen();
                 cu_settings::start_in_background(app.clone());
             }
         }
@@ -407,11 +405,12 @@ mod tests {
     #[test]
     fn it_waits_for_a_goal_of_computer_use() {
         let browser = SidecarManager::new();
-        let computer = ComputerUseManager::new();
+        let computer = CuEngines::default();
+        let phone = computer.engine("phone-1");
         let mut u = ready("0.2.0");
-        computer.record(&serde_json::json!({ "t": "status", "state": "agent" }));
+        phone.record(&serde_json::json!({ "t": "status", "state": "agent" }));
         assert!(u.take(agent_at_work(&browser, &computer)).is_err());
-        computer.record(&serde_json::json!({ "t": "result", "ok": true }));
+        phone.record(&serde_json::json!({ "t": "result", "ok": true }));
         assert_eq!(u.take(agent_at_work(&browser, &computer)), Ok("package"));
     }
 

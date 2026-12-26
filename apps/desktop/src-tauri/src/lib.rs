@@ -1,7 +1,9 @@
+pub mod adb;
 pub mod auth;
 pub mod cloud;
 pub mod computer_use;
 pub mod crypto;
+pub mod cu_devices;
 pub mod cu_settings;
 pub mod devices;
 pub mod install;
@@ -19,7 +21,7 @@ use tauri::Manager;
 use tauri_plugin_autostart::MacosLauncher;
 
 use crate::cloud::HttpClient;
-use crate::computer_use::ComputerUseManager;
+use crate::computer_use::CuEngines;
 use crate::cu_settings::CuSwitch;
 use crate::devices::{DevicesState, DEVICES_FILE};
 use crate::install::InstallId;
@@ -51,7 +53,7 @@ pub fn run() {
         .manage(HttpClient::default())
         .manage(InstallId::default())
         .manage(SidecarManager::new())
-        .manage(ComputerUseManager::new())
+        .manage(CuEngines::default())
         .manage(CuSwitch::default())
         .manage(TrayManager::new())
         .manage(AuxiliaryPromptState::default())
@@ -83,6 +85,13 @@ pub fn run() {
             cu_settings::cu_set_model_key,
             cu_settings::cu_has_model_key,
             cu_settings::cu_delete_runs,
+            cu_devices::cu_devices,
+            cu_devices::cu_find_phones,
+            cu_devices::cu_phone_consent,
+            cu_devices::cu_give_phone_consent,
+            cu_devices::cu_add_phone,
+            cu_devices::cu_change_device,
+            cu_devices::cu_remove_device,
             windows::window_open_cu_approve,
             windows::window_open_cu_needs_you,
             devices::devices_list,
@@ -141,8 +150,7 @@ pub fn run() {
         tauri::RunEvent::Exit => {
             // Covers exits that did not go through the tray's Quit (e.g. Cmd+Q).
             // Computer use first: its agent must leave the mouse and keyboard alone.
-            app.state::<ComputerUseManager>()
-                .stop(Duration::from_secs(5));
+            app.state::<CuEngines>().stop_all(Duration::from_secs(5));
             app.state::<SidecarManager>()
                 .quit_and_wait(Duration::from_secs(2));
             updates::install_on_quit(app);

@@ -9,7 +9,7 @@ import type {
   SidecarStatusState,
 } from './bridge';
 import { createCloudApi, type CloudApi, type CloudTransport } from './cloud-api';
-import { createCuState, type CuBridge } from './computer-use';
+import { createCuState, HERE, type CuHub, type CuOpenQuestion } from './computer-use';
 import { EngineError } from './components/EngineError';
 import { AgentName } from './components/AgentName';
 import { KeyBadge } from './components/KeyBadge';
@@ -17,7 +17,7 @@ import { Sidebar } from './components/Sidebar';
 import { UpdateBanner } from './components/UpdateBanner';
 import { cancelTakeover } from './cancel';
 import type { ControlDevicesApi } from './control-devices';
-import { windowOfQuestion, type CuWindows } from './cu-question';
+import { windowOfQuestion, type CuWindowLabel, type CuWindows } from './cu-question';
 import type { CuSettingsApi } from './cu-settings';
 import { createInboxPoller, validateViewerUrl, type InboxFetch, type InboxPoller, type InboxState } from './inbox';
 import { isMac } from './platform';
@@ -103,7 +103,7 @@ export interface AppProps {
   getComputerName?: () => Promise<string | null>;
   updates?: Updates;
   /** Computer use. Already started, and it runs for as long as the window does. */
-  computerUse?: CuBridge;
+  computerUse?: CuHub;
   cuWindows?: CuWindows;
   cuSettings?: CuSettingsApi;
   /** The devices that may control this computer. */
@@ -112,6 +112,8 @@ export interface AppProps {
 
 const EMPTY_CU_STATE = createCuState();
 const noCuState = () => EMPTY_CU_STATE;
+const NO_CU_QUESTIONS: readonly CuOpenQuestion[] = [];
+const noCuQuestions = () => NO_CU_QUESTIONS;
 const noCuUpdates = () => () => undefined;
 
 const defaultCopyText = async (text: string) => {
@@ -172,7 +174,9 @@ export function App({
   const [initialApprove, setInitialApprove] = useState<PendingApproval | null>(null);
   const [initialNeedsYou, setInitialNeedsYou] = useState<NeedsYouPrompt | null>(null);
   const [inboxState, setInboxState] = useState<InboxState>(EMPTY_INBOX_STATE);
-  const cuState = useSyncExternalStore(computerUse?.subscribe ?? noCuUpdates, computerUse?.getState ?? noCuState);
+  const cuHere = computerUse?.device(HERE);
+  const cuState = useSyncExternalStore(cuHere?.subscribe ?? noCuUpdates, cuHere?.getState ?? noCuState);
+  const cuQuestions = useSyncExternalStore(computerUse?.subscribe ?? noCuUpdates, computerUse?.questions ?? noCuQuestions);
   const inboxPollerRef = useRef<InboxPoller | null>(null);
   const pendingPkceRef = useRef<PkceSession | null>(null);
   const openApprovalIdRef = useRef<string | null>(null);
@@ -313,12 +317,21 @@ export function App({
 
   // The windows of computer use open here and close themselves: only they know whether another question came.
   const cuQuestion = cuState.question;
-  const openCuQuestionRef = useRef<typeof cuQuestion>(null);
+  const seenCuQuestionsRef = useRef(NO_CU_QUESTIONS);
   useEffect(() => {
-    if (windowKind !== 'main' || !cuWindows || !cuQuestion || openCuQuestionRef.current === cuQuestion) return;
-    openCuQuestionRef.current = cuQuestion;
-    void cuWindows.open(windowOfQuestion(cuQuestion));
-  }, [windowKind, cuWindows, cuQuestion]);
+    if (windowKind !== 'main' || !cuWindows) return;
+    const before = seenCuQuestionsRef.current;
+    seenCuQuestionsRef.current = cuQuestions;
+    const changed = [
+      ...cuQuestions.filter((q) => !before.includes(q)),
+      // A window shows one question at a time. When that is over, the next one gets the window, which may be closed.
+      ...before.filter((q) => !cuQuestions.includes(q)),
+    ].map((q) => windowOfQuestion(q.question));
+    const waiting = cuQuestions.map((q) => windowOfQuestion(q.question));
+    for (const label of new Set<CuWindowLabel>(changed)) {
+      if (waiting.includes(label)) void cuWindows.open(label);
+    }
+  }, [windowKind, cuWindows, cuQuestions]);
 
   useEffect(() => {
     if (sidecarState.lastError?.error === 'auth_revoked' && session) {
@@ -547,13 +560,13 @@ export function App({
   if (windowKind === 'cu-approve' || windowKind === 'cu-needs-you') {
     if (!computerUse || !cuWindows) return null;
     const Question = windowKind === 'cu-approve' ? CuApprove : CuNeedsYou;
-    return <Question bridge={computerUse} windows={cuWindows} />;
+    return <Question hub={computerUse} windows={cuWindows} />;
   }
 
-  const computerUseScreen = computerUse && cuSettings ? (
+  const computerUseScreen = cuHere && cuSettings ? (
     <ComputerUse
       state={cuState}
-      bridge={computerUse}
+      bridge={cuHere}
       settingsApi={cuSettings}
       onShowQuestion={() => {
         if (cuQuestion) void cuWindows?.open(windowOfQuestion(cuQuestion));

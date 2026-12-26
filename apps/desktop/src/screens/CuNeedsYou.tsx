@@ -1,20 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CuBridge } from '../computer-use';
+import type { CuBridge, CuHub } from '../computer-use';
 import { useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
 
 export interface CuNeedsYouProps {
-  bridge: CuBridge;
+  hub: CuHub;
   windows: CuWindows;
 }
 
 /** The window for what only the person can say or do. */
-export function CuNeedsYou({ bridge, windows }: CuNeedsYouProps) {
-  const shown = useCuQuestion('cu-needs-you', bridge, windows);
+export function CuNeedsYou({ hub, windows }: CuNeedsYouProps) {
+  const shown = useCuQuestion('cu-needs-you', hub, windows);
   if (!shown) return <p className="muted">No open question.</p>;
-  return <Question key={shown.serial} bridge={bridge} question={shown.question} ended={shown.ended} />;
+  return <Question key={shown.serial} bridge={hub.device(shown.device)} {...shown} />;
 }
 
-function Question({ bridge, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-needs-you'>, 'serial'>) {
+function Question({ bridge, deviceName, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-needs-you'>, 'serial' | 'device'>) {
   const heading = useRef<HTMLHeadingElement>(null);
   const [text, setText] = useState('');
   const { sent, error, answer } = useCuAnswer();
@@ -27,6 +27,7 @@ function Question({ bridge, question, ended }: { bridge: CuBridge } & Omit<Shown
 
   return (
     <div className="cu-question">
+      <span className="muted cu-text">{deviceName}</span>
       <h1 ref={heading} tabIndex={-1} className="cu-question-body">
         {question.text}
       </h1>

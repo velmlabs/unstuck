@@ -1,4 +1,4 @@
-//! Settings of computer use, and the switch that starts and stops its engine. The app keeps them in a file of its own
+//! Settings of computer use on this computer, the models that all devices share, and the switch that starts and stops its engine. The app keeps them in a file of its own
 //! and writes the engine's settings file (`plan6.toml`) from it. Model keys are in neither: these files hold only the
 //! names of the environment variables that carry them (see `secrets.rs`).
 
@@ -9,7 +9,8 @@ use std::sync::{Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-use crate::computer_use::{ComputerUseManager, CuSpawn};
+use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
+use crate::cu_devices;
 use crate::secrets::{is_model_key_name, SecretsState, MODEL_KEY_NAME_RULE};
 use crate::sidecar::QUIT_TIMEOUT;
 
@@ -26,8 +27,8 @@ const OWN_NAMES: [&str; 3] = ["Unstuck", "Unstuck Desktop", "unstuck-desktop"];
 /// which apps there are. It compares whole names, so this allows nothing.
 const NO_APP_PLACEHOLDER: &str = "(no app ticked yet)";
 
-const GOAL_UNDER_WAY: &str = "Stop the current task first.";
-const NO_PROGRAM: &str = "Computer use is not part of this build yet.";
+pub(crate) const GOAL_UNDER_WAY: &str = "Stop the current task first.";
+pub(crate) const NO_PROGRAM: &str = "Computer use is not part of this build yet.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -96,7 +97,7 @@ impl Default for CuSettings {
 }
 
 impl CuSettings {
-    fn check(&self) -> Result<(), String> {
+    pub(crate) fn check(&self) -> Result<(), String> {
         for app in &self.apps {
             // `*` stands for all apps, this one too.
             let mut refused = OWN_NAMES.iter().chain(&["*", NO_APP_PLACEHOLDER]);
@@ -124,7 +125,7 @@ impl CuSettings {
 }
 
 /// The settings kept in `data_dir`; the defaults when there are none or they cannot be read.
-fn load(data_dir: &Path) -> CuSettings {
+pub(crate) fn load(data_dir: &Path) -> CuSettings {
     std::fs::read_to_string(data_dir.join(SETTINGS_FILE))
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
@@ -143,28 +144,46 @@ fn write(file: &Path, text: &str) -> Result<(), String> {
         .map_err(|e| format!("The settings could not be saved: {e}"))
 }
 
-fn engine_dir(data_dir: &Path) -> PathBuf {
-    data_dir.join("computer-use")
+/// The folder of a device's engine. `device` has to be from the list of devices, not from a window.
+pub(crate) fn engine_dir(data_dir: &Path, device: &str) -> PathBuf {
+    let here = data_dir.join("computer-use");
+    if device == HERE {
+        here
+    } else {
+        here.join(device)
+    }
 }
 
 /// Where the engine keeps its logs and pictures of the screen.
-fn runs_dir(data_dir: &Path) -> PathBuf {
-    engine_dir(data_dir).join("runs")
+fn runs_dir(engine_dir: &Path) -> PathBuf {
+    engine_dir.join("runs")
 }
 
-fn text(path: &Path) -> Result<&str, String> {
+pub(crate) fn text(path: &Path) -> Result<&str, String> {
     path.to_str()
-        .ok_or_else(|| "The app's data folder has a name that cannot be used.".into())
+        .ok_or_else(|| "The app's folder has a name that cannot be used.".into())
 }
 
 /// What the engine reads. It refuses fields that it does not know.
 #[derive(Serialize)]
 struct EngineSettings<'a> {
     runs: &'a str,
-    desktop: EngineDesktop,
+    /// The program that runs on the phone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    driver: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    phone: Option<EnginePhone<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    desktop: Option<EngineDesktop>,
     planner: &'a ModelRef,
     decider: ModelRef,
     rules: EngineRules<'a>,
+}
+
+#[derive(Serialize)]
+struct EnginePhone<'a> {
+    connect: &'static str,
+    serial: &'a str,
 }
 
 #[derive(Serialize)]
@@ -190,6 +209,25 @@ pub fn write_plan6_toml(
     if !matches!(platform, "macos" | "windows" | "linux") {
         return Err(format!("Computer use does not work on {platform}."));
     }
+    write_engine_settings(settings, &engine_dir(data_dir, HERE), &Target::Here)
+}
+
+/// What an engine works on.
+pub(crate) enum Target<'a> {
+    Here,
+    /// `driver` is a full path.
+    Phone {
+        serial: &'a str,
+        driver: &'a Path,
+    },
+}
+
+/// Writes `plan6.toml` in the folder of a device and returns where it is.
+pub(crate) fn write_engine_settings(
+    settings: &CuSettings,
+    engine_dir: &Path,
+    target: &Target,
+) -> Result<PathBuf, String> {
     settings.check()?;
     let none = [NO_APP_PLACEHOLDER.to_string()];
     let apps = if settings.apps.is_empty() {
@@ -197,13 +235,30 @@ pub fn write_plan6_toml(
     } else {
         &settings.apps
     };
-    let runs = runs_dir(data_dir);
+    let (driver, phone, desktop) = match target {
+        Target::Here => (
+            None,
+            None,
+            Some(EngineDesktop {
+                connect: "here",
+                quiet: QUIET,
+            }),
+        ),
+        Target::Phone { serial, driver } => (
+            Some(text(driver)?),
+            Some(EnginePhone {
+                connect: "adb",
+                serial,
+            }),
+            None,
+        ),
+    };
+    let runs = runs_dir(engine_dir);
     let toml = toml::to_string(&EngineSettings {
         runs: text(&runs)?,
-        desktop: EngineDesktop {
-            connect: "here",
-            quiet: QUIET,
-        },
+        driver,
+        phone,
+        desktop,
         planner: &settings.planner,
         decider: ModelRef {
             api: None,
@@ -217,7 +272,7 @@ pub fn write_plan6_toml(
         },
     })
     .map_err(|e| e.to_string())?;
-    let file = engine_dir(data_dir).join("plan6.toml");
+    let file = engine_dir.join("plan6.toml");
     write(&file, &toml)?;
     Ok(file)
 }
@@ -225,22 +280,27 @@ pub fn write_plan6_toml(
 /// The engine: the program that `UNSTUCK_PLAN6_BIN` names, or else the one in `resource_dir`, the folder of the app's
 /// own program. `None` when it is not there.
 pub fn cu_program(resource_dir: &Path) -> Option<PathBuf> {
-    find_program(resource_dir, std::env::var_os(PROGRAM_VARIABLE))
+    find_file(resource_dir, PROGRAM, std::env::var_os(PROGRAM_VARIABLE))
 }
 
-fn find_program(resource_dir: &Path, named: Option<OsString>) -> Option<PathBuf> {
-    let program = named
+/// The file that the environment names, or else the one called `name` in `resource_dir`.
+pub(crate) fn find_file(
+    resource_dir: &Path,
+    name: &str,
+    named: Option<OsString>,
+) -> Option<PathBuf> {
+    let file = named
         .filter(|n| !n.is_empty())
-        .map_or_else(|| resource_dir.join(PROGRAM), PathBuf::from);
-    program.is_file().then_some(program)
+        .map_or_else(|| resource_dir.join(name), PathBuf::from);
+    file.is_file().then_some(file)
 }
 
-fn installed_program() -> Option<PathBuf> {
+pub(crate) fn installed_program() -> Option<PathBuf> {
     cu_program(std::env::current_exe().ok()?.parent()?)
 }
 
-fn no_goal_under_way(manager: &ComputerUseManager) -> Result<(), String> {
-    if manager.goal_under_way() {
+fn no_goal(under_way: bool) -> Result<(), String> {
+    if under_way {
         return Err(GOAL_UNDER_WAY.into());
     }
     Ok(())
@@ -273,7 +333,7 @@ fn change(
         stop();
         return saved.and(checked);
     }
-    no_goal_under_way(manager)?;
+    no_goal(manager.goal_under_way())?;
     let program = program.ok_or(NO_PROGRAM)?;
     let file = write_plan6_toml(next, data_dir, std::env::consts::OS)?;
     let args = vec!["--config".into(), text(&file)?.into(), "host".into()];
@@ -282,15 +342,44 @@ fn change(
         program,
         args,
         env: keys(),
+        path: None,
+        serial: None,
     });
     Ok(())
 }
 
+/// Takes over `next` with `change`. When that changed the models, which all devices share, `restart_phones` follows:
+/// the engines read them when they start.
+fn change_shared(
+    next: &CuSettings,
+    data_dir: &Path,
+    phone_at_work: bool,
+    change: impl Fn(&CuSettings) -> Result<(), String>,
+    restart_phones: impl FnOnce(),
+) -> Result<(), String> {
+    let before = load(data_dir);
+    let same_models = |s: &CuSettings| s.planner == before.planner && s.quick == before.quick;
+    if phone_at_work && !same_models(next) {
+        if !next.enabled {
+            change(&CuSettings {
+                enabled: false,
+                ..before.clone()
+            })?;
+        }
+        return Err(GOAL_UNDER_WAY.into());
+    }
+    let changed = change(next);
+    if !same_models(&load(data_dir)) {
+        restart_phones();
+    }
+    changed
+}
+
 /// Deletes the engine's logs and pictures. Stops the engine, which has files open there. Blocks.
-fn delete_runs(data_dir: &Path, manager: &ComputerUseManager) -> Result<(), String> {
-    no_goal_under_way(manager)?;
+fn delete_runs(engine_dir: &Path, manager: &ComputerUseManager) -> Result<(), String> {
+    no_goal(manager.goal_under_way())?;
     manager.stop(QUIT_TIMEOUT);
-    match std::fs::remove_dir_all(runs_dir(data_dir)) {
+    match std::fs::remove_dir_all(runs_dir(engine_dir)) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             Err(format!("Not everything could be deleted: {e}"))
         }
@@ -309,20 +398,30 @@ impl CuSwitch {
     }
 }
 
-fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     app.path().app_data_dir().map_err(|e| e.to_string())
 }
 
-fn change_in_app(app: &AppHandle, next: &CuSettings) -> Result<(), String> {
-    let manager = app.state::<ComputerUseManager>();
-    change(
+pub(crate) fn change_in_app(app: &AppHandle, next: &CuSettings) -> Result<(), String> {
+    let engines = app.state::<CuEngines>();
+    let manager = engines.engine(HERE);
+    let data_dir = data_dir(app)?;
+    change_shared(
         next,
-        &data_dir(app)?,
-        installed_program(),
-        &manager,
-        || app.state::<SecretsState>().model_key_env(),
-        |spawn| manager.start(app.clone(), spawn),
-        || manager.stop(QUIT_TIMEOUT),
+        &data_dir,
+        engines.phone_at_work(),
+        |next| {
+            change(
+                next,
+                &data_dir,
+                installed_program(),
+                &manager,
+                || app.state::<SecretsState>().model_key_env(),
+                |spawn| engines.start(app, HERE, cu_devices::HERE_NAME, spawn),
+                || manager.stop(QUIT_TIMEOUT),
+            )
+        },
+        || cu_devices::start_phones(app),
     )
 }
 
@@ -338,14 +437,17 @@ fn start_if_on(app: &AppHandle) -> Result<(), String> {
 /// For when the app starts, or goes on after all. Returns at once.
 pub fn start_in_background(app: AppHandle) {
     std::thread::spawn(move || {
-        if let Err(e) = app.state::<CuSwitch>().alone(|| start_if_on(&app)) {
-            eprintln!("unstuck-desktop: computer use was not started: {e}");
-        }
+        app.state::<CuSwitch>().alone(|| {
+            if let Err(e) = start_if_on(&app) {
+                eprintln!("unstuck-desktop: computer use was not started: {e}");
+            }
+            cu_devices::start_phones(&app);
+        });
     });
 }
 
 /// Runs work that can block for seconds away from the main thread, one at a time.
-async fn alone_in_background<T: Send + 'static>(
+pub(crate) async fn alone_in_background<T: Send + 'static>(
     app: AppHandle,
     work: impl FnOnce(&AppHandle) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
@@ -355,6 +457,7 @@ async fn alone_in_background<T: Send + 'static>(
 }
 
 /// Waits for a change that is under way, so that no screen starts from settings that are about to be old.
+/// For the main window only, like the other commands here.
 #[tauri::command]
 pub async fn cu_get_settings(app: AppHandle) -> Result<CuSettings, String> {
     alone_in_background(app, |app| Ok(load(&data_dir(app)?))).await
@@ -365,12 +468,13 @@ pub async fn cu_set_settings(app: AppHandle, next: CuSettings) -> Result<(), Str
     alone_in_background(app, move |app| change_in_app(app, &next)).await
 }
 
-/// The engine gets its keys when it starts, so it is started again.
+/// The engines get their keys when they start, so they are started again.
 #[tauri::command]
 pub async fn cu_set_model_key(app: AppHandle, name: String, value: String) -> Result<(), String> {
     alone_in_background(app, move |app| {
-        no_goal_under_way(&app.state::<ComputerUseManager>())?;
+        no_goal(app.state::<CuEngines>().goal_under_way())?;
         app.state::<SecretsState>().set_model_key(&name, &value)?;
+        cu_devices::start_phones(app);
         start_if_on(app)
     })
     .await
@@ -384,15 +488,22 @@ pub async fn cu_has_model_key(app: AppHandle, name: String) -> Result<bool, Stri
         .map_err(|e| e.to_string())
 }
 
-/// The engine makes its folder when it starts, so it is started again.
+/// The engine makes its folder when it starts, so it is started again. Without a device it is this computer.
 #[tauri::command]
-pub async fn cu_delete_runs(app: AppHandle) -> Result<(), String> {
-    alone_in_background(app, |app| {
-        let manager = app.state::<ComputerUseManager>();
-        no_goal_under_way(&manager)?;
+pub async fn cu_delete_runs(app: AppHandle, device: Option<String>) -> Result<(), String> {
+    alone_in_background(app, move |app| {
+        let device = device.as_deref().unwrap_or(HERE);
+        let data_dir = data_dir(app)?;
+        cu_devices::check_known(&data_dir, device)?;
+        let manager = app.state::<CuEngines>().engine(device);
+        no_goal(manager.goal_under_way())?;
         // Also when something could not be deleted: the engine has been stopped.
-        let deleted = delete_runs(&data_dir(app)?, &manager);
-        let started = start_if_on(app);
+        let deleted = delete_runs(&engine_dir(&data_dir, device), &manager);
+        let started = if device == HERE {
+            start_if_on(app)
+        } else {
+            cu_devices::start_phone_if_on(app, device)
+        };
         deleted.and(started)
     })
     .await
@@ -402,7 +513,7 @@ pub async fn cu_delete_runs(app: AppHandle) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     /// A folder of its own that goes away with the test.
     struct Folder(PathBuf);
@@ -574,7 +685,7 @@ mod tests {
         let folder = Folder::new("program");
         let beside = folder.0.join(PROGRAM);
         let other = folder.0.join("other");
-        let find = |named: Option<&Path>| find_program(&folder.0, named.map(|p| p.into()));
+        let find = |named: Option<&Path>| find_file(&folder.0, PROGRAM, named.map(|p| p.into()));
         assert_eq!(cu_program(&folder.0.join("nowhere")), None);
         assert_eq!(find(None), None);
         std::fs::write(&beside, "").unwrap();
@@ -728,6 +839,39 @@ mod tests {
     }
 
     #[test]
+    fn new_models_restart_the_phones_and_nothing_else_does() {
+        let folder = Folder::new("shared");
+        save(&on(&["TextEdit"]), &folder.0).unwrap();
+        let restarted = Cell::new(false);
+        let set = |next: &CuSettings, phone_at_work: bool| {
+            restarted.set(false);
+            let changed = change_shared(
+                next,
+                &folder.0,
+                phone_at_work,
+                |next| save(next, &folder.0),
+                || restarted.set(true),
+            );
+            (changed, restarted.get())
+        };
+        assert_eq!(set(&on(&["Notes"]), true), (Ok(()), false));
+
+        let mut other = on(&["Notes"]);
+        other.quick.model = "other".into();
+        assert_eq!(set(&other, false), (Ok(()), true));
+        assert_eq!(set(&other, false), (Ok(()), false));
+        other.planner.url = "https://example.com".into();
+        assert_eq!(set(&other, true), (Err(GOAL_UNDER_WAY.into()), false));
+        assert_ne!(load(&folder.0).planner, other.planner);
+
+        // Switching off works all the same.
+        other.enabled = false;
+        assert_eq!(set(&other, true), (Err(GOAL_UNDER_WAY.into()), false));
+        assert!(!load(&folder.0).enabled);
+        assert_ne!(load(&folder.0).planner, other.planner);
+    }
+
+    #[test]
     fn only_the_runs_are_deleted_and_not_during_a_goal() {
         let folder = Folder::new("runs");
         let runs = folder.0.join("computer-use").join("runs");
@@ -738,16 +882,22 @@ mod tests {
 
         manager.record(&json!({ "t": "status", "state": "needs_you" }));
         assert_eq!(
-            delete_runs(&folder.0, &manager),
+            delete_runs(&folder.0.join("computer-use"), &manager),
             Err("Stop the current task first.".into())
         );
         assert!(runs.join("1.jsonl").exists());
 
         manager.record(&json!({ "t": "result", "ok": true }));
-        assert_eq!(delete_runs(&folder.0, &manager), Ok(()));
+        assert_eq!(
+            delete_runs(&folder.0.join("computer-use"), &manager),
+            Ok(())
+        );
         assert!(!runs.exists());
         assert!(folder.0.join("computer-use").join("plan6.toml").exists());
         // Nothing to delete is fine too.
-        assert_eq!(delete_runs(&folder.0, &manager), Ok(()));
+        assert_eq!(
+            delete_runs(&folder.0.join("computer-use"), &manager),
+            Ok(())
+        );
     }
 }

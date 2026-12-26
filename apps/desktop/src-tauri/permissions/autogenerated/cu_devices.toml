@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-devices"
+description = "Enables the cu_devices command without any pre-configured scope."
+commands.allow = ["cu_devices"]
+
+[[permission]]
+identifier = "deny-cu-devices"
+description = "Denies the cu_devices command without any pre-configured scope."
+commands.deny = ["cu_devices"]

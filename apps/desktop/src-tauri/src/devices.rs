@@ -91,7 +91,7 @@ fn key_line(id: &str, key: &[u8; 32]) -> String {
     format!("udk_{id}_{}", b64url(key))
 }
 
-fn clean_name(name: &str) -> Result<String, String> {
+pub(crate) fn clean_name(name: &str) -> Result<String, String> {
     let printable: String = name.chars().filter(|c| !c.is_control()).collect();
     let cut: String = printable.trim().chars().take(MAX_NAME_CHARS).collect();
     match cut.trim_end() {

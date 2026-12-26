@@ -2,9 +2,13 @@
 //! input and output. It gets its settings from a file named in its arguments and its keys from its environment, so
 //! nothing has to be said to start it.
 
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -13,6 +17,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, EventTarget, Manager, State};
 
+use crate::adb::without_console;
 use crate::sidecar::{
     encode_json_line, exit_detail, remember_stderr, restart_backoff, JsonLineParser, QUIT_TIMEOUT,
 };
@@ -20,7 +25,11 @@ use crate::windows::{
     AuxiliaryPromptState, CU_APPROVE_WINDOW_LABEL, CU_NEEDS_YOU_WINDOW_LABEL, MAIN_WINDOW_LABEL,
 };
 
-/// Every message from the engine goes to the windows under this name, see `receiver`.
+/// The device id of this computer. Those of phones are made in `cu_devices.rs`.
+pub const HERE: &str = "here";
+const NOT_RUNNING: &str = "computer use is not running";
+
+/// Every message from an engine goes to the windows under this name, see `receiver`.
 pub const CU_EVENT_NAME: &str = "plan6";
 
 /// The engine ends with this code when its settings are wrong. Starting it again does not help until they change.
@@ -42,6 +51,10 @@ pub struct CuSpawn {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
+    /// Where the engine looks for `adb`, for a phone.
+    pub path: Option<OsString>,
+    /// Of a phone. Taken out of what the engine says.
+    pub serial: Option<String>,
 }
 
 /// A panic elsewhere must not take the manager down with it.
@@ -178,7 +191,7 @@ impl Run {
         let line = encode_json_line(cmd)?;
         lock(&self.program)
             .as_ref()
-            .ok_or("computer use is not running")?
+            .ok_or(NOT_RUNNING)?
             .input
             .try_send(line)
             .map_err(|_| "computer use does not respond".to_string())
@@ -230,18 +243,9 @@ impl ComputerUseManager {
     }
 
     /// Starts the engine, and starts it again when it ends by itself, except for wrong settings. An engine from an
-    /// earlier call is stopped first, which can block for some seconds.
-    pub fn start(&self, app: AppHandle, spawn: CuSpawn) {
-        self.start_with(spawn, restart_backoff, move |ev| {
-            if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
-                keep_prompt(&prompts, ev);
-            }
-            let _ = app.emit_to(receiver(ev), CU_EVENT_NAME, ev);
-        });
-    }
-
-    /// `start` with the pause before each restart and the receiver of the events given by the caller.
-    fn start_with(
+    /// earlier call is stopped first, which can block for some seconds. The caller gives the pause before each restart
+    /// and the receiver of the events.
+    pub(crate) fn start_with(
         &self,
         spawn: CuSpawn,
         pause: impl Fn(u32) -> Duration + Send + 'static,
@@ -276,7 +280,7 @@ impl ComputerUseManager {
 
     pub fn send(&self, cmd: Value) -> Result<(), String> {
         let run = lock(&self.run).clone();
-        run.ok_or("computer use is not running")?.send(&cmd)
+        run.ok_or(NOT_RUNNING)?.send(&cmd)
     }
 
     pub fn snapshot(&self) -> Vec<Value> {
@@ -298,6 +302,127 @@ impl ComputerUseManager {
     }
 }
 
+/// The engines of all devices, each under the id of its device.
+#[derive(Default)]
+pub struct CuEngines {
+    engines: Mutex<BTreeMap<String, Arc<ComputerUseManager>>>,
+    /// The app is about to end: nothing is started any more.
+    closing: AtomicBool,
+}
+
+impl CuEngines {
+    fn get(&self, device: &str) -> Option<Arc<ComputerUseManager>> {
+        lock(&self.engines).get(device).cloned()
+    }
+
+    fn all(&self) -> Vec<(String, Arc<ComputerUseManager>)> {
+        lock(&self.engines)
+            .iter()
+            .map(|(device, engine)| (device.clone(), Arc::clone(engine)))
+            .collect()
+    }
+
+    /// The engine of a device, which may not have been started yet.
+    pub fn engine(&self, device: &str) -> Arc<ComputerUseManager> {
+        Arc::clone(lock(&self.engines).entry(device.into()).or_default())
+    }
+
+    /// `name` is what the question windows call the device.
+    pub fn start(&self, app: &AppHandle, device: &str, name: &str, spawn: CuSpawn) {
+        let (app, device_id, name) = (app.clone(), device.to_string(), name.to_string());
+        self.start_with(device, spawn, restart_backoff, move |ev| {
+            tell(&app, &device_id, &name, ev);
+        });
+    }
+
+    pub(crate) fn start_with(
+        &self,
+        device: &str,
+        spawn: CuSpawn,
+        pause: impl Fn(u32) -> Duration + Send + 'static,
+        emit: impl Fn(&Value) + Send + 'static,
+    ) {
+        if !self.closing.load(SeqCst) {
+            self.engine(device).start_with(spawn, pause, emit);
+        }
+    }
+
+    /// Says why an engine could not even be started, when nobody waits for the answer.
+    pub fn not_started(&self, app: &AppHandle, device: &str, name: &str, detail: &str) {
+        let error = json!({ "t": "error", "error": "failed", "detail": detail });
+        self.engine(device).reports.program_failed(&error);
+        tell(app, device, name, &error);
+    }
+
+    pub fn send(&self, device: &str, cmd: Value) -> Result<(), String> {
+        self.get(device).ok_or(NOT_RUNNING)?.send(cmd)
+    }
+
+    /// What each engine said last, as its events were sent.
+    pub fn snapshot(&self) -> Vec<Value> {
+        self.all()
+            .iter()
+            .flat_map(|(device, engine)| {
+                let said = engine.snapshot();
+                said.into_iter().map(|ev| of_device(device, &ev))
+            })
+            .collect()
+    }
+
+    pub fn goal_under_way(&self) -> bool {
+        self.all().iter().any(|(_, e)| e.goal_under_way())
+    }
+
+    pub fn phone_at_work(&self) -> bool {
+        self.all()
+            .iter()
+            .any(|(device, e)| device != HERE && e.goal_under_way())
+    }
+
+    /// Stops the engine of a device that is not there any more. Blocks.
+    pub fn remove(&self, device: &str) {
+        if let Some(engine) = self.get(device) {
+            engine.stop(QUIT_TIMEOUT);
+        }
+        lock(&self.engines).remove(device);
+    }
+
+    /// For the end of the app: stops all engines at the same time, and starts none until `reopen`. Blocks.
+    pub fn stop_all(&self, timeout: Duration) {
+        self.closing.store(true, SeqCst);
+        let engines = self.all();
+        thread::scope(|scope| {
+            for (_, engine) in &engines {
+                scope.spawn(|| engine.stop(timeout));
+            }
+        });
+    }
+
+    pub fn reopen(&self) {
+        self.closing.store(false, SeqCst);
+    }
+}
+
+/// Passes on what an engine says, as `{ device, …event }`.
+fn tell(app: &AppHandle, device: &str, name: &str, ev: &Value) {
+    let ev = of_device(device, ev);
+    if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
+        keep_prompt(&prompts, name, &ev);
+    }
+    let _ = app.emit_to(receiver(&ev), CU_EVENT_NAME, ev);
+}
+
+/// A `status` has a `device` of its own, such as `android`. That goes on as `platform`.
+fn of_device(device: &str, ev: &Value) -> Value {
+    let mut ev = ev.clone();
+    if let Some(fields) = ev.as_object_mut() {
+        if let Some(platform) = fields.insert("device".into(), device.into()) {
+            fields.insert("platform".into(), platform);
+        }
+    }
+    ev
+}
+
 /// The live picture, and where its text boxes are, is for the main window only. This holds because each page listens
 /// under its own label (`listenAs` in window.ts): a listener without one gets everything.
 fn receiver(ev: &Value) -> EventTarget {
@@ -309,19 +434,16 @@ fn receiver(ev: &Value) -> EventTarget {
 
 /// Keeps the open question for the window that shows it, so that its content comes from the engine and not from
 /// another window.
-fn keep_prompt(prompts: &AuxiliaryPromptState, ev: &Value) {
-    match ev["t"].as_str() {
-        Some("approve_request") => prompts.set(CU_APPROVE_WINDOW_LABEL, Some(ev.clone())),
-        Some("needs_you") => prompts.set(CU_NEEDS_YOU_WINDOW_LABEL, Some(ev.clone())),
-        Some("closed") => {
-            for label in [CU_APPROVE_WINDOW_LABEL, CU_NEEDS_YOU_WINDOW_LABEL] {
-                if prompts.get(label).is_some_and(|q| q["id"] == ev["id"]) {
-                    prompts.clear(label);
-                }
-            }
-        }
-        _ => {}
-    }
+fn keep_prompt(prompts: &AuxiliaryPromptState, name: &str, ev: &Value) {
+    let label = match ev["t"].as_str() {
+        Some("approve_request") => CU_APPROVE_WINDOW_LABEL,
+        Some("needs_you") => CU_NEEDS_YOU_WINDOW_LABEL,
+        Some("closed") => return prompts.over(&ev["device"], &ev["id"]),
+        _ => return,
+    };
+    let mut question = ev.clone();
+    question["deviceName"] = name.into();
+    prompts.ask(label, question);
 }
 
 /// Which messages each window may send to the engine. `quit` never comes from a window: Rust owns the engine's
@@ -356,20 +478,40 @@ fn check_command(label: &str, cmd: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// An answer has to be for the question that its window shows, on the device that asked it.
+fn check_answer(
+    prompts: &AuxiliaryPromptState,
+    label: &str,
+    device: &str,
+    cmd: &Value,
+) -> Result<(), String> {
+    if matches!(cmd["t"].as_str(), Some("approve" | "needs_you_answer")) {
+        let shown = prompts.get(label);
+        if !shown.is_some_and(|q| q["device"] == device && q["id"] == cmd["id"]) {
+            return Err("that question is no longer open".into());
+        }
+    }
+    Ok(())
+}
+
+/// For the main window and the two question windows; `cu_allowed_for_window` says what each may send.
 #[tauri::command]
 pub fn cu_send(
     window: tauri::Window,
-    manager: State<'_, ComputerUseManager>,
+    engines: State<'_, CuEngines>,
+    prompts: State<'_, AuxiliaryPromptState>,
+    device: String,
     cmd: Value,
 ) -> Result<(), String> {
     check_command(window.label(), &cmd)?;
-    manager.send(cmd)
+    check_answer(&prompts, window.label(), &device, &cmd)?;
+    engines.send(&device, cmd)
 }
 
-/// What the engine said last, for a window that started listening after it was sent.
+/// What the engines said last, for a page that started listening after it was sent. For the main window only.
 #[tauri::command]
-pub fn cu_snapshot(manager: State<'_, ComputerUseManager>) -> Vec<Value> {
-    manager.snapshot()
+pub fn cu_snapshot(engines: State<'_, CuEngines>) -> Vec<Value> {
+    engines.snapshot()
 }
 
 fn keep_running(
@@ -380,11 +522,13 @@ fn keep_running(
     emit: impl Fn(&Value),
 ) {
     let report = |ev: &Value| {
-        reports.record(ev);
-        emit(ev);
+        let ev = without_serial(ev, spawn);
+        reports.record(&ev);
+        emit(&ev);
     };
     let failed = |what: &str, detail: &str| {
         let detail = without_keys(detail, &spawn.env);
+        let detail = hide_serial(&detail, spawn);
         eprintln!("unstuck-desktop: computer use {what}: {detail}");
         let error = json!({ "t": "error", "error": "failed", "detail": detail });
         reports.program_failed(&error);
@@ -430,6 +574,31 @@ fn without_keys(detail: &str, env: &[(String, String)]) -> String {
         })
 }
 
+fn hide_serial(text: &str, spawn: &CuSpawn) -> String {
+    match &spawn.serial {
+        Some(serial) => text.replace(serial, "(hidden)"),
+        None => text.into(),
+    }
+}
+
+/// The engine and adb name the phone when something goes wrong. A question is left as it is: the person has to see all
+/// that the agent saw.
+fn without_serial<'a>(ev: &'a Value, spawn: &CuSpawn) -> Cow<'a, Value> {
+    let field = match ev["t"].as_str() {
+        Some("error") => "detail",
+        Some("result" | "activity") => "text",
+        _ => return Cow::Borrowed(ev),
+    };
+    match (&spawn.serial, ev[field].as_str()) {
+        (Some(serial), Some(text)) if text.contains(serial) => {
+            let mut ev = ev.clone();
+            ev[field] = hide_serial(text, spawn).into();
+            Cow::Owned(ev)
+        }
+        _ => Cow::Borrowed(ev),
+    }
+}
+
 enum Output {
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
@@ -444,12 +613,10 @@ fn start_program(run: &Run, spawn: &CuSpawn) -> std::io::Result<Receiver<Output>
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        command.creation_flags(CREATE_NO_WINDOW);
+    if let Some(path) = &spawn.path {
+        command.env("PATH", path);
     }
+    without_console(&mut command);
     let mut child = command.spawn()?;
     let (output_tx, output) = sync_channel(64);
     let (input, commands) = sync_channel(MAX_WAITING_COMMANDS);
@@ -813,34 +980,99 @@ mod tests {
     #[test]
     fn a_window_that_opens_late_finds_its_question() {
         let prompts = AuxiliaryPromptState::default();
+        let keep = |device: &str, ev: &Value| {
+            keep_prompt(
+                &prompts,
+                &format!("Name of {device}"),
+                &of_device(device, ev),
+            );
+        };
+        let kept = |device: &str, ev: &Value| {
+            let mut kept = of_device(device, ev);
+            kept["deviceName"] = json!(format!("Name of {device}"));
+            Some(kept)
+        };
+        let closed = |id: &str| json!({ "t": "closed", "id": id, "how": "answered" });
         let help = json!({ "t": "needs_you", "id": "2", "kind": "question", "text": "Which?", "seconds": 600 });
-        keep_prompt(&prompts, &question("1"));
-        keep_prompt(&prompts, &status("needs_you"));
-        assert_eq!(prompts.get("cu-approve"), Some(question("1")));
+        keep("here", &question("1"));
+        keep("here", &status("needs_you"));
+        assert_eq!(prompts.get("cu-approve"), kept("here", &question("1")));
         assert_eq!(prompts.get("cu-needs-you"), None);
 
-        // A late `closed` of an earlier question leaves the open one alone.
-        keep_prompt(
-            &prompts,
-            &json!({ "t": "closed", "id": "0", "how": "answered" }),
-        );
-        assert_eq!(prompts.get("cu-approve"), Some(question("1")));
-        keep_prompt(
-            &prompts,
-            &json!({ "t": "closed", "id": "1", "how": "answered" }),
-        );
+        // A late `closed` of an earlier question, or of another device, leaves the open one alone.
+        keep("here", &closed("0"));
+        keep("phone-1", &closed("1"));
+        assert_eq!(prompts.get("cu-approve"), kept("here", &question("1")));
+        keep("phone-1", &question("1"));
+        assert_eq!(prompts.get("cu-approve"), kept("here", &question("1")));
+        keep("here", &closed("1"));
+        assert_eq!(prompts.get("cu-approve"), kept("phone-1", &question("1")));
+        keep("phone-1", &closed("1"));
         assert_eq!(prompts.get("cu-approve"), None);
 
-        keep_prompt(&prompts, &help);
-        assert_eq!(prompts.get("cu-needs-you"), Some(help));
-        keep_prompt(
-            &prompts,
-            &json!({ "t": "closed", "id": "2", "how": "timed_out" }),
-        );
+        keep("here", &help);
+        assert_eq!(prompts.get("cu-needs-you"), kept("here", &help));
+        keep("here", &closed("2"));
         assert_eq!(prompts.get("cu-needs-you"), None);
         // The windows of the other engine have questions of their own.
         assert_eq!(prompts.get("approve"), None);
         assert_eq!(prompts.get("needs-you"), None);
+    }
+
+    #[test]
+    fn an_answer_for_another_device_or_question_is_refused() {
+        let prompts = AuxiliaryPromptState::default();
+        for device in ["here", "phone-1"] {
+            keep_prompt(&prompts, device, &of_device(device, &question("1")));
+        }
+        let approve = |id: &str| json!({ "t": "approve", "id": id, "decision": "once" });
+        let check = |device: &str, cmd: &Value| check_answer(&prompts, "cu-approve", device, cmd);
+        assert_eq!(check("here", &approve("1")), Ok(()));
+        // This one waits, so nobody has seen it yet.
+        assert!(check("phone-1", &approve("1")).is_err());
+        assert!(check("phone-2", &approve("1")).is_err());
+        assert!(check("here", &approve("2")).is_err());
+        assert!(check("here", &json!({ "t": "approve", "decision": "once" })).is_err());
+        let done = json!({ "t": "needs_you_answer", "id": "1", "outcome": "done" });
+        assert!(check_answer(&prompts, "cu-needs-you", "here", &done).is_err());
+        assert_eq!(
+            check("phone-1", &json!({ "t": "goal", "goal": "x" })),
+            Ok(())
+        );
+        assert!(!prompts.get("cu-approve").unwrap()["deviceName"].is_null());
+    }
+
+    #[test]
+    fn an_event_says_which_device_it_is_from() {
+        let mut expected = status("ready");
+        expected["device"] = json!("phone-1");
+        expected["platform"] = json!("linux");
+        assert_eq!(of_device("phone-1", &status("ready")), expected);
+        assert_eq!(
+            of_device("here", &json!({ "t": "closed", "id": "1" })),
+            json!({ "t": "closed", "id": "1", "device": "here" })
+        );
+        assert_eq!(of_device("here", &json!("no type")), json!("no type"));
+    }
+
+    #[test]
+    fn the_serial_is_taken_out_of_what_the_engine_says() {
+        let mut phone = spawn(&[]);
+        let lost = |serial: &str| json!({ "t": "error", "error": "device", "detail": format!("adb: device '{serial}' not found") });
+        assert_eq!(*without_serial(&lost("R58M"), &phone), lost("R58M"));
+        phone.serial = Some("R58M".into());
+        assert_eq!(*without_serial(&lost("R58M"), &phone), lost("(hidden)"));
+        for t in ["result", "activity"] {
+            assert_eq!(
+                *without_serial(&json!({ "t": t, "ok": false, "text": "lost R58M" }), &phone),
+                json!({ "t": t, "ok": false, "text": "lost (hidden)" })
+            );
+        }
+        // Whatever the agent saw there has to be shown in full, and ids have to match.
+        let asked =
+            json!({ "t": "approve_request", "id": "R58M", "text": "R58M", "details": "R58M" });
+        assert_eq!(*without_serial(&asked, &phone), asked);
+        assert_eq!(*without_serial(&json!("R58M"), &phone), json!("R58M"));
     }
 
     /// A manager whose events arrive in a channel instead of in windows, without pauses before a restart.
@@ -924,6 +1156,8 @@ mod tests {
             program: "node".into(),
             args: args.iter().map(|a| a.to_string()).collect(),
             env: vec![("PLAN6_FAKE_MS".into(), "10".into())],
+            path: None,
+            serial: None,
         }
     }
 
@@ -1003,6 +1237,8 @@ mod tests {
                 program: "/no/such/program".into(),
                 args: vec![],
                 env: vec![],
+                path: None,
+                serial: None,
             },
             move |attempt| {
                 let _ = pause_tx.send(attempt);
@@ -1062,6 +1298,8 @@ mod tests {
                 program: "/no/such/program".into(),
                 args: vec![],
                 env: vec![],
+                path: None,
+                serial: None,
             },
             move |attempt| {
                 let _ = tx.send(attempt);
@@ -1202,5 +1440,148 @@ mod tests {
              helper.on('spawn', () => process.exit(1));",
         ]);
         assert_eq!(rig.pauses.recv_timeout(PATIENCE), Ok(0));
+    }
+
+    #[test]
+    fn a_phone_that_fails_does_not_show_its_serial() {
+        if !has_node() {
+            return;
+        }
+        let manager = ComputerUseManager::new();
+        for (code, error) in [(1, "failed"), (2, "settings")] {
+            let mut phone = spawn(&[
+                "-e",
+                "console.error(`bad line: serial = \"R58M\" ${process.env.PATH}`); process.exit(+process.argv[1])",
+                &code.to_string(),
+            ]);
+            // A full name, since `node` would be looked for in that path.
+            phone.program = node();
+            phone.path = Some("/adb/folder".into());
+            phone.serial = Some("R58M".into());
+            let (tx, events) = channel();
+            manager.start_with(
+                phone,
+                |_| Duration::from_secs(600),
+                move |ev| {
+                    let _ = tx.send(ev.clone());
+                },
+            );
+            let ev = events.recv_timeout(PATIENCE).expect("error");
+            assert_eq!(ev["error"], error);
+            let detail = ev["detail"].as_str().unwrap();
+            assert!(
+                detail.ends_with("serial = \"(hidden)\" /adb/folder"),
+                "{detail}"
+            );
+            assert_eq!(manager.snapshot(), vec![ev]);
+        }
+        manager.stop(PATIENCE);
+    }
+
+    fn node() -> PathBuf {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|folder| folder.join(if cfg!(windows) { "node.exe" } else { "node" }))
+            .find(|node| node.is_file())
+            .expect("node")
+    }
+
+    /// Two devices with the stand-in, and their events as the windows get them.
+    fn two_devices() -> (CuEngines, Receiver<Value>) {
+        let engines = CuEngines::default();
+        let (tx, events) = channel();
+        for device in ["here", "phone-1"] {
+            let tx = tx.clone();
+            engines.start_with(
+                device,
+                spawn(&[FAKE, "host"]),
+                |_| Duration::ZERO,
+                move |ev| {
+                    let _ = tx.send(of_device(device, ev));
+                },
+            );
+        }
+        // Both are ready, whichever was first.
+        for _ in ["here", "phone-1"] {
+            let ready = events.recv_timeout(PATIENCE).expect("status");
+            assert_eq!(ready["state"], "ready");
+        }
+        (engines, events)
+    }
+
+    fn wait_for(events: &Receiver<Value>, device: &str, t: &str) -> Value {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let ev = events.recv_timeout(left).expect(t);
+            if ev["device"] == device && ev["t"] == t {
+                return ev;
+            }
+        }
+    }
+
+    #[test]
+    fn two_engines_work_side_by_side_and_one_can_be_stopped() {
+        if !has_node() {
+            return;
+        }
+        let (engines, events) = two_devices();
+        let send = |device: &str, cmd: Value| engines.send(device, cmd).expect("sent");
+        assert!(!engines.goal_under_way());
+        send("here", json!({ "t": "goal", "goal": "a" }));
+        let here = wait_for(&events, "here", "approve_request");
+        assert!(engines.goal_under_way() && !engines.phone_at_work());
+        send("phone-1", json!({ "t": "goal", "goal": "b" }));
+        let phone = wait_for(&events, "phone-1", "approve_request");
+        assert!(engines.phone_at_work());
+        assert_eq!(here["id"], phone["id"], "ids alone tell nothing");
+        let snapshot = engines.snapshot();
+        assert!(snapshot.contains(&here) && snapshot.contains(&phone));
+
+        send("here", json!({ "t": "stop_agent" }));
+        assert_eq!(wait_for(&events, "here", "result")["cancelled"], true);
+        assert!(engines.engine("phone-1").goal_under_way());
+        send(
+            "phone-1",
+            json!({ "t": "approve", "id": phone["id"], "decision": "once" }),
+        );
+        assert_eq!(wait_for(&events, "phone-1", "result")["ok"], true);
+        assert!(engines.send("phone-2", json!({ "t": "apps" })).is_err());
+
+        engines.remove("phone-1");
+        assert!(engines.snapshot().iter().all(|ev| ev["device"] == "here"));
+        assert!(engines.engine("here").is_running());
+        engines.stop_all(PATIENCE);
+    }
+
+    #[test]
+    fn the_end_of_the_app_ends_all_engines_and_starts_none() {
+        if !has_node() {
+            return;
+        }
+        let (engines, events) = two_devices();
+        for device in ["here", "phone-1"] {
+            engines
+                .send(device, json!({ "t": "goal", "goal": "x" }))
+                .unwrap();
+            wait_for(&events, device, "approve_request");
+        }
+        engines.stop_all(PATIENCE);
+        let start = |device: &str| {
+            engines.start_with(device, spawn(&[FAKE, "host"]), |_| Duration::ZERO, |_| {});
+        };
+        // A start that was still under way comes too late.
+        start("phone-2");
+        for device in ["here", "phone-1", "phone-2"] {
+            assert!(!engines.engine(device).is_running(), "{device}");
+        }
+        // An update that could not be installed goes back to work.
+        engines.reopen();
+        start("here");
+        let deadline = Instant::now() + PATIENCE;
+        while !engines.engine("here").is_running() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        engines.stop_all(PATIENCE);
     }
 }

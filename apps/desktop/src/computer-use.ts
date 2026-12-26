@@ -82,11 +82,27 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
   }
 }
 
+/** The device id of this computer. Those of phones start with `phone-`. */
+export const HERE = 'here';
+
+/** What one device says, and what is said to it. */
 export interface CuTransport {
   send(cmd: AppToPlan6): Promise<void>;
   listen(handler: (event: CuEvent) => void): Promise<() => void>;
   /** The engine's latest reports, for a window that started listening after they were sent. */
   snapshot?(): Promise<CuEvent[]>;
+}
+
+export interface CuDeviceEvent {
+  device: string;
+  event: CuEvent;
+}
+
+/** The same for all devices. */
+export interface CuHubTransport {
+  send(device: string, cmd: AppToPlan6): Promise<void>;
+  listen(handler: (event: CuDeviceEvent) => void): Promise<() => void>;
+  snapshot?(): Promise<CuDeviceEvent[]>;
 }
 
 function isCuEvent(v: unknown): v is CuEvent {
@@ -95,19 +111,28 @@ function isCuEvent(v: unknown): v is CuEvent {
   return e?.t === 'error' && e.error === 'settings' && typeof e.detail === 'string';
 }
 
-export function createCuTransport(deps: TauriIpcDeps): CuTransport {
+/** Rust sends `{ device, …event }`, with the kind of device that a status names in `platform`. */
+function readCuEvent(raw: unknown): CuDeviceEvent | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const { device, platform, ...rest } = raw as Record<string, unknown>;
+  const event = platform === undefined ? rest : { ...rest, device: platform };
+  return typeof device === 'string' && isCuEvent(event) ? { device, event } : null;
+}
+
+export function createCuTransport(deps: TauriIpcDeps): CuHubTransport {
   return {
-    async send(cmd: AppToPlan6): Promise<void> {
-      await deps.invoke('cu_send', { cmd });
+    async send(device, cmd): Promise<void> {
+      await deps.invoke('cu_send', { device, cmd });
     },
-    async listen(handler: (event: CuEvent) => void): Promise<() => void> {
+    async listen(handler): Promise<() => void> {
       return deps.listen('plan6', (raw) => {
-        if (isCuEvent(raw.payload)) handler(raw.payload);
+        const event = readCuEvent(raw.payload);
+        if (event) handler(event);
       });
     },
-    async snapshot(): Promise<CuEvent[]> {
+    async snapshot(): Promise<CuDeviceEvent[]> {
       const events = await deps.invoke<unknown[]>('cu_snapshot');
-      return Array.isArray(events) ? events.filter(isCuEvent) : [];
+      return Array.isArray(events) ? events.map(readCuEvent).filter((event) => event !== null) : [];
     },
   };
 }
@@ -152,6 +177,10 @@ export interface CuBridgeOptions {
   controlsPicture?: boolean;
 }
 
+/** How often a device that is not connected is looked for while somebody waits for its picture. */
+const LOOK_AGAIN_MS = 3000;
+
+/** The bridge to one device. */
 export function createCuBridge(transport: CuTransport, { controlsPicture = true }: CuBridgeOptions = {}): CuBridge {
   let state = createCuState();
   const listeners = new Set<(state: CuState) => void>();
@@ -165,6 +194,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
   let stopFailed = false;
   /** The number of the last picture. */
   let last = 0;
+  let lookingAgain: ReturnType<typeof setInterval> | undefined;
 
   function setState(next: CuState): void {
     if (next === state) return;
@@ -185,6 +215,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
       last = event.n;
     }
     setState(reduceCuEvent(state, event));
+    if (event.t === 'status') lookAgainWhileOffline();
     for (const listener of eventListeners) listener(event);
   };
 
@@ -202,6 +233,16 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
 
   function sayWatchAgain(): void {
     if (controlsPicture) void sayWatch().catch(() => undefined);
+  }
+
+  /** The engine looks for a lost device only when it gets a goal or is asked for the picture. */
+  function lookAgainWhileOffline(): void {
+    if (started && watching && state.status?.state === 'offline') {
+      lookingAgain ??= setInterval(sayWatchAgain, LOOK_AGAIN_MS);
+    } else {
+      clearInterval(lookingAgain);
+      lookingAgain = undefined;
+    }
   }
 
   const onEvent: CuBridge['onEvent'] = (listener) => {
@@ -251,6 +292,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
       generation += 1;
       unlisten?.();
       unlisten = null;
+      lookAgainWhileOffline();
     },
 
     async sendGoal(goal: string): Promise<void> {
@@ -288,6 +330,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
 
     async watch(on: boolean): Promise<void> {
       watching = on;
+      lookAgainWhileOffline();
       await sayWatch();
     },
 
@@ -308,6 +351,100 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
       await transport.send(
         'text' in reply ? { t: 'needs_you_answer', id, text: reply.text } : { t: 'needs_you_answer', id, outcome: reply.outcome },
       );
+    },
+  };
+}
+
+export interface CuOpenQuestion {
+  device: string;
+  question: NonNullable<CuState['question']>;
+}
+
+/** The devices, each with a bridge of its own. */
+export interface CuHub {
+  /** Always the same one for a device. It is there before its engine has said anything. */
+  device(id: string): CuBridge;
+  /** The open questions of all devices, first come first. The same list until it changes. */
+  questions(): readonly CuOpenQuestion[];
+  /** Hears when `questions` has changed. */
+  subscribe(listener: () => void): () => void;
+  onEvent(listener: (event: CuDeviceEvent) => void): () => void;
+  start(): Promise<void>;
+  dispose(): void;
+}
+
+export function createCuHub(transport: CuHubTransport, options?: CuBridgeOptions): CuHub {
+  const bridges = new Map<string, CuBridge>();
+  const handlers = new Map<string, (event: CuEvent) => void>();
+  const listeners = new Set<() => void>();
+  const eventListeners = new Set<(event: CuDeviceEvent) => void>();
+  let questions: readonly CuOpenQuestion[] = [];
+  let unlisten: (() => void) | null = null;
+  let heard = () => {};
+  const listening = new Promise<void>((resolve) => (heard = resolve));
+
+  const snapshot = async (): Promise<CuDeviceEvent[]> => (await transport.snapshot?.().catch(() => [])) ?? [];
+
+  function takeQuestion(device: string, question: CuState['question']): void {
+    if (questions.find((q) => q.device === device)?.question === (question ?? undefined)) return;
+    questions = questions.filter((q) => q.device !== device);
+    if (question) questions = [...questions, { device, question }];
+    for (const listener of listeners) listener();
+  }
+
+  function device(id: string): CuBridge {
+    const known = bridges.get(id);
+    if (known) return known;
+    const bridge = createCuBridge(
+      {
+        send: (cmd) => transport.send(id, cmd),
+        async listen(handler) {
+          handlers.set(id, handler);
+          return () => void handlers.delete(id);
+        },
+        async snapshot() {
+          await listening;
+          return (await snapshot()).filter((e) => e.device === id).map((e) => e.event);
+        },
+      },
+      options,
+    );
+    bridges.set(id, bridge);
+    bridge.subscribe((state) => takeQuestion(id, state.question));
+    bridge.onEvent((event) => {
+      for (const listener of eventListeners) listener({ device: id, event });
+    });
+    void bridge.start();
+    return bridge;
+  }
+
+  return {
+    device,
+    questions: () => questions,
+
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+
+    onEvent(listener) {
+      eventListeners.add(listener);
+      return () => void eventListeners.delete(listener);
+    },
+
+    async start(): Promise<void> {
+      unlisten = await transport.listen((e) => {
+        device(e.device);
+        handlers.get(e.device)?.(e.event);
+      });
+      heard();
+      for (const e of await snapshot()) device(e.device);
+    },
+
+    dispose(): void {
+      unlisten?.();
+      unlisten = null;
+      for (const bridge of bridges.values()) bridge.dispose();
     },
   };
 }

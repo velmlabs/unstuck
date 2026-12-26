@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-give-phone-consent"
+description = "Enables the cu_give_phone_consent command without any pre-configured scope."
+commands.allow = ["cu_give_phone_consent"]
+
+[[permission]]
+identifier = "deny-cu-give-phone-consent"
+description = "Denies the cu_give_phone_consent command without any pre-configured scope."
+commands.deny = ["cu_give_phone_consent"]

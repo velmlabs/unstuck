@@ -1,6 +1,6 @@
 // The question that a window of its own asks for computer use: an approval, or something only the person can do.
 import { useEffect, useState } from 'react';
-import type { CuBridge, CuState } from './computer-use';
+import type { CuHub, CuState } from './computer-use';
 import { isPlan6Event, type Plan6Closed, type Plan6ToApp } from './plan6';
 
 export type CuWindowLabel = 'cu-approve' | 'cu-needs-you';
@@ -33,26 +33,42 @@ const HOW_IT_ENDED: Record<Plan6Closed, string> = {
   timed_out: 'Time is up.',
 };
 
-export interface ShownQuestion<L extends CuWindowLabel> {
+interface Asked<L extends CuWindowLabel> {
+  device: string;
+  deviceName: string;
   question: Questions[L];
+}
+
+export interface ShownQuestion<L extends CuWindowLabel> extends Asked<L> {
   /** Changes with every question. Ids don't: a restarted engine can use them again. */
   serial: number;
   /** How it ended, in words. Null while it is open. */
   ended: string | null;
 }
 
+/** What Rust keeps for the window: the event of the engine, with the device it is from. */
+function readPrompt<L extends CuWindowLabel>(label: L, prompt: unknown): Asked<L> | null {
+  if (!isPlan6Event(prompt) || prompt.t !== QUESTION_TYPE[label]) return null;
+  const { device, deviceName } = prompt as { device?: unknown; deviceName?: unknown };
+  if (typeof device !== 'string' || typeof deviceName !== 'string') return null;
+  return { device, deviceName, question: prompt as Questions[L] };
+}
+
 /**
  * The question to show in this window. Its words come from Rust; the engine's events only say when to look again.
  * Closes the window when its question is over, unless another one has come by then.
  */
-export function useCuQuestion<L extends CuWindowLabel>(label: L, bridge: CuBridge, windows: CuWindows): ShownQuestion<L> | null {
+export function useCuQuestion<L extends CuWindowLabel>(label: L, hub: CuHub, windows: CuWindows): ShownQuestion<L> | null {
   const [shown, setShown] = useState<ShownQuestion<L> | null>(null);
 
   useEffect(() => {
     let current: ShownQuestion<L> | null = null;
-    let lastClosed: string | null = null;
+    let lastClosed: { device: string; id: string } | null = null;
     let closing: ReturnType<typeof setTimeout> | undefined;
     let gone = false;
+
+    // Two devices can use the same id.
+    const isSame = (asked: Asked<L> | null, device: string, id: string) => asked?.device === device && asked.question.id === id;
 
     const show = (next: ShownQuestion<L>) => {
       current = next;
@@ -63,27 +79,25 @@ export function useCuQuestion<L extends CuWindowLabel>(label: L, bridge: CuBridg
       // Undefined when it could not be read, which does not mean that there is none.
       const prompt = await windows.getPrompt(label).catch(() => undefined);
       if (gone) return;
-      if (isPlan6Event(prompt) && prompt.t === QUESTION_TYPE[label]) {
-        const question = prompt as Questions[L];
-        // Not one that was closed while it was read.
-        if (question.id !== lastClosed) {
-          if (!current || current.ended || current.question.id !== question.id) {
-            show({ question, serial: (current?.serial ?? 0) + 1, ended: null });
-          }
-          return;
+      const asked = readPrompt(label, prompt);
+      // Not one that was closed while it was read.
+      if (asked && !(lastClosed && isSame(asked, lastClosed.device, lastClosed.id))) {
+        if (!current || current.ended || !isSame(current, asked.device, asked.question.id)) {
+          show({ ...asked, serial: (current?.serial ?? 0) + 1, ended: null });
         }
+        return;
       }
       if (current ? current.ended : prompt !== undefined) void windows.close(label);
     };
 
-    const off = bridge.onEvent((event) => {
+    const off = hub.onEvent(({ device, event }) => {
       if (event.t === QUESTION_TYPE[label]) {
         clearTimeout(closing);
-        lastClosed = null;
+        if (lastClosed?.device === device) lastClosed = null;
         void look();
       } else if (event.t === 'closed') {
-        lastClosed = event.id;
-        if (current?.question.id !== event.id) return;
+        lastClosed = { device, id: event.id };
+        if (!current || !isSame(current, device, event.id)) return;
         show({ ...current, ended: HOW_IT_ENDED[event.how] });
         closing = setTimeout(() => void look(), event.how === 'answered' ? 0 : SHOW_END_MS);
       }
@@ -94,7 +108,7 @@ export function useCuQuestion<L extends CuWindowLabel>(label: L, bridge: CuBridg
       clearTimeout(closing);
       off();
     };
-  }, [label, bridge, windows]);
+  }, [label, hub, windows]);
 
   return shown;
 }

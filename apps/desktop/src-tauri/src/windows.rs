@@ -17,41 +17,47 @@ pub const VIEWER_WINDOW_LABEL: &str = "viewer";
 pub const VIEWER_ALLOWED_HOST: &str = "view.unstuck.sh";
 
 #[derive(Default)]
-struct AuxiliaryPrompts {
-    approve: Option<Value>,
-    needs_you: Option<Value>,
-    cu_approve: Option<Value>,
-    cu_needs_you: Option<Value>,
-}
-
-#[derive(Default)]
 pub struct AuxiliaryPromptState {
-    inner: Mutex<AuxiliaryPrompts>,
+    /// For each window what it shows, and behind that what waits for it.
+    inner: Mutex<HashMap<String, Vec<Value>>>,
     /// The windows that were told to close and are still there, and whether to open each again once it is gone.
     closing: Mutex<HashMap<String, bool>>,
 }
 
 impl AuxiliaryPromptState {
+    fn prompts(&self) -> MutexGuard<'_, HashMap<String, Vec<Value>>> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub fn set(&self, label: &str, prompt: Option<Value>) {
-        if let Ok(mut guard) = self.inner.lock() {
-            match label {
-                APPROVE_WINDOW_LABEL => guard.approve = prompt,
-                NEEDS_YOU_WINDOW_LABEL => guard.needs_you = prompt,
-                CU_APPROVE_WINDOW_LABEL => guard.cu_approve = prompt,
-                CU_NEEDS_YOU_WINDOW_LABEL => guard.cu_needs_you = prompt,
-                _ => {}
-            }
+        if is_auxiliary(label) {
+            self.prompts()
+                .insert(label.into(), prompt.into_iter().collect());
         }
     }
 
     pub fn get(&self, label: &str) -> Option<Value> {
-        self.inner.lock().ok().and_then(|guard| match label {
-            APPROVE_WINDOW_LABEL => guard.approve.clone(),
-            NEEDS_YOU_WINDOW_LABEL => guard.needs_you.clone(),
-            CU_APPROVE_WINDOW_LABEL => guard.cu_approve.clone(),
-            CU_NEEDS_YOU_WINDOW_LABEL => guard.cu_needs_you.clone(),
-            _ => None,
-        })
+        self.prompts().get(label)?.first().cloned()
+    }
+
+    /// Puts a question of computer use in line. A device has one at a time, so a later one takes the place of its own.
+    pub fn ask(&self, label: &str, question: Value) {
+        if !is_auxiliary(label) {
+            return;
+        }
+        let mut prompts = self.prompts();
+        let line = prompts.entry(label.into()).or_default();
+        match line.iter_mut().find(|q| q["device"] == question["device"]) {
+            Some(own) => *own = question,
+            None => line.push(question),
+        }
+    }
+
+    /// That question is over, whether it was shown or still waiting. Ids count only together with their device.
+    pub fn over(&self, device: &Value, id: &Value) {
+        for line in self.prompts().values_mut() {
+            line.retain(|q| q["device"] != *device || q["id"] != *id);
+        }
     }
 
     pub fn clear(&self, label: &str) {
@@ -504,6 +510,41 @@ mod tests {
         assert_eq!(state.get("needs-you"), None);
         assert!(state.get("cu-approve").is_some());
         assert!(state.get("cu-needs-you").is_some());
+    }
+
+    #[test]
+    fn questions_of_several_devices_wait_in_line() {
+        let state = AuxiliaryPromptState::default();
+        let question = |device: &str, id: &str| serde_json::json!({ "device": device, "id": id });
+        let over = |device: &str, id: &str| state.over(&device.into(), &id.into());
+        let label = CU_APPROVE_WINDOW_LABEL;
+        state.ask(label, question("here", "1"));
+        // Two engines can use the same id.
+        state.ask(label, question("phone-1", "1"));
+        state.ask(label, question("phone-2", "1"));
+        assert_eq!(state.get(label), Some(question("here", "1")));
+
+        over("phone-9", "1");
+        over("here", "2");
+        assert_eq!(state.get(label), Some(question("here", "1")));
+        // One that waits can be over first.
+        over("phone-1", "1");
+        assert_eq!(state.get(label), Some(question("here", "1")));
+        // The next one of the same device does not lose its place.
+        state.ask(label, question("here", "2"));
+        assert_eq!(state.get(label), Some(question("here", "2")));
+        over("here", "2");
+        assert_eq!(state.get(label), Some(question("phone-2", "1")));
+
+        // The other window has a line of its own.
+        assert_eq!(state.get(CU_NEEDS_YOU_WINDOW_LABEL), None);
+        state.ask(CU_NEEDS_YOU_WINDOW_LABEL, question("here", "3"));
+        over("phone-2", "1");
+        assert_eq!(state.get(label), None);
+        assert_eq!(
+            state.get(CU_NEEDS_YOU_WINDOW_LABEL),
+            Some(question("here", "3"))
+        );
     }
 
     #[test]

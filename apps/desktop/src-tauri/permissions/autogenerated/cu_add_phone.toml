@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-add-phone"
+description = "Enables the cu_add_phone command without any pre-configured scope."
+commands.allow = ["cu_add_phone"]
+
+[[permission]]
+identifier = "deny-cu-add-phone"
+description = "Denies the cu_add_phone command without any pre-configured scope."
+commands.deny = ["cu_add_phone"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-find-phones"
+description = "Enables the cu_find_phones command without any pre-configured scope."
+commands.allow = ["cu_find_phones"]
+
+[[permission]]
+identifier = "deny-cu-find-phones"
+description = "Denies the cu_find_phones command without any pre-configured scope."
+commands.deny = ["cu_find_phones"]

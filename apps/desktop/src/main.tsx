@@ -10,7 +10,7 @@ import { sendNotification } from '@tauri-apps/plugin-notification';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { createTauriAuth } from './auth';
 import { createTauriCloudTransport } from './cloud-api';
-import { createCuBridge, createCuTransport } from './computer-use';
+import { createCuHub, createCuTransport } from './computer-use';
 import { createControlDevicesApi } from './control-devices';
 import { createCuSettingsApi } from './cu-settings';
 import { createTauriInboxFetch } from './inbox';
@@ -36,7 +36,7 @@ const fetchInbox = createTauriInboxFetch(invoke);
 const updates = createTauriUpdates({ invoke, listen });
 // Listens from the start, so that nothing computer use says is missed. A window that may not read the snapshot
 // goes on without it.
-const computerUse = createCuBridge(createCuTransport(windowIpc), { controlsPicture: windowKind === 'main' });
+const computerUse = createCuHub(createCuTransport(windowIpc), { controlsPicture: windowKind === 'main' });
 const computerUseListening = computerUse.start().catch(() => undefined);
 
 // The same folder as `runs_dir` in cu_settings.rs.

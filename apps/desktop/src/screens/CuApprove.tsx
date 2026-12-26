@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
-import type { CuBridge } from '../computer-use';
+import type { CuBridge, CuHub } from '../computer-use';
 import { useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
 
 export interface CuApproveProps {
-  bridge: CuBridge;
+  hub: CuHub;
   windows: CuWindows;
 }
 
@@ -11,10 +11,10 @@ export interface CuApproveProps {
 const ALLOW_AFTER_MS = 800;
 
 /** The window that asks before the agent does something on this computer. */
-export function CuApprove({ bridge, windows }: CuApproveProps) {
-  const shown = useCuQuestion('cu-approve', bridge, windows);
+export function CuApprove({ hub, windows }: CuApproveProps) {
+  const shown = useCuQuestion('cu-approve', hub, windows);
   if (!shown) return <p className="muted">No open question.</p>;
-  return <Question key={shown.serial} bridge={bridge} question={shown.question} ended={shown.ended} />;
+  return <Question key={shown.serial} bridge={hub.device(shown.device)} {...shown} />;
 }
 
 /** A source for `<img>`, only for what is a JPEG or PNG in base64. */
@@ -35,7 +35,7 @@ function useSecondsLeft(seconds: number): number {
   return left;
 }
 
-function Question({ bridge, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-approve'>, 'serial'>) {
+function Question({ bridge, deviceName, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-approve'>, 'serial' | 'device'>) {
   const heading = useRef<HTMLHeadingElement>(null);
   const left = useSecondsLeft(question.seconds);
   const [canAllow, setCanAllow] = useState(false);
@@ -58,6 +58,7 @@ function Question({ bridge, question, ended }: { bridge: CuBridge } & Omit<Shown
 
   return (
     <div className="cu-question">
+      <span className="muted cu-text">{deviceName}</span>
       <h1 ref={heading} tabIndex={-1}>
         {question.text}
       </h1>
