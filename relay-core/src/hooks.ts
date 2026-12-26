@@ -1,4 +1,4 @@
-import type { DesktopError, SessionMode } from '@velmlabs/unstuck-protocol';
+import type { DesktopError, DesktopPurpose, SessionMode } from '@velmlabs/unstuck-protocol';
 
 /** Decides whether an agent may register a session, and on whose account (relay spec §5.5). */
 export type Authorize = (
@@ -17,6 +17,10 @@ export interface DesktopAgentGrant {
   agentPublicKey: string;
   credential: string;
   profile?: string;
+  /** The agent says it holds a device key: needs a version 2 desktop, and the session opens when the desktop admits it. */
+  keyed?: boolean;
+  /** Default 'browser'. */
+  purpose?: DesktopPurpose;
 }
 
 /** Authorizes Desktop host and agent WebSocket upgrades. */
@@ -46,7 +50,16 @@ export type RelayEvent =
       mode: SessionMode;
     }
   | { name: 'desktop_online' | 'desktop_offline'; desktopId: string; account: string; at: number }
-  | { name: 'desktop_session_opened'; desktopId: string; sessionId: string; account: string; at: number }
+  /** Unkeyed: the desktop accepted. Keyed: the desktop admitted the agent (key confirmed and approved). At most once per session. */
+  | {
+      name: 'desktop_session_opened';
+      desktopId: string;
+      sessionId: string;
+      account: string;
+      at: number;
+      purpose: DesktopPurpose;
+      keyed: boolean;
+    }
   /**
    * Bytes forwarded (both directions) since the previous desktop_usage event of the same session: emitted every
    * DESKTOP_USAGE_STEP_BYTES (64 MiB) and once just before desktop_session_closed. Sum these for metering; the totals

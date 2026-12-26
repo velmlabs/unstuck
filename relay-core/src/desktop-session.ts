@@ -2,7 +2,11 @@ import {
   DESKTOP_LIMITS,
   RELAY_CLOSE,
   parseHostToRelay,
+  tagFrame,
+  untagFrame,
   type DesktopError,
+  type DesktopProtocolVersion,
+  type DesktopPurpose,
   type RelayToDesktopAgent,
   type RelayToHost,
 } from '@velmlabs/unstuck-protocol';
@@ -13,6 +17,10 @@ import type { RelaySocket } from './session';
 /** A `desktop_usage` event is emitted each time a session forwards this many bytes (both directions), and once at close. */
 export const DESKTOP_USAGE_STEP_BYTES = 64 * 1024 * 1024;
 
+/** Bytes that tagFrame puts before the chunk. */
+const TAG_BYTES = 4;
+const MAX_CHANNEL = 0xffffffff;
+
 /** The relay→host `agent` message. */
 type AgentToHostMessage = Extract<RelayToHost, { t: 'agent' }>;
 
@@ -21,7 +29,15 @@ export interface DesktopSessionRecord {
   sessionId: string;
   account: string;
   keyName: string;
+  /** Tags the session's frames on a version 2 host socket. */
+  channel: number;
+  keyed: boolean;
+  purpose: DesktopPurpose;
+  /** The host took the session: frames flow. */
   accepted: boolean;
+  acceptedAt: number | null;
+  /** The session is open: an unkeyed one from accept, a keyed one from the host's `admitted`. */
+  admitted: boolean;
   createdAt: number;
   lastFrameAt: number;
   agentDownSince: number | null;
@@ -40,6 +56,9 @@ export interface DesktopHubRecord {
   desktopId: string | null;
   account: string | null;
   hostOnline: boolean;
+  hostProtocol: DesktopProtocolVersion;
+  /** Channel number of the next session. */
+  nextChannel: number;
   hostLastSeen: number;
   lastPing: number;
   session: DesktopSessionRecord | null;
@@ -50,7 +69,7 @@ export interface DesktopHubOptions {
   onEvent?: OnEvent;
 }
 
-export type AttachAgentResult = 'ok' | 'desktop_offline' | 'desktop_busy';
+export type AttachAgentResult = 'ok' | 'desktop_offline' | 'desktop_busy' | 'desktop_too_old';
 
 function safeSend(s: RelaySocket | null, d: string | Uint8Array): void {
   if (!s) return;
@@ -85,6 +104,8 @@ export class DesktopHub {
     desktopId: null,
     account: null,
     hostOnline: false,
+    hostProtocol: 1,
+    nextChannel: 1,
     hostLastSeen: 0,
     lastPing: 0,
     session: null,
@@ -102,9 +123,22 @@ export class DesktopHub {
         const s = onEventOrOpts.record.session;
         this.rec = {
           ...onEventOrOpts.record,
-          // Records written by older versions lack the window and usage fields.
+          // Records written by older versions lack the protocol 2, window and usage fields.
+          hostProtocol: onEventOrOpts.record.hostProtocol ?? 1,
+          nextChannel: onEventOrOpts.record.nextChannel ?? 2, // 1 goes to the session such a record may hold
           session: s
-            ? { ...s, bytesUnreported: s.bytesUnreported ?? 0, winStart: s.winStart ?? 0, winToHost: s.winToHost ?? 0, winToAgent: s.winToAgent ?? 0 }
+            ? {
+                ...s,
+                channel: s.channel ?? 1,
+                keyed: s.keyed ?? false,
+                purpose: s.purpose ?? 'browser',
+                acceptedAt: s.acceptedAt ?? (s.accepted ? s.createdAt : null),
+                admitted: s.admitted ?? s.accepted,
+                bytesUnreported: s.bytesUnreported ?? 0,
+                winStart: s.winStart ?? 0,
+                winToHost: s.winToHost ?? 0,
+                winToAgent: s.winToAgent ?? 0,
+              }
             : null,
         };
       }
@@ -145,7 +179,7 @@ export class DesktopHub {
     this.rec.hostOnline = this.host !== null;
   }
 
-  attachHost(socket: RelaySocket, desktopId: string, account: string, now: number): void {
+  attachHost(socket: RelaySocket, desktopId: string, account: string, now: number, protocol: DesktopProtocolVersion = 1): void {
     const oldHost = this.host;
     if (oldHost && oldHost !== socket) {
       safeClose(oldHost, RELAY_CLOSE.replaced, 'replaced by reconnect');
@@ -157,6 +191,7 @@ export class DesktopHub {
     this.rec.desktopId = desktopId;
     this.rec.account = account;
     this.rec.hostOnline = true;
+    this.rec.hostProtocol = protocol;
     this.rec.hostLastSeen = now;
     this.rec.lastPing = now;
     if (!oldHost) {
@@ -168,6 +203,14 @@ export class DesktopHub {
     if (!this.host) {
       sendClosed(socket, 'desktop_offline');
       return 'desktop_offline';
+    }
+    const v2 = this.rec.hostProtocol === 2;
+    const keyed = grant.keyed ?? false;
+    const purpose = grant.purpose ?? 'browser';
+    // Before the busy check: trying again later would not help.
+    if (keyed && !v2) {
+      sendClosed(socket, 'desktop_too_old');
+      return 'desktop_too_old';
     }
 
     const cur = this.rec.session;
@@ -192,11 +235,18 @@ export class DesktopHub {
       }
     }
 
+    const channel = this.rec.nextChannel;
+    this.rec.nextChannel = channel === MAX_CHANNEL ? 1 : channel + 1;
     this.rec.session = {
       sessionId: grant.sessionId,
       account: grant.account,
       keyName: grant.keyName,
+      channel,
+      keyed,
+      purpose,
       accepted: false,
+      acceptedAt: null,
+      admitted: false,
       createdAt: now,
       lastFrameAt: now,
       agentDownSince: null,
@@ -218,6 +268,8 @@ export class DesktopHub {
       agentPublicKey: grant.agentPublicKey,
       credential: grant.credential,
       ...(grant.profile !== undefined ? { profile: grant.profile } : {}),
+      // A version 1 desktop refuses messages with keys it does not know.
+      ...(v2 ? { keyed, purpose, channel } : {}),
     };
     safeSend(this.host, JSON.stringify(msg));
     return 'ok';
@@ -250,7 +302,7 @@ export class DesktopHub {
     s.lastFrameAt = now;
     s.bytesToHost += data.length;
     this.countUsage(s, data.length, now);
-    safeSend(this.host, data);
+    safeSend(this.host, this.rec.hostProtocol === 2 ? tagFrame(s.channel, data) : data);
   }
 
   /**
@@ -317,6 +369,8 @@ export class DesktopHub {
         times.push(s.agentDownSince + DESKTOP_LIMITS.graceMs);
       } else if (!s.accepted) {
         times.push(s.createdAt + DESKTOP_LIMITS.approvalMs);
+      } else if (!s.admitted) {
+        times.push(s.acceptedAt! + DESKTOP_LIMITS.admitMs);
       } else {
         times.push(s.lastFrameAt + DESKTOP_LIMITS.idleMs);
       }
@@ -336,7 +390,10 @@ export class DesktopHub {
     if (s) {
       if (s.agentDownSince !== null && now >= s.agentDownSince + DESKTOP_LIMITS.graceMs) {
         this.endSessionNotifyHost('agent_disconnected', now);
-      } else if (!s.accepted && now >= s.createdAt + DESKTOP_LIMITS.approvalMs) {
+      } else if (
+        (!s.accepted && now >= s.createdAt + DESKTOP_LIMITS.approvalMs) ||
+        (s.accepted && !s.admitted && now >= s.acceptedAt! + DESKTOP_LIMITS.admitMs)
+      ) {
         this.closeSessionWithError('desktop_not_approved', undefined, now, true, 'approval_timeout');
       } else if (s.accepted && now - s.lastFrameAt >= DESKTOP_LIMITS.idleMs) {
         this.dropAgent(1001, 'idle', 'idle', now);
@@ -359,27 +416,41 @@ export class DesktopHub {
     if (m.t === 'accept') {
       if (s.accepted) return;
       s.accepted = true;
+      s.acceptedAt = now;
       s.lastFrameAt = now;
       safeSend(this.agent, JSON.stringify({ t: 'ready' } satisfies RelayToDesktopAgent));
-      this.emit({
-        name: 'desktop_session_opened',
-        desktopId: this.rec.desktopId!,
-        sessionId: s.sessionId,
-        account: s.account,
-        at: now,
-      });
+      if (!s.keyed) this.openSession(s, now);
+      return;
+    }
+    if (m.t === 'admitted') {
+      if (!s.accepted || s.admitted) return;
+      s.lastFrameAt = now;
+      this.openSession(s, now);
       return;
     }
     if (m.t === 'refuse') {
       this.closeSessionWithError(m.error, m.detail, now, false);
       return;
     }
-    if (m.t === 'admitted') return; // version 2 only
     this.closeSessionWithError(m.error, undefined, now, false);
   }
 
-  private handleHostBinary(data: Uint8Array, now: number): void {
-    if (data.length > DESKTOP_LIMITS.chunkMax) {
+  private openSession(s: DesktopSessionRecord, now: number): void {
+    s.admitted = true;
+    this.emit({
+      name: 'desktop_session_opened',
+      desktopId: this.rec.desktopId!,
+      sessionId: s.sessionId,
+      account: s.account,
+      at: now,
+      purpose: s.purpose,
+      keyed: s.keyed,
+    });
+  }
+
+  private handleHostBinary(frame: Uint8Array, now: number): void {
+    const v2 = this.rec.hostProtocol === 2;
+    if (frame.length > DESKTOP_LIMITS.chunkMax + (v2 ? TAG_BYTES : 0)) {
       const h = this.host;
       this.hostOffline(now);
       safeClose(h, RELAY_CLOSE.tooBig, 'too big');
@@ -387,6 +458,12 @@ export class DesktopHub {
     }
     const s = this.rec.session;
     if (!s || !s.accepted || !this.agent) return;
+    let data = frame;
+    if (v2) {
+      const tagged = untagFrame(frame);
+      if (!tagged || tagged.channel !== s.channel) return;
+      data = tagged.chunk;
+    }
     if (!this.withinRate(s, 'winToAgent', data.length, now)) return;
     s.lastFrameAt = now;
     s.bytesToAgent += data.length;

@@ -290,6 +290,10 @@ describe('tagged frames', () => {
     expect([...tagFrame(0x01020304, new Uint8Array([5]))]).toEqual([1, 2, 3, 4, 5]);
   });
 
+  it.each([0, -1, 1.5, NaN, 2 ** 32])('refuses to tag with channel %s', (channel) => {
+    expect(() => tagFrame(channel, new Uint8Array([5]))).toThrow(RangeError);
+  });
+
   it('reads a frame that starts inside a larger buffer', () => {
     const buffer = new Uint8Array([0xff, 0xff, 0, 0, 0, 7, 42, 0xff]);
     expect(untagFrame(buffer.subarray(2, 7))).toEqual({ channel: 7, chunk: new Uint8Array([42]) });

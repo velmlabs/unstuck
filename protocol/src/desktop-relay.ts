@@ -204,8 +204,9 @@ export const parseHostToRelay = (raw: string) => parse<HostToRelay>(HostToRelayS
 export const parseRelayToDesktopAgent = (raw: string) => parse<RelayToDesktopAgent>(RelayToDesktopAgentSchema, raw);
 export const parseDesktopPlaintext = (raw: string) => parse<DesktopPlaintext>(DesktopPlaintextSchema, raw);
 
-/** A version 2 binary frame on the host socket: 4 bytes of channel number, big-endian, then the chunk. */
+/** A version 2 binary frame on the host socket: 4 bytes of channel number, big-endian, then the chunk. Throws outside 1 to 2^32-1. */
 export function tagFrame(channel: number, chunk: Uint8Array): Uint8Array {
+  if (!Number.isInteger(channel) || channel < 1 || channel > 0xffffffff) throw new RangeError('channel must be 1 to 2^32-1');
   const frame = new Uint8Array(4 + chunk.length);
   new DataView(frame.buffer).setUint32(0, channel);
   frame.set(chunk, 4);
