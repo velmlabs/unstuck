@@ -5,6 +5,7 @@ import { changeDevice, deviceLabel, isNameTaken, NAME_TAKEN, phoneSettingsApi, t
 import type { CuSettingsApi } from '../cu-settings';
 import { ANSWER_AFTER_MS } from '../cu-question';
 import { isMac } from '../platform';
+import { mayMoveFocus } from '../window';
 import { CuSettings, CuSwitch, useCuSettings, type CuSettingsProps } from './CuSettings';
 import { DeviceBadge } from './LiveDevices';
 
@@ -57,7 +58,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   /** What gets the focus next, because what had it is gone. */
   const [focus, setFocus] = useState<{ on: string } | null>(null);
   const root = useRef<HTMLElement | null>(null);
-  const startedAt = useRef(0);
+  const startedAt = useRef(-Infinity);
   const [sendError, setSendError] = useState<string | null>(null);
   const { status, question, activity, result, error } = state;
   // A `ready` from before can still arrive after a goal was sent, so the status alone doesn't tell.
@@ -79,10 +80,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   }, [wantsApps, bridge]);
 
   useEffect(() => {
-    const active = document.activeElement;
-    // The person may be somewhere else by now.
-    if (!focus || (active && active !== document.body && !root.current?.contains(active))) return;
-    root.current?.querySelector<HTMLElement>(focus.on)?.focus();
+    if (focus && mayMoveFocus(root.current)) root.current?.querySelector<HTMLElement>(focus.on)?.focus();
   }, [focus]);
 
   function setGoal(text: string) {
@@ -134,7 +132,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   async function handleStart(e: FormEvent) {
     e.preventDefault();
     if (!canStart) return;
-    startedAt.current = Date.now();
+    startedAt.current = performance.now();
     // Not on Stop: another press of the same key would end the goal.
     setFocus({ on: GOAL_BOX });
     if (await send(() => bridge.sendGoal(goal.trim()))) setGoal('');
@@ -142,7 +140,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
 
   /** Stop takes the place of Start, where a second click may still land. */
   function handleStop() {
-    if (Date.now() - startedAt.current >= ANSWER_AFTER_MS) void send(() => bridge.stop());
+    if (performance.now() - startedAt.current >= ANSWER_AFTER_MS) void send(() => bridge.stop());
   }
 
   async function handleRemove() {
@@ -482,8 +480,13 @@ function RemovePhone({ name, busy, onRemove }: { name: string; busy: boolean; on
         Remove this phone
       </button>
       {asking ? (
-        <div className="modal-backdrop" onKeyDown={handleKey}>
-          <div className="card stack modal-card" role="dialog" aria-modal="true" aria-labelledby="remove-phone-title">
+        <div
+          className="modal-backdrop"
+          onKeyDown={handleKey}
+          // A click beside the question does not take the focus out of it.
+          onMouseDown={(e) => e.target === e.currentTarget && e.preventDefault()}
+        >
+          <div className="card stack modal-card" role="dialog" tabIndex={-1} aria-modal="true" aria-labelledby="remove-phone-title">
             <h2 id="remove-phone-title" className="cu-text" style={{ margin: 0 }}>
               Remove {name}?
             </h2>

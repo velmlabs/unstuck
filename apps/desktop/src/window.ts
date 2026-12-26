@@ -61,3 +61,9 @@ export function useWindowSeen(): boolean {
   const seen = useContext(WindowSeenContext);
   return useSyncExternalStore(seen.subscribe, seen.get);
 }
+
+/** When something slow has ended: the focus is on nothing, or still inside `area`. The person may be somewhere else by then. */
+export function mayMoveFocus(area: Element | null): boolean {
+  const active = document.activeElement;
+  return !active || active === document.body || Boolean(area?.contains(active));
+}

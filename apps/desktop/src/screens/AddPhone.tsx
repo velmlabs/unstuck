@@ -10,7 +10,7 @@ export interface AddPhoneProps {
   onClose: () => void;
   /** The list of devices has changed. */
   onChanged: () => Promise<void>;
-  /** Not when the person has left this page in the meantime. */
+  /** Not when the person has left this page in the meantime, or is typing the name of another phone here. */
   onAdded: (id: string) => void;
 }
 
@@ -83,11 +83,13 @@ export function AddPhone({ devices, api, onOpenLink, onClose, onChanged, onAdded
       setAgreed(true);
     });
 
-  const add = (serial: string, name: string) =>
+  const add: FoundProps['onAdd'] = (serial, name, form) =>
     attempt(async () => {
       const id = await api.addPhone(serial, name);
       await onChanged();
-      if (isOpen.current) onAdded(id);
+      const active = document.activeElement;
+      const inAnother = active instanceof HTMLInputElement && active.form !== null && active.form !== form;
+      if (isOpen.current && !inAnother) onAdded(id);
     });
 
   const shownError = error ?? findError;
@@ -171,7 +173,7 @@ interface FoundProps {
   taken: string[];
   disabled: boolean;
   onName: (name: string) => void;
-  onAdd: (serial: string, name: string) => Promise<void>;
+  onAdd: (serial: string, name: string, form: HTMLFormElement) => Promise<void>;
 }
 
 const NEEDS: Record<FoundPhone['state'], string> = {
@@ -183,9 +185,9 @@ const NEEDS: Record<FoundPhone['state'], string> = {
 function Found({ phone, name, taken, disabled, onName, onAdd }: FoundProps) {
   const isTaken = isNameTaken(name, taken);
 
-  function handleAdd(e: FormEvent) {
+  function handleAdd(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!phone.added) void onAdd(phone.serial, name.trim());
+    if (!phone.added) void onAdd(phone.serial, name.trim(), e.currentTarget);
   }
 
   return (

@@ -29,7 +29,7 @@ const OWN_NAMES: [&str; 3] = ["Unstuck", "Unstuck Desktop", "unstuck-desktop"];
 const NO_APP_PLACEHOLDER: &str = "(no app ticked yet)";
 
 pub(crate) const GOAL_UNDER_WAY: &str = "Stop the current task first.";
-pub(crate) const STILL_OLD: &str = "A task is under way here, so this device goes on with the models and keys from before. Switch it off and on again after the task.";
+pub(crate) const STILL_OLD: &str = "A task is under way here, so this device goes on with the models and keys from before. It starts again with the new ones after the task.";
 pub(crate) const NO_PROGRAM: &str = "Computer use is not part of this build yet.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,9 +410,10 @@ fn change_shared(
 }
 
 /// What to say when an engine could not be started again after a change that is for all devices. It must not go on with
-/// the service and key from before, except with a goal under way, which goes on to its result. Blocks.
+/// the service and key from before, except with a goal under way, which goes on to its result. The restart then follows
+/// (`restart_in_background`). Blocks.
 pub(crate) fn not_restarted(manager: &ComputerUseManager, error: String) -> String {
-    if !manager.begin_restart() {
+    if manager.restart_later() {
         return STILL_OLD.into();
     }
     manager.stop(QUIT_TIMEOUT);
@@ -465,7 +466,7 @@ pub(crate) fn change_in_app(app: &AppHandle, next: &CuSettings) -> Result<(), St
                 || manager.stop(QUIT_TIMEOUT),
             )
         },
-        || cu_devices::start_phones(app),
+        || cu_devices::start_phones(app, None),
     )
 }
 
@@ -489,9 +490,39 @@ pub fn start_in_background(app: AppHandle) {
             if let Ok(data_dir) = data_dir(&app) {
                 cu_devices::tidy(&data_dir);
             }
-            cu_devices::start_phones(&app);
+            cu_devices::start_phones(&app, None);
         });
     });
+}
+
+/// For an engine whose restart waited for a goal that is over now.
+pub(crate) fn restart_in_background(app: AppHandle, device: String) {
+    std::thread::spawn(move || {
+        app.state::<CuSwitch>().alone(|| {
+            if device != HERE {
+                cu_devices::start_phones(&app, Some(&device));
+            } else if let Err(why) = start_if_on(&app) {
+                say_here(&app, &why);
+            }
+        });
+    });
+}
+
+/// Says on the page of this computer why its engine did not start again.
+fn say_here(app: &AppHandle, why: &str) {
+    let engines = app.state::<CuEngines>();
+    engines.not_started(app, HERE, cu_devices::HERE_NAME, why);
+}
+
+/// The key is stored by then. That an engine goes on with the old one until its goal is over is not an error of that.
+fn key_is_stored(started: Result<(), String>, say: impl FnOnce(&str)) -> Result<(), String> {
+    match started {
+        Err(why) if why == STILL_OLD => {
+            say(&why);
+            Ok(())
+        }
+        started => started,
+    }
 }
 
 /// Runs work that can block for seconds away from the main thread, one at a time.
@@ -522,8 +553,8 @@ pub async fn cu_set_model_key(app: AppHandle, name: String, value: String) -> Re
     alone_in_background(app, move |app| {
         no_goal(app.state::<CuEngines>().goal_under_way())?;
         app.state::<SecretsState>().set_model_key(&name, &value)?;
-        cu_devices::start_phones(app);
-        start_if_on(app)
+        cu_devices::start_phones(app, None);
+        key_is_stored(start_if_on(app), |why| say_here(app, why))
     })
     .await
 }
@@ -866,8 +897,25 @@ mod tests {
         assert_eq!(set(&goal), Err(GOAL_UNDER_WAY.into()));
         assert_eq!(load(&folder.0), CuSettings::default());
         assert_eq!(not_restarted(&manager, "why".into()), STILL_OLD);
+        assert!(!manager.take_restart());
         manager.record(&json!({ "t": "result", "ok": true }));
+        assert!(manager.take_restart());
         assert_eq!(not_restarted(&manager, "why".into()), "why");
+        assert!(!manager.take_restart());
+    }
+
+    #[test]
+    fn a_stored_key_is_no_error_when_an_engine_goes_on_with_the_old_one() {
+        let store = |started: Result<(), &str>| {
+            let said = RefCell::new(vec![]);
+            let answer = key_is_stored(started.map_err(String::from), |why| {
+                said.borrow_mut().push(why.to_string());
+            });
+            (answer, said.into_inner())
+        };
+        assert_eq!(store(Ok(())), (Ok(()), vec![]));
+        assert_eq!(store(Err(STILL_OLD)), (Ok(()), vec![STILL_OLD.into()]));
+        assert_eq!(store(Err("why")), (Err("why".into()), vec![]));
     }
 
     #[test]

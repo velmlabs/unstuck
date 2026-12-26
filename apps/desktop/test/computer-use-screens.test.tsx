@@ -324,7 +324,7 @@ describe('This computer on the Devices page', () => {
     await click('Start');
     expect(container.querySelector('[role="alert"]')).toBeNull();
     app.transport.send.mockRejectedValueOnce(new Error('gone'));
-    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 800);
+    vi.spyOn(performance, 'now').mockReturnValue(performance.now() + 800);
     await click('Stop');
     expect(container.querySelector('[role="alert"]')!.textContent).toContain('gone');
   });
@@ -342,6 +342,18 @@ describe('This computer on the Devices page', () => {
     await click('Stop');
     expect(app.sent).toEqual([{ t: 'goal', goal: 'share' }]);
     await wait(10);
+    await click('Stop');
+    expect(app.sent.at(-1)).toEqual({ t: 'stop_agent' });
+  });
+
+  it('stops also when the clock was set back after the start', async () => {
+    vi.useFakeTimers();
+    const app = await openScreen();
+    await app.emit(status('ready'));
+    await type('[aria-label="Goal"]', 'share');
+    await click('Start');
+    vi.setSystemTime(Date.now() - 3_600_000);
+    await wait(800);
     await click('Stop');
     expect(app.sent.at(-1)).toEqual({ t: 'stop_agent' });
   });
@@ -1204,6 +1216,23 @@ describe('Devices page', () => {
     expect(document.activeElement).toBe(button('Remove'));
   });
 
+  it('keeps the keyboard inside that question after a click on its text or beside it', async () => {
+    await openScreen({ phones: [A] });
+    await choose('Brand A');
+    await click('Settings');
+    await click('Remove this phone');
+    const dialog = container.querySelector<HTMLElement>('[role="dialog"]')!;
+    const press = (el: Element) => el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+    // Beside it: the browser takes the focus away, unless it is told not to.
+    expect(press(dialog.parentElement!)).toBe(false);
+    // On its text: the dialog itself can take it.
+    expect(press(dialog.querySelector('p')!)).toBe(true);
+    dialog.focus();
+    expect(document.activeElement).toBe(dialog);
+    await act(async () => void dialog.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })));
+    expect(document.activeElement).toBe(button('Cancel'));
+  });
+
   it('lets a phone that is off be renamed, cleaned up and removed', async () => {
     const off = { ...A, enabled: false };
     const app = await openScreen({ phones: [off] });
@@ -1240,6 +1269,25 @@ describe('Devices page', () => {
     expect(title()).toBe('Brand B');
     expect(document.activeElement).toBe(cardOf('Brand B'));
     expect(alertText()).toBeNull();
+  });
+
+  it('leaves the focus where the person went while the phone on the page is still being removed', async () => {
+    const app = await openScreen({ phones: [A] });
+    await choose('Brand A');
+    await click('Settings');
+    let done: () => void = () => undefined;
+    const { remove } = app.devices.api;
+    const really = remove.getMockImplementation()!;
+    remove.mockImplementationOnce(async (id) => {
+      await new Promise<void>((r) => (done = r));
+      await really(id);
+    });
+    await click('Remove this phone');
+    await click('Remove');
+    cardOf('This computer').focus();
+    await act(async () => done());
+    expect(title()).toBe('This computer');
+    expect(document.activeElement).toBe(cardOf('This computer'));
   });
 
   it('does not call the picture old during a goal, nor live', async () => {
@@ -1450,6 +1498,30 @@ describe('Add a phone', () => {
     expect(title()).toBe('Brand A');
     expect(document.activeElement).toBe(cardOf('Brand A'));
     expect(sessionStorage.getItem('cu-device')).toBe('phone-a');
+  });
+
+  it('takes neither the focus nor the page away from who is somewhere else when a phone is added', async () => {
+    const app = await openAdd((rust) => void (rust.found = [found('SER1'), found('SER2', { model: 'Pixel 9' })]), [A]);
+    let done: () => void = () => undefined;
+    const { addPhone } = app.devices.api;
+    const really = addPhone.getMockImplementation()!;
+    addPhone.mockImplementation(async (serial, name) => {
+      await new Promise<void>((r) => (done = r));
+      return really(serial, name);
+    });
+    await act(async () => addButton(0).click());
+    // The name of the next phone: it would be gone with this page.
+    nameOf(1).focus();
+    await act(async () => done());
+    expect(title()).toBe('Add a phone');
+    expect(document.activeElement).toBe(nameOf(1));
+    expect(listed().map(([name]) => name)).toEqual(['This computer', 'Brand A', 'Pixel 7']);
+
+    await act(async () => addButton(1).click());
+    cardOf('Brand A').focus();
+    await act(async () => done());
+    expect(title()).toBe('Pixel 9');
+    expect(document.activeElement).toBe(cardOf('Brand A'));
   });
 
   it('says where to get adb, and opens the page of Google', async () => {

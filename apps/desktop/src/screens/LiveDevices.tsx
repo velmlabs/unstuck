@@ -4,6 +4,7 @@ import { deviceLabel, deviceToOpen, type CuDevice, type CuDeviceLabel, type CuDe
 import type { CuSettingsApi } from '../cu-settings';
 import { AddPhone } from './AddPhone';
 import { DeviceView } from './DeviceView';
+import { mayMoveFocus } from '../window';
 
 export interface LiveDevicesProps {
   hub: CuHub;
@@ -50,10 +51,14 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
     setAdding(false);
   }
 
+  function focusPane() {
+    if (mayMoveFocus(pane.current)) pane.current?.focus();
+  }
+
   function handleRemoved(id: string) {
     drafts.delete(id);
     setDevices((before) => before && before.filter((d) => d.id !== id));
-    if (shown.current === id) pane.current?.focus();
+    if (shown.current === id) focusPane();
     void refresh();
   }
 
@@ -94,7 +99,7 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
                 onChanged={refresh}
                 onAdded={(id) => {
                   choose(id);
-                  pane.current?.focus();
+                  focusPane();
                 }}
               />
             ) : (

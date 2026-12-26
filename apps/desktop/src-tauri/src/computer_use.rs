@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, EventTarget, Manager, State};
 
 use crate::adb::without_console;
+use crate::cu_settings::restart_in_background;
 use crate::devices::now_ms;
 use crate::sidecar::{
     encode_json_line, exit_detail, remember_stderr, restart_backoff, JsonLineParser, QUIT_TIMEOUT,
@@ -78,8 +79,12 @@ struct Kept {
     goal_under_way: bool,
     /// A goal was sent and the engine has not said anything about it yet.
     goal_sent: bool,
+    /// What was asked for after that goal and can get a `busy` of its own.
+    asked_since: u32,
     /// The engine is about to be started again, so it gets no goal.
     restarting: bool,
+    /// Models or a key changed during the goal: the engine is started again when it is over.
+    restart_due: bool,
 }
 
 impl CuReports {
@@ -105,6 +110,8 @@ impl CuReports {
                 kept.goal_sent = false;
             }
             Some("error") => match ev["error"].as_str() {
+                // The engine does one thing at a time, so this is about the last thing it was asked for.
+                Some("busy") if kept.asked_since > 0 => kept.asked_since -= 1,
                 // The only answers to a goal that no result follows.
                 Some("busy" | "bad_message") => kept.goal_sent = false,
                 Some("device") => kept.device_error = Some(ev.clone()),
@@ -178,6 +185,7 @@ impl CuReports {
             return Err("computer use is starting again; try it once more".into());
         }
         kept.goal_sent = true;
+        kept.asked_since = 0;
         Ok(())
     }
 
@@ -185,10 +193,30 @@ impl CuReports {
         lock(&self.0).goal_sent = false;
     }
 
+    /// Something other than a goal that can get a `busy`. Before it is sent, as with a goal.
+    fn asked(&self) {
+        lock(&self.0).asked_since += 1;
+    }
+
     fn begin_restart(&self) -> bool {
         let mut kept = lock(&self.0);
         kept.restarting = !(kept.goal_under_way || kept.goal_sent);
         kept.restarting
+    }
+
+    /// `begin_restart`, or a restart after the goal that is under way. True when it is that.
+    fn restart_later(&self) -> bool {
+        let mut kept = lock(&self.0);
+        kept.restart_due = kept.goal_under_way || kept.goal_sent;
+        kept.restarting = !kept.restart_due;
+        kept.restart_due
+    }
+
+    /// True once, when a restart waited for a goal that is over now.
+    fn take_restart(&self) -> bool {
+        let mut kept = lock(&self.0);
+        let over = !(kept.goal_under_way || kept.goal_sent);
+        over && std::mem::take(&mut kept.restart_due)
     }
 
     fn go_on(&self) {
@@ -334,11 +362,17 @@ impl ComputerUseManager {
     pub fn send(&self, cmd: Value) -> Result<(), String> {
         let run = lock(&self.run).clone();
         let run = run.ok_or(NOT_RUNNING)?;
-        if cmd["t"] != "goal" {
-            return run.send(&cmd);
+        match cmd["t"].as_str() {
+            Some("goal") => {
+                self.reports.goal_sent()?;
+                run.send(&cmd).inspect_err(|_| self.reports.goal_not_sent())
+            }
+            Some("apps" | "takeover") => {
+                self.reports.asked();
+                run.send(&cmd)
+            }
+            _ => run.send(&cmd),
         }
-        self.reports.goal_sent()?;
-        run.send(&cmd).inspect_err(|_| self.reports.goal_not_sent())
     }
 
     pub fn snapshot(&self) -> Vec<Value> {
@@ -349,6 +383,15 @@ impl ComputerUseManager {
     /// or told to `go_on`.
     pub fn begin_restart(&self) -> bool {
         self.reports.begin_restart()
+    }
+
+    /// Like `begin_restart`. With a goal under way it is true, and `take_restart` says when that goal is over.
+    pub fn restart_later(&self) -> bool {
+        self.reports.restart_later()
+    }
+
+    pub fn take_restart(&self) -> bool {
+        self.reports.take_restart()
     }
 
     pub fn go_on(&self) {
@@ -400,6 +443,9 @@ impl CuEngines {
         let (app, device_id, name) = (app.clone(), device.to_string(), name.to_string());
         self.start_with(device, spawn, restart_backoff, move |ev| {
             tell(&app, &device_id, &name, ev);
+            if app.state::<CuEngines>().engine(&device_id).take_restart() {
+                restart_in_background(app.clone(), device_id.clone());
+            }
         });
     }
 
@@ -904,6 +950,50 @@ mod tests {
             assert!(reports.goal_under_way(), "{state}, then ready");
             reports.record(&result);
             assert!(!reports.goal_under_way(), "{state}, then result");
+        }
+    }
+
+    #[test]
+    fn a_busy_for_something_else_does_not_end_a_goal_that_was_sent() {
+        let error = |what: &str| json!({ "t": "error", "error": what, "detail": "x" });
+        let reports = CuReports::default();
+        reports.goal_sent().unwrap();
+        reports.asked();
+        reports.record(&error("busy"));
+        assert!(reports.goal_under_way(), "it was for the other one");
+        reports.record(&error("busy"));
+        assert!(!reports.goal_under_way(), "it was for the goal");
+
+        // What was asked for before the goal was taken, so the goal was not.
+        reports.asked();
+        reports.goal_sent().unwrap();
+        reports.record(&error("busy"));
+        assert!(!reports.goal_under_way());
+
+        reports.goal_sent().unwrap();
+        reports.record(&error("bad_message"));
+        assert!(!reports.goal_under_way());
+    }
+
+    #[test]
+    fn a_restart_waits_for_the_end_of_the_goal() {
+        let reports = CuReports::default();
+        assert!(!reports.restart_later());
+        assert!(!reports.take_restart());
+        reports.go_on();
+        for end in ["result", "crash"] {
+            reports.goal_sent().unwrap();
+            assert!(reports.restart_later());
+            assert!(!reports.take_restart());
+            reports.record(&status("agent"));
+            assert!(!reports.take_restart());
+            if end == "result" {
+                reports.record(&json!({ "t": "result", "ok": true }));
+            } else {
+                reports.program_ended();
+            }
+            assert!(reports.take_restart(), "{end}");
+            assert!(!reports.take_restart(), "only once");
         }
     }
 

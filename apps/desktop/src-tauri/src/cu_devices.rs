@@ -417,25 +417,27 @@ pub(crate) fn check_known(data_dir: &Path, id: &str) -> Result<(), String> {
     Err(NO_DEVICE.into())
 }
 
-/// Starts the engines (again) of all phones that are switched on. `say` gets why one was not.
+/// Starts the engines (again) of all phones that are switched on, or only that of `only`. `say` gets why one was not.
 fn restart_phones(
     data_dir: &Path,
     engines: &CuEngines,
+    only: Option<&str>,
     prepare: impl Fn(&Phone) -> Result<CuSpawn, String>,
     start: impl Fn(&Phone, CuSpawn),
     say: impl Fn(&Phone, &str),
 ) -> Result<(), String> {
-    let phones = Phones::load(data_dir)?.phones;
-    for phone in phones.iter().filter(|p| p.settings.enabled) {
+    let phones = Phones::load(data_dir)?.phones.into_iter();
+    let wanted = |p: &Phone| p.settings.enabled && only.is_none_or(|id| id == p.settings.id);
+    for phone in phones.filter(wanted) {
         let manager = engines.engine(&phone.settings.id);
-        let restarted = prepare(phone).and_then(|spawn| {
+        let restarted = prepare(&phone).and_then(|spawn| {
             // It may have got a goal while the others were started.
             no_goal(!manager.begin_restart())?;
-            start(phone, spawn);
+            start(&phone, spawn);
             Ok(())
         });
         if let Err(e) = restarted {
-            say(phone, &not_restarted(&manager, e));
+            say(&phone, &not_restarted(&manager, e));
         }
     }
     Ok(())
@@ -489,13 +491,15 @@ pub(crate) fn start_phone_if_on(app: &AppHandle, id: &str) -> Result<(), String>
     Ok(())
 }
 
-/// Starts the engines (again) of all phones that are switched on. One that cannot be started says why on its page.
-pub(crate) fn start_phones(app: &AppHandle) {
+/// Starts the engines (again) of all phones that are switched on, or only that of `only`. One that cannot be started
+/// says why on its page.
+pub(crate) fn start_phones(app: &AppHandle, only: Option<&str>) {
     let engines = app.state::<CuEngines>();
     let started = data_dir(app).and_then(|data_dir| {
         restart_phones(
             &data_dir,
             &engines,
+            only,
             |phone| prepare_in_app(app, &data_dir, phone),
             |phone, spawn| start_in_app(app, phone, spawn),
             |phone, why| {
@@ -1206,6 +1210,7 @@ mod tests {
         restart_phones(
             &folder.0,
             &engines,
+            None,
             |phone| match phone.serial.as_str() {
                 "fails" => Err("why".into()),
                 "works" => {
@@ -1235,7 +1240,35 @@ mod tests {
             ]
         );
         assert!(engines.engine(&ids[1]).goal_under_way());
-        while events.recv_timeout(PATIENCE).expect("question").1["t"] != "approve_request" {}
+        let wait = |id: &str, t: &str| loop {
+            let (from, ev) = events.recv_timeout(PATIENCE).expect(t);
+            if from == id && ev["t"] == t {
+                return ev;
+            }
+        };
+        let works = engines.engine(&ids[1]);
+        let id = wait(&ids[1], "approve_request")["id"].clone();
+        assert!(!works.take_restart());
+        works
+            .send(json!({ "t": "approve", "id": id, "decision": "deny" }))
+            .unwrap();
+        wait(&ids[1], "result");
+        assert!(works.take_restart());
+        restart_phones(
+            &folder.0,
+            &engines,
+            Some(&ids[1]),
+            |phone| folder.prepare(phone),
+            |phone, spawn| {
+                assert_eq!(phone.serial, "works");
+                start(phone, spawn);
+            },
+            |_, why| panic!("{why}"),
+        )
+        .unwrap();
+        while wait(&ids[1], "status")["state"] != "offline" {}
+        while wait(&ids[1], "status")["state"] != "ready" {}
+        assert!(!works.take_restart() && works.is_running());
         engines.stop_all(PATIENCE);
     }
 
