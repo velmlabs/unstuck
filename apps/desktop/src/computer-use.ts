@@ -1,0 +1,214 @@
+// UI bridge between the `plan6` event stream of the computer-use engine and Desktop app state.
+import type { TauriIpcDeps } from './bridge';
+import { isPlan6Event, type AppToPlan6, type Plan6App, type Plan6ToApp } from './plan6';
+
+/** Made by the app itself when the engine ends because its settings are wrong. */
+export interface CuSettingsError {
+  t: 'error';
+  error: 'settings';
+  detail: string;
+}
+
+export type CuEvent = Plan6ToApp | CuSettingsError;
+
+export interface CuState {
+  status: Extract<Plan6ToApp, { t: 'status' }> | null;
+  /** Open from its own message until its `closed`, whatever the status says. */
+  question: Extract<Plan6ToApp, { t: 'approve_request' | 'needs_you' }> | null;
+  activity: { at: number; text: string }[];
+  result: Extract<Plan6ToApp, { t: 'result' }> | null;
+  apps: Plan6App[];
+  error: { error: string; detail: string } | null;
+  /** A goal was sent and its `result` has not come yet. */
+  goalSent: boolean;
+}
+
+export const MAX_CU_ACTIVITY = 200;
+
+export function createCuState(): CuState {
+  return { status: null, question: null, activity: [], result: null, apps: [], error: null, goalSent: false };
+}
+
+/** Errors that are about one goal or one request, so the end of a goal ends them too. */
+const ENDS_WITH_RESULT: readonly string[] = ['busy', 'bad_message', 'too_late', 'failed'];
+
+export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
+  switch (event.t) {
+    case 'status': {
+      const over =
+        (event.state === 'ready' && state.error?.error === 'device') ||
+        (event.state !== 'offline' && state.error?.error === 'settings');
+      return {
+        ...state,
+        status: event,
+        error: over ? null : state.error,
+        // Offline without a goal is how the app says that the engine is gone. No result will come.
+        goalSent: event.state === 'offline' && event.goal === null ? false : state.goalSent,
+      };
+    }
+    case 'approve_request':
+    case 'needs_you':
+      return { ...state, question: event };
+    case 'closed':
+      return state.question?.id === event.id ? { ...state, question: null } : state;
+    case 'activity':
+      return { ...state, activity: [...state.activity, { at: event.at, text: event.text }].slice(-MAX_CU_ACTIVITY) };
+    case 'result':
+      return {
+        ...state,
+        result: event,
+        error: state.error && ENDS_WITH_RESULT.includes(state.error.error) ? null : state.error,
+        goalSent: false,
+      };
+    case 'apps':
+      return { ...state, apps: event.apps };
+    case 'error':
+      return {
+        ...state,
+        error: { error: event.error, detail: event.detail },
+        goalSent: event.error === 'settings' ? false : state.goalSent,
+      };
+    default:
+      // The live picture and its text boxes are not kept here.
+      return state;
+  }
+}
+
+export interface CuTransport {
+  send(cmd: AppToPlan6): Promise<void>;
+  listen(handler: (event: CuEvent) => void): Promise<() => void>;
+  /** The engine's latest reports, for a window that started listening after they were sent. */
+  snapshot?(): Promise<CuEvent[]>;
+}
+
+function isCuEvent(v: unknown): v is CuEvent {
+  if (isPlan6Event(v)) return true;
+  const e = v as Partial<CuSettingsError> | null | undefined;
+  return e?.t === 'error' && e.error === 'settings' && typeof e.detail === 'string';
+}
+
+export function createCuTransport(deps: TauriIpcDeps): CuTransport {
+  return {
+    async send(cmd: AppToPlan6): Promise<void> {
+      await deps.invoke('cu_send', { cmd });
+    },
+    async listen(handler: (event: CuEvent) => void): Promise<() => void> {
+      return deps.listen('plan6', (raw) => {
+        if (isCuEvent(raw.payload)) handler(raw.payload);
+      });
+    },
+    async snapshot(): Promise<CuEvent[]> {
+      const events = await deps.invoke<unknown[]>('cu_snapshot');
+      return Array.isArray(events) ? events.filter(isCuEvent) : [];
+    },
+  };
+}
+
+export interface CuBridge {
+  getState(): CuState;
+  subscribe(listener: (state: CuState) => void): () => void;
+  /** Starts listening and catches up on what was said before. */
+  start(): Promise<void>;
+  /** Stops listening. The engine and its goal go on. */
+  dispose(): void;
+  sendGoal(goal: string): Promise<void>;
+  /** Ends the goal. */
+  stop(): Promise<void>;
+  pause(): Promise<void>;
+  resume(): Promise<void>;
+  askApps(): Promise<void>;
+  approve(id: string, decision: 'once' | 'deny'): Promise<void>;
+  answer(id: string, reply: { text: string } | { outcome: 'done' | 'cant_solve' }): Promise<void>;
+}
+
+export function createCuBridge(transport: CuTransport): CuBridge {
+  let state = createCuState();
+  const listeners = new Set<(state: CuState) => void>();
+  let unlisten: (() => void) | null = null;
+  let started = false;
+  let generation = 0;
+
+  function setState(next: CuState): void {
+    if (next === state) return;
+    state = next;
+    for (const listener of listeners) listener(state);
+  }
+
+  const apply = (event: CuEvent): void => setState(reduceCuEvent(state, event));
+
+  return {
+    getState: () => state,
+
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+
+    async start(): Promise<void> {
+      if (started) return;
+      started = true;
+      const gen = ++generation;
+      // The snapshot is older than anything heard from now on, so live events wait for it. Otherwise it could
+      // bring back a question that has been closed since.
+      let waiting: CuEvent[] | null = [];
+      const off = await transport.listen((event) => {
+        if (waiting) waiting.push(event);
+        else apply(event);
+      });
+      if (gen !== generation) {
+        off();
+        return;
+      }
+      unlisten = off;
+      const missed = (await transport.snapshot?.().catch(() => [])) ?? [];
+      if (gen !== generation) return;
+      const events = [...missed, ...waiting];
+      waiting = null;
+      events.forEach(apply);
+    },
+
+    dispose(): void {
+      started = false;
+      generation += 1;
+      unlisten?.();
+      unlisten = null;
+    },
+
+    async sendGoal(goal: string): Promise<void> {
+      const wasSent = state.goalSent;
+      setState({
+        ...state,
+        result: null,
+        // Wrong settings stay wrong whatever is sent.
+        error: state.error?.error === 'settings' ? state.error : null,
+        activity: [],
+        goalSent: true,
+      });
+      try {
+        await transport.send({ t: 'goal', goal });
+      } catch (e) {
+        if (!wasSent) setState({ ...state, goalSent: false });
+        throw e;
+      }
+    },
+
+    stop: () => transport.send({ t: 'stop_agent' }),
+    pause: () => transport.send({ t: 'pause' }),
+    resume: () => transport.send({ t: 'resume' }),
+    askApps: () => transport.send({ t: 'apps' }),
+
+    async approve(id, decision): Promise<void> {
+      // There is no "always": every action is asked for on its own.
+      if (decision !== 'once' && decision !== 'deny') throw new Error("decision must be 'once' or 'deny'");
+      await transport.send({ t: 'approve', id, decision });
+    },
+
+    async answer(id, reply): Promise<void> {
+      await transport.send(
+        'text' in reply ? { t: 'needs_you_answer', id, text: reply.text } : { t: 'needs_you_answer', id, outcome: reply.outcome },
+      );
+    },
+  };
+}

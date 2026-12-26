@@ -1,0 +1,325 @@
+// @vitest-environment node
+import { readFileSync } from 'node:fs';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  MAX_CU_ACTIVITY,
+  createCuBridge,
+  createCuState,
+  createCuTransport,
+  reduceCuEvent,
+  type CuEvent,
+  type CuState,
+  type CuTransport,
+} from '../src/computer-use';
+import type { AppToPlan6, Plan6ErrorCode, Plan6State, Plan6ToApp } from '../src/plan6';
+
+const recorded = readFileSync(new URL('./fixtures/plan6-session.jsonl', import.meta.url), 'utf8')
+  .trim()
+  .split('\n')
+  .map((line) => JSON.parse(line) as { from: string; m: Plan6ToApp })
+  .filter((line) => line.from === 'plan6')
+  .map((line) => line.m);
+
+type Status = Extract<Plan6ToApp, { t: 'status' }>;
+const status = (state: Plan6State, goal: string | null = null): Status => ({
+  t: 'status',
+  protocol: 1,
+  state,
+  device: 'linux',
+  goal,
+  paused: false,
+  watching: false,
+  takeover: false,
+});
+const ask: Plan6ToApp = { t: 'approve_request', id: '1', text: 'Send?', details: 'all of it', seconds: 600 };
+const need: Plan6ToApp = { t: 'needs_you', id: '2', kind: 'question', text: 'Which note?', seconds: 600 };
+const closed = (id: string): Plan6ToApp => ({ t: 'closed', id, how: 'answered' });
+const result: Plan6ToApp = { t: 'result', ok: true, confirmed: false, cancelled: false, text: 'Done', seconds: 1, dollars: 0 };
+const failure = (error: Plan6ErrorCode): Plan6ToApp => ({ t: 'error', error, detail: `${error} happened` });
+const settings: CuEvent = { t: 'error', error: 'settings', detail: 'plan6.toml: bad line' };
+
+const play = (events: CuEvent[], from: CuState = createCuState()) => events.reduce(reduceCuEvent, from);
+
+function fake(snapshot?: () => Promise<CuEvent[]>) {
+  const sent: AppToPlan6[] = [];
+  let handler: ((event: CuEvent) => void) | null = null;
+  const unlisten = vi.fn(() => {
+    handler = null;
+  });
+  const transport: CuTransport = {
+    async send(cmd) {
+      sent.push(cmd);
+    },
+    async listen(h) {
+      handler = h;
+      return unlisten;
+    },
+    ...(snapshot ? { snapshot } : {}),
+  };
+  return { transport, sent, unlisten, emit: (...events: CuEvent[]) => events.forEach((e) => handler?.(e)) };
+}
+
+describe('reduceCuEvent', () => {
+  it('ends the recorded conversation with no open question and a result', () => {
+    const state = play(recorded);
+    expect(state.question).toBeNull();
+    expect(state.result).toMatchObject({ cancelled: true, ok: false });
+    expect(state.apps.map((a) => a.name)).toEqual(['bank', 'notes']);
+    expect(state.status?.state).toBe('agent');
+    expect(state.activity.at(-1)?.text).toContain('Stopped:');
+  });
+
+  it.each([ask, need])('keeps a $t open through a ready status until its own closed', (question) => {
+    const open = play([question, status('ready')]);
+    expect(open.question).toEqual(question);
+    expect(reduceCuEvent(open, closed('other'))).toBe(open);
+    expect(reduceCuEvent(open, closed((question as { id: string }).id)).question).toBeNull();
+  });
+
+  it('clears goalSent at a result, not at a status', () => {
+    const sent: CuState = { ...createCuState(), goalSent: true };
+    expect(play([status('ready')], sent).goalSent).toBe(true);
+    expect(play([status('agent', 'share'), status('ready')], sent).goalSent).toBe(true);
+    // A device that cannot be reached during a goal does not end it.
+    expect(play([status('offline', 'share')], sent).goalSent).toBe(true);
+    expect(play([result], sent).goalSent).toBe(false);
+  });
+
+  it('clears goalSent when the app says the engine is gone', () => {
+    const sent: CuState = { ...createCuState(), goalSent: true };
+    expect(play([status('offline')], sent).goalSent).toBe(false);
+    expect(play([settings], sent).goalSent).toBe(false);
+  });
+
+  it('keeps a result that is ok and not confirmed as it is', () => {
+    expect(play([result]).result).toEqual(result);
+  });
+
+  it('keeps only the latest activity', () => {
+    const lines = Array.from({ length: MAX_CU_ACTIVITY + 5 }, (_, i): CuEvent => ({ t: 'activity', at: i, text: `step ${i}` }));
+    const { activity } = play(lines);
+    expect(MAX_CU_ACTIVITY).toBe(200);
+    expect(activity).toHaveLength(MAX_CU_ACTIVITY);
+    expect(activity[0]).toEqual({ at: 5, text: 'step 5' });
+    expect(activity.at(-1)).toEqual({ at: MAX_CU_ACTIVITY + 4, text: `step ${MAX_CU_ACTIVITY + 4}` });
+  });
+
+  it('keeps a models error through the result and statuses that follow', () => {
+    expect(play([failure('models'), result, status('ready')]).error).toEqual({ error: 'models', detail: 'models happened' });
+  });
+
+  it('keeps a device error until a ready status', () => {
+    const broken = play([failure('device'), result, status('agent', 'x'), status('offline')]);
+    expect(broken.error?.error).toBe('device');
+    expect(reduceCuEvent(broken, status('ready')).error).toBeNull();
+  });
+
+  it.each(['busy', 'bad_message', 'too_late', 'failed'] as const)('keeps a %s error until a result', (code) => {
+    const broken = play([failure(code), status('ready')]);
+    expect(broken.error?.error).toBe(code);
+    expect(reduceCuEvent(broken, result).error).toBeNull();
+  });
+
+  it('keeps a settings error until a status that is not offline', () => {
+    const broken = play([settings, result, status('offline')]);
+    expect(broken.error).toEqual({ error: 'settings', detail: 'plan6.toml: bad line' });
+    expect(reduceCuEvent(broken, status('ready')).error).toBeNull();
+    expect(reduceCuEvent(broken, status('agent', 'x')).error).toBeNull();
+  });
+
+  it('leaves the state alone for the live picture', () => {
+    const state = createCuState();
+    expect(play([{ t: 'picture', n: 1, w: 2, h: 3, jpeg: 'x' }, { t: 'fields', fields: [] }, { t: 'focus', kind: null }], state)).toBe(state);
+  });
+});
+
+describe('createCuTransport', () => {
+  const bad = [{ t: 'status' }, { t: 'later_type' }, { t: 'error', error: 'other', detail: 'x' }, { t: 'error', error: 'settings' }, null];
+
+  it('sends through cu_send and passes on only events it knows, from plan6', async () => {
+    let emit: (event: { payload: unknown }) => void = () => {};
+    const invoke = vi.fn(async () => undefined);
+    const listen = vi.fn(async (_name: string, handler: typeof emit) => {
+      emit = handler;
+      return () => {};
+    });
+    const transport = createCuTransport({ invoke: invoke as never, listen: listen as never });
+
+    await transport.send({ t: 'stop_agent' });
+    expect(invoke).toHaveBeenCalledWith('cu_send', { cmd: { t: 'stop_agent' } });
+
+    const received: CuEvent[] = [];
+    await transport.listen((event) => received.push(event));
+    expect(listen).toHaveBeenCalledWith('plan6', expect.any(Function));
+    for (const payload of [...bad, status('ready'), settings]) emit({ payload });
+    expect(received).toEqual([status('ready'), settings]);
+  });
+
+  it('reads the snapshot and drops what it does not know', async () => {
+    const invoke = vi.fn(async () => [status('offline'), ...bad, settings]);
+    const transport = createCuTransport({ invoke: invoke as never, listen: async () => () => {} });
+    expect(await transport.snapshot!()).toEqual([status('offline'), settings]);
+    expect(invoke).toHaveBeenCalledWith('cu_snapshot');
+  });
+
+  it('takes a snapshot that is not a list as empty', async () => {
+    const transport = createCuTransport({ invoke: (async () => null) as never, listen: async () => () => {} });
+    expect(await transport.snapshot!()).toEqual([]);
+  });
+});
+
+describe('createCuBridge', () => {
+  it('reports states to subscribers until they leave, and listens only once', async () => {
+    const f = fake();
+    const bridge = createCuBridge(f.transport);
+    const seen: CuState[] = [];
+    const off = bridge.subscribe((s) => seen.push(s));
+    await bridge.start();
+    await bridge.start();
+
+    f.emit(status('ready'), closed('nothing'));
+    expect(seen).toHaveLength(1);
+    expect(bridge.getState()).toBe(seen[0]);
+    off();
+    f.emit(ask);
+    expect(seen).toHaveLength(1);
+
+    bridge.dispose();
+    bridge.dispose();
+    expect(f.unlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it('sends each command, and never quit or always', async () => {
+    const f = fake();
+    const bridge = createCuBridge(f.transport);
+    await bridge.sendGoal('share the note');
+    await bridge.pause();
+    await bridge.resume();
+    await bridge.stop();
+    await bridge.askApps();
+    await bridge.approve('1', 'once');
+    await bridge.approve('1', 'deny');
+    await bridge.answer('2', { text: 'the first' });
+    await bridge.answer('3', { outcome: 'cant_solve' });
+    await expect(bridge.approve('1', 'always' as never)).rejects.toThrow("'once' or 'deny'");
+
+    expect(f.sent).toEqual([
+      { t: 'goal', goal: 'share the note' },
+      { t: 'pause' },
+      { t: 'resume' },
+      { t: 'stop_agent' },
+      { t: 'apps' },
+      { t: 'approve', id: '1', decision: 'once' },
+      { t: 'approve', id: '1', decision: 'deny' },
+      { t: 'needs_you_answer', id: '2', text: 'the first' },
+      { t: 'needs_you_answer', id: '3', outcome: 'cant_solve' },
+    ]);
+  });
+
+  it('leaves a question open after an answer, until the engine closes it', async () => {
+    const f = fake();
+    const bridge = createCuBridge(f.transport);
+    await bridge.start();
+    f.emit(ask);
+    await bridge.approve('1', 'once');
+    expect(bridge.getState().question).toEqual(ask);
+    f.emit(closed('1'));
+    expect(bridge.getState().question).toBeNull();
+  });
+
+  it('clears the last goal when one is sent, and waits for its result', async () => {
+    const f = fake();
+    const bridge = createCuBridge(f.transport);
+    await bridge.start();
+    f.emit({ t: 'activity', at: 1, text: 'old' }, failure('models'), result);
+
+    await bridge.sendGoal('next');
+    expect(bridge.getState()).toMatchObject({ result: null, error: null, activity: [], goalSent: true });
+    f.emit(status('ready'));
+    expect(bridge.getState().goalSent).toBe(true);
+    f.emit(result);
+    expect(bridge.getState().goalSent).toBe(false);
+  });
+
+  it('does not wait for a goal that could not be sent, and keeps why the engine is not running', async () => {
+    const f = fake();
+    const bridge = createCuBridge({
+      ...f.transport,
+      send: async () => {
+        throw new Error('computer use is not running');
+      },
+    });
+    await bridge.start();
+    f.emit(settings);
+    await expect(bridge.sendGoal('share')).rejects.toThrow('not running');
+    expect(bridge.getState().goalSent).toBe(false);
+    expect(bridge.getState().error?.error).toBe('settings');
+  });
+
+  it('still waits for the goal under way when a second one cannot be sent', async () => {
+    let fail = false;
+    const bridge = createCuBridge({
+      ...fake().transport,
+      send: async () => {
+        if (fail) throw new Error('too many commands');
+      },
+    });
+    await bridge.sendGoal('first');
+    fail = true;
+    await expect(bridge.sendGoal('second')).rejects.toThrow('too many');
+    expect(bridge.getState().goalSent).toBe(true);
+  });
+
+  it('shows a window that opened late the status, the question and the error', async () => {
+    const bridge = createCuBridge(fake(async () => [status('needs_you', 'share'), ask, failure('device')]).transport);
+    await bridge.start();
+    expect(bridge.getState()).toMatchObject({ status: { state: 'needs_you' }, question: ask, error: { error: 'device' } });
+  });
+
+  it('applies what arrived while the snapshot was read after the snapshot', async () => {
+    let give: (events: CuEvent[]) => void = () => {};
+    const f = fake(() => new Promise((resolve) => (give = resolve)));
+    const bridge = createCuBridge(f.transport);
+    const starting = bridge.start();
+    await Promise.resolve();
+    f.emit(closed('1'), status('ready'));
+    give([status('needs_you', 'share'), ask]);
+    await starting;
+    expect(bridge.getState().question).toBeNull();
+    expect(bridge.getState().status?.state).toBe('ready');
+    // Afterwards events are applied as they come.
+    f.emit(need);
+    expect(bridge.getState().question).toEqual(need);
+  });
+
+  it('starts when the snapshot cannot be read', async () => {
+    let fail: () => void = () => {};
+    const f = fake(() => new Promise((_resolve, reject) => (fail = () => reject(new Error('not allowed')))));
+    const bridge = createCuBridge(f.transport);
+    const starting = bridge.start();
+    await Promise.resolve();
+    f.emit(status('ready'));
+    fail();
+    await starting;
+    expect(bridge.getState().status?.state).toBe('ready');
+  });
+
+  it('drops a listener and a snapshot that come after dispose', async () => {
+    const early = fake();
+    const one = createCuBridge(early.transport);
+    const first = one.start();
+    one.dispose();
+    await first;
+    expect(early.unlisten).toHaveBeenCalledTimes(1);
+
+    let give: (events: CuEvent[]) => void = () => {};
+    const late = fake(() => new Promise((resolve) => (give = resolve)));
+    const two = createCuBridge(late.transport);
+    const second = two.start();
+    await Promise.resolve();
+    two.dispose();
+    give([status('ready')]);
+    await second;
+    expect(two.getState().status).toBeNull();
+  });
+});

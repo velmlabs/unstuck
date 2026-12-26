@@ -8,6 +8,7 @@ import { sendNotification } from '@tauri-apps/plugin-notification';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import { createTauriAuth } from './auth';
 import { createTauriCloudTransport } from './cloud-api';
+import { createCuBridge, createCuTransport } from './computer-use';
 import { createTauriInboxFetch } from './inbox';
 import { createSidecarBridge, createTauriTransport, type NeedsYouPrompt, type PendingApproval } from './bridge';
 import { createTauriUpdates } from './updates';
@@ -19,6 +20,10 @@ const auth = createTauriAuth(invoke);
 const cloudTransport = createTauriCloudTransport(invoke);
 const fetchInbox = createTauriInboxFetch(invoke);
 const updates = createTauriUpdates({ invoke, listen });
+// Listens from the start, so that nothing computer use says is missed. A window that may not read the snapshot
+// goes on without it.
+const computerUse = createCuBridge(createCuTransport({ invoke, listen }));
+void computerUse.start().catch(() => undefined);
 
 const params = new URLSearchParams(window.location.search);
 const rawKind = params.get('window');
