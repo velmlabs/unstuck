@@ -6,6 +6,8 @@ export * from './viewer';
 export * from './relay';
 export * from './e2e';
 export * from './alerts';
+export * from './device-words';
+export * from './device-keys';
 export * from './guard';
 export {
   DESKTOP_CHUNK_BYTES,
