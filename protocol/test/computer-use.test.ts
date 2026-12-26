@@ -53,8 +53,12 @@ describe('computer-use messages', () => {
     expect(parseControllerMessage(goal)).toBeNull();
   });
 
-  it.each([undefined, NaN])('refuses %s', (at) => {
-    expect(parseControllerMessage(at)).toBeNull();
+  it.each([undefined, NaN])('refuses a non-object: %s', (v) => {
+    expect(parseControllerMessage(v)).toBeNull();
+    expect(parseDesktopMessage(v)).toBeNull();
+  });
+
+  it.each([NaN, Infinity])('refuses a non-finite time: %s', (at) => {
     expect(parseDesktopMessage({ t: 'activity', device: THIS_COMPUTER, goal: 'goal-0001', at, text: 'x' })).toBeNull();
   });
 });

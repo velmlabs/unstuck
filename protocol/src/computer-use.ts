@@ -41,6 +41,7 @@ const oneOf = <T extends string>(...values: T[]) => Type.Union(values.map((v) =>
 const chars = (max: number) => new RegExp(`^\\P{Cs}{1,${max}}$`, 'u');
 const DEVICE = chars(128);
 /** TypeBox counts UTF-16 units, so the lengths of a controller's strings are checked here instead. */
+// Every new free string field of a controller message must be listed here, or it has no limit.
 const CONTROLLER_LENGTHS: Record<string, RegExp> = { device: DEVICE, goal: chars(4000), question: chars(128), text: chars(4000) };
 
 // Controller messages are strict: they come from outside and make the desktop act.
