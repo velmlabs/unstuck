@@ -209,18 +209,21 @@ export interface CuBridge {
 export interface CuBridgeOptions {
   /** False in the question windows: only the main window may start and stop the live picture, and end a pause. */
   controlsPicture?: boolean;
+  /** Looks again for a device that is not connected, while somebody waits for its picture. */
+  looksAgain?: boolean;
 }
 
-/** How often a device that is not connected is looked for while somebody waits for its picture. */
 const LOOK_AGAIN_MS = 3000;
 
 /** Longer than this, what ends the person's turn does not wait for their input. */
 const INPUT_WAIT_MS = 3000;
 /** A picture that comes sooner after an input can have been taken before it. */
 const PICTURE_TAKES_MS = 300;
+/** Longer than this, a pause that was to end does not keep the buttons away. */
+const RESUME_TAKES_MS = 5000;
 
 /** The bridge to one device. */
-export function createCuBridge(transport: CuTransport, { controlsPicture = true }: CuBridgeOptions = {}): CuBridge {
+export function createCuBridge(transport: CuTransport, { controlsPicture = true, looksAgain = false }: CuBridgeOptions = {}): CuBridge {
   let state = createCuState();
   const listeners = new Set<(state: CuState) => void>();
   const eventListeners = new Set<(event: CuEvent) => void>();
@@ -240,12 +243,18 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
   let working: { done: Promise<void>; end: () => void } | null = null;
   /** A resume that waits for the input. */
   let pendingResume: { done: Promise<void>; callOff: () => void } | null = null;
+  let resumeTakesLong: ReturnType<typeof setTimeout> | undefined;
   let lookingAgain: ReturnType<typeof setInterval> | undefined;
 
   function setState(next: CuState): void {
     if (next === state) return;
     state = next;
     for (const listener of listeners) listener(state);
+  }
+
+  function setResuming(resuming: CuState['resuming']): void {
+    clearTimeout(resumeTakesLong);
+    if (state.resuming !== resuming) setState({ ...state, resuming });
   }
 
   const apply = (event: CuEvent): void => {
@@ -268,7 +277,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
     setState(reduceCuEvent(state, event));
     if (event.t === 'status' && !event.paused) {
       if (wasPaused) pendingResume?.callOff();
-      if (!pendingResume && state.resuming) setState({ ...state, resuming: null });
+      if (!pendingResume) setResuming(null);
       if (wasPaused && state.pausedByTakeover) setState({ ...state, pausedByTakeover: false });
     }
     if (event.t === 'result' || state.status?.state === 'offline' || !hasGoal()) endPause();
@@ -287,7 +296,8 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
   /** Nothing of a pause is left for what comes next. */
   function endPause(): void {
     pendingResume?.callOff();
-    if (state.resuming || state.pausedByTakeover) setState({ ...state, resuming: null, pausedByTakeover: false });
+    setResuming(null);
+    if (state.pausedByTakeover) setState({ ...state, pausedByTakeover: false });
   }
 
   /** What the person typed just before still arrives. */
@@ -314,24 +324,28 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
         try {
           await transport.send({ t: 'resume' });
         } catch (e) {
-          setState({ ...state, resuming: null, pausedByTakeover });
+          setResuming(null);
+          setState({ ...state, pausedByTakeover });
           throw e;
         }
+        if (!state.status?.paused) setResuming(null);
+        else if (state.resuming) resumeTakesLong = setTimeout(() => setResuming(null), RESUME_TAKES_MS);
       }),
       callOff() {
         pendingResume = null;
         stopWaiting();
-        setState({ ...state, resuming: null });
+        setResuming(null);
       },
     };
     pendingResume = mine;
-    setState({ ...state, resuming: how });
+    setResuming(how);
     return mine.done;
   }
 
   async function pause(byTakeover: boolean): Promise<void> {
     pendingResume?.callOff();
-    setState({ ...state, resuming: null, pausedByTakeover: byTakeover });
+    setResuming(null);
+    setState({ ...state, pausedByTakeover: byTakeover });
     try {
       await transport.send({ t: 'pause' });
     } catch (e) {
@@ -365,7 +379,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
 
   /** The engine looks for a lost device only when it gets a goal or is asked for the picture. */
   function lookAgainWhileOffline(): void {
-    if (started && watching && state.status?.state === 'offline') {
+    if (looksAgain && started && watching && state.status?.state === 'offline') {
       lookingAgain ??= setInterval(sayWatchAgain, LOOK_AGAIN_MS);
     } else {
       clearInterval(lookingAgain);
@@ -432,6 +446,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
       unlisten?.();
       unlisten = null;
       pendingResume?.callOff();
+      setResuming(null);
       lookAgainWhileOffline();
     },
 
@@ -554,7 +569,8 @@ export function createCuHub(transport: CuHubTransport, options?: CuBridgeOptions
           return (await snapshot()).filter((e) => e.device === id).map((e) => e.event);
         },
       },
-      options,
+      // This computer can only be waiting for the person, and each look would ask them for permission again.
+      { ...options, looksAgain: id !== HERE },
     );
     bridges.set(id, bridge);
     bridge.subscribe((state) => takeQuestion(id, state.question));

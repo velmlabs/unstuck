@@ -327,7 +327,7 @@ function Limits({ settings, disabled, onSave }: LimitsProps) {
   );
 }
 
-function Logs({ api, disabled, onChange }: { api: CuSettingsApi; disabled: boolean; onChange: CuSettingsProps['onChange'] }) {
+export function Logs({ api, disabled, onChange }: { api: CuSettingsApi; disabled: boolean; onChange: CuSettingsProps['onChange'] }) {
   const [folder, setFolder] = useState('');
   const [confirming, setConfirming] = useState(false);
   const [deleted, setDeleted] = useState(false);

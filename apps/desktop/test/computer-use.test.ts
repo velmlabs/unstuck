@@ -330,6 +330,32 @@ describe('createCuHub', () => {
     expect(f.sent).toEqual([]);
   });
 
+  it.each([
+    ['here', 'macos', 0],
+    ['phone-1', 'android', 3],
+  ] as const)('asks for the picture of %s again while it is offline only when it is a phone', async (id, platform, times) => {
+    vi.useFakeTimers();
+    try {
+      const f = fakeHub();
+      const hub = createCuHub(f.transport);
+      await hub.start();
+      const said = (state: Plan6State, watching: boolean): CuEvent => ({ ...status(state), device: platform, watching });
+      await hub.device(id).watch(true);
+      await vi.advanceTimersByTimeAsync(0);
+      f.emit(id, said('offline', true));
+      f.sent.length = 0;
+      await vi.advanceTimersByTimeAsync(9000);
+      expect(f.sent).toHaveLength(times);
+      // The engine that "Start it again" brings knows nothing of the picture.
+      f.sent.length = 0;
+      f.emit(id, said('ready', false));
+      expect(f.sent).toEqual([[id, { t: 'watch', on: true }]]);
+      hub.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('goes on without a snapshot, and stops listening', async () => {
     const f = fakeHub(() => Promise.reject(new Error('not allowed')));
     const hub = createCuHub(f.transport);
@@ -512,6 +538,22 @@ describe('createCuBridge', () => {
       void bridge.resume('give back');
       await vi.advanceTimersByTimeAsync(0);
       expect(f.sent).toEqual([{ t: 'resume' }]);
+    });
+
+    it('does not say it for ever when there is no pause, or one that does not end', async () => {
+      const { f, bridge } = await typed();
+      f.emit(working);
+      void bridge.resume('give back');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridge.getState().resuming).toBeNull();
+
+      f.emit(held);
+      void bridge.resume('give back');
+      await vi.advanceTimersByTimeAsync(4900);
+      expect(bridge.getState().resuming).toBe('give back');
+      await vi.advanceTimersByTimeAsync(100);
+      expect(bridge.getState().resuming).toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
     });
 
     it('keeps the pause when the resume or the pause is refused', async () => {
@@ -745,7 +787,7 @@ describe('createCuBridge', () => {
 
     async function watching(options?: Parameters<typeof createCuBridge>[1]) {
       const f = fake();
-      const bridge = createCuBridge(f.transport, options);
+      const bridge = createCuBridge(f.transport, { looksAgain: true, ...options });
       await bridge.start();
       await bridge.watch(true);
       f.emit(watched(true));
@@ -791,7 +833,7 @@ describe('createCuBridge', () => {
       const send = vi.fn(async () => {
         throw new Error('computer use is not running');
       });
-      const bridge = createCuBridge({ ...f.transport, send });
+      const bridge = createCuBridge({ ...f.transport, send }, { looksAgain: true });
       await bridge.start();
       f.emit(offline);
       await bridge.watch(true).catch(() => undefined);

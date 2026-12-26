@@ -24,9 +24,16 @@ interface FoundPhoneInfo {
   state: 'ready' | 'unauthorized' | 'offline';
 }
 
+/** What this build has the programs for. */
+export interface CuSupport {
+  computer: boolean;
+  phones: boolean;
+}
+
 export interface CuDevicesApi {
   /** This computer first. */
   list(): Promise<CuDevice[]>;
+  support(): Promise<CuSupport>;
   /** `adb` is false when this computer has none. Can take 5 seconds. */
   findPhones(): Promise<{ adb: boolean; phones: FoundPhone[] }>;
   /** Whether the person has agreed that text, pictures and sound of a phone go to the model services. */
@@ -46,6 +53,7 @@ export interface CuDevicesApi {
 export function createCuDevicesApi(invoke: TauriIpcDeps['invoke']): CuDevicesApi {
   return {
     list: () => invoke<CuDevice[]>('cu_devices'),
+    support: () => invoke<CuSupport>('cu_support'),
     findPhones: () => invoke<{ adb: boolean; phones: FoundPhone[] }>('cu_find_phones'),
     phoneConsent: () => invoke<boolean>('cu_phone_consent'),
     givePhoneConsent: () => invoke<void>('cu_give_phone_consent'),
@@ -92,7 +100,7 @@ export function phoneSettingsApi(id: string, shared: CuSettingsApi, devices: CuD
   };
 }
 
-export type CuDeviceLabel = 'Ready' | 'Working' | 'Needs you' | 'Paused' | 'Taken over' | 'Off' | 'Not connected';
+export type CuDeviceLabel = 'Ready' | 'Working' | 'Needs you' | 'Paused' | 'Taken over' | 'Off' | 'Not connected' | 'Not available';
 
 /** The state of a device in words. */
 export function deviceLabel(enabled: boolean, { status, question, takeover, goalSent }: CuState): CuDeviceLabel {

@@ -97,7 +97,7 @@ const phone = (id: string, more: Partial<CuDevice> = {}): CuDevice => ({
 
 /** The devices as Rust keeps them. This computer is what `settings` says. */
 function fakeDevices(settings: ReturnType<typeof fakeSettings>['rust'], phones: CuDevice[]) {
-  const rust = { phones, consent: true, adb: true, found: [] as FoundPhone[], inUse: false };
+  const rust = { support: { computer: true, phones: true }, phones, consent: true, adb: true, found: [] as FoundPhone[], inUse: false };
   const api = {
     list: vi.fn(async () => {
       const { apps, max_steps, max_dollars, enabled } = settings.settings;
@@ -106,6 +106,7 @@ function fakeDevices(settings: ReturnType<typeof fakeSettings>['rust'], phones: 
         ...rust.phones,
       ]);
     }),
+    support: vi.fn(async () => ({ ...rust.support })),
     findPhones: vi.fn(async () => structuredClone({ adb: rust.adb, phones: rust.found })),
     phoneConsent: vi.fn(async () => rust.consent),
     givePhoneConsent: vi.fn(async () => void (rust.consent = true)),
@@ -178,7 +179,7 @@ const kept = (device: string, question: Plan6ToApp) => ({
 });
 
 /** The app in one of its windows, with the engine and Rust's kept question played by the test. */
-async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?: boolean; settings?: Partial<CuSettings>; phones?: CuDevice[]; windowSeen?: WindowSeen; prepare?: (settings: ReturnType<typeof fakeSettings>) => void } = {}) {
+async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?: boolean; settings?: Partial<CuSettings>; phones?: CuDevice[]; support?: { computer: boolean; phones: boolean }; windowSeen?: WindowSeen; prepare?: (settings: ReturnType<typeof fakeSettings>) => void } = {}) {
   const sent: AppToPlan6[] = [];
   /** The device of each command in `sent`. */
   const sentTo: string[] = [];
@@ -204,6 +205,7 @@ async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?
   const settings = fakeSettings(opts.settings ?? { enabled: true, apps: ['Notes'] });
   opts.prepare?.(settings);
   const devices = fakeDevices(settings.rust, opts.phones ?? []);
+  if (opts.support) devices.rust.support = opts.support;
   const openExternal = vi.fn(async () => undefined);
   const auth = createFakeAuth();
   if (!opts.signedOut) {
@@ -525,7 +527,7 @@ describe('Computer use before it is switched on', () => {
     const app = await openScreen({ settings: {} });
     expect(container.textContent).toContain('works in the apps on this computer');
     expect(container.textContent).toContain(PRIVACY);
-    expect(container.textContent).toContain('come without the program');
+    expect(container.textContent).not.toContain('come without the program');
     expect(box('Switch on computer use')!.checked).toBe(false);
     expect(goalBox()).toBeNull();
     expect(app.sent).toEqual([]);
@@ -1385,6 +1387,81 @@ describe('Devices page', () => {
     await act(async () => void list.dispatchEvent(new Event('scroll', { bubbles: true })));
     await app.emit({ t: 'activity', at: 3, text: 'three' });
     expect(top).toBe(100);
+  });
+});
+
+describe('A build without the engine', () => {
+  const NONE = { computer: false, phones: false };
+  const NO_PHONES = "This version of Unstuck can't use phones yet.";
+  const NO_COMPUTER = "This version of Unstuck can't use this computer yet.";
+  const pane = () => container.querySelector('.device-pane')!;
+  const controls = () => [...pane().querySelectorAll('button, input, a, textarea')].map((el) => el.textContent);
+
+  it.each([
+    ['off', false],
+    ['on, from an older build', true],
+  ])('says so in place of the switch when this computer is %s', async (_what, enabled) => {
+    const app = await openScreen({ support: NONE, settings: { enabled, apps: ['Notes'] } });
+    await app.emit(status('offline'), { t: 'error', error: 'settings', detail: NO_PROGRAM });
+    expect(pane().textContent).toBe(`This computerNot available${NO_COMPUTER}`);
+    expect(controls()).toEqual([]);
+    expect(cardOf('This computer').textContent).toBe('This computerNot availablemacOS');
+    expect(app.sent).toEqual([]);
+  });
+
+  it.each([
+    ['the engine', NONE],
+    ['only the driver', { computer: true, phones: false }],
+  ])('takes nobody through the steps for a phone without %s', async (_what, support) => {
+    vi.useFakeTimers();
+    const app = await openScreen({ support });
+    await click('+ Add a phone');
+    await wait(10_000);
+    expect(pane().textContent).toBe(`Add a phoneCancel${NO_PHONES}`);
+    expect(controls()).toEqual(['Cancel']);
+    expect(app.devices.api.phoneConsent).not.toHaveBeenCalled();
+    expect(app.devices.api.findPhones).not.toHaveBeenCalled();
+    await click('Cancel');
+    expect(title()).toBe('This computer');
+    expect(pane().textContent!.includes(NO_COMPUTER)).toBe(!support.computer);
+    expect(goalBox() !== null).toBe(support.computer);
+  });
+
+  it('keeps the phones of an older build, to delete their logs and to remove them', async () => {
+    const app = await openScreen({ support: NONE, phones: [A, { ...B, enabled: false }] });
+    expect(listed().map(([name, , state]) => [name, state])).toEqual([
+      ['This computer', 'Not available'],
+      ['Brand A', 'Not available'],
+      ['Brand B', 'Not available'],
+    ]);
+    await choose('Brand A');
+    expect(pane().textContent).toContain(NO_PHONES);
+    expect(pane().querySelector('img, textarea, [role="switch"], .live-picture')).toBeNull();
+    expect(pane().textContent).toContain('/computer-use/phone-a/runs');
+    await click('Delete logs and pictures');
+    await click('Delete');
+    expect(app.devices.api.deleteRuns).toHaveBeenCalledWith('phone-a');
+    expect(pane().textContent).toContain('Logs and pictures were deleted.');
+
+    app.devices.rust.inUse = true;
+    await click('Remove this phone');
+    await click('Remove');
+    expect(alertText()).toContain('in use');
+    app.devices.rust.inUse = false;
+    await click('Remove this phone');
+    await click('Remove');
+    expect(listed().map(([name]) => name)).toEqual(['This computer', 'Brand B']);
+    expect(app.sent).toEqual([]);
+  });
+
+  it('shows no device before it knows', async () => {
+    let answer = (_: typeof NONE) => undefined as void;
+    const app = await open('main', { settings: { enabled: true } });
+    app.devices.api.support.mockImplementationOnce(() => new Promise((resolve) => void (answer = resolve)));
+    await goTo('Devices');
+    expect(container.querySelector('.device-card, .device-pane, .device-add')).toBeNull();
+    await act(async () => answer(NONE));
+    expect(pane().textContent).toContain(NO_COMPUTER);
   });
 });
 
@@ -2336,10 +2413,11 @@ describe('createCuDevicesApi', () => {
   it('calls the commands with the names Rust gives their arguments', async () => {
     const phone: CuDevice = { id: 'phone-1', kind: 'phone', name: 'Pixel 7', apps: [], max_steps: 60, max_dollars: 0.25, enabled: true };
     const found = { adb: true, phones: [{ serial: 'A', model: 'Pixel 7', state: 'ready', added: false }] };
-    const answers: Record<string, unknown> = { cu_devices: [phone], cu_find_phones: found, cu_phone_consent: false, cu_add_phone: 'phone-1' };
+    const answers: Record<string, unknown> = { cu_devices: [phone], cu_support: { computer: true, phones: false }, cu_find_phones: found, cu_phone_consent: false, cu_add_phone: 'phone-1' };
     const invoke = vi.fn(async (cmd: string) => answers[cmd]);
     const api = createCuDevicesApi(invoke as never);
     expect(await api.list()).toEqual([phone]);
+    expect(await api.support()).toEqual({ computer: true, phones: false });
     expect(await api.findPhones()).toEqual(found);
     expect(await api.phoneConsent()).toBe(false);
     await api.givePhoneConsent();
@@ -2349,6 +2427,7 @@ describe('createCuDevicesApi', () => {
     await api.remove('phone-1');
     expect(invoke.mock.calls).toEqual([
       ['cu_devices'],
+      ['cu_support'],
       ['cu_find_phones'],
       ['cu_phone_consent'],
       ['cu_give_phone_consent'],

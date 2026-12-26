@@ -170,6 +170,25 @@ export function AddPhone({ devices, api, onOpenLink, onClose, onChanged, onAdded
   );
 }
 
+export const NO_PHONES = "This version of Unstuck can't use phones yet.";
+
+/** In place of the steps, which would lead nowhere. */
+export function NoPhones({ onClose }: { onClose: () => void }) {
+  return (
+    <section className="card stack" aria-labelledby="add-phone-title">
+      <div className="between">
+        <h2 id="add-phone-title" className="device-title">
+          Add a phone
+        </h2>
+        <button type="button" className="btn btn-sm" onClick={onClose}>
+          Cancel
+        </button>
+      </div>
+      <span>{NO_PHONES}</span>
+    </section>
+  );
+}
+
 interface FoundProps {
   phone: FoundPhone;
   name: string;

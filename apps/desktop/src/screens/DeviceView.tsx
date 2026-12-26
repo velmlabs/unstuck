@@ -6,7 +6,8 @@ import type { CuSettingsApi } from '../cu-settings';
 import { ANSWER_AFTER_MS } from '../cu-question';
 import { isMac } from '../platform';
 import { mayMoveFocus } from '../window';
-import { CuSettings, CuSwitch, useCuSettings, type CuSettingsProps } from './CuSettings';
+import { CuSettings, CuSwitch, Logs, useCuSettings, type CuSettingsProps } from './CuSettings';
+import { NO_PHONES } from './AddPhone';
 import { DeviceBadge } from './LiveDevices';
 
 export interface DeviceViewProps {
@@ -516,6 +517,41 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   );
 }
 
+/** A device that this build has no program for. A phone can be left from another build. */
+export function UnavailableDevice({ device, settingsApi, devicesApi, onRemoved }: Pick<DeviceViewProps, 'device' | 'settingsApi' | 'devicesApi' | 'onRemoved'>) {
+  const isPhone = device.kind === 'phone';
+  return (
+    <div className="stack device-settings">
+      <section className="card stack" aria-label={device.name}>
+        <div className="between">
+          <h2 className="device-title">{device.name}</h2>
+          <DeviceBadge label="Not available" />
+        </div>
+        <span>{isPhone ? NO_PHONES : "This version of Unstuck can't use this computer yet."}</span>
+      </section>
+      {isPhone ? <LeftPhone device={device} settingsApi={settingsApi} devicesApi={devicesApi} onRemoved={onRemoved} /> : null}
+    </div>
+  );
+}
+
+function LeftPhone({ device, settingsApi, devicesApi, onRemoved }: Parameters<typeof UnavailableDevice>[0]) {
+  const api = useMemo(() => phoneSettingsApi(device.id, settingsApi, devicesApi), [device.id, settingsApi, devicesApi]);
+  const { error, busy, change } = useCuSettings(api);
+  return (
+    <>
+      {error ? <Alert>{error}</Alert> : null}
+      <Logs api={api} disabled={busy} onChange={change} />
+      <RemovePhone
+        name={device.name}
+        busy={busy}
+        onRemove={async () => {
+          if (await change(() => devicesApi.remove(device.id), true)) onRemoved();
+        }}
+      />
+    </>
+  );
+}
+
 function Alert({ children }: { children: ReactNode }) {
   return (
     <div className="error-banner" role="alert">
@@ -536,8 +572,7 @@ function FirstRun({ disabled, onSwitchOn }: { disabled: boolean; onSwitchOn: () 
       </strong>
       <CuSwitch phone={false} on={false} disabled={disabled} onChange={() => void onSwitchOn()} />
       <p className="muted" style={{ margin: 0 }}>
-        After that you add your model keys and tick the apps that the agent may use. Some copies of Unstuck come without the
-        program that computer use needs. It can&apos;t be switched on there.
+        After that you add your model keys and tick the apps that the agent may use.
       </p>
     </>
   );

@@ -35,6 +35,7 @@
     "allow-cu-has-model-key",
     "allow-cu-delete-runs",
     "allow-cu-devices",
+    "allow-cu-support",
     "allow-cu-find-phones",
     "allow-cu-phone-consent",
     "allow-cu-give-phone-consent",

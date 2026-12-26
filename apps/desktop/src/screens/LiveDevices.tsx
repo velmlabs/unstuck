@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import type { CuBridge, CuHub, CuOpenQuestion } from '../computer-use';
-import { deviceLabel, deviceToOpen, type CuDevice, type CuDeviceLabel, type CuDevicesApi } from '../cu-devices';
+import type { CuBridge, CuHub, CuOpenQuestion, CuState } from '../computer-use';
+import { deviceLabel, deviceToOpen, type CuDevice, type CuDeviceLabel, type CuDevicesApi, type CuSupport } from '../cu-devices';
 import type { CuSettingsApi } from '../cu-settings';
-import { AddPhone } from './AddPhone';
-import { DeviceView } from './DeviceView';
+import { AddPhone, NoPhones } from './AddPhone';
+import { DeviceView, UnavailableDevice } from './DeviceView';
 import { mayMoveFocus } from '../window';
 
 export interface LiveDevicesProps {
@@ -23,6 +23,7 @@ const LAST_DEVICE = 'cu-device';
 /** This computer and the phones that the agent can work on: a card for each, and the one that is chosen. */
 export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOpenLink, drafts }: LiveDevicesProps) {
   const [devices, setDevices] = useState<CuDevice[] | null>(null);
+  const [support, setSupport] = useState<CuSupport>({ computer: false, phones: false });
   const [error, setError] = useState<string | null>(null);
   const [chosen, setChosen] = useState<string>();
   const [adding, setAdding] = useState(false);
@@ -32,10 +33,11 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
 
   const refresh = useCallback(async () => {
     try {
-      const next = await devicesApi.list();
+      const [next, parts] = await Promise.all([devicesApi.list(), devicesApi.support()]);
+      setSupport(parts);
       setDevices(next);
       setError(null);
-      const labelOf = (d: CuDevice) => deviceLabel(d.enabled, hub.device(d.id).getState());
+      const labelOf = (d: CuDevice) => labelIn(parts, d, hub.device(d.id).getState());
       // Only once: what happens on another device later does not take the page away from the person.
       setChosen((before) => before ?? deviceToOpen(next, labelOf, sessionStorage.getItem(LAST_DEVICE)));
     } catch (err) {
@@ -80,7 +82,7 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
           <ul className="device-list" aria-label="Devices">
             {devices.map((d) => (
               <li key={d.id}>
-                <DeviceCard device={d} bridge={hub.device(d.id)} chosen={!adding && d === device} onChoose={() => choose(d.id)} />
+                <DeviceCard device={d} bridge={hub.device(d.id)} support={support} chosen={!adding && d === device} onChoose={() => choose(d.id)} />
               </li>
             ))}
             <li>
@@ -90,7 +92,9 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
             </li>
           </ul>
           <div className="device-pane" ref={pane} tabIndex={-1}>
-            {adding ? (
+            {adding && !support.phones ? (
+              <NoPhones onClose={() => setAdding(false)} />
+            ) : adding ? (
               <AddPhone
                 devices={devices}
                 api={devicesApi}
@@ -101,6 +105,14 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
                   choose(id);
                   focusPane();
                 }}
+              />
+            ) : !isSupported(support, device) ? (
+              <UnavailableDevice
+                key={device.id}
+                device={device}
+                settingsApi={settingsApi}
+                devicesApi={devicesApi}
+                onRemoved={() => handleRemoved(device.id)}
               />
             ) : (
               <DeviceView
@@ -123,6 +135,11 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
   );
 }
 
+const isSupported = (support: CuSupport, { kind }: CuDevice) => (kind === 'phone' ? support.phones : support.computer);
+
+const labelIn = (support: CuSupport, device: CuDevice, state: CuState): CuDeviceLabel =>
+  isSupported(support, device) ? deviceLabel(device.enabled, state) : 'Not available';
+
 const SYSTEMS = { android: 'Phone', linux: 'Linux', macos: 'macOS', windows: 'Windows' };
 const BADGES: Record<CuDeviceLabel, string> = {
   Ready: 'ready',
@@ -132,6 +149,7 @@ const BADGES: Record<CuDeviceLabel, string> = {
   'Taken over': 'agent',
   Off: 'offline',
   'Not connected': 'offline',
+  'Not available': 'offline',
 };
 
 export function DeviceBadge({ label }: { label: CuDeviceLabel }) {
@@ -141,11 +159,12 @@ export function DeviceBadge({ label }: { label: CuDeviceLabel }) {
 interface DeviceCardProps {
   device: CuDevice;
   bridge: CuBridge;
+  support: CuSupport;
   chosen: boolean;
   onChoose: () => void;
 }
 
-function DeviceCard({ device, bridge, chosen, onChoose }: DeviceCardProps) {
+function DeviceCard({ device, bridge, support, chosen, onChoose }: DeviceCardProps) {
   const state = useSyncExternalStore(bridge.subscribe, bridge.getState);
   const here = state.status ? SYSTEMS[state.status.device] : 'Computer';
   const apps = device.apps.length;
@@ -153,10 +172,11 @@ function DeviceCard({ device, bridge, chosen, onChoose }: DeviceCardProps) {
     <button type="button" className="device-card" aria-current={chosen || undefined} onClick={onChoose}>
       <span className="device-card-head">
         <strong title={device.name}>{device.name}</strong>
-        <DeviceBadge label={deviceLabel(device.enabled, state)} />
+        <DeviceBadge label={labelIn(support, device, state)} />
       </span>
       <small>
-        {device.kind === 'phone' ? 'Phone' : here} · {apps || 'no'} {apps === 1 ? 'app' : 'apps'} allowed
+        {device.kind === 'phone' ? 'Phone' : here}
+        {isSupported(support, device) ? ` · ${apps || 'no'} ${apps === 1 ? 'app' : 'apps'} allowed` : null}
       </small>
     </button>
   );

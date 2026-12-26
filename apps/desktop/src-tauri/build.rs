@@ -28,6 +28,7 @@ const COMMANDS: &[&str] = &[
     "cu_has_model_key",
     "cu_delete_runs",
     "cu_devices",
+    "cu_support",
     "cu_find_phones",
     "cu_phone_consent",
     "cu_give_phone_consent",

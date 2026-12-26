@@ -202,18 +202,41 @@ struct Tools {
 
 impl Tools {
     fn find(app: &AppHandle) -> Result<Self, String> {
-        let folder = driver_folder(app)?;
         Ok(Self {
             program: installed_program().ok_or(NO_PROGRAM)?,
-            driver: find_driver(&folder, std::env::var_os(DRIVER_VARIABLE)).ok_or(NO_DRIVER)?,
+            driver: installed_driver(app).ok_or(NO_DRIVER)?,
             adb: adb::find().ok_or(NO_ADB)?,
         })
+    }
+}
+
+/// What this build has the programs for.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Support {
+    computer: bool,
+    phones: bool,
+}
+
+impl Support {
+    fn new(program: Option<PathBuf>, driver: Option<PathBuf>) -> Self {
+        Self {
+            computer: program.is_some(),
+            phones: program.is_some() && driver.is_some(),
+        }
+    }
+
+    fn find(app: &AppHandle) -> Self {
+        Self::new(installed_program(), installed_driver(app))
     }
 }
 
 /// Not always the folder of the app's own program: on a Mac and on Linux the installers put it elsewhere.
 fn driver_folder<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     app.path().resource_dir().map_err(|e| e.to_string())
+}
+
+fn installed_driver(app: &AppHandle) -> Option<PathBuf> {
+    find_driver(&driver_folder(app).ok()?, std::env::var_os(DRIVER_VARIABLE))
 }
 
 fn find_driver(folder: &Path, named: Option<OsString>) -> Option<PathBuf> {
@@ -495,7 +518,11 @@ fn start_in_app(app: &AppHandle, phone: &Phone, spawn: CuSpawn) {
     app.state::<CuEngines>().start(app, id, name, spawn);
 }
 
+/// Starts the engine of a phone (again) if it is switched on and this build has it.
 pub(crate) fn start_phone_if_on(app: &AppHandle, id: &str) -> Result<(), String> {
+    if !Support::find(app).phones {
+        return Ok(());
+    }
     let data_dir = data_dir(app)?;
     let mut list = Phones::load(&data_dir)?;
     let phone = list.get_mut(id)?;
@@ -533,6 +560,11 @@ pub(crate) fn start_phones(app: &AppHandle, only: Option<&str>) {
 #[tauri::command]
 pub async fn cu_devices(app: AppHandle) -> Result<Vec<Device>, String> {
     alone_in_background(app, |app| list(&data_dir(app)?)).await
+}
+
+#[tauri::command]
+pub async fn cu_support(app: AppHandle) -> Support {
+    Support::find(&app)
 }
 
 /// Not `alone`, since adb can take seconds: a change of a device does not wait for it.
@@ -978,6 +1010,22 @@ mod tests {
         assert!(named.is_absolute() && named.ends_with("Cargo.toml"));
     }
 
+    #[test]
+    fn phones_need_the_engine_and_the_driver() {
+        let file = || Some(PathBuf::from("there"));
+        for (program, driver, computer, phones) in [
+            (file(), file(), true, true),
+            (file(), None, true, false),
+            (None, file(), false, false),
+            (None, None, false, false),
+        ] {
+            assert_eq!(
+                serde_json::to_value(Support::new(program, driver)).unwrap(),
+                json!({ "computer": computer, "phones": phones })
+            );
+        }
+    }
+
     // On Windows both are the same folder, and on a Mac there is none outside of an installed app.
     #[cfg(target_os = "linux")]
     #[test]
@@ -1313,6 +1361,7 @@ mod tests {
     fn only_the_main_window_may_use_the_device_commands() {
         let commands = [
             "devices",
+            "support",
             "find-phones",
             "phone-consent",
             "give-phone-consent",

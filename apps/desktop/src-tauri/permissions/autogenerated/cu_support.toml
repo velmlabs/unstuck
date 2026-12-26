@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-support"
+description = "Enables the cu_support command without any pre-configured scope."
+commands.allow = ["cu_support"]
+
+[[permission]]
+identifier = "deny-cu-support"
+description = "Denies the cu_support command without any pre-configured scope."
+commands.deny = ["cu_support"]
