@@ -223,7 +223,7 @@ describe('keyed desktop handshake', () => {
   it('a context that has no place in the layout makes both sides throw', async () => {
     const { controller, desktop, desktopPair, desktopPublicKey, devices } = await pair();
     const long = 'é'.repeat(32_768); // 65,536 bytes
-    for (const change of [{ sessionId: long }, { profile: long }, { purpose: 'other' as 'browser' }]) {
+    for (const change of [{ sessionId: long }, { profile: long }, { purpose: 'other' as 'browser' }, { purpose: 'constructor' as 'browser' }]) {
       const bad = { ...ctx, ...change };
       await expect(keyedDesktopAccept({ desktopPrivateKey: desktopPair.privateKey, desktopPublicKey, controllerPublicKey: controller.publicKey, ctx: bad })).rejects.toThrow(RangeError);
       await expect(controller.finish({ desktopPublicKey, hello: desktop.hello, deviceKey: devices[0]!.key, ctx: bad })).rejects.toThrow(RangeError);
@@ -236,6 +236,40 @@ describe('keyed desktop handshake', () => {
     const short = new Uint8Array(31).fill(0xab);
     await expect(controller.finish({ desktopPublicKey, hello: desktop.hello, deviceKey: short, ctx })).rejects.toThrow(refused);
     await expect(desktop.identify(agent.confirm, [...devices, { id: 'aaaaaaaa', key: short }])).rejects.toThrow(refused);
+  });
+
+  it('finish works once: a later or concurrent call throws, so no two channels share keys and nonces', async () => {
+    const { controller, desktop, desktopPublicKey, devices } = await pair();
+    const again = () => controller.finish({ desktopPublicKey, hello: desktop.hello, deviceKey: devices[0]!.key, ctx });
+    await expect(again()).rejects.toThrow('already used');
+    const fresh = await createKeyedController();
+    const both = await Promise.allSettled([1, 2].map(() => fresh.finish({ desktopPublicKey, hello: desktop.hello, deviceKey: devices[0]!.key, ctx })));
+    expect(both.map((r) => r.status)).toEqual(['fulfilled', 'rejected']);
+  });
+
+  it('a finish that fails validation does not use the controller up', async () => {
+    const { desktop, desktopPublicKey, devices } = await pair();
+    const controller = await createKeyedController();
+    const good = { desktopPublicKey, hello: desktop.hello, deviceKey: devices[0]!.key, ctx };
+    for (const bad of [
+      { deviceKey: new Uint8Array(31) },
+      { desktopPublicKey: 'AAAA' },
+      { desktopPublicKey: b64urlEncode(new Uint8Array(65)) }, // right length, not a point
+      { hello: new Uint8Array(0) },
+      { ctx: { ...ctx, sessionId: '\ud800' } },
+    ]) await expect(controller.finish({ ...good, ...bad })).rejects.toThrow();
+    await expect(controller.finish(good)).resolves.toHaveProperty('confirm');
+  });
+
+  it('a session id or profile with a lone surrogate makes both sides throw', async () => {
+    const { desktop, desktopPair, desktopPublicKey, devices } = await pair();
+    const controller = await createKeyedController();
+    for (const change of [{ sessionId: 'sess_\ud800' }, { profile: '\udc00work' }]) {
+      const bad = { ...ctx, ...change };
+      await expect(keyedDesktopAccept({ desktopPrivateKey: desktopPair.privateKey, desktopPublicKey, controllerPublicKey: controller.publicKey, ctx: bad })).rejects.toThrow(RangeError);
+      await expect(controller.finish({ desktopPublicKey, hello: desktop.hello, deviceKey: devices[0]!.key, ctx: bad })).rejects.toThrow(RangeError);
+    }
+    await expect(controller.finish({ desktopPublicKey, hello: desktop.hello, deviceKey: devices[0]!.key, ctx: { ...ctx, profile: '\ufeffkerja \u{1f600}' } })).resolves.toHaveProperty('confirm');
   });
 
   it('only the new functions are public', () => {

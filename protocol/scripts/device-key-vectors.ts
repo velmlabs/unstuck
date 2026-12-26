@@ -11,7 +11,8 @@ import type { KeyedContext } from '../src/desktop-keyed';
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const list = fs.readFileSync(path.join(root, 'words/english.txt'), 'utf8').trimEnd().split('\n');
 // The list's licence asks for its notice in every copy; bundlers keep a /*! comment.
-const notice = fs.readFileSync(path.join(root, '../THIRD_PARTY_NOTICES.md'), 'utf8').split('```')[1]!.trim();
+const notice = fs.readFileSync(path.join(root, '../THIRD_PARTY_NOTICES.md'), 'utf8')
+  .split('## BIP-39 English word list')[1]!.split('```')[1]!.trim();
 const licence = ['The English BIP-39 word list, from the npm package bip39 3.1.0 (ISC licence).', '', ...notice.split('\n')]
   .map((line) => ` * ${line}`.trimEnd()).join('\n');
 const rows = [];

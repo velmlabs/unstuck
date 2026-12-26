@@ -51,7 +51,9 @@ describe('four words', () => {
 
   it('carries its licence in a comment that bundlers keep', () => {
     const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
-    const notice = fs.readFileSync(path.join(root, '../THIRD_PARTY_NOTICES.md'), 'utf8').split('```')[1]!.trim();
+    const notice = fs.readFileSync(path.join(root, '../THIRD_PARTY_NOTICES.md'), 'utf8')
+      .split('## BIP-39 English word list')[1]!.split('```')[1]!.trim();
+    expect(notice).toContain('Wei Lu');
     const comment = /\/\*!([\s\S]*?)\*\//.exec(fs.readFileSync(path.join(root, 'src/device-words.ts'), 'utf8'))?.[1] ?? '';
     expect(comment.replace(/^ \* ?/gm, '')).toContain(notice);
   });

@@ -19,8 +19,9 @@ export interface KeyedController {
   publicKey: string;
   /**
    * Derives the channel and the controller's first message. Send `confirm` first, and nothing else until `checkDesktop`
-   * is true for the desktop's first message; drop the connection when it is false. Call once per controller.
-   * Throws on a malformed desktop key, hello, context or device key.
+   * is true for the desktop's first message; drop the connection when it is false. Works once per controller, so no two
+   * channels ever share keys and counters: a second derivation throws. So does a malformed desktop key, hello, context
+   * or device key, which does not use the controller up.
    */
   finish(a: { desktopPublicKey: string; hello: Uint8Array; deviceKey: Uint8Array; ctx: KeyedContext }):
     Promise<{ confirm: Uint8Array; channel: DesktopChannel; checkDesktop(chunk: Uint8Array): Promise<boolean> }>;
@@ -51,13 +52,15 @@ function decodePublicKey(encoded: string): Uint8Array {
 }
 
 function withLength(text: string): Uint8Array {
+  // A lone surrogate would be encoded as U+FFFD, so two different texts would give one transcript.
+  if (/\p{Surrogate}/u.test(text)) throw new RangeError('session id or profile is not well-formed Unicode');
   const b = enc.encode(text);
   if (b.length > 0xffff) throw new RangeError('session id or profile too long');
   return concat(new Uint8Array([b.length >> 8, b.length & 0xff]), b);
 }
 
 function transcriptOf(desktopStatic: Uint8Array, desktopEphemeral: Uint8Array, controller: Uint8Array, ctx: KeyedContext): Uint8Array {
-  const purpose = PURPOSE_BYTE[ctx.purpose];
+  const purpose = Object.hasOwn(PURPOSE_BYTE, ctx.purpose) ? PURPOSE_BYTE[ctx.purpose] : undefined;
   if (!purpose) throw new RangeError('unknown purpose');
   return concat(
     desktopStatic, desktopEphemeral, controller,
@@ -93,6 +96,7 @@ async function opensTo(channel: DesktopChannel, chunk: Uint8Array, text: string)
 export async function createKeyedController(ephemeral?: CryptoKeyPair): Promise<KeyedController> {
   const pair = ephemeral ?? (await newDeviceKeyPair());
   const publicKey = await exportDevicePublicKey(pair.publicKey);
+  let used = false;
   return {
     publicKey,
     async finish({ desktopPublicKey, hello, deviceKey, ctx }) {
@@ -101,7 +105,13 @@ export async function createKeyedController(ephemeral?: CryptoKeyPair): Promise<
       const ephemeralRaw = parseDesktopHello(hello);
       if (!ephemeralRaw) throw new Error('invalid desktop hello');
       const transcript = transcriptOf(staticRaw, ephemeralRaw, decodePublicKey(publicKey), ctx);
-      const [staticPub, ephemeralPub] = await Promise.all([importRawPublicKey(staticRaw), importRawPublicKey(ephemeralRaw)]);
+      if (used) throw new Error('keyed controller already used');
+      used = true; // before the first await, so a concurrent call sees it
+      const [staticPub, ephemeralPub] = await Promise.all([importRawPublicKey(staticRaw), importRawPublicKey(ephemeralRaw)])
+        .catch((error: unknown) => {
+          used = false; // not a point on the curve: nothing was derived
+          throw error;
+        });
       const shared = concat(...(await Promise.all([ecdh(pair.privateKey, staticPub), ecdh(pair.privateKey, ephemeralPub)])));
       const channel = await deriveChannel(shared, deviceKey, transcript, 'controller');
       let checked = false;
