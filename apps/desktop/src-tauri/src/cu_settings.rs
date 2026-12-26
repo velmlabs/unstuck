@@ -587,6 +587,9 @@ pub async fn cu_delete_runs(app: AppHandle, device: Option<String>) -> Result<()
         no_goal(manager.goal_under_way())?;
         // Also when something could not be deleted: the engine has been stopped.
         let deleted = delete_runs(&engine_dir(&data_dir, device), &manager);
+        if device == HERE && deleted.is_ok() {
+            cu_link::runs_deleted(app);
+        }
         let started = if device == HERE {
             start_if_on(app)
         } else {

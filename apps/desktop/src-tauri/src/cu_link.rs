@@ -260,6 +260,11 @@ pub fn switched<R: Runtime>(app: &AppHandle<R>, on: bool) {
     app.state::<CuRemote>().switched(&here(app), on);
 }
 
+/// The folder of the engine of this computer is gone, and with it the file that holds a pause.
+pub fn runs_deleted<R: Runtime>(app: &AppHandle<R>) {
+    app.state::<CuRemote>().lock(&here(app)).runs_deleted();
+}
+
 pub fn device_removed<R: Runtime>(app: &AppHandle<R>, device: &str) {
     app.state::<CuRemote>().device_removed(&here(app), device);
 }
@@ -698,6 +703,9 @@ pub(crate) mod tests {
         assert_eq!(sessions(), 1);
         sessions_lost(app);
         assert_eq!(sessions(), 0);
+        app.state::<CuRemote>().lock(&engine).local_pause(true);
+        runs_deleted(app);
+        assert!(app.state::<CuRemote>().lock(&engine).pause.is_none());
         switched(app, false);
         engine.stop(PATIENCE);
     }

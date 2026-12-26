@@ -40,7 +40,7 @@ const CUT_CHARS: usize = 4;
 const RESULT_HIDDEN: &str =
     "The computer shows how it ended: that repeats a question for a person.";
 const RESULT_ANSWERED: &str =
-    "The computer shows how it ended: a person answered a question on the way.";
+    "The computer shows how it ended: there was a question for a person on the way.";
 /// The engine says `failed` for other things as well.
 const NOT_PAUSED: &str = "it could not be paused";
 
@@ -183,7 +183,7 @@ struct Running {
     since: u64,
     /// The beginnings of all questions of this goal, which its agent must not see.
     hidden: Vec<String>,
-    /// A person answered a question of it in words. What the engine says from then on can repeat that in other words.
+    /// A question of it was closed, maybe with an answer in words. What the engine says from then on can repeat that in other words.
     answered: bool,
     /// The engine could not be told to stop, so it has to be told again.
     stop_again: bool,
@@ -198,8 +198,9 @@ pub enum PausedBy {
     Agent,
 }
 
-/// What counts again when the engine could not be told of a pause or its end: `pause` and `resume_again`.
-type Before = (Option<PausedBy>, bool);
+/// What counts again when the engine could not be told of a pause or its end: `pause`, `resume_again` and
+/// `pause_known`.
+type Before = (Option<PausedBy>, bool, bool);
 
 /// A pause or its end that a session asked for last.
 struct Asked {
@@ -450,6 +451,10 @@ impl RemoteControl {
         if !on && by == PausedBy::Agent && self.pause == Some(PausedBy::Person) {
             return Err("not_yours");
         }
+        // It could be a person's, from before.
+        if by == PausedBy::Agent && !self.pause_known {
+            return Err("busy");
+        }
         self.asked = Some(Asked {
             session: session.into(),
             goal: id.into(),
@@ -464,7 +469,9 @@ impl RemoteControl {
 
     /// The pause of a person stays theirs when an agent pauses as well.
     fn set_pause(&mut self, by: Option<PausedBy>) -> Before {
-        let before = (self.pause, std::mem::take(&mut self.resume_again));
+        let resume_again = std::mem::take(&mut self.resume_again);
+        let before = (self.pause, resume_again, self.pause_known);
+        // An agent gets here only when it was known before.
         self.pause_known = true;
         if by.is_none() || self.pause != Some(PausedBy::Person) {
             self.pause = by;
@@ -503,6 +510,8 @@ impl RemoteControl {
     fn pause_failed(&mut self) -> Vec<Effect> {
         if !self.paused {
             self.pause = None;
+            // Without a status there can still be one from before.
+            self.pause_known = self.reachable;
         }
         let asked = std::mem::take(&mut self.pausing);
         asked
@@ -675,7 +684,7 @@ impl RemoteControl {
             return vec![];
         };
         // The engine may not have come to say that it was answered.
-        let answered = question.answered || matches!(how, "answered" | "resolved");
+        let answered = question.answered || how != "timed_out";
         if let Some(running) = self
             .running
             .as_mut()
@@ -868,7 +877,7 @@ impl RemoteControl {
     }
 
     pub fn not_paused_here(&mut self, before: Before) {
-        (self.pause, self.resume_again) = before;
+        (self.pause, self.resume_again, self.pause_known) = before;
     }
 
     /// The window here got the engine to look for the apps.
@@ -897,7 +906,7 @@ impl RemoteControl {
                     self.resume_again = true;
                     return vec![];
                 };
-                (self.pause, self.resume_again) = asked.before;
+                (self.pause, self.resume_again, self.pause_known) = asked.before;
                 if t == "pause" {
                     self.pausing.pop();
                 }
@@ -925,6 +934,13 @@ impl RemoteControl {
         effects.extend(self.refuse_apps("off"));
         effects.extend(self.statuses());
         effects
+    }
+
+    /// The engine's folder is gone, and with it the file that holds a pause. The engine says what is left when it starts.
+    pub fn runs_deleted(&mut self) {
+        self.pause = None;
+        self.pause_known = false;
+        self.resume_again = false;
     }
 
     pub fn device_removed(&mut self, device: &str) -> Vec<Effect> {
@@ -2268,6 +2284,123 @@ pub(crate) mod tests {
                 c.not_sent(&json!({ "t": "pause" }));
             }
             assert_eq!(count(&c.tick(1), &cmd("resume")), 1);
+        }
+    }
+
+    /// Switched on, but the engine has not said yet whether a pause was left.
+    fn before_the_first_status() -> RemoteControl {
+        let mut c = RemoteControl::default();
+        c.switched(true);
+        c.opened("a", AGENT, DeviceKind::Agent);
+        c.opened("p", PHONE, DeviceKind::Phone);
+        c
+    }
+
+    fn paused() -> Value {
+        let mut m = ready();
+        m["paused"] = json!(true);
+        m
+    }
+
+    #[test]
+    fn an_agent_cannot_touch_a_pause_that_is_not_known_yet() {
+        for t in ["pause", "resume"] {
+            let mut c = before_the_first_status();
+            start(&mut c, "a", "goal-0001");
+            let busy = vec![to("a", refused(t, "goal-0001", "busy"))];
+            assert_eq!(c.incoming("a", &with_id(t, "goal-0001")), busy);
+            // The program has only started.
+            c.engine_event(&engine_status("offline", Value::Null));
+            assert_eq!(c.incoming("a", &with_id(t, "goal-0001")), busy);
+            c.engine_event(&paused());
+            let not_yours = vec![to("a", refused("resume", "goal-0001", "not_yours"))];
+            assert_eq!(c.incoming("a", &with_id("resume", "goal-0001")), not_yours);
+            let effects = c.engine_event(&result(true, "Done"));
+            assert_eq!(count(&effects, &cmd("resume")), 0, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_goal_before_the_first_status_leaves_a_persons_pause() {
+        for t in ["pause", "resume"] {
+            let mut c = before_the_first_status();
+            start(&mut c, "a", "goal-0001");
+            let mut effects = c.incoming("a", &with_id(t, "goal-0001"));
+            effects.extend(c.engine_event(&result(true, "Done")));
+            effects.extend(c.engine_event(&paused()));
+            effects.extend(c.tick(1));
+            assert_eq!(count(&effects, &cmd("resume")), 0, "{t}");
+            start(&mut c, "a", "goal-0002");
+            let not_yours = vec![to("a", refused("resume", "goal-0002", "not_yours"))];
+            assert_eq!(c.incoming("a", &with_id("resume", "goal-0002")), not_yours);
+        }
+    }
+
+    #[test]
+    fn what_a_person_could_not_send_tells_nothing_of_an_old_pause() {
+        for how in ["here", "phone", "failed"] {
+            let mut c = before_the_first_status();
+            start(&mut c, "a", "goal-0001");
+            if how == "here" {
+                let before = c.local_pause(false);
+                c.not_paused_here(before);
+            } else {
+                c.incoming("p", &with_id("pause", "goal-0001"));
+                if how == "phone" {
+                    c.not_sent(&json!({ "t": "pause" }));
+                } else {
+                    c.engine_event(&json!({ "t": "error", "error": "failed", "detail": "it could not be paused: x" }));
+                }
+            }
+            let busy = vec![to("a", refused("pause", "goal-0001", "busy"))];
+            assert_eq!(
+                c.incoming("a", &with_id("pause", "goal-0001")),
+                busy,
+                "{how}"
+            );
+            c.engine_event(&paused());
+            let not_yours = vec![to("a", refused("resume", "goal-0001", "not_yours"))];
+            assert_eq!(c.incoming("a", &with_id("resume", "goal-0001")), not_yours);
+        }
+    }
+
+    #[test]
+    fn a_pause_goes_with_the_deleted_runs() {
+        let mut c = rig();
+        start(&mut c, "p", "goal-0001");
+        c.incoming("p", &with_id("pause", "goal-0001"));
+        c.engine_event(&result(true, "Done"));
+        c.runs_deleted();
+        c.engine_event(&ready());
+        start(&mut c, "a", "goal-0002");
+        for t in ["pause", "resume"] {
+            assert_eq!(c.incoming("a", &with_id(t, "goal-0002")), vec![cmd(t)]);
+        }
+        // Paused again before the engine says something.
+        c.engine_event(&result(true, "Done"));
+        c.runs_deleted();
+        c.engine_event(&paused());
+        start(&mut c, "a", "goal-0003");
+        let not_yours = vec![to("a", refused("resume", "goal-0003", "not_yours"))];
+        assert_eq!(c.incoming("a", &with_id("resume", "goal-0003")), not_yours);
+    }
+
+    #[test]
+    fn only_a_question_that_timed_out_counts_as_not_answered() {
+        let text = "It was blue";
+        for (how, shown) in [
+            ("answered", RESULT_ANSWERED),
+            ("resolved", RESULT_ANSWERED),
+            ("cancelled", RESULT_ANSWERED),
+            ("a later word", RESULT_ANSWERED),
+            ("timed_out", text),
+        ] {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            c.engine_event(&json!({ "t": "needs_you", "id": "q1", "kind": "question", "text": "Which?", "seconds": 60 }));
+            c.engine_event(&closed("q1", how));
+            let over = c.engine_event(&result(true, text));
+            assert_eq!(said(&over, "a")[0]["text"], shown, "{how}");
         }
     }
 
