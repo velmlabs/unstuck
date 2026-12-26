@@ -123,11 +123,13 @@ export interface TipButtonProps {
   avoid?: () => Element | null;
   /** The button element itself (e.g. so focus can go back to it when a dialog it opened closes). */
   buttonRef?: { current: HTMLButtonElement | null };
+  /** Pressing it leaves the focus where it is, so the phone keyboard stays open. */
+  keepFocus?: boolean;
   onClick: () => void;
   children: ComponentChildren;
 }
 
-export function TipButton({ tips, id, tip, side, align = 'center', class: cls, label, disabled, active, pressed, avoid, buttonRef, onClick, children }: TipButtonProps) {
+export function TipButton({ tips, id, tip, side, align = 'center', class: cls, label, disabled, active, pressed, avoid, buttonRef, keepFocus, onClick, children }: TipButtonProps) {
   const wrap = useRef<HTMLSpanElement>(null);
   const tipId = `tip-${id}`;
   const open = tips.open === id;
@@ -227,6 +229,7 @@ export function TipButton({ tips, id, tip, side, align = 'center', class: cls, l
       style={clear ? { '--tip-clear': `${clear}px` } : undefined}
     >
       <button
+        onMouseDown={keepFocus ? (e) => e.preventDefault() : undefined}
         ref={buttonRef}
         type="button"
         class={cls}

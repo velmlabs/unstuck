@@ -52,6 +52,15 @@ const codeFor = (ch: string) => (/^[0-9]$/.test(ch) ? `Digit${ch}` : /^[a-zA-Z]$
 /** A short code (an SMS code, a PIN) arriving in one piece, in a code field, is typed key by key. */
 const looksLikeCode = (text: string, kind: FieldKind | null) => (kind === 'otp' || kind === 'numeric') && text.length <= 12 && !/\s/.test(text);
 
+/** One piece of text as input messages: pasted or typed text in one message, a short code key by key. */
+export function textMessages(text: string, kind: FieldKind | null): ViewerInput[] {
+  if (!looksLikeCode(text, kind)) return [{ t: 'text', text }];
+  return [...text].flatMap((ch): ViewerInput[] => [
+    { t: 'key', action: 'down', key: ch, code: codeFor(ch), modifiers: 0, text: ch },
+    { t: 'key', action: 'up', key: ch, code: codeFor(ch), modifiers: 0 },
+  ]);
+}
+
 export function attachBridge(
   input: HTMLInputElement,
   form: HTMLFormElement,
@@ -67,8 +76,7 @@ export function attachBridge(
     opts.send({ t: 'key', action: 'up', key, code, modifiers: 0 });
   };
   const sendText = (text: string) => {
-    if (looksLikeCode(text, opts.kind())) for (const ch of text) tap(ch, codeFor(ch), ch);
-    else opts.send({ t: 'text', text });
+    for (const m of textMessages(text, opts.kind())) opts.send(m);
   };
   const forward = (e: KeyboardEvent): Key | null => {
     if (MODIFIER_KEYS.includes(e.key) || e.keyCode === 229) return null;

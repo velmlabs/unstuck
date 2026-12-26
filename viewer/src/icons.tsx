@@ -32,6 +32,14 @@ export const KeyboardIcon = () => (
   </Icon>
 );
 
+export const PasteIcon = () => (
+  <Icon>
+    <path d="M8.5 5H6.5A1.5 1.5 0 0 0 5 6.5v13A1.5 1.5 0 0 0 6.5 21h11a1.5 1.5 0 0 0 1.5-1.5v-13A1.5 1.5 0 0 0 17.5 5h-2" />
+    <rect x="8.5" y="3" width="7" height="4" rx="1.2" />
+    <path d="M9 12h6M9 16h4" />
+  </Icon>
+);
+
 /** Can't solve: a flag, "I give up, over to you" (neutral, not an error). */
 export const FlagIcon = () => (
   <Icon>
