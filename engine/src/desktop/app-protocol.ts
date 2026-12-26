@@ -108,7 +108,10 @@ export type SidecarToApp =
     }
   /** An agent proved that it holds this device's key. */
   | { t: 'device_used'; id: string; at: number }
-  /** A device is connected for computer use. Name and kind come from the device list. */
+  /**
+   * A device is connected for computer use. Name and kind come from the device list. `sessionId` is the engine's own in
+   * every `cu_*` message, not the relay's.
+   */
   | { t: 'cu_open'; sessionId: string; deviceId: string; kind: DeviceKind; name: string }
   /** A message from it, unread: the app decides what the device may send. */
   | { t: 'cu_in'; sessionId: string; m: object }

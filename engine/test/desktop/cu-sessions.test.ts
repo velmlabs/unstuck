@@ -65,6 +65,8 @@ function setup(devices: Device[] = [posting, phone]) {
     };
     const c = {
       sessionId, connected, next,
+      /** What the app calls the session. Known once joined, so join one after the other. */
+      id: '',
       async confirm(key: Uint8Array) {
         const done = await controller.finish({
           desktopPublicKey: publicKey, hello: await next(), deviceKey: key,
@@ -75,10 +77,13 @@ function setup(devices: Device[] = [posting, phone]) {
         return done;
       },
       async join(key: Uint8Array = posting.key) {
+        const opened = () => app().flatMap((m) => (m.t === 'cu_open' ? [m.sessionId] : []));
+        const before = opened().length;
         const { checkDesktop } = await c.confirm(key);
         expect(await checkDesktop(await next())).toBe(true);
         expect(await c.read()).toEqual({ k: 'gate', state: 'open' });
-        await vi.waitFor(() => expect(app()).toContainEqual(expect.objectContaining({ t: 'cu_open', sessionId })));
+        await vi.waitFor(() => expect(opened()).toHaveLength(before + 1));
+        c.id = opened()[before]!;
         return c;
       },
       async read() {
@@ -91,9 +96,9 @@ function setup(devices: Device[] = [posting, phone]) {
         for (const chunk of await sealed.seal(enc.encode(text))) cu.frame(channel, chunk);
       },
       write: (msg: object) => c.writeText(JSON.stringify(msg)),
-      got: () => app().flatMap((m) => (m.t === 'cu_in' && m.sessionId === sessionId ? [m.m] : [])),
+      got: () => app().flatMap((m) => (m.t === 'cu_in' && m.sessionId === c.id ? [m.m] : [])),
       ended: (error = 'desktop_stopped') => vi.waitFor(() => expect(relay()).toContainEqual({ t: 'end', sessionId, error })),
-      closes: () => app().filter((m) => m.t === 'cu_close' && m.sessionId === sessionId).length,
+      closes: () => app().filter((m) => m.t === 'cu_close' && m.sessionId === c.id).length,
     };
     return c;
   }
@@ -107,7 +112,7 @@ async function stillWorks(t: Setup, other: Awaited<ReturnType<Setup['start']>>) 
   const n = other.got().length;
   await other.write({ k: 'cu', m: { still: n } });
   await vi.waitFor(() => expect(other.got().slice(n)).toEqual([{ still: n }]));
-  t.cu.out(other.sessionId, { here: n });
+  t.cu.out(other.id, { here: n });
   expect(await other.read()).toEqual({ k: 'cu', m: { here: n } });
 }
 
@@ -122,8 +127,10 @@ describe('getting in', () => {
     expect(order).toEqual(['accept', 'chunk', 'chunk', 'device_used', 'admitted', 'chunk', 'cu_open']);
     expect(t.app()).toEqual([
       { t: 'device_used', id: phone.id, at: NOW },
-      { t: 'cu_open', sessionId: c.sessionId, deviceId: phone.id, kind: 'phone', name: 'My phone' },
+      { t: 'cu_open', sessionId: c.id, deviceId: phone.id, kind: 'phone', name: 'My phone' },
     ]);
+    // The relay chose 's1'; the app gets a name for the session that the relay can't choose.
+    expect(c.id).toMatch(/^[0-9a-f-]{36}$/);
     expect(t.relay()).toEqual([{ t: 'accept', sessionId: 's1' }, { t: 'admitted', sessionId: 's1' }]);
   });
 
@@ -202,13 +209,13 @@ describe('messages', () => {
     expect(c.got()).toEqual(sent);
 
     const large = { t: 'shot', data: 'y'.repeat(3 * DESKTOP_CHUNK_BYTES) };
-    for (const m of [large, { n: 1 }, { n: 2 }]) t.cu.out(c.sessionId, m);
+    for (const m of [large, { n: 1 }, { n: 2 }]) t.cu.out(c.id, m);
     for (const m of [large, { n: 1 }, { n: 2 }]) expect(await c.read()).toEqual({ k: 'cu', m });
   });
 
   it('several sessions run side by side, each with its own messages', async () => {
     const t = setup();
-    const [a, b] = await Promise.all([t.join(1), t.join(2, phone.key)]);
+    const [a, b] = [await t.join(1), await t.join(2, phone.key)];
     const again = await t.join(3); // the same device a second time
     for (const c of [a, b, again]) await stillWorks(t, c);
     expect(t.app().filter((m) => m.t === 'cu_open')).toHaveLength(3);
@@ -219,14 +226,14 @@ describe('messages', () => {
 
   const nested = (depth: number) => `{"k":"cu","m":${'{"a":'.repeat(depth)}1${'}'.repeat(depth)}}`;
   /** A message whose line for the app has exactly this many bytes. */
-  const sized = (sessionId: string, bytes: number) => {
-    const empty = JSON.stringify({ t: 'cu_in', sessionId, m: { a: '' } }).length;
+  const sized = (bytes: number) => {
+    const empty = JSON.stringify({ t: 'cu_in', sessionId: crypto.randomUUID(), m: { a: '' } }).length;
     return JSON.stringify({ k: 'cu', m: { a: 'x'.repeat(bytes - empty) } });
   };
 
   describe('a message over 1 MiB, or not {k:"cu"}, ends that session only', () => {
     const bad: Record<string, string> = {
-      'one byte over for the app': sized('s2', CU_LINE_MAX_BYTES + 1),
+      'one byte over for the app': sized(CU_LINE_MAX_BYTES + 1),
       'far over': JSON.stringify({ k: 'cu', m: { secret: 'x'.repeat(8 * DESKTOP_CHUNK_BYTES) } }),
       'over, but not for the app': `{"k":"cu",${' '.repeat(CU_LINE_MAX_BYTES)}"m":{}}`,
       'longer for the app than it came': `{"k":"cu","m":{"a":[${Array(100_000).fill('1e20').join()}]}}`,
@@ -244,7 +251,7 @@ describe('messages', () => {
     };
     it.each(Object.entries(bad))('%s', async (_what, text) => {
       const t = setup();
-      const [other, c] = await Promise.all([t.join(1), t.join(2, phone.key)]);
+      const [other, c] = [await t.join(1), await t.join(2, phone.key)];
       await c.writeText(text);
       await c.ended();
       expect(c.got()).toEqual([]);
@@ -258,11 +265,11 @@ describe('messages', () => {
   it('the largest and the deepest message, and whole surrogate pairs, pass', async () => {
     const t = setup();
     const c = await t.join(1);
-    await c.writeText(sized('s1', CU_LINE_MAX_BYTES));
+    await c.writeText(sized(CU_LINE_MAX_BYTES));
     await c.writeText(nested(CU_DEPTH_MAX));
     await c.writeText('{"k":"cu","m":{"\\ud83d\\ude00":"\\\\ud83d"}}');
     await vi.waitFor(() => expect(c.got()).toHaveLength(3));
-    expect(Buffer.byteLength(JSON.stringify({ t: 'cu_in', sessionId: 's1', m: c.got()[0] }))).toBe(CU_LINE_MAX_BYTES);
+    expect(Buffer.byteLength(JSON.stringify({ t: 'cu_in', sessionId: c.id, m: c.got()[0] }))).toBe(CU_LINE_MAX_BYTES);
     expect(c.got()[2]).toEqual({ '😀': '\\ud83d' });
   });
 
@@ -279,7 +286,7 @@ describe('messages', () => {
 
   it('a chunk that does not decrypt ends that session only', async () => {
     const t = setup();
-    const [other, c] = await Promise.all([t.join(1), t.join(2)]);
+    const [other, c] = [await t.join(1), await t.join(2)];
     t.cu.frame(2, new Uint8Array(40));
     t.cu.frame(77, new Uint8Array(40)); // nobody's
     await c.ended();
@@ -291,9 +298,9 @@ describe('messages', () => {
     const c = await t.join(1);
     t.cu.gone(c.sessionId);
     const before = t.steps.length;
-    t.cu.out(c.sessionId, { a: 1 });
+    t.cu.out(c.id, { a: 1 });
     t.cu.out('never', { a: 1 });
-    t.cu.end(c.sessionId, 'desktop_stopped');
+    t.cu.end(c.id, 'desktop_stopped');
     t.cu.gone(c.sessionId);
     await settle();
     expect(t.steps).toHaveLength(before);
@@ -305,7 +312,7 @@ describe('messages', () => {
     t.hooks.sendChunk = () => {
       throw new Error('socket closed');
     };
-    t.cu.out(c.sessionId, { a: 1 });
+    t.cu.out(c.id, { a: 1 });
     await c.ended();
     expect(c.closes()).toBe(1);
   });
@@ -315,12 +322,30 @@ describe('ending', () => {
   it('when the app ends a session, what it sent before arrives first', async () => {
     const t = setup();
     const c = await t.join(1);
-    t.cu.out(c.sessionId, { last: 'x'.repeat(DESKTOP_CHUNK_BYTES) });
-    t.cu.end(c.sessionId, 'desktop_denied');
+    t.cu.out(c.id, { last: 'x'.repeat(DESKTOP_CHUNK_BYTES) });
+    t.cu.end(c.id, 'desktop_denied');
     expect(c.closes()).toBe(1);
     await c.ended('desktop_denied');
     expect('relay' in t.steps.at(-1)!).toBe(true);
     expect(await c.read()).toMatchObject({ k: 'cu', m: { last: expect.any(String) } });
+  });
+
+  it('the channel number and the relay\'s id stay taken until everything sent before has left', async () => {
+    const t = setup();
+    for (const [channel, end] of [[1, (id: string) => t.cu.end(id, 'desktop_stopped')], [2, () => t.cu.gone('s2')]] as const) {
+      const c = await t.join(channel);
+      const free = () => !t.cu.has(channel) && !t.cu.hasRelayId(c.sessionId);
+      t.cu.out(c.id, { last: 'x'.repeat(DESKTOP_CHUNK_BYTES) });
+      let freeTooEarly = false;
+      t.hooks.sendChunk = () => void (freeTooEarly ||= free());
+      const before = t.chunks(channel).length;
+      end(c.id);
+      expect([c.closes(), free()]).toEqual([1, false]);
+      t.cu.frame(channel, new Uint8Array(30)); // still from the old one: ignored
+      await vi.waitFor(() => expect(free()).toBe(true));
+      expect(t.chunks(channel)).toHaveLength(before + 2);
+      expect(freeTooEarly).toBe(false);
+    }
   });
 
   it('a removed device\'s session ends and the app gets cu_close', async () => {

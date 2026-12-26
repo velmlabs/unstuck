@@ -634,13 +634,22 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     emitProfiles();
   };
 
+  /** The request of the agent that uses the browser or is on its way to it. */
+  const browserRequest = (): AgentRequest | undefined =>
+    confirming?.req ?? (pendingApproval ?? startingSession ?? activeSession)?.agent.req;
+
+  /** The relay's id of a session that is open or on its way in. */
+  const isLive = (sessionId: string): boolean =>
+    browserRequest()?.sessionId === sessionId || cuSessions?.hasRelayId(sessionId) === true;
+
   /**
    * Makes room for a session id and remembers it. False when every remembered one was asked about so recently that the
-   * person's answer may still come: forgetting it would let the relay give that answer to another agent.
+   * person's answer may still come: forgetting it would let the relay give that answer to another agent. The id of a
+   * live session is never forgotten either.
    */
   const rememberSession = (sessionId: string): boolean => {
     if (seenSessions.size >= SEEN_AGENT_KEYS_MAX) {
-      const oldest = [...seenSessions].find(([, answerableUntil]) => answerableUntil <= now());
+      const oldest = [...seenSessions].find(([id, answerableUntil]) => answerableUntil <= now() && !isLive(id));
       if (!oldest) return false;
       seenSessions.delete(oldest[0]);
     }
@@ -648,11 +657,8 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     return true;
   };
 
-  /** The request of the agent that uses the browser or is on its way to it. */
-  const browserRequest = (): AgentRequest | undefined =>
-    confirming?.req ?? (pendingApproval ?? startingSession ?? activeSession)?.agent.req;
-
   const handleAgentRequest = (req: AgentRequest): void => {
+    if (quitting) return;
     // An agent key is single-use: the same one again is a recorded `agent` frame replayed by the relay.
     if (seenAgentKeys.has(req.agentPublicKey)) {
       sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: 'agent key already used' });
@@ -663,7 +669,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       seenAgentKeys.delete(seenAgentKeys.values().next().value!);
     }
     // So is a session id: the person's answer names only that, and it is meant for the agent they were shown.
-    if (seenSessions.has(req.sessionId)) {
+    if (seenSessions.has(req.sessionId) || isLive(req.sessionId)) {
       sendRelay({ t: 'refuse', sessionId: req.sessionId, error: 'desktop_denied', detail: 'session id already used' });
       return;
     }

@@ -35,6 +35,9 @@ interface Attempt {
 }
 
 interface Session {
+  /** What the app calls it: ours, so the relay can't pass one device's messages off as another's. */
+  id: string;
+  /** What the relay calls it. */
   sessionId: string;
   channel: number;
   device: CuDevice;
@@ -58,6 +61,8 @@ function isReadable(v: unknown, depth: number): boolean {
 export class CuSessions {
   private readonly attempts = new Map<number, Attempt>();
   private readonly sessions = new Map<number, Session>();
+  /** Over for the app, but something sent before is still leaving on the channel. */
+  private readonly leaving = new Map<number, Session>();
 
   constructor(private readonly o: {
     privateKey: CryptoKey;
@@ -71,11 +76,17 @@ export class CuSessions {
     now(): number;
   }) {}
 
+  /** The channel number is taken. */
   has(channel: number): boolean {
-    return this.attempts.has(channel) || this.sessions.has(channel);
+    return this.attempts.has(channel) || this.sessions.has(channel) || this.leaving.has(channel);
   }
 
-  /** A request from the relay on a channel that is free: finds out whose key it is, and lets that device in. */
+  /** The relay's id of a session is taken. */
+  hasRelayId(sessionId: string): boolean {
+    return [this.attempts, this.sessions, this.leaving].some((m) => [...m.values()].some((x) => x.sessionId === sessionId));
+  }
+
+  /** A request from the relay, its channel number and session id not taken: finds out whose key it is, and lets that device in. */
   async connect(req: CuRequest): Promise<void> {
     const { sessionId, channel, profile } = req;
     if (this.attempts.size + this.sessions.size >= CU_SESSIONS_MAX) {
@@ -116,13 +127,13 @@ export class CuSessions {
 
   /** Lets in a device that proved its key. */
   open({ sessionId, channel, device, sealed }: { sessionId: string; channel: number; device: CuDevice; sealed: DesktopChannel }): void {
-    const s: Session = { sessionId, channel, device, sealed, open: false, pendingBytes: 0, sending: Promise.resolve() };
+    const s: Session = { id: crypto.randomUUID(), sessionId, channel, device, sealed, open: false, pendingBytes: 0, sending: Promise.resolve() };
     this.sessions.set(channel, s);
     this.o.toRelay({ t: 'admitted', sessionId });
     void this.send(s, { k: 'gate', state: 'open' }).then(() => {
       if (!this.isCurrent(s)) return;
       s.open = true;
-      this.o.toApp({ t: 'cu_open', sessionId, deviceId: device.id, kind: device.kind, name: device.name });
+      this.o.toApp({ t: 'cu_open', sessionId: s.id, deviceId: device.id, kind: device.kind, name: device.name });
     });
   }
 
@@ -135,22 +146,22 @@ export class CuSessions {
     else void this.finish(s, 'desktop_stopped');
   }
 
-  /** A message from the app. */
-  out(sessionId: string, m: object): void {
-    const s = this.byId(sessionId);
+  /** A message from the app. Here and in `end` the id is the one in `cu_open`. */
+  out(id: string, m: object): void {
+    const s = this.find((x) => x.id === id);
     if (s?.open) void this.send(s, { k: 'cu', m });
   }
 
   /** The app ends a session. What it sent before still arrives. */
-  end(sessionId: string, error: DesktopError): void {
-    const s = this.byId(sessionId);
+  end(id: string, error: DesktopError): void {
+    const s = this.find((x) => x.id === id);
     if (s) void this.finish(s, error);
   }
 
-  /** The relay says that the other side left. */
+  /** The relay says that the other side left; the id is the relay's. */
   gone(sessionId: string): void {
     for (const [channel, a] of this.attempts) if (a.sessionId === sessionId) this.drop(channel, a);
-    const s = this.byId(sessionId);
+    const s = this.find((x) => x.sessionId === sessionId);
     if (s) this.close(s);
   }
 
@@ -172,8 +183,8 @@ export class CuSessions {
     return this.sessions.get(s.channel) === s;
   }
 
-  private byId(sessionId: string): Session | undefined {
-    return [...this.sessions.values()].find((s) => s.sessionId === sessionId);
+  private find(is: (s: Session) => boolean): Session | undefined {
+    return [...this.sessions.values()].find(is);
   }
 
   private drop(channel: number, a: Attempt): void {
@@ -201,17 +212,17 @@ export class CuSessions {
       return;
     }
     s.pendingBytes = 0;
-    const msg = opened && this.toMessage(s.sessionId, opened);
+    const msg = opened && this.toMessage(s.id, opened);
     if (msg) this.o.toApp(msg);
     else void this.finish(s, 'desktop_stopped');
   }
 
   /** The message for the app, or null for one that is no computer-use message or that the app could not read. */
-  private toMessage(sessionId: string, opened: Uint8Array): SidecarToApp | null {
+  private toMessage(id: string, opened: Uint8Array): SidecarToApp | null {
     if (opened.length > CU_LINE_MAX_BYTES) return null;
     const plain = parseDesktopPlaintext(dec.decode(opened));
     if (plain?.k !== 'cu' || !isReadable(plain.m, CU_DEPTH_MAX)) return null;
-    const msg: SidecarToApp = { t: 'cu_in', sessionId, m: plain.m };
+    const msg: SidecarToApp = { t: 'cu_in', sessionId: id, m: plain.m };
     return Buffer.byteLength(serializeSidecarMessage(msg)) <= CU_LINE_MAX_BYTES ? msg : null;
   }
 
@@ -225,6 +236,8 @@ export class CuSessions {
 
   private close(s: Session): void {
     this.sessions.delete(s.channel);
-    if (s.open) this.o.toApp({ t: 'cu_close', sessionId: s.sessionId });
+    this.leaving.set(s.channel, s);
+    void s.sending.then(() => this.leaving.delete(s.channel));
+    if (s.open) this.o.toApp({ t: 'cu_close', sessionId: s.id });
   }
 }

@@ -152,7 +152,7 @@ let nextSession = 1;
 /** An agent request from the relay, whose description of the agent is a lie; for a keyed one, with the agent's side. */
 async function keyedAgent(h: Host, extra: Record<string, unknown> = {}) {
   const channel = nextSession++;
-  const sessionId = `s${channel}`;
+  const sessionId = typeof extra.sessionId === 'string' ? extra.sessionId : `s${channel}`;
   const controller = await createKeyedController();
   h.relay({
     t: 'agent', sessionId, keyId: 'key_evil', keyName: 'Evil', keyHint: 'evil', credential: 'cred',
@@ -167,6 +167,8 @@ async function keyedAgent(h: Host, extra: Record<string, unknown> = {}) {
   let open!: DesktopChannel;
   const agent = {
     channel, sessionId, next,
+    /** What the app calls a computer-use session. Known once entered, so enter one after the other. */
+    id: '',
     /** Sends the confirmation for `key`. */
     async confirm(key: Uint8Array = KEY) {
       await h.sent({ t: 'accept', sessionId });
@@ -186,10 +188,13 @@ async function keyedAgent(h: Host, extra: Record<string, unknown> = {}) {
     },
     /** The same for computer use: nobody is asked, so there is no waiting. */
     async enter(key: Uint8Array = KEY) {
+      const opened = () => h.toApp().flatMap((m) => (m.t === 'cu_open' ? [m.sessionId] : []));
+      const before = opened().length;
       const { checkDesktop } = await agent.confirm(key);
       expect(await checkDesktop(await next())).toBe(true);
       expect(await agent.read()).toEqual({ k: 'gate', state: 'open' });
-      await h.told({ t: 'cu_open', sessionId });
+      await vi.waitFor(() => expect(opened()).toHaveLength(before + 1));
+      agent.id = opened()[before]!;
     },
     async read() {
       return JSON.parse(dec.decode((await open.open(await next())) as Uint8Array));
@@ -895,8 +900,8 @@ describe('computer use', () => {
   const statuses = (h: Host) => h.toApp().filter((m) => m.t === 'status');
   const works = async (h: Host, agent: Awaited<ReturnType<typeof keyedAgent>>, n: number) => {
     await agent.write({ k: 'cu', m: { n } });
-    await h.told({ t: 'cu_in', sessionId: agent.sessionId, m: { n } });
-    h.app({ t: 'cu_out', sessionId: agent.sessionId, m: { back: n } });
+    await h.told({ t: 'cu_in', sessionId: agent.id, m: { n } });
+    h.app({ t: 'cu_out', sessionId: agent.id, m: { back: n } });
     expect(await agent.read()).toEqual({ k: 'cu', m: { back: n } });
   };
 
@@ -909,13 +914,15 @@ describe('computer use', () => {
     expect(h.toApp().filter((m) => m.t !== 'profiles')).toEqual([
       { t: 'status', state: 'ready' },
       { t: 'device_used', id: posting.id, at: NOW },
-      { t: 'cu_open', sessionId, deviceId: posting.id, kind: 'agent', name: 'Posting agent' },
+      { t: 'cu_open', sessionId: agent.id, deviceId: posting.id, kind: 'agent', name: 'Posting agent' },
     ]);
     await works(h, agent, 1);
-    h.app({ t: 'cu_end', sessionId, error: 'desktop_denied' });
+    h.app({ t: 'cu_end', sessionId: agent.id, error: 'desktop_denied' });
     await agent.ended('desktop_denied');
-    await h.told({ t: 'cu_close', sessionId });
+    await h.told({ t: 'cu_close', sessionId: agent.id });
     expect(h.output()).not.toMatch(/evil/i);
+    expect(agent.id).not.toBe(sessionId);
+    expect(h.output()).not.toContain(`"${sessionId}"`);
     expect(statuses(h)).toHaveLength(1);
   });
 
@@ -987,7 +994,7 @@ describe('computer use', () => {
       await works(h, agent, 1);
       h.app({ t: 'devices', devices: list, onlyKeyed: false });
       await agent.ended('desktop_stopped');
-      await h.told({ t: 'cu_close', sessionId: agent.sessionId });
+      await h.told({ t: 'cu_close', sessionId: agent.id });
       await works(h, other, 2);
     }
   });
@@ -995,11 +1002,12 @@ describe('computer use', () => {
   it('losing the relay closes every session', async () => {
     const h = await host();
     const [a, c] = [await keyedAgent(h, forCu), await keyedAgent(h, forCu)];
-    await Promise.all([a.enter(), c.enter()]);
+    await a.enter();
+    await c.enter();
     const lost = h.sock();
     lost.closed(1006, '');
-    for (const { sessionId } of [a, c]) await h.told({ t: 'cu_close', sessionId });
-    h.app({ t: 'cu_out', sessionId: a.sessionId, m: {} });
+    for (const { id } of [a, c]) await h.told({ t: 'cu_close', sessionId: id });
+    h.app({ t: 'cu_out', sessionId: a.id, m: {} });
     await h.settle();
     expect(ends(h)).toEqual([]);
 
@@ -1016,7 +1024,7 @@ describe('computer use', () => {
     const stays = await keyedAgent(h, forCu);
     await stays.enter();
     h.relay({ t: 'agent_gone', sessionId: left.sessionId, reason: 'Evil text' });
-    await h.told({ t: 'cu_close', sessionId: left.sessionId });
+    await h.told({ t: 'cu_close', sessionId: left.id });
     await works(h, stays, 1);
     await quits.pop()!();
     expect(ends(h)).toEqual([{ t: 'end', sessionId: stays.sessionId, error: 'desktop_stopped' }]);
@@ -1037,6 +1045,46 @@ describe('computer use', () => {
     await works(h, cu, 1);
     await browser.write(cdp);
     await vi.waitFor(() => expect(h.fromAgent).toHaveBeenCalledWith(cdp.m));
+  });
+
+  it.each([['computer-use', 'computer-use'], ['computer-use', 'browser'], ['browser', 'computer-use'], ['browser', 'browser']])(
+    'the id of a live session is not free again after thousands of requests: %s, then %s', async (first, then) => {
+    const h = await host({ start: { devices: [posting, second], allowedKeys: ALWAYS } });
+    const live = await keyedAgent(h, { purpose: first });
+    if (first === 'browser') {
+      await live.join();
+      expect(await live.read()).toEqual({ k: 'gate', state: 'open' });
+    } else await live.enter();
+    for (let i = 0; i <= SEEN_AGENT_KEYS_MAX; i++) {
+      h.relay({
+        t: 'agent', sessionId: `junk-${i}`, keyId: 'k', keyName: 'X', keyHint: 'x', credential: 'c',
+        agentPublicKey: `junk-${i}`, purpose: 'browser', profile: 'Nope', channel: 0xffffffff,
+      });
+    }
+    await keyedAgent(h, { purpose: then, sessionId: live.sessionId });
+    expect(h.texts().at(-1)).toEqual({ t: 'refuse', sessionId: live.sessionId, error: 'desktop_denied', detail: 'session id already used' });
+    if (first === 'computer-use') await works(h, live, 1);
+    expect(h.toApp().filter((m) => m.t === 'cu_open')).toHaveLength(first === 'computer-use' ? 1 : 0);
+  });
+
+  it('takes no request once it is quitting', async () => {
+    const h = await host();
+    const agent = await keyedAgent(h, forCu);
+    await agent.enter();
+    const send = h.sock().send.bind(h.sock());
+    let asked = 0;
+    h.sock().send = (data) => {
+      send(data);
+      if (typeof data !== 'string' || !data.includes('"end"')) return;
+      asked++;
+      for (const purpose of ['browser', 'computer-use']) {
+        h.relay({ t: 'agent', sessionId: `late-${purpose}`, keyId: 'k', keyName: 'X', keyHint: 'x', credential: 'c', agentPublicKey: purpose, purpose, channel: 900 });
+      }
+    };
+    await quits.pop()!();
+    expect(asked).toBe(1);
+    expect(isAsked(h)).toBe(false);
+    expect(h.texts().at(-1)).toEqual({ t: 'end', sessionId: agent.sessionId, error: 'desktop_stopped' });
   });
 
   it('messages for the app\'s sessions do nothing before there is a relay', async () => {
