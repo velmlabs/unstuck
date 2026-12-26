@@ -64,6 +64,11 @@ export function allowedKeyPairs(entries: AlwaysAllowedEntry[]): AllowedKeyPair[]
   return entries.map(({ keyId, profileId }) => ({ keyId, profileId }));
 }
 
+/** The device a grant is for, if it is for one with a device key. */
+export function deviceIdOf({ keyId }: AllowedKeyPair): string | null {
+  return keyId.startsWith('device:') ? keyId.slice('device:'.length) : null;
+}
+
 export interface DesktopSettingsStore {
   load(): LocalSettings;
   save(settings: LocalSettings): void;
@@ -146,6 +151,7 @@ const SELF_HOSTED_TABS: TabDescriptor[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'browsers', label: 'Browsers & Sessions' },
   { id: 'computer-use', label: 'Computer use' },
+  { id: 'devices', label: 'Devices' },
   { id: 'activity', label: 'Activity' },
   { id: 'settings', label: 'Settings' },
 ];

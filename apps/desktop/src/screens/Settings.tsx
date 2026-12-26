@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import type { AuthMode } from '../auth';
-import type { LocalSettings } from '../state';
+import { deviceIdOf, type LocalSettings } from '../state';
 import type { UpdateStatus } from '../updates';
 
 export interface SettingsProps {
@@ -130,7 +130,7 @@ export function Settings({
             {settings.allowedKeys.map((entry) => (
               <li key={`${entry.keyId}:${entry.profileId}`} className="between" style={{ padding: '4px 0' }}>
                 <span>
-                  {entry.keyName} (<code>…{entry.keyHint}</code>) on {entry.profileName}
+                  {entry.keyName} ({deviceIdOf(entry) ? 'device key' : <code>…{entry.keyHint}</code>}) on {entry.profileName}
                 </span>
                 <button
                   type="button"

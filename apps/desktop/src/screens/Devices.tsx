@@ -1,11 +1,20 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { CloudApi, CloudDeviceInfo, CloudPairingCode } from '../cloud-api';
+import { ControlDevices } from '../components/ControlDevices';
+import type { ControlDevicesApi } from '../control-devices';
 import { errorMessage } from '../state';
 
-export interface DevicesProps {
+interface AccountDevicesProps {
   cloudApi: CloudApi;
   onCopy: (text: string) => Promise<void> | void;
   currentDesktopId?: string;
+}
+
+export interface DevicesProps extends Omit<AccountDevicesProps, 'cloudApi'> {
+  /** Null without Unstuck Cloud: then only the devices that this computer keeps are shown. */
+  cloudApi: CloudApi | null;
+  controlDevices?: ControlDevicesApi;
+  onControlRemoved?: (id: string) => void;
 }
 
 /** Names for the systems a desktop reports (Node's platform names). */
@@ -47,7 +56,21 @@ function deviceStatusSummary(device: CloudDeviceInfo): { label: string; badgeCla
   return { label: 'No channels enabled', badgeClass: 'badge-offline' };
 }
 
-export function Devices({ cloudApi, onCopy, currentDesktopId }: DevicesProps) {
+export function Devices({ cloudApi, onCopy, currentDesktopId, controlDevices, onControlRemoved = () => {} }: DevicesProps) {
+  return (
+    <div className="stack">
+      {cloudApi ? (
+        <AccountDevices cloudApi={cloudApi} onCopy={onCopy} currentDesktopId={currentDesktopId} />
+      ) : (
+        <h1 style={{ margin: 0 }}>Devices</h1>
+      )}
+      {controlDevices ? <ControlDevices devices={controlDevices} onCopy={onCopy} onRemoved={onControlRemoved} /> : null}
+    </div>
+  );
+}
+
+/** The devices of the account: desktops, and phones that get alerts. */
+function AccountDevices({ cloudApi, onCopy, currentDesktopId }: AccountDevicesProps) {
   const [devices, setDevices] = useState<CloudDeviceInfo[]>([]);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingLabel, setEditingLabel] = useState('');

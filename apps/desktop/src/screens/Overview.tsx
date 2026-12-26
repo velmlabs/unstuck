@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { AuthMode } from '../auth';
 import type { ActivityEntry, SidecarAgentInfo, SidecarStatusState } from '../bridge';
 import type { CloudApi, CloudTakeoverStats } from '../cloud-api';
+import { KeyBadge } from '../components/KeyBadge';
 import { buildConnectSnippet, statusLabel, type HubTab } from '../state';
 
 export interface OverviewProps {
@@ -170,7 +171,10 @@ export function Overview({
                       {agent.site ? ` · ${agent.site}` : ''}
                     </div>
                   </div>
-                  <span className="badge badge-agent">Connected</span>
+                  <span className="row">
+                    <KeyBadge keyed={agent.keyed} />
+                    <span className="badge badge-agent">Connected</span>
+                  </span>
                 </div>
                 {agent.tabs && agent.tabs.length > 0 ? (
                   <div className="muted" style={{ fontSize: 12 }}>

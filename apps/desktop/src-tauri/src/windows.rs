@@ -78,7 +78,8 @@ pub fn approve_window_spec() -> AuxiliaryWindowSpec {
         title: "Approve agent connection — Unstuck",
         url_path: "index.html?window=approve",
         width: 440.0,
-        height: 240.0,
+        // A long name takes several lines: the buttons must stay in view.
+        height: 300.0,
         always_on_top: true,
         resizable: false,
         decorations: true,

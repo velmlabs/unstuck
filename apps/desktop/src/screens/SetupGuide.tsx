@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { AuthMode } from '../auth';
 import type { SidecarAgentInfo, SidecarErrorState } from '../bridge';
+import { OnlyKeyedSwitch } from '../components/ControlDevices';
 import { SetupScene, type SetupFocus } from '../components/SetupScene';
+import type { ControlDevicesApi } from '../control-devices';
 import { buildConnectSnippet } from '../state';
 
 export interface SetupGuideProps {
@@ -13,6 +15,7 @@ export interface SetupGuideProps {
   error: SidecarErrorState | null;
   /** Shown above the steps, e.g. when the engine is not running. */
   notice?: ReactNode;
+  controlDevices?: ControlDevicesApi;
   onOpenAgentBrowser: () => Promise<void>;
   onCopy: (text: string) => Promise<void> | void;
   onOpenKeys: () => void;
@@ -32,6 +35,7 @@ export function SetupGuide({
   agent,
   error,
   notice,
+  controlDevices,
   onOpenAgentBrowser,
   onCopy,
   onOpenKeys,
@@ -73,7 +77,7 @@ export function SetupGuide({
             {step === 2 ? (
               <Connect computerName={computerName} agent={agent} onCopy={onCopy} onOpenKeys={mode === 'cloud' ? onOpenKeys : null} />
             ) : null}
-            {step === 3 ? <Control cloud={mode === 'cloud'} /> : null}
+            {step === 3 ? <Control cloud={mode === 'cloud'} controlDevices={controlDevices} /> : null}
           </div>
           <div className="between">
             {step > 0 ? (
@@ -220,20 +224,30 @@ function Connect({
   );
 }
 
-function Control({ cloud }: { cloud: boolean }) {
+function Control({ cloud, controlDevices }: { cloud: boolean; controlDevices?: ControlDevicesApi }) {
   return (
-    <ul className="setup-list">
-      <li>
-        <strong>You approve each agent.</strong> When a new one connects, choose Allow once, Always allow or Deny.
-      </li>
-      <li>
-        <strong>You solve what it can&apos;t.</strong> When a CAPTCHA or sign-in check appears, the agent waits and a window pops up here
-        {cloud ? ', with an alert on your phone if you paired one' : ''}.
-      </li>
-      <li>
-        <strong>You can stop it any time</strong> with Stop agent, here or in the tray menu. Agents can only connect while Unstuck is
-        running.
-      </li>
-    </ul>
+    <>
+      <ul className="setup-list">
+        <li>
+          <strong>You approve each agent.</strong> When a new one connects, choose Allow once, Always allow or Deny.
+        </li>
+        <li>
+          <strong>You solve what it can&apos;t.</strong> When a CAPTCHA or sign-in check appears, the agent waits and a window pops up here
+          {cloud ? ', with an alert on your phone if you paired one' : ''}.
+        </li>
+        <li>
+          <strong>You can stop it any time</strong> with Stop agent, here or in the tray menu. Agents can only connect while Unstuck is
+          running.
+        </li>
+      </ul>
+      {controlDevices ? (
+        <div>
+          <OnlyKeyedSwitch devices={controlDevices} />
+          <div className="muted" style={{ fontSize: 12 }}>
+            Leave it off for now if your agent has no key. You make keys in Devices.
+          </div>
+        </div>
+      ) : null}
+    </>
   );
 }

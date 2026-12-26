@@ -106,6 +106,7 @@ const SIGNED_OUT_TABS: TabDescriptor[] = [
   { id: 'overview', label: 'Overview' },
   { id: 'browsers', label: 'Browsers & Sessions' },
   { id: 'computer-use', label: 'Computer use' },
+  { id: 'devices', label: 'Devices' },
   { id: 'settings', label: 'Settings' },
 ];
 

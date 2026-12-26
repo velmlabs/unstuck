@@ -479,8 +479,8 @@ describe('Devices tab mode gating in App', () => {
     expect(container.textContent).toContain('Work Mac');
   });
 
-  it('hides Devices tab completely in self-hosted mode', async () => {
-    expect(visibleTabsForMode('self-hosted').map((t) => t.id)).not.toContain('devices');
+  it('has a Devices tab in self-hosted mode, without the account part', async () => {
+    expect(visibleTabsForMode('self-hosted').map((t) => t.id)).toContain('devices');
     expect(visibleTabsForMode('cloud').map((t) => t.id)).toContain('devices');
 
     const bridge = createSidecarBridge(createFakeTransport());
@@ -497,7 +497,8 @@ describe('Devices tab mode gating in App', () => {
 
     await render(<App bridge={bridge} auth={secrets} settingsStore={settingsStore} />);
 
-    expect(findButton('Devices')).toBeNull();
+    await click(findButton('Devices'));
+    expect(container.querySelector('h1')?.textContent).toBe('Devices');
     expect(container.textContent).not.toContain('Pair a phone');
   });
 });

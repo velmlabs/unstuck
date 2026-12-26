@@ -17,6 +17,8 @@ export interface SidecarAgentInfo {
   keyName: string;
   profileId: string;
   profileName: string;
+  /** Connected with a device key; the name then comes from the device list. */
+  keyed?: boolean;
   site?: string;
   tabs?: SidecarTabInfo[];
 }
@@ -67,6 +69,7 @@ export type SidecarToApp =
       keyHint: string;
       profileId: string;
       profileName: string;
+      keyed?: boolean;
     }
   /** The request is over: answered (in any window), timed out, or the agent left. */
   | { t: 'approval_closed'; sessionId: string }
@@ -87,6 +90,8 @@ export interface PendingApproval {
   keyHint: string;
   profileId: string;
   profileName: string;
+  /** The agent proved that it holds a device key. Without it, `keyName` is only what the agent calls itself. */
+  keyed?: boolean;
 }
 
 /** A granted pair plus the names shown in Settings. */
@@ -132,6 +137,10 @@ function isNonEmptyString(v: unknown): v is string {
   return typeof v === 'string' && v.length > 0;
 }
 
+function isKeyed(v: unknown): boolean {
+  return v === undefined || typeof v === 'boolean';
+}
+
 function isTabInfo(v: unknown): v is SidecarTabInfo {
   return isObj(v) && typeof v.id === 'string' && typeof v.title === 'string' && typeof v.url === 'string';
 }
@@ -139,6 +148,7 @@ function isTabInfo(v: unknown): v is SidecarTabInfo {
 function isAgentInfo(v: unknown): v is SidecarAgentInfo {
   if (!isObj(v)) return false;
   if (typeof v.keyName !== 'string' || typeof v.profileId !== 'string' || typeof v.profileName !== 'string') return false;
+  if (!isKeyed(v.keyed)) return false;
   if (v.site !== undefined && typeof v.site !== 'string') return false;
   if (v.tabs !== undefined && (!Array.isArray(v.tabs) || !v.tabs.every(isTabInfo))) return false;
   return true;
@@ -186,7 +196,8 @@ export function isSidecarEvent(v: unknown): v is SidecarToApp {
         typeof v.keyName === 'string' &&
         typeof v.keyHint === 'string' &&
         isNonEmptyString(v.profileId) &&
-        typeof v.profileName === 'string'
+        typeof v.profileName === 'string' &&
+        isKeyed(v.keyed)
       );
     case 'approval_closed':
       return isNonEmptyString(v.sessionId);
@@ -270,6 +281,7 @@ export function reduceSidecarEvent(state: DesktopAppState, event: SidecarToApp):
           keyHint: event.keyHint,
           profileId: event.profileId,
           profileName: event.profileName,
+          keyed: event.keyed,
         },
       };
 

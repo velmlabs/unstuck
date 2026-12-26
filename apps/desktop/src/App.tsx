@@ -11,9 +11,11 @@ import type {
 import { createCloudApi, type CloudApi, type CloudTransport } from './cloud-api';
 import { createCuState, type CuBridge } from './computer-use';
 import { EngineError } from './components/EngineError';
+import { KeyBadge } from './components/KeyBadge';
 import { Sidebar } from './components/Sidebar';
 import { UpdateBanner } from './components/UpdateBanner';
 import { cancelTakeover } from './cancel';
+import type { ControlDevicesApi } from './control-devices';
 import { windowOfQuestion, type CuWindows } from './cu-question';
 import type { CuSettingsApi } from './cu-settings';
 import { createInboxPoller, validateViewerUrl, type InboxFetch, type InboxPoller, type InboxState } from './inbox';
@@ -38,6 +40,7 @@ import {
   allowedKeyPairs,
   createBrowserSettingsStore,
   DEFAULT_LOCAL_SETTINGS,
+  deviceIdOf,
   errorMessage,
   MAX_PERSISTED_LOCAL_ACTIVITY,
   statusLabel,
@@ -62,7 +65,7 @@ const TAB_TITLES: Record<HubTab, string> = {
 };
 
 /** The tabs that work without an account. */
-const SIGNED_OUT_TABS: readonly HubTab[] = ['browsers', 'computer-use', 'settings'];
+const SIGNED_OUT_TABS: readonly HubTab[] = ['browsers', 'computer-use', 'devices', 'settings'];
 
 export type WindowKind = 'main' | 'approve' | 'needs-you' | 'cu-approve' | 'cu-needs-you';
 
@@ -102,6 +105,8 @@ export interface AppProps {
   computerUse?: CuBridge;
   cuWindows?: CuWindows;
   cuSettings?: CuSettingsApi;
+  /** The devices that may control this computer. */
+  controlDevices?: ControlDevicesApi;
 }
 
 const EMPTY_CU_STATE = createCuState();
@@ -147,6 +152,7 @@ export function App({
   computerUse,
   cuWindows,
   cuSettings,
+  controlDevices,
 }: AppProps) {
   const settingsStore = useMemo(() => providedStore ?? createBrowserSettingsStore(), [providedStore]);
   const [settings, setSettings] = useState<LocalSettings>(() => settingsStore.load());
@@ -236,6 +242,11 @@ export function App({
       cancelled = true;
     };
   }, [windowKind, windows]);
+
+  // A request heard of later means that the one this window opened with is over.
+  useEffect(() => {
+    if (sidecarState.pendingApproval) setInitialApprove(null);
+  }, [sidecarState.pendingApproval]);
 
   // Load the stored session on boot (main window only). Rust has already started the
   // engine with it and the saved settings.
@@ -327,11 +338,14 @@ export function App({
   }, [sidecarState.activity, settingsStore]);
 
   // Rust saves the granted pair for the engine; keep the names for the Settings list.
+  const removedDevicesRef = useRef(new Set<string | null>());
   useEffect(() => {
     if (sidecarState.alwaysAllowed.length === 0) return;
     setSettings((prev) => {
       const missing = sidecarState.alwaysAllowed.filter(
-        (a) => !prev.allowedKeys.some((k) => k.keyId === a.keyId && k.profileId === a.profileId),
+        (a) =>
+          !removedDevicesRef.current.has(deviceIdOf(a)) &&
+          !prev.allowedKeys.some((k) => k.keyId === a.keyId && k.profileId === a.profileId),
       );
       if (missing.length === 0) return prev;
       const next = { ...prev, allowedKeys: [...prev.allowedKeys, ...missing] };
@@ -339,6 +353,19 @@ export function App({
       return next;
     });
   }, [sidecarState.alwaysAllowed, settingsStore]);
+
+  // Rust and the engine have dropped the pairs of a removed device already.
+  const forgetDevice = useCallback(
+    (id: string) => {
+      removedDevicesRef.current.add(id);
+      setSettings((prev) => {
+        const next = { ...prev, allowedKeys: prev.allowedKeys.filter((k) => deviceIdOf(k) !== id) };
+        settingsStore.save(next);
+        return next;
+      });
+    },
+    [settingsStore],
+  );
 
   const signedIn = useCallback((stored: StoredAuthSession) => {
     setSession(stored);
@@ -479,6 +506,8 @@ export function App({
       <main style={{ padding: 16 }}>
         {approval ? (
           <Approve
+            // New buttons for each request: a click that began on the last one does not answer this one.
+            key={approval.sessionId}
             approval={approval}
             onDecision={(id, d) => {
               setInitialApprove(null);
@@ -695,6 +724,14 @@ export function App({
                 />
               ) : activeTab === 'computer-use' ? (
                 computerUseScreen
+              ) : activeTab === 'devices' ? (
+                <Devices
+                  key="signed-out"
+                  cloudApi={null}
+                  onCopy={copyText}
+                  controlDevices={controlDevices}
+                  onControlRemoved={forgetDevice}
+                />
               ) : activeTab === 'settings' ? (
                 <Settings
                   mode="self-hosted"
@@ -749,6 +786,7 @@ export function App({
             <EngineError error={sidecarState.lastError} />
           </>
         }
+        controlDevices={controlDevices}
         onOpenAgentBrowser={async () => {
           if (sidecarState.lastError?.error === 'chrome_missing') bridge.dismissError();
           await bridge.openAgentBrowser();
@@ -810,7 +848,7 @@ export function App({
               <div className="connect-banner" role="status">
                 <span>
                   <strong>{sidecarState.pendingApproval.keyName}</strong> wants to use{' '}
-                  {sidecarState.pendingApproval.profileName}.
+                  {sidecarState.pendingApproval.profileName}. <KeyBadge keyed={sidecarState.pendingApproval.keyed} />
                 </span>
                 <button type="button" className="btn btn-primary btn-sm" onClick={() => void windows?.openApprove()}>
                   Review
@@ -893,8 +931,14 @@ export function App({
           />
         ) : null}
 
-        {activeTab === 'devices' && session.mode === 'cloud' && cloudApi ? (
-          <Devices cloudApi={cloudApi} onCopy={copyText} currentDesktopId={session.desktopId} />
+        {activeTab === 'devices' ? (
+          <Devices
+            cloudApi={cloudApi}
+            onCopy={copyText}
+            currentDesktopId={session.desktopId}
+            controlDevices={controlDevices}
+            onControlRemoved={forgetDevice}
+          />
         ) : null}
 
         {activeTab === 'history' || activeTab === 'activity' ? (

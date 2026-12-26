@@ -10,6 +10,7 @@ import { openUrl } from '@tauri-apps/plugin-opener';
 import { createTauriAuth } from './auth';
 import { createTauriCloudTransport } from './cloud-api';
 import { createCuBridge, createCuTransport } from './computer-use';
+import { createControlDevicesApi } from './control-devices';
 import { createCuSettingsApi } from './cu-settings';
 import { createTauriInboxFetch } from './inbox';
 import { createSidecarBridge, createTauriTransport, type NeedsYouPrompt, type PendingApproval } from './bridge';
@@ -29,6 +30,8 @@ const computerUseListening = computerUse.start().catch(() => undefined);
 
 // The same folder as `runs_dir` in cu_settings.rs.
 const cuSettings = createCuSettingsApi(invoke, async () => join(await appDataDir(), 'computer-use', 'runs'));
+
+const controlDevices = createControlDevicesApi({ invoke, listen });
 
 const params = new URLSearchParams(window.location.search);
 const rawKind = params.get('window');
@@ -75,6 +78,7 @@ if (rootEl) {
         }}
         computerUse={computerUse}
         cuSettings={cuSettings}
+        controlDevices={controlDevices}
         cuWindows={{
           open: async (label) => {
             await invoke(label === 'cu-approve' ? 'window_open_cu_approve' : 'window_open_cu_needs_you').catch(() => undefined);
