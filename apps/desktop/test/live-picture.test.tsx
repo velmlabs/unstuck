@@ -32,6 +32,7 @@ function fakeSource() {
   const source = {
     watch: vi.fn(async (_on: boolean) => undefined),
     drawn: vi.fn(async (_n: number) => undefined),
+    onEvent: () => () => undefined,
     onPicture: (cb: (p: Picture) => void) => {
       listeners.add(cb);
       return () => void listeners.delete(cb);

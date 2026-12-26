@@ -94,6 +94,23 @@ describe('reduceCuEvent', () => {
     expect(play([settings], sent).goalSent).toBe(false);
   });
 
+  it('takes a takeover without a goal for what the person asked for, not for a question', () => {
+    const hands: Plan6ToApp = { t: 'needs_you', id: '3', kind: 'takeover', text: 'You asked for it.', seconds: 600 };
+    const taken = play([status('ready'), hands], { ...createCuState(), takeoverAsked: true });
+    expect(taken).toMatchObject({ takeover: '3', takeoverAsked: false, question: null });
+    expect(reduceCuEvent(taken, closed('other'))).toBe(taken);
+    expect(reduceCuEvent(taken, closed('3')).takeover).toBeNull();
+    // With a goal it is the agent that asks.
+    for (const state of [play([status('agent', 'share')]), { ...createCuState(), goalSent: true }]) {
+      expect(play([hands], state)).toMatchObject({ takeover: null, question: hands });
+    }
+  });
+
+  it.each([failure('busy'), status('offline')])('ends the wait for a takeover at $t', (event) => {
+    expect(play([event], { ...createCuState(), takeoverAsked: true }).takeoverAsked).toBe(false);
+    expect(play([status('ready')], { ...createCuState(), takeoverAsked: true }).takeoverAsked).toBe(true);
+  });
+
   it('keeps a result that is ok and not confirmed as it is', () => {
     expect(play([result]).result).toEqual(result);
   });
@@ -327,6 +344,40 @@ describe('createCuHub', () => {
 });
 
 describe('createCuBridge', () => {
+  it('asks once for a takeover, until it comes or can not be sent', async () => {
+    const f = fake();
+    const bridge = createCuBridge(f.transport);
+    await bridge.start();
+    await bridge.takeOver();
+    await bridge.takeOver();
+    expect(f.sent).toEqual([{ t: 'takeover' }]);
+    f.emit({ t: 'needs_you', id: '3', kind: 'takeover', text: 'You asked for it.', seconds: 600 }, closed('3'));
+    f.transport.send = async () => Promise.reject(new Error('gone'));
+    await expect(bridge.takeOver()).rejects.toThrow('gone');
+    expect(bridge.getState().takeoverAsked).toBe(false);
+  });
+
+  it('sends input in the order it was made, one at a time, and says nothing about what fails', async () => {
+    const f = fake();
+    const bridge = createCuBridge(f.transport);
+    const done: (() => void)[] = [];
+    const begun: string[] = [];
+    f.transport.send = (m) => {
+      begun.push((m as { text: string }).text);
+      return new Promise((resolve, reject) => done.push(begun.length === 1 ? () => reject(new Error('refused')) : resolve));
+    };
+    const all = ['a', 'b', 'c'].map((text) => bridge.input({ t: 'text', text }));
+    await Promise.resolve();
+    expect(begun).toEqual(['a']);
+    for (let i = 0; i < 3; i += 1) {
+      done[i]!();
+      await vi.waitFor(() => expect(begun).toHaveLength(Math.min(i + 2, 3)));
+    }
+    await expect(Promise.all(all)).resolves.toBeDefined();
+    expect(begun).toEqual(['a', 'b', 'c']);
+    expect(JSON.stringify(bridge.getState())).toBe(JSON.stringify(createCuState()));
+  });
+
   it('reports states to subscribers until they leave, and listens only once', async () => {
     const f = fake();
     const bridge = createCuBridge(f.transport);

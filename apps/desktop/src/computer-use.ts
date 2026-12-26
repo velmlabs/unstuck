@@ -1,5 +1,6 @@
 // UI bridge between the `plan6` event stream of the computer-use engine and Desktop app state.
 import type { TauriIpcDeps } from './bridge';
+import type { LiveInput } from './live-input';
 import { isPlan6Event, type AppToPlan6, type Plan6App, type Plan6ToApp } from './plan6';
 
 /** Made by the app itself when the engine ends because its settings are wrong. */
@@ -15,6 +16,10 @@ export interface CuState {
   status: Extract<Plan6ToApp, { t: 'status' }> | null;
   /** Open from its own message until its `closed`, whatever the status says. */
   question: Extract<Plan6ToApp, { t: 'approve_request' | 'needs_you' }> | null;
+  /** The id of the takeover that the person asked for without a goal. It is their own, so it is no question. */
+  takeover: string | null;
+  /** That was asked for and has not begun yet. */
+  takeoverAsked: boolean;
   activity: { at: number; text: string }[];
   result: Extract<Plan6ToApp, { t: 'result' }> | null;
   apps: Plan6App[];
@@ -28,7 +33,18 @@ export interface CuState {
 export const MAX_CU_ACTIVITY = 200;
 
 export function createCuState(): CuState {
-  return { status: null, question: null, activity: [], result: null, apps: [], error: null, goalSent: false, appsAsked: false };
+  return {
+    status: null,
+    question: null,
+    takeover: null,
+    takeoverAsked: false,
+    activity: [],
+    result: null,
+    apps: [],
+    error: null,
+    goalSent: false,
+    appsAsked: false,
+  };
 }
 
 /** Errors that are about one goal or one request, so the end of a goal ends them too. */
@@ -51,12 +67,18 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
         // No result and no apps will come.
         goalSent: gone ? false : state.goalSent,
         appsAsked: gone ? false : state.appsAsked,
+        takeoverAsked: gone ? false : state.takeoverAsked,
       };
     }
-    case 'approve_request':
     case 'needs_you':
+      if (event.kind === 'takeover' && !state.goalSent && !state.status?.goal) {
+        return { ...state, takeover: event.id, takeoverAsked: false };
+      }
+      return { ...state, question: event };
+    case 'approve_request':
       return { ...state, question: event };
     case 'closed':
+      if (state.takeover === event.id) return { ...state, takeover: null };
       return state.question?.id === event.id ? { ...state, question: null } : state;
     case 'activity':
       return { ...state, activity: [...state.activity, { at: event.at, text: event.text }].slice(-MAX_CU_ACTIVITY) };
@@ -75,6 +97,7 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
         error: { error: event.error, detail: event.detail },
         goalSent: event.error === 'settings' ? false : state.goalSent,
         appsAsked: false,
+        takeoverAsked: false,
       };
     default:
       // The live picture and its text boxes are not kept here.
@@ -160,6 +183,10 @@ export interface CuBridge {
   stop(): Promise<void>;
   pause(): Promise<void>;
   resume(): Promise<void>;
+  /** Gives the person the device when no goal is under way, unless that was asked for already. */
+  takeOver(): Promise<void>;
+  /** What the person does on the live picture, in order. Never fails: what was typed must not get into a message about it. */
+  input(input: LiveInput): Promise<void>;
   /** Asks for the list of apps, unless it is on its way. */
   askApps(): Promise<void>;
   /** Starts and stops the live picture. It is said again when the engine does something else, as after a new start. */
@@ -194,6 +221,8 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
   let stopFailed = false;
   /** The number of the last picture. */
   let last = 0;
+  /** The last input is on its way. */
+  let inputSent: Promise<void> = Promise.resolve();
   let lookingAgain: ReturnType<typeof setInterval> | undefined;
 
   function setState(next: CuState): void {
@@ -242,6 +271,17 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
     } else {
       clearInterval(lookingAgain);
       lookingAgain = undefined;
+    }
+  }
+
+  async function ask(flag: 'appsAsked' | 'takeoverAsked', t: 'apps' | 'takeover'): Promise<void> {
+    if (state[flag]) return;
+    setState({ ...state, [flag]: true });
+    try {
+      await transport.send({ t });
+    } catch (e) {
+      setState({ ...state, [flag]: false });
+      throw e;
     }
   }
 
@@ -317,15 +357,12 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true 
     pause: () => transport.send({ t: 'pause' }),
     resume: () => transport.send({ t: 'resume' }),
 
-    async askApps(): Promise<void> {
-      if (state.appsAsked) return;
-      setState({ ...state, appsAsked: true });
-      try {
-        await transport.send({ t: 'apps' });
-      } catch (e) {
-        setState({ ...state, appsAsked: false });
-        throw e;
-      }
+    askApps: () => ask('appsAsked', 'apps'),
+    takeOver: () => ask('takeoverAsked', 'takeover'),
+
+    input(input) {
+      inputSent = inputSent.then(() => transport.send(input)).catch(() => undefined);
+      return inputSent;
     },
 
     async watch(on: boolean): Promise<void> {

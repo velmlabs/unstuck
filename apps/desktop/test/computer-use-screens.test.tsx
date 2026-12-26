@@ -442,7 +442,7 @@ describe('This computer on the Devices page', () => {
     expect(app.windows.open.mock.calls).toEqual([['cu-approve'], ['cu-approve']]);
     // The page shows one device.
     expect(container.textContent!.match(/The agent asks you/g)).toHaveLength(1);
-    await app.emit(closed('a'), need('n', 'takeover'));
+    await app.emit(closed('a'), status('agent', { goal: 'share' }), need('n', 'takeover'));
     expect(app.windows.open).toHaveBeenCalledWith('cu-needs-you');
     await app.emit(closed('n'), approval('b'));
     app.windows.open.mockClear();
@@ -1384,6 +1384,314 @@ describe('Devices page', () => {
     await act(async () => void list.dispatchEvent(new Event('scroll', { bubbles: true })));
     await app.emit({ t: 'activity', at: 3, text: 'three' });
     expect(top).toBe(100);
+  });
+});
+
+describe('Taking over a phone', () => {
+  const HANDS: Need = { t: 'needs_you', id: 'mine', kind: 'takeover', text: 'You asked for it.', seconds: 600 };
+  const ready = (more: Partial<Status> = {}) => phoneStatus('ready', { watching: true, ...more });
+  const surface = () => container.querySelector<HTMLElement>('.live-surface')!;
+  const keyboard = () => surface().querySelector('input')!;
+  const controls = () => container.querySelector('.phone-frame-on') !== null;
+  const words = () => container.querySelector('.device-view-bar')!.textContent;
+  const tap = () =>
+    act(async () => {
+      for (const type of ['pointerdown', 'pointerup']) {
+        surface().dispatchEvent(new MouseEvent(type, { clientX: 10, clientY: 20, bubbles: true, cancelable: true }));
+      }
+    });
+  const press = (key: string) => act(async () => void keyboard().dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true, cancelable: true })));
+  const windowHas = (focus: 'focus' | 'blur') => act(async () => void window.dispatchEvent(new Event(focus)));
+  const inputs = (app: Awaited<ReturnType<typeof open>>) => app.sent.filter((m) => ['mouse', 'wheel', 'key', 'text'].includes(m.t));
+  const TAP = [
+    { t: 'mouse', action: 'down', x: 20, y: 40, button: 'left' },
+    { t: 'mouse', action: 'up', x: 20, y: 40, button: 'left' },
+  ];
+
+  async function openPhone(more: Partial<CuDevice> = {}) {
+    vi.useFakeTimers();
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ left: 0, top: 0, width: 360, height: 640 } as DOMRect);
+    const app = await openScreen({ phones: [{ ...A, ...more }, B] });
+    await choose('Brand A');
+    const say = (...events: CuEvent[]) => app.emitFrom('phone-a', ...events);
+    const draw = async (n: number, more?: Parameters<typeof picture>[1]) => {
+      await say(picture(n, more));
+      await loaded();
+    };
+    await say(ready());
+    await draw(1);
+    app.sent.length = app.sentTo.length = 0;
+    return { app, say, draw };
+  }
+  const taken = phoneStatus('needs_you', { watching: true, takeover: true });
+
+  /** Without a goal, up to the first picture. */
+  async function takeOver() {
+    const phone = await openPhone();
+    await click('Take over');
+    await phone.say(HANDS, taken);
+    await phone.draw(2);
+    phone.app.sent.length = 0;
+    await wait(800);
+    return phone;
+  }
+
+  it('gives the phone to the person without a goal, and back', async () => {
+    const { app, say, draw } = await openPhone();
+    expect(button('Give back')).toBeUndefined();
+    expect(keyboard().disabled).toBe(true);
+    await click('Take over');
+    await click('Take over');
+    expect(app.sent).toEqual([{ t: 'takeover' }]);
+    expect(app.sentTo).toEqual(['phone-a']);
+    await tap();
+    expect(app.sent).toHaveLength(1);
+    await say(HANDS, taken);
+    // Not on the picture from before: the phone may show something else by now.
+    expect(controls()).toBe(false);
+    await tap();
+    expect(app.sent).toHaveLength(1);
+    await draw(2);
+    expect(controls()).toBe(true);
+    expect(words()).toContain('You control this phone');
+    expect(cardOf('Brand A').textContent).toContain('Taken over');
+    expect(document.activeElement).toBe(keyboard());
+    await tap();
+    await press('é');
+    expect(inputs(app)).toEqual([...TAP, { t: 'key', action: 'down', key: 'é', text: 'é', modifiers: 0 }]);
+    // It is the person's own, so nothing asks.
+    expect(app.windows.open).not.toHaveBeenCalled();
+    expect(button('Show question')).toBeUndefined();
+    expect(button('Start')!.disabled).toBe(true);
+
+    app.sent.length = 0;
+    await wait(800);
+    await click('Give back');
+    await click('Give back');
+    expect(app.sent.filter((m) => m.t !== 'drawn')).toEqual([{ t: 'needs_you_answer', id: 'mine', outcome: 'done' }]);
+    await say(closed('mine', 'resolved'), ready());
+    expect(controls()).toBe(false);
+    expect(words()).toContain('Screen');
+    expect(button('Take over')!.disabled).toBe(false);
+    app.sent.length = 0;
+    await tap();
+    await press('a');
+    expect(app.sent).toEqual([]);
+  });
+
+  it('gives the keyboard to the picture also when a click does not focus a button, but not away from a goal', async () => {
+    const { say, draw } = await openPhone();
+    container.querySelector<HTMLElement>('.device-pane')!.focus();
+    await click('Take over');
+    await say(HANDS, taken);
+    await draw(2);
+    expect(document.activeElement).toBe(keyboard());
+    await say(closed('mine'), ready());
+    await wait(800);
+    await click('Take over');
+    container.querySelector<HTMLElement>('[aria-label="Goal"]')!.focus();
+    await say(HANDS, taken);
+    await draw(3);
+    expect(document.activeElement).toBe(container.querySelector('[aria-label="Goal"]'));
+  });
+
+  it('takes no second click on "Take over" for "Give back"', async () => {
+    const { app, say } = await openPhone();
+    await click('Take over');
+    await say(HANDS, taken);
+    await click('Give back');
+    expect(app.sent).toEqual([{ t: 'takeover' }]);
+  });
+
+  it('pauses the agent for it during a goal, and says so', async () => {
+    const { app, say, draw } = await openPhone();
+    const working = phoneStatus('agent', { goal: 'share', watching: true });
+    await say(working);
+    await click('Take over');
+    expect(app.sent).toEqual([{ t: 'pause' }]);
+    expect(container.textContent).toContain('The agent pauses before its next step. Then you control this phone.');
+    await say({ ...working, paused: true });
+    await tap();
+    expect(app.sent).toHaveLength(1);
+    await say({ ...working, paused: true, takeover: true });
+    await draw(2);
+    expect(controls()).toBe(true);
+    expect(container.textContent).toContain('The agent is paused until you give the phone back.');
+    expect(button('Resume')).toBeUndefined();
+    expect(button('Stop')).toBeDefined();
+    await tap();
+    expect(inputs(app)).toEqual(TAP);
+    await wait(800);
+    await click('Give back');
+    expect(app.sent.at(-1)).toEqual({ t: 'resume' });
+    expect(controls()).toBe(false);
+    await say(working);
+    expect(button('Take over')).toBeDefined();
+    expect(button('Pause')).toBeDefined();
+  });
+
+  it('gives no control by a pause alone, and starts no paused goal later', async () => {
+    const { app, say, draw } = await openPhone();
+    const paused = phoneStatus('agent', { goal: 'share', watching: true, paused: true, takeover: true });
+    await say(paused);
+    await draw(2);
+    await tap();
+    expect(controls()).toBe(false);
+    expect(app.sent.filter((m) => m.t !== 'drawn')).toEqual([]);
+    expect(button('Resume')).toBeDefined();
+    await click('Take over');
+    await draw(3);
+    expect(controls()).toBe(true);
+    // The goal ended all the same, and its pause was left.
+    await say(result(), ready({ paused: true }));
+    expect(controls()).toBe(false);
+    await wait(800);
+    app.sent.length = 0;
+    await click('Take over');
+    expect(app.sent.map((m) => m.t)).toEqual(['resume', 'takeover']);
+    await say(HANDS, taken, closed('mine'), ready({ paused: true }));
+    app.sent.length = 0;
+    await type('[aria-label="Goal"]', 'share');
+    await click('Start');
+    expect(app.sent.map((m) => m.t)).toEqual(['resume', 'goal']);
+  });
+
+  it('offers it for a question of the agent, with both answers', async () => {
+    const { app, say, draw } = await openPhone();
+    const asking = phoneStatus('needs_you', { goal: 'share', watching: true, takeover: true });
+    await say(phoneStatus('agent', { goal: 'share', watching: true }), need('q', 'takeover'), asking);
+    expect(app.windows.open).toHaveBeenCalledWith('cu-needs-you');
+    expect(button('Show question')).toBeDefined();
+    await draw(2);
+    await tap();
+    expect(inputs(app)).toEqual([]);
+    for (const [label, outcome] of [['Done', 'done'], ["I can't", 'cant_solve']] as const) {
+      app.sent.length = 0;
+      await click('Take over');
+      await click(label);
+      expect(app.sent).toEqual([]);
+      await draw(outcome === 'done' ? 3 : 5);
+      expect(controls()).toBe(true);
+      await tap();
+      expect(inputs(app)).toEqual(TAP);
+      await wait(800);
+      await click(label);
+      // Where the second click of a double click lands.
+      await click('Take over');
+      expect(controls()).toBe(false);
+      expect(app.sent.filter((m) => m.t === 'needs_you_answer')).toEqual([{ t: 'needs_you_answer', id: label === 'Done' ? 'q' : 'q2', outcome }]);
+      // The next question asks for itself.
+      await say(closed(label === 'Done' ? 'q' : 'q2'), phoneStatus('agent', { goal: 'share', watching: true }), need('q2', 'takeover'), asking);
+      expect(controls()).toBe(false);
+      expect(button('Take over')).toBeDefined();
+      await wait(800);
+    }
+  });
+
+  it.each([
+    ['the status changes', (p: Awaited<ReturnType<typeof takeOver>>) => p.say(ready())],
+    ['the phone is gone', (p: Awaited<ReturnType<typeof takeOver>>) => p.say(phoneStatus('offline', { takeover: true }))],
+    ['another device is chosen', () => choose('Brand B')],
+    ['the window loses the focus', () => windowHas('blur')],
+    ['the picture is old', () => wait(15_000)],
+    ['the phone was turned and its picture has not come', (p: Awaited<ReturnType<typeof takeOver>>) => p.say(picture(3, { w: 1280, h: 720 }))],
+  ])('stops at once and lets everything go when %s', async (_what, happen) => {
+    const phone = await takeOver();
+    await act(async () => void surface().dispatchEvent(new MouseEvent('pointerdown', { clientX: 10, clientY: 20, bubbles: true })));
+    await press('a');
+    phone.app.sent.length = phone.app.sentTo.length = 0;
+    await happen(phone);
+    expect(inputs(phone.app)).toEqual([TAP[1], { t: 'key', action: 'up', key: 'a', modifiers: 0 }]);
+    expect(phone.app.sentTo[0]).toBe('phone-a');
+    expect(controls()).toBe(false);
+    phone.app.sent.length = 0;
+    if (surface()) await tap();
+    expect(inputs(phone.app)).toEqual([]);
+  });
+
+  it('goes on when the window has the focus again, and lands right when the phone is sideways', async () => {
+    const { app, draw } = await takeOver();
+    await windowHas('blur');
+    expect(keyboard().readOnly).toBe(true);
+    await windowHas('focus');
+    expect(controls()).toBe(true);
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockReturnValue({ left: 0, top: 0, width: 640, height: 360 } as DOMRect);
+    await draw(3, { w: 1280, h: 720 });
+    app.sent.length = 0;
+    await tap();
+    expect(inputs(app)).toEqual(TAP);
+  });
+
+  it('has Back and Home of the phone, for as long as the person controls it', async () => {
+    const { app, say } = await takeOver();
+    await click('Back');
+    await click('Home');
+    const key = (name: string) => [
+      { t: 'key', action: 'down', key: name, modifiers: 0 },
+      { t: 'key', action: 'up', key: name, modifiers: 0 },
+    ];
+    expect(app.sent).toEqual([...key('BrowserBack'), ...key('BrowserHome')]);
+    // The keyboard stays with the picture.
+    expect(button('Back')!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))).toBe(false);
+    await say(closed('mine'), ready());
+    expect(button('Back')!.disabled && button('Home')!.disabled).toBe(true);
+  });
+
+  it('says how to leave the picture with the keyboard, and goes to "Give back"', async () => {
+    await takeOver();
+    const hint = document.getElementById(keyboard().getAttribute('aria-describedby')!)!;
+    expect(hint.textContent).toContain('Press Escape twice');
+    await press('Escape');
+    await press('Escape');
+    expect(document.activeElement).toBe(button('Give back'));
+    // Not taken back when the picture goes on.
+    await windowHas('blur');
+    await windowHas('focus');
+    expect(controls()).toBe(true);
+    expect(document.activeElement).toBe(button('Give back'));
+  });
+
+  it('keeps nothing of what is typed, for a password box and any other', async () => {
+    const { app, say } = await takeOver();
+    await say({ t: 'focus', kind: 'password', field: { x: 1, y: 1, w: 1, h: 1, kind: 'password' } });
+    expect(keyboard().type).toBe('password');
+    app.transport.send.mockRejectedValueOnce('refused: hunter2');
+    await act(async () => void keyboard().dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertFromPaste', data: 'hunter2', cancelable: true })));
+    expect(app.transport.send).toHaveBeenLastCalledWith('phone-a', { t: 'text', text: 'hunter2' });
+    const kept = [container.innerHTML, keyboard().value, JSON.stringify(app.hub.device('phone-a').getState()), JSON.stringify({ ...sessionStorage })];
+    expect(kept.join()).not.toContain('hunter2');
+    expect(alertText()).toBeNull();
+    await say({ t: 'focus', kind: null });
+    expect(keyboard().type).toBe('text');
+  });
+
+  it('says why it could not begin or end, and lets the person try again', async () => {
+    const { app, say } = await openPhone();
+    app.transport.send.mockRejectedValueOnce('computer use is not running');
+    await click('Take over');
+    expect(alertText()).toContain('not running');
+    await say(phoneStatus('agent', { goal: 'share' }));
+    app.transport.send.mockRejectedValueOnce('computer use is not running');
+    await click('Take over');
+    expect(button('Take over')).toBeDefined();
+    await say(result(), ready(), HANDS, taken);
+    await wait(800);
+    app.transport.send.mockRejectedValueOnce('computer use is not running');
+    await click('Give back');
+    expect(alertText()).toContain('not running');
+    await click('Give back');
+    expect(app.sent.at(-1)).toEqual({ t: 'needs_you_answer', id: 'mine', outcome: 'done' });
+  });
+
+  it('is only for phones that are connected, never for this computer', async () => {
+    const { app, say } = await openPhone();
+    await say(phoneStatus('offline'));
+    expect(button('Take over')!.disabled).toBe(true);
+    await choose('This computer');
+    await app.emit(status('ready'));
+    expect(button('Take over')).toBeUndefined();
+    expect(container.querySelector('.live-surface')).toBeNull();
   });
 });
 

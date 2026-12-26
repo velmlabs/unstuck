@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
 import type { CuBridge, CuPicture } from '../computer-use';
-import { useWindowSeen } from '../window';
+import { useLiveInput, type LiveInput } from '../live-input';
+import type { Plan6FieldKind } from '../plan6';
+import { useWindowFocused, useWindowSeen } from '../window';
 
-export type PictureSource = Pick<CuBridge, 'watch' | 'drawn' | 'onPicture'>;
+export type PictureSource = Pick<CuBridge, 'watch' | 'drawn' | 'onPicture' | 'onEvent'>;
 
 export interface LivePictureProps {
   /** Must stay the same object between renders: another one starts the picture again. */
@@ -18,7 +20,26 @@ export interface LivePictureProps {
   label: string;
   /** Hears what the picture may be called, to show it beside the picture: nothing may cover the screen of a phone. */
   onBadge: (badge: LiveBadge | null) => void;
+  /** For a phone that the person can take over. */
+  hands?: Hands;
 }
+
+export interface Hands {
+  /** The engine has given the device to the person. */
+  taken: boolean;
+  /** The person wants to use it on the picture. */
+  wanted: boolean;
+  onInput: (input: LiveInput) => void;
+  /** Whether the picture takes the mouse and keyboard now. */
+  onActive: (active: boolean) => void;
+  /** The person wants the keyboard back. */
+  onLeave: () => void;
+  /** The id of what tells how to leave. */
+  hint: string;
+}
+
+/** A picture, with its place among all that came here. */
+type Shown = CuPicture & { at: number };
 
 export type LiveBadge = 'Live' | 'Last picture';
 
@@ -31,16 +52,24 @@ const TOO_OLD_MS = 15_000;
 const outdate = (age: 'new' | 'old' | null) => age && 'old';
 
 /** Shows what is on the screen of a device. The device sends pictures only while this is on the screen. */
-export function LivePicture({ source, live, working, viewOnly, phone, label, onBadge }: LivePictureProps) {
+export function LivePicture({ source, live, working, viewOnly, phone, label, onBadge, hands }: LivePictureProps) {
   const seen = useWindowSeen();
-  const [picture, setPicture] = useState<CuPicture | null>(null);
+  const [picture, setPicture] = useState<Shown | null>(null);
+  /** The one that is on the screen. The newest may still be loading. */
+  const [loaded, setLoaded] = useState<Shown | null>(null);
+  const count = useRef(0);
   /** Whether the picture on the screen is from now or from before the pictures stopped. Null until there is one. */
   const [age, setAge] = useState<'new' | 'old' | null>(null);
   const img = useRef<HTMLImageElement>(null);
+  const surface = useRef<HTMLDivElement>(null);
+  const focused = useWindowFocused();
+  /** The last picture from before the person got the device. What they do is for what came after it. */
+  const [before, setBefore] = useState(Infinity);
+  const [kind, setKind] = useState<Plan6FieldKind | null>(null);
 
   useEffect(() => {
     if (!seen) return;
-    const unlisten = source.onPicture(setPicture);
+    const unlisten = source.onPicture((next) => setPicture({ ...next, at: (count.current += 1) }));
     // An engine that isn't running is asked by the bridge when it runs.
     source.watch(true).catch(() => undefined);
     return () => {
@@ -56,6 +85,7 @@ export function LivePicture({ source, live, working, viewOnly, phone, label, onB
     const drawn = () => void source.drawn(picture.n).catch(() => undefined);
     el.onload = () => {
       setAge('new');
+      setLoaded(picture);
       drawn();
     };
     el.onerror = drawn;
@@ -75,6 +105,28 @@ export function LivePicture({ source, live, working, viewOnly, phone, label, onB
     return () => clearTimeout(timer);
   }, [picture]);
 
+  const taken = Boolean(hands?.taken);
+  useEffect(() => setBefore(taken ? count.current : Infinity), [taken]);
+
+  useEffect(() => source.onEvent((e) => e.t === 'focus' && setKind(e.kind)), [source]);
+
+  const wanted = taken && live && Boolean(hands?.wanted);
+  const isCurrent = loaded !== null && loaded.at > before && loaded.w === picture?.w && loaded.h === picture.h;
+  const active = wanted && seen && focused && age === 'new' && isCurrent;
+  const onActive = hands?.onActive;
+  useEffect(() => {
+    onActive?.(active);
+    return () => onActive?.(false);
+  }, [active, onActive]);
+
+  useLiveInput(surface, {
+    enabled: active,
+    size: loaded,
+    kind,
+    send: (input) => hands?.onInput(input),
+    onLeave: () => hands?.onLeave(),
+  });
+
   let note: string | null = null;
   if (!live) note = 'Not connected';
   else if (age === null || (age === 'old' && !working)) note = 'Waiting for the picture…';
@@ -87,12 +139,25 @@ export function LivePicture({ source, live, working, viewOnly, phone, label, onB
   }, [badge, onBadge]);
 
   let look = phone ? 'live-picture phone-frame' : 'live-picture';
+  if (active) look += ' phone-frame-on';
   if (note) look += ' live-picture-old';
   if (picture && picture.w > picture.h) look += ' live-picture-wide';
 
+  const image = picture ? <img ref={img} alt={label} width={picture.w} height={picture.h} /> : null;
+
   return (
     <div className={look} style={picture ? ({ '--w': picture.w, '--h': picture.h } as CSSProperties) : undefined}>
-      {picture ? <img ref={img} alt={label} width={picture.w} height={picture.h} /> : null}
+      {image && hands ? (
+        <div className="live-surface" ref={surface}>
+          {image}
+          <form>
+            {/* React never reads it: what is typed goes to the phone only. It keeps the focus while the picture is late. */}
+            <input aria-label={`Keyboard for ${label}`} aria-describedby={hands.hint} disabled={!wanted} readOnly={!active} />
+          </form>
+        </div>
+      ) : (
+        image
+      )}
       {note ? (
         <span className="live-picture-note" role="status">
           {note}

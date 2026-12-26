@@ -93,7 +93,9 @@ impl CuReports {
         match ev["t"].as_str() {
             Some("status") => {
                 match ev["state"].as_str() {
-                    Some("agent" | "needs_you") => kept.goal_under_way = true,
+                    Some("agent") => kept.goal_under_way = true,
+                    // Without a goal it is the person who asked for the device.
+                    Some("needs_you") if !ev["goal"].is_null() => kept.goal_under_way = true,
                     // The device was reached, so an earlier error about it is out of date.
                     Some("ready") => kept.device_error = None,
                     _ => {}
@@ -482,6 +484,11 @@ impl CuEngines {
             .collect()
     }
 
+    /// The open question of that device.
+    fn question(&self, device: &str) -> Option<Value> {
+        lock(&self.get(device)?.reports.0).question.clone()
+    }
+
     pub fn goal_under_way(&self) -> bool {
         self.all().iter().any(|(_, e)| e.goal_under_way())
     }
@@ -520,7 +527,8 @@ impl CuEngines {
 fn tell(app: &AppHandle, device: &str, name: &str, ev: &Value) {
     let ev = of_device(device, ev);
     if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
-        keep_prompt(&prompts, name, &ev);
+        let for_goal = app.state::<CuEngines>().engine(device).goal_under_way();
+        keep_prompt(&prompts, name, &ev, for_goal);
     }
     let _ = app.emit_to(receiver(&ev), CU_EVENT_NAME, ev);
 }
@@ -546,10 +554,12 @@ fn receiver(ev: &Value) -> EventTarget {
 }
 
 /// Keeps the open question for the window that shows it, so that its content comes from the engine and not from
-/// another window.
-fn keep_prompt(prompts: &AuxiliaryPromptState, name: &str, ev: &Value) {
+/// another window. Without a goal it is no question of the agent: the person took over the device.
+fn keep_prompt(prompts: &AuxiliaryPromptState, name: &str, ev: &Value, for_goal: bool) {
     let label = match ev["t"].as_str() {
         Some("approve_request") => CU_APPROVE_WINDOW_LABEL,
+        // The page of the device answers it.
+        Some("needs_you") if !for_goal => return,
         Some("needs_you") => CU_NEEDS_YOU_WINDOW_LABEL,
         Some("closed") => return prompts.over(&ev["device"], &ev["id"]),
         _ => return,
@@ -567,7 +577,19 @@ pub fn cu_allowed_for_window(label: &str, t: &str) -> bool {
     match label {
         MAIN_WINDOW_LABEL => matches!(
             t,
-            "goal" | "stop_agent" | "pause" | "resume" | "apps" | "watch" | "drawn"
+            "goal"
+                | "stop_agent"
+                | "pause"
+                | "resume"
+                | "apps"
+                | "watch"
+                | "drawn"
+                | "takeover"
+                | "needs_you_answer"
+                | "mouse"
+                | "wheel"
+                | "key"
+                | "text"
         ),
         CU_APPROVE_WINDOW_LABEL => t == "approve",
         CU_NEEDS_YOU_WINDOW_LABEL => t == "needs_you_answer",
@@ -575,10 +597,22 @@ pub fn cu_allowed_for_window(label: &str, t: &str) -> bool {
     }
 }
 
-fn check_command(label: &str, cmd: &Value) -> Result<(), String> {
+fn check_command(label: &str, device: &str, cmd: &Value) -> Result<(), String> {
     let t = cmd["t"].as_str().ok_or("missing message type")?;
     if !cu_allowed_for_window(label, t) {
         return Err(format!("message '{t}' is not allowed from this window"));
+    }
+    // This computer is taken over by using it. Its picture contains this app.
+    let on_a_phone = matches!(t, "takeover" | "mouse" | "wheel" | "key" | "text")
+        || (t == "needs_you_answer" && label == MAIN_WINDOW_LABEL);
+    if on_a_phone {
+        if device == HERE {
+            return Err("only a phone can be taken over".to_string());
+        }
+        // Says nothing about what was in it: that can be a password.
+        if !is_input_form(t, cmd) {
+            return Err(format!("this '{t}' has a wrong form"));
+        }
     }
     // There is no "always": every action is asked for on its own.
     if t == "approve" && !matches!(cmd["decision"].as_str(), Some("once" | "deny")) {
@@ -593,20 +627,68 @@ fn check_command(label: &str, cmd: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// An answer has to be for the question that its window shows, on the device that asked it.
+/// Longest text in one message. The page sends a longer one in parts.
+const MAX_TEXT: usize = 4000;
+/// Longer than any name of a key.
+const MAX_KEY: usize = 32;
+/// Alt, Ctrl, Cmd or the Windows key, and Shift together.
+const ALL_MODIFIERS: u64 = 15;
+
+fn is_input_form(t: &str, cmd: &Value) -> bool {
+    let numbers = |names: &[&str]| {
+        names
+            .iter()
+            .all(|n| cmd[n].as_f64().is_some_and(f64::is_finite))
+    };
+    let one_of =
+        |name: &str, known: &[&str]| cmd[name].as_str().is_some_and(|v| known.contains(&v));
+    let fits = |v: &Value, max: usize| v.as_str().is_some_and(|s| s.chars().count() <= max);
+    match t {
+        "mouse" => {
+            one_of("action", &["down", "up", "move"])
+                && one_of("button", &["left", "right", "middle", "none"])
+                && numbers(&["x", "y"])
+        }
+        "wheel" => numbers(&["x", "y", "dx", "dy"]),
+        "key" => {
+            one_of("action", &["down", "up"])
+                && cmd["key"] != ""
+                && fits(&cmd["key"], MAX_KEY)
+                && cmd.get("text").is_none_or(|text| fits(text, MAX_TEXT))
+                && cmd["modifiers"]
+                    .as_u64()
+                    .is_some_and(|m| m <= ALL_MODIFIERS)
+        }
+        "text" => fits(&cmd["text"], MAX_TEXT),
+        "needs_you_answer" => {
+            one_of("outcome", &["done", "cant_solve"]) && cmd.get("text").is_none()
+        }
+        _ => true,
+    }
+}
+
+/// An answer has to be for the question that its window shows, on the device that asked it. The main window shows only
+/// a takeover, which is in `asked`: the open question of the device.
 fn check_answer(
     prompts: &AuxiliaryPromptState,
     label: &str,
     device: &str,
     cmd: &Value,
+    asked: Option<Value>,
 ) -> Result<(), String> {
-    if matches!(cmd["t"].as_str(), Some("approve" | "needs_you_answer")) {
-        let shown = prompts.get(label);
-        if !shown.is_some_and(|q| q["device"] == device && q["id"] == cmd["id"]) {
-            return Err("that question is no longer open".into());
-        }
+    if !matches!(cmd["t"].as_str(), Some("approve" | "needs_you_answer")) {
+        return Ok(());
     }
-    Ok(())
+    let shown = if label == MAIN_WINDOW_LABEL {
+        asked.filter(|q| q["kind"] == "takeover")
+    } else {
+        prompts.get(label).filter(|q| q["device"] == device)
+    };
+    if shown.is_some_and(|q| q["id"] == cmd["id"]) {
+        Ok(())
+    } else {
+        Err("that question is no longer open".into())
+    }
 }
 
 /// For the main window and the two question windows; `cu_allowed_for_window` says what each may send.
@@ -618,8 +700,9 @@ pub fn cu_send(
     device: String,
     cmd: Value,
 ) -> Result<(), String> {
-    check_command(window.label(), &cmd)?;
-    check_answer(&prompts, window.label(), &device, &cmd)?;
+    check_command(window.label(), &device, &cmd)?;
+    let asked = engines.question(&device);
+    check_answer(&prompts, window.label(), &device, &cmd, asked)?;
     engines.send(&device, cmd)
 }
 
@@ -938,13 +1021,25 @@ mod tests {
     }
 
     #[test]
+    fn a_takeover_without_a_goal_is_no_goal() {
+        let reports = CuReports::default();
+        let mut taken = status("needs_you");
+        taken["takeover"] = json!(true);
+        reports.record(&taken);
+        assert!(!reports.goal_under_way());
+        assert!(reports.begin_restart());
+    }
+
+    #[test]
     fn a_goal_is_under_way_until_its_result() {
         let result = json!({ "t": "result", "ok": true });
         for state in ["agent", "needs_you"] {
             let reports = CuReports::default();
             reports.record(&status("ready"));
             assert!(!reports.goal_under_way());
-            reports.record(&status(state));
+            let mut working = status(state);
+            working["goal"] = json!("Share the note");
+            reports.record(&working);
             assert!(reports.goal_under_way(), "{state}");
             reports.record(&status("ready"));
             assert!(reports.goal_under_way(), "{state}, then ready");
@@ -1047,7 +1142,11 @@ mod tests {
             ("watch", "main"),
             ("drawn", "main"),
             ("approve", "cu-approve"),
-            ("needs_you_answer", "cu-needs-you"),
+            ("takeover", "main"),
+            ("mouse", "main"),
+            ("wheel", "main"),
+            ("key", "main"),
+            ("text", "main"),
         ] {
             for label in WINDOWS {
                 assert_eq!(
@@ -1057,16 +1156,14 @@ mod tests {
                 );
             }
         }
-        for t in [
-            "quit",
-            "takeover",
-            "mouse",
-            "wheel",
-            "key",
-            "text",
-            "from_a_later_version",
-            "",
-        ] {
+        for label in WINDOWS {
+            assert_eq!(
+                cu_allowed_for_window(label, "needs_you_answer"),
+                matches!(label, "main" | "cu-needs-you"),
+                "{label}"
+            );
+        }
+        for t in ["quit", "from_a_later_version", ""] {
             for label in WINDOWS {
                 assert!(!cu_allowed_for_window(label, t), "{t} from {label}");
             }
@@ -1077,19 +1174,27 @@ mod tests {
     fn a_message_is_checked_before_it_is_sent() {
         for decision in ["once", "deny"] {
             let cmd = json!({ "t": "approve", "id": "1", "decision": decision });
-            assert_eq!(check_command("cu-approve", &cmd), Ok(()));
-            assert!(check_command("main", &cmd).is_err());
+            assert_eq!(check_command("cu-approve", "here", &cmd), Ok(()));
+            assert!(check_command("main", "here", &cmd).is_err());
         }
         for decision in [json!("always"), json!("Once"), json!(["once"]), Value::Null] {
             let cmd = json!({ "t": "approve", "id": "1", "decision": decision });
-            assert!(check_command("cu-approve", &cmd).is_err(), "{cmd}");
+            assert!(check_command("cu-approve", "here", &cmd).is_err(), "{cmd}");
         }
-        assert!(check_command("cu-approve", &json!({ "t": "approve", "id": "1" })).is_err());
+        assert!(
+            check_command("cu-approve", "here", &json!({ "t": "approve", "id": "1" })).is_err()
+        );
 
-        assert_eq!(check_command("main", &json!({ "t": "apps" })), Ok(()));
-        assert!(check_command("main", &json!({ "t": "quit" })).is_err());
+        assert_eq!(
+            check_command("main", "here", &json!({ "t": "apps" })),
+            Ok(())
+        );
+        assert!(check_command("main", "here", &json!({ "t": "quit" })).is_err());
         for untyped in [json!({}), json!({ "t": 1 }), json!("goal"), Value::Null] {
-            assert!(check_command("main", &untyped).is_err(), "{untyped}");
+            assert!(
+                check_command("main", "here", &untyped).is_err(),
+                "{untyped}"
+            );
         }
     }
 
@@ -1101,7 +1206,7 @@ mod tests {
             json!({ "t": "drawn", "n": 0 }),
             json!({ "t": "drawn", "n": 7 }),
         ] {
-            assert_eq!(check_command("main", &good), Ok(()), "{good}");
+            assert_eq!(check_command("main", "here", &good), Ok(()), "{good}");
         }
         for bad in [
             json!({ "t": "watch" }),
@@ -1112,8 +1217,121 @@ mod tests {
             json!({ "t": "drawn", "n": 1.5 }),
             json!({ "t": "drawn", "n": "1" }),
         ] {
-            assert!(check_command("main", &bad).is_err(), "{bad}");
+            assert!(check_command("main", "here", &bad).is_err(), "{bad}");
         }
+    }
+
+    fn mouse() -> Value {
+        json!({ "t": "mouse", "action": "down", "x": 10.5, "y": 0, "button": "left" })
+    }
+
+    fn key() -> Value {
+        json!({ "t": "key", "action": "down", "key": "é", "text": "é", "modifiers": 8 })
+    }
+
+    fn with(mut cmd: Value, field: &str, value: Value) -> Value {
+        cmd[field] = value;
+        cmd
+    }
+
+    #[test]
+    fn a_phone_can_be_taken_over_and_this_computer_cannot() {
+        for cmd in [
+            json!({ "t": "takeover" }),
+            json!({ "t": "needs_you_answer", "id": "1", "outcome": "done" }),
+            json!({ "t": "needs_you_answer", "id": "1", "outcome": "cant_solve" }),
+            mouse(),
+            with(mouse(), "action", json!("up")),
+            with(mouse(), "action", json!("move")),
+            with(mouse(), "button", json!("none")),
+            json!({ "t": "wheel", "x": 1, "y": 2.5, "dx": 0, "dy": -120 }),
+            key(),
+            json!({ "t": "key", "action": "up", "key": "Enter", "modifiers": 0 }),
+            json!({ "t": "text", "text": "Selamat pagi" }),
+        ] {
+            assert_eq!(check_command("main", "phone-1", &cmd), Ok(()), "{cmd}");
+            assert!(check_command("main", "here", &cmd).is_err(), "{cmd}");
+            assert!(check_command("cu-approve", "phone-1", &cmd).is_err());
+        }
+    }
+
+    #[test]
+    fn input_in_another_form_is_refused_without_repeating_it() {
+        let wheel = json!({ "t": "wheel", "x": 1, "y": 2, "dx": 0, "dy": 1 });
+        let long = "é".repeat(4001);
+        let mut bad = vec![
+            with(mouse(), "action", json!("spin")),
+            with(mouse(), "button", json!("fourth")),
+            with(mouse(), "button", Value::Null),
+            with(key(), "action", json!("move")),
+            with(key(), "key", json!("")),
+            with(key(), "key", json!("secret".repeat(10))),
+            with(key(), "key", json!(5)),
+            with(key(), "text", json!(5)),
+            with(key(), "text", json!(long)),
+            with(key(), "modifiers", json!(16)),
+            with(key(), "modifiers", json!(-1)),
+            with(key(), "modifiers", json!("secret")),
+            json!({ "t": "text" }),
+            json!({ "t": "text", "text": ["secret"] }),
+            json!({ "t": "text", "text": long }),
+            json!({ "t": "needs_you_answer", "id": "1", "text": "secret" }),
+            json!({ "t": "needs_you_answer", "id": "1", "outcome": "done", "text": "secret" }),
+        ];
+        for number in ["x", "y", "dx", "dy"] {
+            // What JSON makes of NaN and Infinity.
+            bad.push(with(wheel.clone(), number, Value::Null));
+            bad.push(with(wheel.clone(), number, json!("1")));
+        }
+        bad.push(with(mouse(), "x", Value::Null));
+        bad.push(with(mouse(), "y", json!([1])));
+        for cmd in bad {
+            let error = check_command("main", "phone-1", &cmd).expect_err(&cmd.to_string());
+            assert!(!error.contains("secret") && !error.contains('é'), "{error}");
+        }
+        let longest = json!({ "t": "text", "text": "é".repeat(4000) });
+        assert_eq!(check_command("main", "phone-1", &longest), Ok(()));
+    }
+
+    #[test]
+    fn the_main_window_answers_only_the_takeover_that_is_open() {
+        let prompts = AuxiliaryPromptState::default();
+        let done = json!({ "t": "needs_you_answer", "id": "1", "outcome": "done" });
+        let asked =
+            |id: &str, kind: &str| Some(json!({ "t": "needs_you", "id": id, "kind": kind }));
+        let check = |asked| check_answer(&prompts, "main", "phone-1", &done, asked);
+        assert_eq!(check(asked("1", "takeover")), Ok(()));
+        assert!(check(asked("2", "takeover")).is_err());
+        assert!(check(asked("1", "question")).is_err());
+        assert!(check(Some(question("1"))).is_err());
+        assert!(check(None).is_err());
+    }
+
+    #[test]
+    fn a_takeover_that_the_person_asked_for_is_no_question_for_a_window() {
+        let prompts = AuxiliaryPromptState::default();
+        let help = json!({ "t": "needs_you", "id": "1", "kind": "takeover", "text": "x", "device": "phone-1" });
+        keep_prompt(&prompts, "Phone", &help, false);
+        assert_eq!(prompts.get("cu-needs-you"), None);
+        keep_prompt(&prompts, "Phone", &help, true);
+        assert!(prompts.get("cu-needs-you").is_some());
+    }
+
+    #[test]
+    fn a_takeover_ends_with_its_answer_and_leaves_nothing_under_way() {
+        if !has_node() {
+            return;
+        }
+        let rig = Rig::start(&[FAKE, "host"]);
+        rig.wait_state("ready");
+        rig.manager.send(json!({ "t": "takeover" })).unwrap();
+        let asked = rig.wait_type("needs_you");
+        assert_eq!(rig.wait_state("needs_you")["takeover"], true);
+        assert!(!rig.manager.goal_under_way());
+        let done = json!({ "t": "needs_you_answer", "id": asked["id"], "outcome": "done" });
+        rig.manager.send(done).unwrap();
+        assert_eq!(rig.wait_state("ready")["takeover"], false);
+        assert!(!rig.manager.goal_under_way());
     }
 
     #[test]
@@ -1144,6 +1362,7 @@ mod tests {
                 &prompts,
                 &format!("Name of {device}"),
                 &of_device(device, ev),
+                true,
             );
         };
         let before = now_ms();
@@ -1189,10 +1408,11 @@ mod tests {
     fn an_answer_for_another_device_or_question_is_refused() {
         let prompts = AuxiliaryPromptState::default();
         for device in ["here", "phone-1"] {
-            keep_prompt(&prompts, device, &of_device(device, &question("1")));
+            keep_prompt(&prompts, device, &of_device(device, &question("1")), true);
         }
         let approve = |id: &str| json!({ "t": "approve", "id": id, "decision": "once" });
-        let check = |device: &str, cmd: &Value| check_answer(&prompts, "cu-approve", device, cmd);
+        let check =
+            |device: &str, cmd: &Value| check_answer(&prompts, "cu-approve", device, cmd, None);
         assert_eq!(check("here", &approve("1")), Ok(()));
         // This one waits, so nobody has seen it yet.
         assert!(check("phone-1", &approve("1")).is_err());
@@ -1200,7 +1420,7 @@ mod tests {
         assert!(check("here", &approve("2")).is_err());
         assert!(check("here", &json!({ "t": "approve", "decision": "once" })).is_err());
         let done = json!({ "t": "needs_you_answer", "id": "1", "outcome": "done" });
-        assert!(check_answer(&prompts, "cu-needs-you", "here", &done).is_err());
+        assert!(check_answer(&prompts, "cu-needs-you", "here", &done, None).is_err());
         assert_eq!(
             check("phone-1", &json!({ "t": "goal", "goal": "x" })),
             Ok(())

@@ -33,6 +33,15 @@ const SETTINGS_BUTTON = '[data-focus="settings"]';
 const REMOVE_BUTTON = '[data-focus="remove"]';
 const SWITCH = '[role="switch"]';
 const GOAL_BOX = 'textarea';
+const HANDS_BUTTON = '[data-focus="hands"]';
+const PICTURE = '.live-surface input';
+
+const HANDS_HINT = 'phone-hands-hint';
+/** What Android has below its screen, as the engine calls it. */
+const PHONE_KEYS = [
+  ['Back', 'BrowserBack'],
+  ['Home', 'BrowserHome'],
+] as const;
 
 /** They only need an app to write in, or none. */
 const READY_MADE_GOALS = [
@@ -60,7 +69,13 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   const root = useRef<HTMLElement | null>(null);
   const startedAt = useRef(-Infinity);
   const [sendError, setSendError] = useState<string | null>(null);
-  const { status, question, activity, result, error } = state;
+  /** What the person took over the phone for: a question of the agent by its id, or a goal. */
+  const [handsFor, setHandsFor] = useState<string | null>(null);
+  /** The picture takes the mouse and keyboard. */
+  const [isActive, setIsActive] = useState(false);
+  /** A second click of a double click must not undo the first. */
+  const handedAt = useRef(-Infinity);
+  const { status, question, takeover, activity, result, error } = state;
   // A `ready` from before can still arrive after a goal was sent, so the status alone doesn't tell.
   const underWay = state.goalSent || Boolean(status?.goal);
   const enabled = settings?.enabled ?? device.enabled;
@@ -71,7 +86,11 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   // The engine of a phone that is only unplugged goes on looking for it.
   const isUnplugged = isPhone && status?.state === 'offline' && !underWay && (!error || error.error === 'device');
   const canWrite = !underWay && !busy && Boolean(settings?.apps.length);
-  const canStart = canWrite && isReady && !state.appsAsked && goal.trim() !== '';
+  const isPaused = Boolean(status?.paused);
+  const isTaken = isLive && status.takeover;
+  const handsQuestion = question?.t === 'needs_you' && question.kind === 'takeover' ? question.id : null;
+  const wantsHands = takeover !== null || (underWay && handsFor === (handsQuestion ?? 'goal'));
+  const canStart = canWrite && isReady && takeover === null && !state.takeoverAsked && !state.appsAsked && goal.trim() !== '';
 
   // At each start of the engine as well. Not during a goal: the engine does one thing at a time.
   const wantsApps = inSettings && isReady && !underWay;
@@ -82,6 +101,25 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   useEffect(() => {
     if (focus && mayMoveFocus(root.current)) root.current?.querySelector<HTMLElement>(focus.on)?.focus();
   }, [focus]);
+
+  // The end of a goal or of its pause ends what the person wanted, whoever ended it.
+  useEffect(() => {
+    if (!underWay) setHandsFor(null);
+  }, [underWay]);
+  useEffect(() => {
+    if (isPaused) return () => setHandsFor(null);
+  }, [isPaused]);
+
+  const isIn = isActive && wantsHands;
+  /** The picture got the keyboard once. After that the person decides who has it. */
+  const hasEntered = useRef(false);
+  useEffect(() => {
+    if (!wantsHands) hasEntered.current = false;
+    if (!isIn || hasEntered.current) return;
+    hasEntered.current = true;
+    // Whoever writes a goal meanwhile goes on with it.
+    if (!document.activeElement?.matches(GOAL_BOX)) setFocus({ on: PICTURE });
+  }, [isIn, wantsHands]);
 
   function setGoal(text: string) {
     drafts.set(device.id, text);
@@ -135,7 +173,36 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
     startedAt.current = performance.now();
     // Not on Stop: another press of the same key would end the goal.
     setFocus({ on: GOAL_BOX });
-    if (await send(() => bridge.sendGoal(goal.trim()))) setGoal('');
+    if (await send(() => afterPause(() => bridge.sendGoal(goal.trim())))) setGoal('');
+  }
+
+  /** A goal can end while it is paused. The engine keeps the pause for what comes next. */
+  async function afterPause(action: () => Promise<void>) {
+    if (isPaused && !underWay) await bridge.resume();
+    await action();
+  }
+
+  /** Takes over or gives back. */
+  async function hand(next: string | null, action: () => Promise<void>) {
+    if (performance.now() - handedAt.current < ANSWER_AFTER_MS) return;
+    handedAt.current = performance.now();
+    setHandsFor(next);
+    if (await send(action)) return;
+    handedAt.current = -Infinity;
+    setHandsFor(handsFor);
+  }
+
+  function handleTakeOver() {
+    if (!underWay) void hand(null, () => afterPause(() => bridge.takeOver()));
+    else void hand(handsQuestion ?? 'goal', async () => (handsQuestion || isPaused ? undefined : bridge.pause()));
+  }
+
+  function handleGiveBack() {
+    void hand(null, () => (takeover === null ? bridge.resume() : bridge.answer(takeover, { outcome: 'done' })));
+  }
+
+  function pressOnPhone(key: string) {
+    for (const action of ['down', 'up'] as const) void bridge.input({ t: 'key', action, key, modifiers: 0 });
   }
 
   /** Stop takes the place of Start, where a second click may still land. */
@@ -219,13 +286,48 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   let screenTitle: ReactNode = null;
   let screen: ReactNode = null;
   if (isPhone) {
-    screenTitle = <span className="muted">Screen</span>;
+    screenTitle = isIn ? <strong className="phone-control">You control this phone</strong> : <span className="muted">Screen</span>;
     screen = isOff ? (
       <div className="live-picture phone-frame">
         <span className="live-picture-note">Off</span>
       </div>
     ) : (
-      <LivePicture source={bridge} live={isLive} working={underWay} phone label={device.name} onBadge={setBadge} />
+      <>
+        <LivePicture
+          source={bridge}
+          live={isLive}
+          working={underWay && !isTaken}
+          phone
+          label={device.name}
+          onBadge={setBadge}
+          hands={{
+            taken: isTaken,
+            wanted: wantsHands,
+            onInput: (input) => void bridge.input(input),
+            onActive: setIsActive,
+            onLeave: () => setFocus({ on: HANDS_BUTTON }),
+            hint: HANDS_HINT,
+          }}
+        />
+        <div className="phone-keys" role="group" aria-label="Keys of the phone">
+          {PHONE_KEYS.map(([name, key]) => (
+            <button
+              key={key}
+              type="button"
+              className="btn btn-sm"
+              disabled={!isIn}
+              // The keyboard stays with the picture.
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => pressOnPhone(key)}
+            >
+              {name}
+            </button>
+          ))}
+        </div>
+        <p className="muted phone-hint" id={HANDS_HINT}>
+          {wantsHands ? 'Press Escape twice to leave the picture with your keyboard.' : 'Take over to use this phone with your mouse and keyboard.'}
+        </p>
+      </>
     );
   } else if (!isOff) {
     screenTitle = (
@@ -246,6 +348,37 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   ) : (
     <span />
   );
+
+  let handsButtons: ReactNode = null;
+  if (isPhone && wantsHands && handsQuestion) {
+    handsButtons = (
+      <>
+        <button type="button" className="btn" onClick={() => void hand(null, () => bridge.answer(handsQuestion, { outcome: 'cant_solve' }))}>
+          I can&apos;t
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary"
+          data-focus="hands"
+          onClick={() => void hand(null, () => bridge.answer(handsQuestion, { outcome: 'done' }))}
+        >
+          Done
+        </button>
+      </>
+    );
+  } else if (isPhone) {
+    handsButtons = (
+      <button
+        type="button"
+        className="btn"
+        data-focus="hands"
+        disabled={!isLive}
+        onClick={wantsHands ? handleGiveBack : handleTakeOver}
+      >
+        {wantsHands ? 'Give back' : 'Take over'}
+      </button>
+    );
+  }
 
   let work: ReactNode;
   if (isOff) {
@@ -299,9 +432,10 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
           <div className="between">
             {settingsButton}
             <div className="row">
+              {handsButtons}
               {underWay ? (
                 <>
-                  {status?.paused ? (
+                  {wantsHands ? null : isPaused ? (
                     <button type="button" className="btn" onClick={() => void send(() => bridge.resume())}>
                       Resume
                     </button>
@@ -322,6 +456,13 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
             </div>
           </div>
         </form>
+        {wantsHands && underWay && !handsQuestion ? (
+          <span className="muted" role="status">
+            {isTaken
+              ? 'The agent is paused until you give the phone back.'
+              : 'The agent pauses before its next step. Then you control this phone.'}
+          </span>
+        ) : null}
         {goal === '' && !underWay && isLive && settings?.apps.length ? (
           <div className="ready-goals" role="group" aria-label="Ready-made goals">
             {READY_MADE_GOALS.map((text) => (

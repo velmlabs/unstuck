@@ -1421,6 +1421,59 @@ body {
   color: var(--color-muted-foreground);
 }
 
+/* The person's mouse and keyboard are for this phone. */
+.phone-frame-on {
+  border-color: var(--color-accent);
+}
+
+.phone-control {
+  color: var(--color-accent);
+}
+
+.live-surface {
+  position: relative;
+  width: 100%;
+}
+
+.phone-frame-on .live-surface {
+  touch-action: none;
+  user-select: none;
+}
+
+/* The focus is shown by the frame. An input method opens its list below the picture. */
+.live-surface input {
+  position: absolute;
+  bottom: 0;
+  left: 50%;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.phone-keys {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 110px));
+  justify-content: center;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+/* As high for both of its texts, so that nothing moves. */
+.phone-hint {
+  min-height: 3em;
+  margin: 8px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.device-view:has(.live-picture-wide) .phone-hint {
+  min-height: 0;
+}
+
 /* Until there is a picture. */
 .phone-frame:not(:has(img)) {
   aspect-ratio: 9 / 19;

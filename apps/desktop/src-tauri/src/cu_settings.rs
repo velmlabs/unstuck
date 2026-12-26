@@ -1027,7 +1027,7 @@ mod tests {
         std::fs::create_dir_all(runs.join("deeper")).unwrap();
         std::fs::write(runs.join("1.jsonl"), "x").unwrap();
 
-        manager.record(&json!({ "t": "status", "state": "needs_you" }));
+        manager.record(&json!({ "t": "status", "state": "needs_you", "goal": "x" }));
         assert_eq!(
             delete_runs(&folder.0.join("computer-use"), &manager),
             Err("Stop the current task first.".into())

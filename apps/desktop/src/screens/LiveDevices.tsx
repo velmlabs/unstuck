@@ -129,6 +129,7 @@ const BADGES: Record<CuDeviceLabel, string> = {
   Working: 'agent',
   'Needs you': 'needs_you',
   Paused: 'offline',
+  'Taken over': 'agent',
   Off: 'offline',
   'Not connected': 'offline',
 };
