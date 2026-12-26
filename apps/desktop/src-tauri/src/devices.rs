@@ -325,18 +325,19 @@ impl<B: SecretBackend> DeviceStore<B> {
         Ok((entries.iter().map(Entry::view).collect(), more))
     }
 
-    /// The device is out also when this returns an error, which says what is left of it.
-    pub fn remove(&self, id: &str) -> Result<(), String> {
+    /// `tell` runs once the device is off the list and before its key is deleted: the secure store can wait for the
+    /// person, and an open connection must not. The device is out also when this returns an error, which says what is
+    /// left of it.
+    pub fn remove(&self, id: &str, tell: impl FnOnce()) -> Result<(), String> {
         if !is_device_id(id) {
             return Err("There is no such device.".into());
         }
-        let mut state = self.lock();
-        let deleted = self.secrets.delete_device_key(id);
-        let saved = self.open(&mut state).and_then(|(path, entries)| {
+        let saved = self.open(&mut self.lock()).and_then(|(path, entries)| {
             entries.retain(|e| e.record.id != id);
             save(path, entries)
         });
-        match (deleted, saved) {
+        tell();
+        match (self.secrets.delete_device_key(id), saved) {
             (Ok(()), Ok(())) => Ok(()),
             // Without its key it is dropped when the file is read again.
             (Ok(()), Err(e)) => {
@@ -442,8 +443,9 @@ fn devices_command<B: SecretBackend>(
     })
 }
 
-/// The list goes first: the engine drops grants for devices that it does not know.
-fn removal_commands<B: SecretBackend>(
+/// The list goes first: the engine drops grants for devices that it does not know. The settings follow each time, since
+/// they bring back the grants of a device whose key could not be read before.
+fn engine_commands<B: SecretBackend>(
     devices: &DeviceStore<B>,
     settings: &SettingsStore,
 ) -> Vec<serde_json::Value> {
@@ -460,19 +462,16 @@ fn remove_device<B: SecretBackend>(
     id: &str,
     tell: impl FnOnce(),
 ) -> Result<(), String> {
-    let removed = devices.remove(id);
-    settings.forget_device(id);
-    tell();
-    removed
+    devices.remove(id, || {
+        settings.forget_device(id);
+        tell();
+    })
 }
 
 /// An engine that is not running gets the list when it starts.
 fn tell_engine(app: &AppHandle) {
     let _ = app.state::<SidecarManager>().send_latest(|| {
-        vec![devices_command(
-            &app.state::<DevicesState>(),
-            &app.state::<SettingsStore>(),
-        )]
+        engine_commands(&app.state::<DevicesState>(), &app.state::<SettingsStore>())
     });
 }
 
@@ -510,11 +509,7 @@ pub async fn devices_remove(app: AppHandle, id: String) -> Result<(), String> {
     in_background(app, move |app| {
         let devices = app.state::<DevicesState>();
         let settings = app.state::<SettingsStore>();
-        remove_device(&devices, &settings, &id, || {
-            let _ = app
-                .state::<SidecarManager>()
-                .send_latest(|| removal_commands(&devices, &settings));
-        })
+        remove_device(&devices, &settings, &id, || tell_engine(app))
     })
     .await
 }
@@ -569,6 +564,8 @@ mod tests {
         no_set: AtomicBool,
         no_delete: AtomicBool,
         gets: AtomicUsize,
+        /// Held by a test: deleting waits for it, as for a store that waits for the person.
+        deleting: Mutex<()>,
     }
 
     fn unless(refused: &AtomicBool) -> Result<(), String> {
@@ -589,6 +586,7 @@ mod tests {
             self.inner.set(service, key, value)
         }
         fn delete(&self, service: &str, key: &str) -> Result<(), String> {
+            let _waits = self.deleting.lock();
             unless(&self.no_delete)?;
             self.inner.delete(service, key)
         }
@@ -808,7 +806,7 @@ mod tests {
         assert_eq!(listed(&refused), [unreadable(&first), unreadable(&second)]);
         assert_eq!(serde_json::json!(listed(&refused))[0]["words"], json!(null));
 
-        refused.remove(&first.id).unwrap();
+        refused.remove(&first.id, || {}).unwrap();
         assert_eq!(listed(&refused), [unreadable(&second)]);
         computer.backend.no_get.store(false, Ordering::SeqCst);
         assert_eq!(listed(&computer.start()), [second]);
@@ -914,7 +912,7 @@ mod tests {
             "../../ab",
         ] {
             assert!(!is_device_id(bad), "{bad}");
-            assert!(store.remove(bad).is_err());
+            assert!(store.remove(bad, || {}).is_err());
         }
     }
 
@@ -951,7 +949,7 @@ mod tests {
 
         let told = RefCell::new(Vec::new());
         remove_device(&store, &settings, &gone, || {
-            *told.borrow_mut() = removal_commands(&store, &settings);
+            *told.borrow_mut() = engine_commands(&store, &settings);
         })
         .unwrap();
 
@@ -979,6 +977,66 @@ mod tests {
     }
 
     #[test]
+    fn a_removed_device_is_out_before_the_secure_store_answers() {
+        let computer = Computer::new("slow-delete");
+        let store = computer.start();
+        let id = store.add("a", DeviceKind::Agent, 1).unwrap().0.id;
+        let settings = SettingsStore::default();
+        settings.allow(grant(&format!("device:{id}")));
+        let (tell, told) = std::sync::mpsc::channel();
+
+        std::thread::scope(|s| {
+            let store_waits = computer.backend.deleting.lock().unwrap();
+            let removing = s.spawn(|| {
+                remove_device(&store, &settings, &id, || {
+                    tell.send(engine_commands(&store, &settings)).unwrap();
+                })
+            });
+            let told = told
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("the engine is told while the store waits");
+            assert_eq!(told[0]["devices"], json!([]));
+            assert_eq!(told[1]["allowedKeys"], json!([]));
+            // Not back after a restart now, and the list still answers.
+            assert!(listed(&computer.start()).is_empty());
+            assert!(listed(&store).is_empty());
+            assert_eq!(computer.backend.inner.raw_keys().len(), 1);
+
+            drop(store_waits);
+            removing.join().unwrap().unwrap();
+        });
+        assert!(computer.backend.inner.raw_keys().is_empty());
+    }
+
+    #[test]
+    fn grants_come_back_with_keys_that_can_be_read_again() {
+        let computer = Computer::new("late-grants");
+        let id = computer
+            .start()
+            .add("a", DeviceKind::Agent, 1)
+            .unwrap()
+            .0
+            .id;
+        let settings = SettingsStore::default();
+        settings.allow(grant(&format!("device:{id}")));
+        computer.backend.no_get.store(true, Ordering::SeqCst);
+        let store = computer.start();
+        // The engine drops the grant now: it does not know the device.
+        assert!(store.for_engine().is_empty());
+
+        computer.backend.no_get.store(false, Ordering::SeqCst);
+        let mut told = Vec::new();
+        list_devices(&store, || told = engine_commands(&store, &settings)).unwrap();
+        let kinds: Vec<_> = told.iter().map(|c| c["t"].as_str().unwrap()).collect();
+        assert_eq!(kinds, ["devices", "settings"]);
+        assert_eq!(told[0]["devices"][0]["id"], json!(id));
+        assert_eq!(
+            told[1]["allowedKeys"][0]["keyId"],
+            json!(format!("device:{id}"))
+        );
+    }
+
+    #[test]
     fn a_device_whose_key_cannot_be_deleted_is_out_all_the_same() {
         let computer = Computer::new("undeletable");
         let store = computer.start();
@@ -989,7 +1047,7 @@ mod tests {
 
         let told = RefCell::new(Vec::new());
         let error = remove_device(&store, &settings, &id, || {
-            *told.borrow_mut() = removal_commands(&store, &settings);
+            *told.borrow_mut() = engine_commands(&store, &settings);
         })
         .unwrap_err();
         assert!(error.contains("could not be deleted"), "{error}");
@@ -1013,9 +1071,9 @@ mod tests {
         std::fs::create_dir_all(computer.file().join("in the way")).unwrap();
 
         // Without its key the first one cannot come back.
-        store.remove(&first).unwrap();
+        store.remove(&first, || {}).unwrap();
         computer.backend.no_delete.store(true, Ordering::SeqCst);
-        let error = store.remove(&second).unwrap_err();
+        let error = store.remove(&second, || {}).unwrap_err();
         assert!(error.contains("restart"), "{error}");
         assert!(listed(&store).is_empty());
 
@@ -1085,7 +1143,7 @@ mod tests {
             for _ in 0..8 {
                 s.spawn(|| store.add("new", DeviceKind::Agent, 1).unwrap());
             }
-            s.spawn(|| store.remove(&gone).unwrap());
+            s.spawn(|| store.remove(&gone, || {}).unwrap());
             s.spawn(|| store.mark_used(&old, 5));
         });
         assert_eq!(listed(&store).len(), 9);
