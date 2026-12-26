@@ -166,7 +166,7 @@ describe('unstuck desktop goal', () => {
 
     const busy = shell(await desktopFor({ refuse: 'desktop_busy' }), ['goal', 'Write a note']);
     expect(await busy.code).toBe(3);
-    expect(busy.err).toBe('desktop_busy: Another connection to this desktop is open. Try again when it has closed, or use Stop on the desktop.\n');
+    expect(busy.err).toBe('desktop_busy: Another connection to this desktop is open. Try again when it has closed.\n');
 
     const d = await desktopFor();
     const lost = shell(d, ['goal', 'Write a note']);

@@ -54,7 +54,7 @@ describe('openComputer', () => {
   it('a busy desktop, a refused key and a failed request are told apart, without the keys', async () => {
     const busy = await error(openComputer(options(await fakeComputer({ refuse: 'desktop_busy' }))));
     expect(busy.code).toBe('desktop_busy');
-    expect(busy.message).toBe('Another connection to this desktop is open. Try again when it has closed, or use Stop on the desktop.');
+    expect(busy.message).toBe('Another connection to this desktop is open. Try again when it has closed.');
 
     const other = await error(openComputer({ ...options(await fakeComputer()), deviceKey: formatDeviceKey('ab2c3d4e', new Uint8Array(32).fill(9)) }));
     expect(other.code).toBe('device_key_not_accepted');

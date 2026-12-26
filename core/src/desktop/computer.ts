@@ -42,7 +42,7 @@ const refusalText = (code: string): string =>
 /** `not_yours` for a resume of one's own goal. */
 const PAUSED_BY_PERSON = 'A person paused this at the desktop. Only they can let it go on.';
 const NO_ANSWER = 'The desktop did not answer in time.';
-const DESKTOP_BUSY = 'Another connection to this desktop is open. Try again when it has closed, or use Stop on the desktop.';
+const DESKTOP_BUSY = 'Another connection to this desktop is open. Try again when it has closed.';
 
 export type ComputerStatus = Extract<DesktopMessage, { t: 'status' }>;
 export type ComputerResult = Extract<DesktopMessage, { t: 'result' }>;
