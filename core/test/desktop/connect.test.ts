@@ -367,7 +367,39 @@ describe('openDesktopConnection with a device key', () => {
       expect(shown(e)).not.toContain('unset');
     });
 
+    it('is left out as the name of a desktop; what the caller asked for may be quoted', async () => {
+      const named = (online: boolean, ...names: string[]) => () => new Response(JSON.stringify(names.map((name, i) => ({ id: `dsk_${i}`, name, online }))));
+      const several = await thrown(await answering('list', named(true, TRAP, 'Work')));
+      expect(several).toMatchObject({
+        code: 'desktop_required',
+        message: "multiple desktops are online; specify { desktop: '<name>' } (each computer shows its name in Unstuck Desktop, under Settings)",
+      });
+      const offline = await thrown({ ...(await answering('list', named(false, TRAP))), desktop: 'DSK_0' });
+      expect(offline).toMatchObject({ code: 'desktop_offline', message: 'desktop "DSK_0" is offline', detail: 'DSK_0' });
+      const missing = await thrown({ ...(await answering('list', named(true, TRAP))), desktop: 'Mine' });
+      expect(missing).toMatchObject({ code: 'desktop_offline', message: 'desktop "Mine" not found', detail: 'Mine' });
+      for (const e of [several, offline, missing]) expect(shown(e)).not.toContain('unset');
+      expect(several?.detail).toBeUndefined();
+    });
+
+    it('is left out as the cause of a failed request', async () => {
+      for (const [step, action] of [['list', 'list desktops'], ['connect', 'connect desktop']] as const) {
+        for (const [code, end] of [['HPE_INVALID_CONSTANT', ' (HPE_INVALID_CONSTANT)'], [TRAP, ''], [undefined, '']] as const) {
+          // As Node does it: the cause holds what the server sent, or the address it redirects to.
+          const failing = () => { throw new TypeError('fetch failed', { cause: Object.assign(new Error(TRAP), { code, data: TRAP }) }); };
+          const e = await thrown(await answering(step, failing));
+          expect(e?.message).toBe(`${action} failed: no answer from the relay${end}`);
+          expect(shown(e)).not.toContain('unset');
+          expect((await thrown({ ...(await answering(step, failing)), deviceKey: undefined }))?.message).toBe('fetch failed');
+        }
+      }
+    });
+
     it('stays without a device key', async () => {
+      const list = () => new Response(JSON.stringify([{ id: 'a', name: 'Alpha', online: true }, { id: 'b', name: 'Beta', online: true }]));
+      expect(await thrown({ ...(await answering('list', list)), deviceKey: undefined })).toMatchObject({
+        message: "multiple desktops are online (Alpha, Beta); specify { desktop: '<name>' }", detail: 'Alpha, Beta',
+      });
       const unkeyed = async (step: 'list' | 'connect', res: () => Response) => thrown({ ...(await answering(step, res)), deviceKey: undefined });
       expect(await unkeyed('connect', refusal({ error: 'desktop_denied', detail: 'why' }))).toMatchObject({
         message: 'desktop denied the connection (why)', detail: 'why',

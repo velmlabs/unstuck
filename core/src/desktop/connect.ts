@@ -135,8 +135,9 @@ function desktopError(code: DesktopError, detail?: string): DesktopBridgeError {
  * Selects a target desktop according to the desktop choice rules:
  * - named: case-insensitive name or id match (must be online, else desktop_offline)
  * - unnamed: the single online desktop; 0 online -> desktop_offline; >1 online -> desktop_required listing names
+ * The list is the relay's, so with a device key (`keyed`) the errors quote only `nameOrId` (see throwHttpError).
  */
-export function selectDesktop(desktops: DesktopInfo[], nameOrId?: string): DesktopInfo {
+export function selectDesktop(desktops: DesktopInfo[], nameOrId?: string, keyed = false): DesktopInfo {
   const trimmed = nameOrId?.trim();
   if (trimmed) {
     const want = trimmed.toLowerCase();
@@ -145,7 +146,8 @@ export function selectDesktop(desktops: DesktopInfo[], nameOrId?: string): Deskt
       throw new DesktopBridgeError('desktop_offline', `desktop "${trimmed}" not found`, trimmed);
     }
     if (!match.online) {
-      throw new DesktopBridgeError('desktop_offline', `desktop "${match.name}" is offline`, match.name);
+      const name = keyed ? trimmed : match.name;
+      throw new DesktopBridgeError('desktop_offline', `desktop "${name}" is offline`, name);
     }
     return match;
   }
@@ -155,6 +157,10 @@ export function selectDesktop(desktops: DesktopInfo[], nameOrId?: string): Deskt
     throw new DesktopBridgeError('desktop_offline', 'no online desktop found');
   }
   if (online.length > 1) {
+    if (keyed) {
+      const where = 'each computer shows its name in Unstuck Desktop, under Settings';
+      throw new DesktopBridgeError('desktop_required', `${formatDesktopError('desktop_required')} (${where})`);
+    }
     const names = online.map((d) => d.name).join(', ');
     throw new DesktopBridgeError('desktop_required', formatDesktopError('desktop_required', names), names);
   }
@@ -184,6 +190,18 @@ async function throwHttpError(res: Response, action: string, keyed: boolean): Pr
   if (keyed) throw new Error(`${action} failed (${res.status})`);
   const reason = body.message ?? body.error ?? res.statusText;
   throw new Error(`${action} failed (${res.status}): ${reason}`);
+}
+
+/** A failed request's cause can hold what the relay sent, or the address it redirects to; of it only a plain code stays. */
+async function request(send: () => Promise<Response>, action: string, keyed: boolean): Promise<Response> {
+  try {
+    return await send();
+  } catch (e) {
+    if (!keyed) throw e;
+    const code = (e as { cause?: { code?: unknown } } | null)?.cause?.code;
+    const plain = typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code) ? ` (${code})` : '';
+    throw new Error(`${action} failed: no answer from the relay${plain}`);
+  }
 }
 
 async function readAnswer<T>(res: Response, action: string, keyed: boolean): Promise<T> {
@@ -269,23 +287,25 @@ export async function openDesktopConnection(opts: DesktopConnectOptions): Promis
   const headers: Record<string, string> = { authorization: `Bearer ${opts.token}` };
 
   // 1. List paired desktops and select one.
-  const listRes = await fetchFn(`${base}${prefix}`, { method: 'GET', headers });
+  const listRes = await request(() => fetchFn(`${base}${prefix}`, { method: 'GET', headers }), 'list desktops', keyed);
   if (!listRes.ok) await throwHttpError(listRes, 'list desktops', keyed);
   const rawList = await readAnswer<DesktopInfo[] | { desktops?: DesktopInfo[] }>(listRes, 'list desktops', keyed);
   const desktops = Array.isArray(rawList) ? rawList : Array.isArray(rawList?.desktops) ? rawList.desktops : [];
-  const chosen = selectDesktop(desktops, opts.desktop);
+  const chosen = selectDesktop(desktops, opts.desktop, keyed);
 
   // 2. Generate the ephemeral P-256 keypair first, then POST .../connect.
   const handshake = await createHandshake(device?.key, purpose, opts.profile);
-  const connectRes = await fetchFn(`${base}${prefix}/${encodeURIComponent(chosen.id)}/connect`, {
-    method: 'POST',
-    headers: { ...headers, 'content-type': 'application/json' },
-    body: JSON.stringify({
-      agentPublicKey: handshake.publicKey,
-      ...(keyed ? { keyed, purpose } : {}),
-      ...(opts.profile !== undefined ? { profile: opts.profile } : {}),
-    }),
-  });
+  const ask = () =>
+    fetchFn(`${base}${prefix}/${encodeURIComponent(chosen.id)}/connect`, {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        agentPublicKey: handshake.publicKey,
+        ...(keyed ? { keyed, purpose } : {}),
+        ...(opts.profile !== undefined ? { profile: opts.profile } : {}),
+      }),
+    });
+  const connectRes = await request(ask, 'connect desktop', keyed);
   if (!connectRes.ok) await throwHttpError(connectRes, 'connect desktop', keyed);
   const grant = await readAnswer<ConnectResponse>(connectRes, 'connect desktop', keyed);
   // Any newer relay will do: the subprotocol check below still guards what is spoken.
