@@ -94,6 +94,7 @@ afterEach(() => {
   act(() => root?.unmount());
   root = null;
   container.remove();
+  sessionStorage.clear();
   vi.useRealTimers();
   vi.restoreAllMocks();
 });
@@ -321,6 +322,45 @@ describe('Computer use screen', () => {
     expect(app.windows.open).toHaveBeenCalledTimes(4);
     // The question windows close themselves: only they know whether another question came.
     expect(app.windows.close).not.toHaveBeenCalled();
+  });
+
+  it('shows the live picture only when asked to, and while the page is open', async () => {
+    const app = await openScreen();
+    const go = (tab: string) =>
+      act(async () => [...container.querySelectorAll<HTMLButtonElement>('.nav-btn')].find((b) => b.textContent === tab)!.click());
+    const on = { t: 'watch', on: true };
+    const off = { t: 'watch', on: false };
+    await app.emit(status('ready'));
+    expect(box('Show live picture')!.checked).toBe(false);
+    expect(container.querySelector('.live-picture')).toBeNull();
+    expect(app.sent).toEqual([]);
+
+    await tick('Show live picture');
+    expect(app.sent).toEqual([on]);
+    expect(container.querySelector('.live-picture')!.textContent).toContain('View only');
+    await app.emit(status('ready', { watching: true }), { t: 'picture', n: 1, w: 1280, h: 800, jpeg: '/9j/4AAQ' });
+    expect(container.querySelector('.live-picture img')!.getAttribute('alt')).toBe('This computer');
+
+    // The engine ends and starts again.
+    await app.emit(status('offline'));
+    expect(container.querySelector('.live-picture')!.textContent).toContain('Not connected');
+    app.sent.length = 0;
+    await app.emit(status('ready'));
+    expect(app.sent).toEqual([on]);
+    expect(container.querySelector('.live-picture')!.textContent).not.toContain('Not connected');
+
+    // The choice stays when the person comes back.
+    app.sent.length = 0;
+    await go('Settings');
+    expect(app.sent).toEqual([off]);
+    await go('Computer use');
+    expect(app.sent).toEqual([off, on]);
+    await tick('Show live picture');
+    expect(app.sent).toEqual([off, on, off]);
+    await go('Settings');
+    await go('Computer use');
+    expect(box('Show live picture')!.checked).toBe(false);
+    expect(app.sent).toHaveLength(3);
   });
 
   it('can be used, and stopped, without an account', async () => {

@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, EventTarget, Manager, State};
 
 use crate::sidecar::{
     encode_json_line, exit_detail, remember_stderr, restart_backoff, JsonLineParser, QUIT_TIMEOUT,
@@ -20,7 +20,7 @@ use crate::windows::{
     AuxiliaryPromptState, CU_APPROVE_WINDOW_LABEL, CU_NEEDS_YOU_WINDOW_LABEL, MAIN_WINDOW_LABEL,
 };
 
-/// Every message from the engine goes to all windows under this name.
+/// Every message from the engine goes to the windows under this name, see `receiver`.
 pub const CU_EVENT_NAME: &str = "plan6";
 
 /// The engine ends with this code when its settings are wrong. Starting it again does not help until they change.
@@ -236,7 +236,7 @@ impl ComputerUseManager {
             if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
                 keep_prompt(&prompts, ev);
             }
-            let _ = app.emit(CU_EVENT_NAME, ev);
+            let _ = app.emit_to(receiver(ev), CU_EVENT_NAME, ev);
         });
     }
 
@@ -298,6 +298,16 @@ impl ComputerUseManager {
     }
 }
 
+/// The live picture is for the main window only. This holds because each page listens under its own label (main.tsx):
+/// a listener without one gets everything.
+fn receiver(ev: &Value) -> EventTarget {
+    if ev["t"] == "picture" {
+        EventTarget::labeled(MAIN_WINDOW_LABEL)
+    } else {
+        EventTarget::any()
+    }
+}
+
 /// Keeps the open question for the window that shows it, so that its content comes from the engine and not from
 /// another window.
 fn keep_prompt(prompts: &AuxiliaryPromptState, ev: &Value) {
@@ -319,7 +329,10 @@ fn keep_prompt(prompts: &AuxiliaryPromptState, ev: &Value) {
 /// lifecycle.
 pub fn cu_allowed_for_window(label: &str, t: &str) -> bool {
     match label {
-        MAIN_WINDOW_LABEL => matches!(t, "goal" | "stop_agent" | "pause" | "resume" | "apps"),
+        MAIN_WINDOW_LABEL => matches!(
+            t,
+            "goal" | "stop_agent" | "pause" | "resume" | "apps" | "watch" | "drawn"
+        ),
         CU_APPROVE_WINDOW_LABEL => t == "approve",
         CU_NEEDS_YOU_WINDOW_LABEL => t == "needs_you_answer",
         _ => false,
@@ -334,6 +347,12 @@ fn check_command(label: &str, cmd: &Value) -> Result<(), String> {
     // There is no "always": every action is asked for on its own.
     if t == "approve" && !matches!(cmd["decision"].as_str(), Some("once" | "deny")) {
         return Err("decision must be 'once' or 'deny'".to_string());
+    }
+    if t == "watch" && !cmd["on"].is_boolean() {
+        return Err("on must be true or false".to_string());
+    }
+    if t == "drawn" && !cmd["n"].is_u64() {
+        return Err("n must be a whole number".to_string());
     }
     Ok(())
 }
@@ -692,6 +711,8 @@ mod tests {
             ("pause", "main"),
             ("resume", "main"),
             ("apps", "main"),
+            ("watch", "main"),
+            ("drawn", "main"),
             ("approve", "cu-approve"),
             ("needs_you_answer", "cu-needs-you"),
         ] {
@@ -705,8 +726,6 @@ mod tests {
         }
         for t in [
             "quit",
-            "watch",
-            "drawn",
             "takeover",
             "mouse",
             "wheel",
@@ -739,6 +758,54 @@ mod tests {
         for untyped in [json!({}), json!({ "t": 1 }), json!("goal"), Value::Null] {
             assert!(check_command("main", &untyped).is_err(), "{untyped}");
         }
+    }
+
+    #[test]
+    fn the_live_picture_is_asked_for_in_the_right_form() {
+        for good in [
+            json!({ "t": "watch", "on": true }),
+            json!({ "t": "watch", "on": false }),
+            json!({ "t": "drawn", "n": 0 }),
+            json!({ "t": "drawn", "n": 7 }),
+        ] {
+            assert_eq!(check_command("main", &good), Ok(()), "{good}");
+        }
+        for bad in [
+            json!({ "t": "watch" }),
+            json!({ "t": "watch", "on": 1 }),
+            json!({ "t": "watch", "on": "true" }),
+            json!({ "t": "drawn" }),
+            json!({ "t": "drawn", "n": -1 }),
+            json!({ "t": "drawn", "n": 1.5 }),
+            json!({ "t": "drawn", "n": "1" }),
+        ] {
+            assert!(check_command("main", &bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_live_picture_goes_to_the_main_window_only() {
+        assert_eq!(
+            receiver(&json!({ "t": "picture", "n": 1, "w": 2, "h": 3, "jpeg": "x" })),
+            EventTarget::labeled("main")
+        );
+        for ev in [status("ready"), question("1"), json!("no type")] {
+            assert_eq!(receiver(&ev), EventTarget::any(), "{ev}");
+        }
+    }
+
+    #[test]
+    fn the_live_picture_is_not_kept() {
+        let reports = CuReports::default();
+        reports.record(&status("ready"));
+        for live in [
+            json!({ "t": "picture", "n": 1, "w": 2, "h": 3, "jpeg": "x" }),
+            json!({ "t": "fields", "fields": [] }),
+            json!({ "t": "focus", "kind": null }),
+        ] {
+            reports.record(&live);
+        }
+        assert_eq!(reports.list(), vec![status("ready")]);
     }
 
     #[test]

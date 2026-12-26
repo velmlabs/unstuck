@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { LivePicture, type PictureSource } from '../components/LivePicture';
 import type { CuBridge, CuState } from '../computer-use';
 import type { CuSettingsApi } from '../cu-settings';
 import type { Plan6State } from '../plan6';
@@ -7,7 +8,7 @@ import { CuSettings, CuSwitch, useCuSettings } from './CuSettings';
 
 export interface ComputerUseProps {
   state: CuState;
-  bridge: Pick<CuBridge, 'sendGoal' | 'stop' | 'pause' | 'resume' | 'askApps'>;
+  bridge: Pick<CuBridge, 'sendGoal' | 'stop' | 'pause' | 'resume' | 'askApps'> & PictureSource;
   settingsApi: CuSettingsApi;
   /** Shows the window of the open question again. */
   onShowQuestion: () => void;
@@ -20,6 +21,9 @@ const STATE_LABEL: Record<Plan6State, string> = {
   offline: 'Offline',
 };
 
+/** Kept while Unstuck is open. */
+const SHOW_PICTURE = 'cu-show-picture';
+
 /** They only need an app to write in, or none. */
 const READY_MADE_GOALS = [
   'Write a note that says hello and save it',
@@ -31,6 +35,7 @@ export function ComputerUse({ state, bridge, settingsApi, onShowQuestion }: Comp
   const [view, setView] = useState<'goal' | 'settings'>('goal');
   const { settings, error: settingsError, busy, refused, change, clearError } = useCuSettings(settingsApi);
   const [goal, setGoal] = useState('');
+  const [showPicture, setShowPicture] = useState(() => sessionStorage.getItem(SHOW_PICTURE) === 'yes');
   const [sendError, setSendError] = useState<string | null>(null);
   const { status, question, activity, result, error } = state;
   // A `ready` from before can still arrive after a goal was sent, so the status alone doesn't tell.
@@ -64,6 +69,11 @@ export function ComputerUse({ state, bridge, settingsApi, onShowQuestion }: Comp
       setSendError(err instanceof Error ? err.message : String(err));
       return false;
     }
+  }
+
+  function switchPicture(on: boolean) {
+    sessionStorage.setItem(SHOW_PICTURE, on ? 'yes' : 'no');
+    setShowPicture(on);
   }
 
   async function handleStart(e: FormEvent) {
@@ -220,6 +230,13 @@ export function ComputerUse({ state, bridge, settingsApi, onShowQuestion }: Comp
               </button>
             </div>
           </div>
+        ) : null}
+        <label className="row">
+          <input type="checkbox" role="switch" checked={showPicture} onChange={(e) => switchPicture(e.target.checked)} />
+          Show live picture
+        </label>
+        {showPicture ? (
+          <LivePicture source={bridge} live={status !== null && status.state !== 'offline'} viewOnly label="This computer" />
         ) : null}
       </section>
 

@@ -227,6 +227,55 @@ describe('createCuBridge', () => {
     ]);
   });
 
+  it('passes on the live picture to whoever wants it, and nothing else', async () => {
+    const f = fake();
+    const bridge = createCuBridge(f.transport);
+    await bridge.start();
+    const picture: Plan6ToApp = { t: 'picture', n: 1, w: 2, h: 3, jpeg: 'x' };
+    const seen: unknown[] = [];
+    const off = bridge.onPicture((p) => seen.push(p));
+    f.emit(status('ready'), picture, { t: 'fields', fields: [] });
+    off();
+    f.emit(picture);
+    expect(seen).toEqual([picture]);
+    await bridge.drawn(1);
+    expect(f.sent).toEqual([{ t: 'drawn', n: 1 }]);
+  });
+
+  it('asks for the live picture again when the engine does not send it, as after a new start', async () => {
+    const f = fake();
+    const bridge = createCuBridge(f.transport);
+    await bridge.start();
+    f.emit(status('ready'));
+    expect(f.sent).toEqual([]);
+    await bridge.watch(true);
+    f.emit({ ...status('ready'), watching: true }, { ...status('agent', 'x'), watching: true });
+    expect(f.sent).toEqual([{ t: 'watch', on: true }]);
+    f.emit(status('ready'));
+    expect(f.sent).toEqual([{ t: 'watch', on: true }, { t: 'watch', on: true }]);
+    await bridge.watch(false);
+    f.emit(status('ready'));
+    expect(f.sent.slice(2)).toEqual([{ t: 'watch', on: false }]);
+  });
+
+  it('asks for the live picture when the engine runs at last', async () => {
+    const f = fake();
+    let running = false;
+    const bridge = createCuBridge({
+      ...f.transport,
+      send: async (cmd) => {
+        if (!running) throw new Error('computer use is not running');
+        await f.transport.send(cmd);
+      },
+    });
+    await bridge.start();
+    await expect(bridge.watch(true)).rejects.toThrow('not running');
+    f.emit(status('offline'));
+    running = true;
+    f.emit(status('ready'));
+    expect(f.sent).toEqual([{ t: 'watch', on: true }]);
+  });
+
   it('leaves a question open after an answer, until the engine closes it', async () => {
     const f = fake();
     const bridge = createCuBridge(f.transport);

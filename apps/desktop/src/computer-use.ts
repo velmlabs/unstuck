@@ -112,6 +112,15 @@ export function createCuTransport(deps: TauriIpcDeps): CuTransport {
   };
 }
 
+/** `n` counts from 1 after each `watch`. `w` and `h` are the size of the device's screen, not of the JPEG. */
+export interface CuPicture {
+  n: number;
+  w: number;
+  h: number;
+  /** In base64. */
+  jpeg: string;
+}
+
 export interface CuBridge {
   getState(): CuState;
   subscribe(listener: (state: CuState) => void): () => void;
@@ -128,6 +137,11 @@ export interface CuBridge {
   resume(): Promise<void>;
   /** Asks for the list of apps, unless it is on its way. */
   askApps(): Promise<void>;
+  /** Starts and stops the live picture. While it is on, it is asked for again when the engine has started again. */
+  watch(on: boolean): Promise<void>;
+  /** The receipt for a picture that is on the screen. */
+  drawn(n: number): Promise<void>;
+  onPicture(cb: (picture: CuPicture) => void): () => void;
   approve(id: string, decision: 'once' | 'deny'): Promise<void>;
   answer(id: string, reply: { text: string } | { outcome: 'done' | 'cant_solve' }): Promise<void>;
 }
@@ -139,6 +153,7 @@ export function createCuBridge(transport: CuTransport): CuBridge {
   let unlisten: (() => void) | null = null;
   let started = false;
   let generation = 0;
+  let watching = false;
 
   function setState(next: CuState): void {
     if (next === state) return;
@@ -149,6 +164,15 @@ export function createCuBridge(transport: CuTransport): CuBridge {
   const apply = (event: CuEvent): void => {
     setState(reduceCuEvent(state, event));
     for (const listener of eventListeners) listener(event);
+    // It fails when the engine has just ended. The first status of the next one brings it here again.
+    if (watching && event.t === 'status' && !event.watching) void transport.send({ t: 'watch', on: true }).catch(() => undefined);
+  };
+
+  const onEvent: CuBridge['onEvent'] = (listener) => {
+    eventListeners.add(listener);
+    return () => {
+      eventListeners.delete(listener);
+    };
   };
 
   return {
@@ -161,12 +185,7 @@ export function createCuBridge(transport: CuTransport): CuBridge {
       };
     },
 
-    onEvent(listener) {
-      eventListeners.add(listener);
-      return () => {
-        eventListeners.delete(listener);
-      };
-    },
+    onEvent,
 
     async start(): Promise<void> {
       if (started) return;
@@ -230,6 +249,18 @@ export function createCuBridge(transport: CuTransport): CuBridge {
         throw e;
       }
     },
+
+    async watch(on: boolean): Promise<void> {
+      watching = on;
+      await transport.send({ t: 'watch', on });
+    },
+
+    drawn: (n) => transport.send({ t: 'drawn', n }),
+
+    onPicture: (cb) =>
+      onEvent((event) => {
+        if (event.t === 'picture') cb(event);
+      }),
 
     async approve(id, decision): Promise<void> {
       // There is no "always": every action is asked for on its own.

@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { appDataDir, join } from '@tauri-apps/api/path';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { disable as disableAutostart, enable as enableAutostart } from '@tauri-apps/plugin-autostart';
 import { onOpenUrl } from '@tauri-apps/plugin-deep-link';
 import { sendNotification } from '@tauri-apps/plugin-notification';
@@ -24,8 +25,10 @@ const cloudTransport = createTauriCloudTransport(invoke);
 const fetchInbox = createTauriInboxFetch(invoke);
 const updates = createTauriUpdates({ invoke, listen });
 // Listens from the start, so that nothing computer use says is missed. A window that may not read the snapshot
-// goes on without it.
-const computerUse = createCuBridge(createCuTransport({ invoke, listen }));
+// goes on without it. It listens under its own label: the live picture is for the main window only.
+const computerUse = createCuBridge(
+  createCuTransport({ invoke, listen: (event, handler) => listen(event, handler, { target: getCurrentWindow().label }) }),
+);
 const computerUseListening = computerUse.start().catch(() => undefined);
 
 // The same folder as `runs_dir` in cu_settings.rs.
