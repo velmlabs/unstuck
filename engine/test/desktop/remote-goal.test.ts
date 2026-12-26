@@ -3,12 +3,15 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { PassThrough } from 'node:stream';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
 import {
   DESKTOP_LIMITS,
+  DESKTOP_SECRET_PREFIX,
   THIS_COMPUTER,
+  desktopSubprotocol,
   exportDevicePublicKey,
   formatDeviceKey,
   parseControllerMessage,
@@ -24,7 +27,6 @@ import { runDesktopHost } from '../../src/desktop/host';
 
 const GOAL = 'Write a note about the marmalade';
 const ACTIVITY = 'Opening the notebook';
-const QUESTION = 'May I press the button Publish?';
 const RESULT = 'The marmalade note is saved.';
 const KEY = new Uint8Array(32).map((_, i) => (i * 37 + 11) & 255);
 const DEVICE: HostDevice = { id: 'ab2c3d4e', name: 'Posting agent', kind: 'agent', key: Buffer.from(KEY).toString('base64url') };
@@ -38,6 +40,10 @@ let app: (msg: object) => void;
 let computer: RemoteComputer;
 /** What the relay gets to see: every request, message and frame, with the frames also without their tag. */
 let seen: Buffer[];
+/** The binary messages that went through a socket of `ws`: those of the desktop, and everything the relay sends on. */
+let frames: number;
+/** The address and the subprotocols of every WebSocket that the relay was asked for. */
+let upgrades: string[][];
 /** Moves the relay's clock. */
 let clockAhead: number;
 const cleanup: (() => unknown)[] = [];
@@ -47,16 +53,29 @@ beforeEach(async () => {
   fs.writeFileSync(path.join(root, 'index.html'), '');
   cleanup.push(() => fs.rmSync(root, { recursive: true, force: true }));
   seen = [];
+  frames = 0;
+  upgrades = [];
   clockAhead = 0;
   // The relay sends on what it gets, so everything that reaches it is here, whoever sent it.
   const send = WebSocket.prototype.send;
   const watched = vi.spyOn(WebSocket.prototype, 'send').mockImplementation(function (this: WebSocket, data: any, ...rest: any[]) {
     seen.push(Buffer.from(data));
     const frame = typeof data === 'string' ? null : untagFrame(new Uint8Array(data));
+    if (typeof data !== 'string') frames++;
     if (frame) seen.push(Buffer.from(frame.chunk));
     return (send as any).call(this, data, ...rest);
   });
   cleanup.push(() => watched.mockRestore());
+  const emit = http.Server.prototype.emit;
+  const asked = vi.spyOn(http.Server.prototype, 'emit').mockImplementation(function (this: http.Server, event: string, ...rest: any[]) {
+    if (event === 'upgrade') {
+      const { url, headers, rawHeaders } = rest[0] as http.IncomingMessage;
+      upgrades.push([url!, headers['sec-websocket-protocol']!]);
+      seen.push(Buffer.from(JSON.stringify([url, rawHeaders])));
+    }
+    return (emit as any).call(this, event, ...rest);
+  });
+  cleanup.push(() => asked.mockRestore());
 
   const store = openDesktopStore(path.join(root, 'relay'));
   const api = createDesktopApi({ store, agentKeys: parseAgentKeys('bot:agent-key') });
@@ -128,6 +147,7 @@ it('a goal goes to the computer and its progress comes back, and the relay reads
   const states: ComputerStatus[] = [];
   const activity: string[] = [];
   computer.onStatus((s) => states.push(s));
+  const before = frames;
   const result = computer.goal(GOAL, { onActivity: (line) => activity.push(line.text) });
   const { id, goal } = await nextAsked('goal');
   expect(goal).toBe(GOAL);
@@ -144,7 +164,12 @@ it('a goal goes to the computer and its progress comes back, and the relay reads
   const all = Buffer.concat(seen);
   // It did see the connection: the search below looks in the right place.
   expect(all.includes('agentPublicKey')).toBe(true);
-  expect(seen.filter((b) => b.length > 0 && b[0] !== 0x7b).length).toBeGreaterThan(8);
+  // The agent's WebSocket too: its address and what it asks for.
+  expect(upgrades.filter(([url]) => url!.endsWith('/agent'))).toEqual([
+    [expect.stringMatching(/^\/v1\/desktop\/[\w-]+\/agent$/), expect.stringMatching(new RegExp(`^${desktopSubprotocol(2)}, ?${DESKTOP_SECRET_PREFIX}[\\w-]+$`))],
+  ]);
+  // The goal, which the relay sent on, and the five messages of the desktop, sent by the desktop and then by the relay.
+  expect(frames - before).toBe(1 + 2 * 5);
   const secret = [...GOAL.split(' '), ...ACTIVITY.split(' '), ...RESULT.split(' '), GOAL, DEVICE.name, 'working'].filter((w) => w.length > 4);
   for (const word of secret) {
     for (const form of ['utf8', 'base64', 'hex'] as const) {
@@ -167,13 +192,12 @@ it('a stop goes to the computer, and a goal ends as stopped', async () => {
   await stopped;
 });
 
-it('a question never gets to the agent when the desktop keeps it, and what the agent missed comes with the next connection', async () => {
+it('what the agent missed comes with the next connection', async () => {
   await connect();
   const lost = computer.goal(GOAL).catch((e: Error) => e);
   const { id } = await nextAsked('goal');
   say({ t: 'status', state: 'waiting', paused: false, goal: { id, mine: true, text: GOAL } });
   await vi.waitFor(() => expect(computer.status().state).toBe('waiting'));
-  expect(JSON.stringify(computer.status())).not.toContain(QUESTION);
   computer.close();
   expect(await lost).toBeInstanceOf(Error);
 
