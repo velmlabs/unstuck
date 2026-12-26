@@ -72,6 +72,18 @@ export interface DesktopConnection {
   close(): void;
 }
 
+/**
+ * The device key for a connection: the flag, else UNSTUCK_DEVICE_KEY, else none. One that is set but empty or broken is
+ * an error, never an unkeyed connection; the error names where it came from, never its value.
+ */
+export function readDeviceKey(flag: string | undefined, env: Record<string, string | undefined>): { key?: string } | { error: string } {
+  const value = flag ?? env.UNSTUCK_DEVICE_KEY;
+  if (value === undefined) return {};
+  const source = flag !== undefined ? '--device-key' : 'UNSTUCK_DEVICE_KEY';
+  if (!value.trim()) return { error: `${source} is set but empty` };
+  return parseDeviceKey(value) ? { key: value.trim() } : { error: `${source} is not a device key` };
+}
+
 export function isDesktopError(value: unknown): value is DesktopError {
   return typeof value === 'string' && DESKTOP_ERROR_SET.has(value);
 }

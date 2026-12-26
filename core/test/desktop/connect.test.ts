@@ -20,6 +20,7 @@ import { connectDesktopBridge } from '../../src/desktop/bridge';
 import {
   DesktopBridgeError,
   openDesktopConnection,
+  readDeviceKey,
   type DesktopConnectOptions,
   type DesktopConnection,
 } from '../../src/desktop/connect';
@@ -491,5 +492,28 @@ describe('openDesktopConnection without a device key', () => {
     // As before, a repeated ready changes nothing.
     h.ready();
     expect(h.socket.closeCalls).toHaveLength(0);
+  });
+});
+
+describe('readDeviceKey', () => {
+  const env = (v?: string) => ({ UNSTUCK_DEVICE_KEY: v });
+
+  it('takes the key from the flag, else the variable, else none', () => {
+    const other = formatDeviceKey('zz2c3d4e', new Uint8Array(32).fill(9));
+    expect(readDeviceKey(undefined, {})).toEqual({});
+    expect(readDeviceKey(undefined, env(undefined))).toEqual({});
+    expect(readDeviceKey(undefined, env(` ${LINE}\n`))).toEqual({ key: LINE });
+    expect(readDeviceKey(other, env(LINE))).toEqual({ key: other });
+    expect(readDeviceKey(LINE, env('udk_x'))).toEqual({ key: LINE });
+  });
+
+  it('a value that is set but empty or broken is an error naming where it came from, never the value', () => {
+    const cut = LINE.slice(0, -1);
+    for (const v of ['', ' \n']) {
+      expect(readDeviceKey(v, env(LINE))).toEqual({ error: '--device-key is set but empty' });
+      expect(readDeviceKey(undefined, env(v))).toEqual({ error: 'UNSTUCK_DEVICE_KEY is set but empty' });
+    }
+    expect(readDeviceKey(cut, env(LINE))).toEqual({ error: '--device-key is not a device key' });
+    expect(readDeviceKey(undefined, env(cut))).toEqual({ error: 'UNSTUCK_DEVICE_KEY is not a device key' });
   });
 });

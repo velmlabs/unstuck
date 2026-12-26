@@ -2,6 +2,7 @@ import {
   CLOUD_API_URL,
   DesktopBridgeError,
   connectDesktopBridge,
+  readDeviceKey,
   type DesktopBridge,
   type DesktopHumanCheckEvent,
   type DesktopRef,
@@ -38,11 +39,8 @@ export interface RemoteBrowserTransport {
 export type LocalServerStarter = (bridge: DesktopBridge) => Promise<{ wsEndpoint: string; close(): Promise<void> }>;
 
 function resolveDesktopEndpoint(
-  opts: UnstuckOptions,
-  env: Record<string, string | undefined>,
+  merged: Record<string, string | undefined>,
 ): { apiBase: string; apiPathPrefix: string; token: string } {
-  const merged = { ...env, ...optionEnv(opts) };
-
   if (merged.UNSTUCK_RELAY_URL) {
     const token = merged.UNSTUCK_AGENT_KEY;
     if (!token) {
@@ -67,10 +65,16 @@ async function openDesktopBridge(
   env: Record<string, string | undefined>,
   callOpts?: RemoteBrowserOptions,
 ): Promise<DesktopBridge> {
-  const endpoint = resolveDesktopEndpoint(opts, env);
+  const merged = { ...env, ...optionEnv(opts) };
+  const endpoint = resolveDesktopEndpoint(merged);
+  const device = readDeviceKey(undefined, merged);
+  if ('error' in device) {
+    throw new UnstuckConfigError(opts.deviceKey === undefined ? device.error : device.error.replace('UNSTUCK_DEVICE_KEY', 'deviceKey'));
+  }
   try {
     return await connectDesktopBridge({
       ...endpoint,
+      ...(device.key !== undefined ? { deviceKey: device.key } : {}),
       ...(callOpts?.desktop !== undefined ? { desktop: callOpts.desktop } : {}),
       ...(callOpts?.profile !== undefined ? { profile: callOpts.profile } : {}),
       ...(opts.fetch ? { fetch: opts.fetch } : {}),

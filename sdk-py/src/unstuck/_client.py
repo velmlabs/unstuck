@@ -28,6 +28,7 @@ def _default_on_link(link: TakeoverLink) -> None:
 
 ENGINE_TOO_OLD_FOR_ASK = "this engine can't ask questions (needs @velmlabs/unstuck-engine 0.4.0 or later)"
 ENGINE_TOO_OLD_FOR_DESKTOP = "this engine can't connect to Unstuck Desktop (needs @velmlabs/unstuck-engine 0.7.0 or later)"
+ENGINE_TOO_OLD_FOR_DEVICE_KEY = "this engine can't use a device key: update the unstuck package, or unset UNSTUCK_ENGINE_PATH"
 
 
 # What JavaScript's String.prototype.trim() strips (core's checkAsk uses it); Python's str.strip() differs (it also
@@ -108,6 +109,7 @@ class RemoteBrowser:
         agent_key: str | None,
         agent_name: str | None,
         client: "Unstuck | None" = None,
+        device_key: str | None = None,
     ) -> None:
         self._engine_path = engine_path
         self._desktop = desktop
@@ -117,6 +119,7 @@ class RemoteBrowser:
         self._agent_key = agent_key
         self._agent_name = agent_name
         self._client = client
+        self._device_key = device_key
         self._proc: asyncio.subprocess.Process | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_lines: list[str] = []
@@ -124,7 +127,13 @@ class RemoteBrowser:
         self.ws_endpoint: str = ""
         self.desktop: DesktopRef = DesktopRef(id="", name="")
 
-    async def _ensure_desktop_capability(self, path: str) -> None:
+    async def _ensure_desktop_capability(self, path: str, *, device_key: bool) -> None:
+        def check(capabilities: frozenset[str]) -> None:
+            if "desktop" not in capabilities:
+                raise UnstuckEngineError(ENGINE_TOO_OLD_FOR_DESKTOP)
+            if device_key and "deviceKey" not in capabilities:  # it would ignore the key and connect without it
+                raise UnstuckEngineError(ENGINE_TOO_OLD_FOR_DEVICE_KEY)
+
         running = self._client._engine if self._client is not None else None
         if (
             running is not None
@@ -133,8 +142,7 @@ class RemoteBrowser:
             and running.exception() is None
             and running.result().returncode is None
         ):
-            if "desktop" not in running.result().capabilities:
-                raise UnstuckEngineError(ENGINE_TOO_OLD_FOR_DESKTOP)
+            check(running.result().capabilities)
             return
         probe = await spawn_engine(
             path,
@@ -143,8 +151,7 @@ class RemoteBrowser:
             agent_name=self._agent_name,
         )
         try:
-            if "desktop" not in probe.capabilities:
-                raise UnstuckEngineError(ENGINE_TOO_OLD_FOR_DESKTOP)
+            check(probe.capabilities)
         finally:
             probe.kill()
             await probe.wait()
@@ -161,7 +168,11 @@ class RemoteBrowser:
 
     async def __aenter__(self) -> "RemoteBrowser":
         path = resolve_engine_path(self._engine_path)
-        await self._ensure_desktop_capability(path)
+        env = dict(os.environ)
+        if self._device_key is not None:
+            env["UNSTUCK_DEVICE_KEY"] = self._device_key  # never an argument: other programs can read those
+        # Also when empty: the CLI refuses that, but only one that knows device keys.
+        await self._ensure_desktop_capability(path, device_key="UNSTUCK_DEVICE_KEY" in env)
         args = ["desktop", "connect", "--json"]
         if self._desktop is not None:
             args += ["--desktop", self._desktop]
@@ -170,7 +181,6 @@ class RemoteBrowser:
         if self._port is not None:
             args += ["--port", str(self._port)]
 
-        env = dict(os.environ)
         if self._relay:
             env["UNSTUCK_RELAY_URL"] = self._relay
         if self._agent_key:
@@ -269,12 +279,14 @@ class Unstuck:
         require_code: bool | None = None,
         agent_name: str | None = None,
         approval_timeout_s: int | None = None,
+        device_key: str | None = None,
     ) -> None:
         """``agent_name`` names this agent in alerts (the engine reads UNSTUCK_AGENT_NAME; empty means the key's name);
         ``approval_timeout_s`` is how long a person has to approve a sign-in (default 300). ``relay``/``agent_key`` use a relay instead of the local server (or set UNSTUCK_RELAY_URL /
         UNSTUCK_AGENT_KEY; with only UNSTUCK_API_KEY set, Unstuck Cloud is used). ``require_code`` asks the
         human for a 6-digit code delivered with the link. Raises UnstuckConfigError for a ``relay`` that is not
-        wss:// (ws:// only to localhost)."""
+        wss:// (ws:// only to localhost).
+        ``device_key`` is an Unstuck Desktop device key for ``remote_browser()`` (or set UNSTUCK_DEVICE_KEY)."""
         _check_relay_url(relay)
         self._engine_path = engine_path
         self._host = host
@@ -285,6 +297,7 @@ class Unstuck:
         self._agent_key = agent_key
         self._require_code = require_code
         self._agent_name = agent_name
+        self._device_key = device_key
         self._approval_timeout_s = approval_timeout_s
         # Questions waiting for their link by link id: the engine echoes it in ask.link, so concurrent asks never swap links.
         self._ask_links: dict[str, Callable[[TakeoverLink], None]] = {}
@@ -476,6 +489,7 @@ class Unstuck:
             agent_key=self._agent_key,
             agent_name=self._agent_name,
             client=self,
+            device_key=self._device_key,
         )
 
     def _background(self, aw: Awaitable[Any]) -> None:

@@ -41,6 +41,7 @@ export {
 } from './desktop/bridge';
 export {
   openDesktopConnection,
+  readDeviceKey,
   type DesktopBridgeErrorCode,
   type DesktopConnectOptions,
   type DesktopConnection,

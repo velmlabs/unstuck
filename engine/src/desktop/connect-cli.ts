@@ -1,10 +1,10 @@
 import { parseArgs } from 'node:util';
-import { CLOUD_API_URL, DesktopBridgeError, connectDesktopBridge } from '@velmlabs/unstuck-core';
+import { CLOUD_API_URL, DesktopBridgeError, connectDesktopBridge, readDeviceKey } from '@velmlabs/unstuck-core';
 import type { DesktopError } from '@velmlabs/unstuck-protocol';
 import { startLocalDesktopServer } from './server';
 
 export const DESKTOP_USAGE = `Usage: unstuck desktop connect [--desktop <name>] [--profile <name>] [--port <n>] [--json]
-                               [--relay <wss://…> --agent-key <key>]
+                               [--relay <wss://…> --agent-key <key>] [--device-key <key>]
 
 Connects to an online Unstuck Desktop and exposes its Chrome browser over a local
 loopback CDP WebSocket endpoint.
@@ -16,6 +16,7 @@ Options:
   --json             Print {"wsEndpoint":…,"desktop":…} as JSON on stdout
   --relay <url>      Self-hosted relay URL (or UNSTUCK_RELAY_URL)
   --agent-key <key>  Self-hosted relay agent key (or UNSTUCK_AGENT_KEY)
+  --device-key <key>  Device key from Unstuck Desktop (better: UNSTUCK_DEVICE_KEY, which other programs can't see)
   --help             Show this help message
 
 Uses UNSTUCK_API_KEY for Unstuck Cloud, or UNSTUCK_RELAY_URL + UNSTUCK_AGENT_KEY for a self-hosted relay.
@@ -27,6 +28,11 @@ export interface DesktopCliIO {
   stdout: { write(s: string): unknown };
   stderr: { write(s: string): unknown };
   signals?: { once(sig: string, cb: () => void): unknown; off(sig: string, cb: () => void): unknown };
+}
+
+/** Error text on one line (a relay's detail is in it) and without a device key typed into the wrong argument. */
+function errorLine(text: string): string {
+  return text.replace(/udk_[\w-]*/g, 'udk_…').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ');
 }
 
 function resolveEndpoint(
@@ -80,6 +86,7 @@ export async function runDesktopCli(
     json?: boolean;
     relay?: string;
     'agent-key'?: string;
+    'device-key'?: string;
     help?: boolean;
   };
   let positionals: string[];
@@ -95,11 +102,12 @@ export async function runDesktopCli(
         json: { type: 'boolean' },
         relay: { type: 'string' },
         'agent-key': { type: 'string' },
+        'device-key': { type: 'string' },
         help: { type: 'boolean', short: 'h' },
       },
     }));
   } catch (e) {
-    io.stderr.write(`${(e as Error).message}\n${DESKTOP_USAGE}`);
+    io.stderr.write(`${errorLine((e as Error).message)}\n${DESKTOP_USAGE}`);
     return 2;
   }
 
@@ -108,7 +116,7 @@ export async function runDesktopCli(
     return 0;
   }
   if (positionals.length > 0) {
-    io.stderr.write(`unexpected argument: ${positionals[0]}\n${DESKTOP_USAGE}`);
+    io.stderr.write(`unexpected argument: ${errorLine(positionals[0]!)}\n${DESKTOP_USAGE}`);
     return 2;
   }
 
@@ -127,19 +135,24 @@ export async function runDesktopCli(
     return 2;
   }
 
+  const device = readDeviceKey(values['device-key'], env);
+  if ('error' in device) {
+    io.stderr.write(`${device.error}\n`);
+    return 2;
+  }
+
   let bridge;
   try {
     bridge = await connectDesktopBridge({
       ...endpoint,
       ...(values.desktop !== undefined ? { desktop: values.desktop } : {}),
       ...(values.profile !== undefined ? { profile: values.profile } : {}),
+      ...(device.key !== undefined ? { deviceKey: device.key } : {}),
     });
   } catch (e) {
-    if (e instanceof DesktopBridgeError) {
-      io.stderr.write(`${e.code}\n`);
-    } else {
-      io.stderr.write(`${(e as Error).message}\n`);
-    }
+    // The code stays first: sdk-py reads it up to the ':'.
+    const code = e instanceof DesktopBridgeError ? `${e.code}: ` : '';
+    io.stderr.write(`${code}${errorLine((e as Error).message)}\n`);
     return 3;
   }
 
@@ -183,8 +196,12 @@ export async function runDesktopCli(
       io.stderr.write(`[unstuck] person needed: ${event.check.kind} on ${event.check.site}${suffix}\n`);
     });
 
+    if (bridge.keyed) {
+      io.stderr.write(`Device key confirmed: ${bridge.words}. Compare them with the desktop's device list.\n`);
+    }
     if (values.json) {
-      io.stdout.write(`${JSON.stringify({ wsEndpoint: server.wsEndpoint, desktop: bridge.desktop })}\n`);
+      const keyed = bridge.keyed ? { keyed: true, words: bridge.words } : {};
+      io.stdout.write(`${JSON.stringify({ wsEndpoint: server.wsEndpoint, desktop: bridge.desktop, ...keyed })}\n`);
     } else {
       io.stdout.write(`${server.wsEndpoint}\n`);
     }

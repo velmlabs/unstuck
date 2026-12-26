@@ -1,11 +1,14 @@
 import http from 'node:http';
 import { createRequire } from 'node:module';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   DESKTOP_SECRET_PREFIX,
   DESKTOP_SUBPROTOCOL,
+  DESKTOP_SUBPROTOCOL_2,
   desktopHandshakeAccept,
   exportDevicePublicKey,
+  formatDeviceKey,
+  keyedDesktopAccept,
   newDeviceKeyPair,
   parseDesktopPlaintext,
   type DesktopChannel,
@@ -15,6 +18,7 @@ import {
 } from '@velmlabs/unstuck-protocol';
 import { Unstuck, UnstuckConfigError, UnstuckDesktopError, UnstuckError } from '../src/index';
 import { Unstuck as EdgeUnstuck } from '../src/edge';
+import { optionEnv } from '../src/options';
 
 interface WsSocket {
   send(data: string | Uint8Array): void;
@@ -43,6 +47,8 @@ interface FakeRelayOptions {
   cloud?: boolean;
   desktops?: { id: string; name: string; online: boolean }[];
   refuse?: { error: DesktopError; detail?: string };
+  /** The key the desktop holds; the relay then speaks version 2 for keyed requests. */
+  deviceKey?: Uint8Array;
 }
 
 async function startFakeRelay(opts: FakeRelayOptions = {}) {
@@ -56,10 +62,13 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
   let hostChannel: DesktopChannel | null = null;
   let hostHello: Uint8Array | null = null;
   let agentWs: WsSocket | null = null;
+  let keyed: Awaited<ReturnType<typeof keyedDesktopAccept>> | null = null;
+  let requests = 0;
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     lastAuthHeader = req.headers.authorization ?? null;
+    requests++;
 
     if (req.method === 'GET' && url.pathname === prefix) {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -75,11 +84,23 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
       const sessionId = 'ds_fake_1';
       const secret = 'secret_fake_1';
       // The desktop answers with its one-time key (the hello frame), sent right after `ready`.
-      ({ channel: hostChannel, hello: hostHello } = await desktopHandshakeAccept(
-        desktopKeys.privateKey,
-        String(lastConnectBody!.agentPublicKey),
-        sessionId,
-      ));
+      hostChannel = null;
+      if (lastConnectBody!.keyed) {
+        keyed = await keyedDesktopAccept({
+          desktopPrivateKey: desktopKeys.privateKey,
+          desktopPublicKey,
+          controllerPublicKey: String(lastConnectBody!.agentPublicKey),
+          ctx: { sessionId, purpose: 'browser' },
+        });
+        hostHello = keyed.hello;
+      } else {
+        keyed = null;
+        ({ channel: hostChannel, hello: hostHello } = await desktopHandshakeAccept(
+          desktopKeys.privateKey,
+          String(lastConnectBody!.agentPublicKey),
+          sessionId,
+        ));
+      }
       const addr = server.address() as { port: number };
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -88,6 +109,7 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
           sessionId,
           secret,
           desktopPublicKey,
+          ...(opts.deviceKey ? { protocol: 2 } : {}),
         }),
       );
       return;
@@ -99,7 +121,8 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
 
   const wss = new WebSocketServer({
     noServer: true,
-    handleProtocols: (protocols) => (protocols.has(DESKTOP_SUBPROTOCOL) ? DESKTOP_SUBPROTOCOL : false),
+    handleProtocols: (protocols) =>
+      protocols.has(DESKTOP_SUBPROTOCOL_2) ? DESKTOP_SUBPROTOCOL_2 : protocols.has(DESKTOP_SUBPROTOCOL) ? DESKTOP_SUBPROTOCOL : false,
   });
 
   server.on('upgrade', (req, socket, head) => {
@@ -107,7 +130,8 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    if (!protocols.includes(DESKTOP_SUBPROTOCOL) || !protocols.includes(`${DESKTOP_SECRET_PREFIX}secret_fake_1`)) {
+    const known = protocols.includes(DESKTOP_SUBPROTOCOL) || protocols.includes(DESKTOP_SUBPROTOCOL_2);
+    if (!known || !protocols.includes(`${DESKTOP_SECRET_PREFIX}secret_fake_1`)) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
@@ -122,8 +146,21 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
       ws.send(JSON.stringify({ t: 'ready' }));
       if (hostHello) ws.send(hostHello);
       ws.on('message', async (raw, isBinary) => {
-        if (!isBinary || !hostChannel) return;
+        if (!isBinary) return;
         const buf = Buffer.isBuffer(raw) ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : new Uint8Array(raw as ArrayBuffer);
+        if (keyed && !hostChannel) {
+          const found = await keyed.identify(buf, [{ id: 'ab2c3d4e', key: opts.deviceKey! }]);
+          if (!found) {
+            ws.send(JSON.stringify({ t: 'closed', error: 'device_key_not_accepted' }));
+            ws.close(1000, 'device_key_not_accepted');
+            return;
+          }
+          hostChannel = found.channel;
+          ws.send(found.confirm);
+          for (const c of await hostChannel.seal(enc.encode(JSON.stringify({ k: 'gate', state: 'open' })))) ws.send(c);
+          return;
+        }
+        if (!hostChannel) return;
         const pt = await hostChannel.open(buf);
         if (!pt || pt === 'pending') return;
         const msg = parseDesktopPlaintext(dec.decode(pt));
@@ -148,6 +185,7 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
     wsUrl: `ws://127.0.0.1:${port}`,
     getLastConnectBody: () => lastConnectBody,
     getLastAuthHeader: () => lastAuthHeader,
+    getRequests: () => requests,
     async sendHostPlaintext(plain: DesktopPlaintext) {
       if (!hostChannel || !agentWs) throw new Error('not connected');
       const chunks = await hostChannel.seal(enc.encode(JSON.stringify(plain)));
@@ -385,5 +423,64 @@ describe('Unstuck#remoteBrowser()', () => {
         throw new Error('bind failed');
       }),
     ).rejects.toThrow('bind failed');
+  });
+});
+
+describe('a device key', () => {
+  const KEY = new Uint8Array(32).fill(7);
+  const LINE = formatDeviceKey('ab2c3d4e', KEY);
+  const OTHER = formatDeviceKey('ab2c3d4e', new Uint8Array(32).fill(9));
+
+  async function relayWithKey() {
+    const relay = await startFakeRelay({ deviceKey: KEY });
+    cleanups.push(() => relay.close());
+    cleanups.push(async () => void vi.unstubAllEnvs());
+    return relay;
+  }
+
+  it('comes from the deviceKey option, else UNSTUCK_DEVICE_KEY, for both entry points', async () => {
+    const relay = await relayWithKey();
+    const self = { relay: relay.wsUrl, agentKey: 'ak_1' };
+
+    vi.stubEnv('UNSTUCK_DEVICE_KEY', LINE);
+    const byEnv = await new Unstuck(self).remoteBrowser();
+    cleanups.push(() => byEnv.close());
+    expect(relay.getLastConnectBody()).toMatchObject({ keyed: true, purpose: 'browser' });
+
+    vi.stubEnv('UNSTUCK_DEVICE_KEY', OTHER);
+    const byOption = await new Unstuck({ ...self, deviceKey: LINE }).remoteBrowser();
+    cleanups.push(() => byOption.close());
+    expect(relay.getLastConnectBody()).toMatchObject({ keyed: true });
+
+    const transport = await new EdgeUnstuck({ ...self, deviceKey: LINE }).remoteBrowserTransport();
+    expect(relay.getLastConnectBody()).toMatchObject({ keyed: true });
+    transport.close();
+
+    await expect(new Unstuck(self).remoteBrowser()).rejects.toMatchObject({ code: 'device_key_not_accepted' });
+  });
+
+  it('that is set but empty or broken is an error before any request, without its value', async () => {
+    const relay = await relayWithKey();
+    const self = { relay: relay.wsUrl, agentKey: 'ak_1' };
+    const failure = async (opts: ConstructorParameters<typeof Unstuck>[0]) => {
+      const e = await new Unstuck(opts).remoteBrowser().then(() => null, (error: unknown) => error as Error);
+      expect(e).toBeInstanceOf(UnstuckConfigError);
+      return e!.message;
+    };
+    const cut = LINE.slice(0, -1);
+    expect(await failure({ ...self, deviceKey: '' })).toBe('deviceKey is set but empty');
+    expect(await failure({ ...self, deviceKey: cut })).toBe('deviceKey is not a device key');
+    await expect(new EdgeUnstuck({ ...self, deviceKey: '' }).remoteBrowserTransport()).rejects.toBeInstanceOf(UnstuckConfigError);
+    vi.stubEnv('UNSTUCK_DEVICE_KEY', '');
+    expect(await failure(self)).toBe('UNSTUCK_DEVICE_KEY is set but empty');
+    vi.stubEnv('UNSTUCK_DEVICE_KEY', cut);
+    expect(await failure(self)).toBe('UNSTUCK_DEVICE_KEY is not a device key');
+    expect(relay.getRequests()).toBe(0);
+  });
+
+  it('goes into the environment the options describe', () => {
+    expect(optionEnv({ deviceKey: LINE })).toEqual({ UNSTUCK_DEVICE_KEY: LINE });
+    expect(optionEnv({ deviceKey: '' })).toEqual({ UNSTUCK_DEVICE_KEY: '' });
+    expect(optionEnv({})).toEqual({});
   });
 });

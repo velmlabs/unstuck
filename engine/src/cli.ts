@@ -37,7 +37,7 @@ export const USAGE = `Usage: unstuck-engine --stdio [--host <host>] [--port <por
                                [--timeout <s>] [--alerts …]
        unstuck-engine wait     <id> [--max-wait <s>]   (default 45, at most 120)
        unstuck-engine cancel   <id>
-       unstuck-engine desktop connect [--desktop <name>] [--profile <name>] [--port <n>] [--json]
+       unstuck-engine desktop connect [--desktop <name>] [--profile <name>] [--port <n>] [--json] [--device-key <key>]
        unstuck-engine desktop-host
        rescue, takeover and ask also take [--relay <url> --agent-key <key>] (or UNSTUCK_API_KEY for Unstuck Cloud)
        unstuck-engine --version | --help

@@ -22,7 +22,8 @@ import type { AlertKind, CheckKind } from './guard';
 export const PROTOCOL_VERSION = 1;
 /** Additions within major 1. An engine that sends no minor is minor 0 and has no capabilities. */
 export const PROTOCOL_MINOR = 4;
-export type EngineCapability = 'guard' | 'paintCheck' | 'ask' | 'detect' | 'desktop';
+/** 'deviceKey': `desktop connect` uses UNSTUCK_DEVICE_KEY; an engine without it would connect unkeyed. */
+export type EngineCapability = 'guard' | 'paintCheck' | 'ask' | 'detect' | 'desktop' | 'deviceKey';
 
 /** Method names on the SDK <-> engine JSON-lines channel. */
 export const Methods = {

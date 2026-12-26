@@ -80,6 +80,8 @@ export interface UnstuckOptions {
   relay?: string;
   /** Key for that relay (or UNSTUCK_AGENT_KEY). With only UNSTUCK_API_KEY set, Unstuck Cloud is used. */
   agentKey?: string;
+  /** Unstuck Desktop device key for remoteBrowser() and remoteBrowserTransport() (or UNSTUCK_DEVICE_KEY). */
+  deviceKey?: string;
   /** Ask the human for a 6-digit code delivered with the link (default false). */
   requireCode?: boolean;
   /** Unstuck Cloud API key. Takes precedence over UNSTUCK_RELAY_URL / UNSTUCK_AGENT_KEY in the environment; not combinable with `relay`. */
@@ -145,6 +147,7 @@ export function optionEnv(o: UnstuckOptions): Record<string, string | undefined>
   if (o.relay) env.UNSTUCK_RELAY_URL = o.relay;
   if (o.agentKey) env.UNSTUCK_AGENT_KEY = o.agentKey;
   if (o.agentName) env.UNSTUCK_AGENT_NAME = o.agentName;
+  if (o.deviceKey !== undefined) env.UNSTUCK_DEVICE_KEY = o.deviceKey; // an empty one is an error later, not "unset"
   return env;
 }
 

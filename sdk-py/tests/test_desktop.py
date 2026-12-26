@@ -19,7 +19,7 @@ if len(_sys.argv) > 1 and _sys.argv[1] == "--stdio":
     for _line in _sys.stdin:
         _m = _json.loads(_line)
         if _m.get("method") == "engine.hello":
-            _sys.stdout.write(_json.dumps({"id": _m["id"], "result": {"engineVersion": "0.7.0", "protocolVersion": 1, "protocolMinor": 4, "capabilities": ["guard", "paintCheck", "ask", "detect", "desktop"]}}) + "\\n")
+            _sys.stdout.write(_json.dumps({"id": _m["id"], "result": {"engineVersion": "0.7.0", "protocolVersion": 1, "protocolMinor": 4, "capabilities": ["guard", "paintCheck", "ask", "detect", "desktop", "deviceKey"]}}) + "\\n")
             _sys.stdout.flush()
         elif _m.get("method") == "shutdown":
             _sys.stdout.write(_json.dumps({"id": _m["id"], "result": {}}) + "\\n")
@@ -262,3 +262,86 @@ async def test_remote_browser_cleans_up_subprocess_when_aenter_cancelled(tmp_pat
     assert terminated.read_text() == "terminated"
     assert rb._proc is None
     assert rb._stderr_task is None
+
+
+LINE = "udk_ab2c3d4e_" + "B" * 43
+
+
+def _recording_engine(tmp_path, log, capabilities_without_device_key: bool = False) -> str:
+    """Records how `desktop connect` was started, then answers like the CLI."""
+    engine = _fake_desktop_engine(
+        tmp_path,
+        f"""
+        import json, os, signal, sys, time
+        with open({str(log)!r}, "w") as f:
+            json.dump({{"argv": sys.argv[1:], "key": os.environ.get("UNSTUCK_DEVICE_KEY")}}, f)
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        sys.stdout.write(json.dumps({{"wsEndpoint": "ws://127.0.0.1:1/x", "desktop": {{"id": "d", "name": "n"}}}}) + "\\n")
+        sys.stdout.flush()
+        while True:
+            time.sleep(0.05)
+        """,
+    )
+    if capabilities_without_device_key:
+        with open(engine) as f:
+            source = f.read()
+        with open(engine, "w") as f:
+            f.write(source.replace(', "deviceKey"]', "]"))
+    return engine
+
+
+@pytest.mark.parametrize("argument, inherited, expected", [(LINE, None, LINE), (LINE, "udk_other", LINE), (None, LINE, LINE), (None, None, None)])
+async def test_device_key_goes_through_the_environment(tmp_path, monkeypatch, argument, inherited, expected):
+    if inherited is None:
+        monkeypatch.delenv("UNSTUCK_DEVICE_KEY", raising=False)
+    else:
+        monkeypatch.setenv("UNSTUCK_DEVICE_KEY", inherited)
+    log = tmp_path / "started.json"
+    engine = _recording_engine(tmp_path, log)
+
+    async with Unstuck(engine_path=engine, device_key=argument).remote_browser():
+        pass
+
+    started = json.loads(log.read_text())
+    assert started["key"] == expected
+    assert started["argv"] == ["desktop", "connect", "--json"]
+
+
+@pytest.mark.parametrize("argument, inherited", [(LINE, None), ("", None), (None, LINE), (None, "")])
+async def test_device_key_needs_an_engine_that_knows_device_keys(tmp_path, monkeypatch, argument, inherited):
+    if inherited is None:
+        monkeypatch.delenv("UNSTUCK_DEVICE_KEY", raising=False)
+    else:
+        monkeypatch.setenv("UNSTUCK_DEVICE_KEY", inherited)
+    log = tmp_path / "started.json"
+    engine = _recording_engine(tmp_path, log, capabilities_without_device_key=True)
+
+    with pytest.raises(UnstuckEngineError, match="can't use a device key") as exc:
+        async with Unstuck(engine_path=engine, device_key=argument).remote_browser():
+            pass
+
+    assert LINE not in str(exc.value)
+    assert not log.exists()  # `desktop connect` never ran, so nothing connected without the key
+
+
+async def test_an_engine_without_device_keys_still_connects_without_one(tmp_path, monkeypatch):
+    monkeypatch.delenv("UNSTUCK_DEVICE_KEY", raising=False)
+    engine = _recording_engine(tmp_path, tmp_path / "started.json", capabilities_without_device_key=True)
+    async with Unstuck(engine_path=engine).remote_browser() as rb:
+        assert rb.desktop.id == "d"
+
+
+async def test_device_key_error_line_keeps_the_code(tmp_path):
+    engine = _fake_desktop_engine(
+        tmp_path,
+        """
+        import sys
+        sys.stderr.write("device_key_not_accepted: this desktop could not confirm the key; check the device list on the desktop\\n")
+        sys.exit(3)
+        """,
+    )
+    with pytest.raises(UnstuckDesktopError) as exc:
+        async with Unstuck(engine_path=engine, device_key=LINE).remote_browser():
+            pass
+    assert exc.value.code == "device_key_not_accepted"
+    assert "device list" in str(exc.value)

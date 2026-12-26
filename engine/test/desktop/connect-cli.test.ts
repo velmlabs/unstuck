@@ -6,8 +6,12 @@ import WebSocket, { WebSocketServer } from 'ws';
 import {
   DESKTOP_SECRET_PREFIX,
   DESKTOP_SUBPROTOCOL,
+  DESKTOP_SUBPROTOCOL_2,
   desktopHandshakeAccept,
+  deviceWords,
   exportDevicePublicKey,
+  formatDeviceKey,
+  keyedDesktopAccept,
   newDeviceKeyPair,
   parseDesktopPlaintext,
   type DesktopChannel,
@@ -26,6 +30,8 @@ interface FakeRelayOptions {
   cloud?: boolean;
   desktops?: { id: string; name: string; online: boolean }[];
   refuse?: { error: DesktopError; detail?: string };
+  /** The key the desktop holds; the relay then speaks version 2 for keyed requests. */
+  deviceKey?: Uint8Array;
 }
 
 async function startFakeRelay(opts: FakeRelayOptions = {}) {
@@ -39,10 +45,13 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
   let hostChannel: DesktopChannel | null = null;
   let agentWs: WebSocket | null = null;
   let hostHello: Uint8Array | null = null;
+  let keyed: Awaited<ReturnType<typeof keyedDesktopAccept>> | null = null;
+  let requests = 0;
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     lastAuthHeader = req.headers.authorization ?? null;
+    requests++;
 
     if (req.method === 'GET' && url.pathname === prefix) {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -57,11 +66,21 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
       lastConnectBody = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       const sessionId = 'ds_cli_1';
       const secret = 'secret_cli_1';
-      ({ channel: hostChannel, hello: hostHello } = await desktopHandshakeAccept(
-        desktopKeys.privateKey,
-        String(lastConnectBody!.agentPublicKey),
-        sessionId,
-      ));
+      if (lastConnectBody!.keyed) {
+        keyed = await keyedDesktopAccept({
+          desktopPrivateKey: desktopKeys.privateKey,
+          desktopPublicKey,
+          controllerPublicKey: String(lastConnectBody!.agentPublicKey),
+          ctx: { sessionId, purpose: 'browser' },
+        });
+        hostHello = keyed.hello;
+      } else {
+        ({ channel: hostChannel, hello: hostHello } = await desktopHandshakeAccept(
+          desktopKeys.privateKey,
+          String(lastConnectBody!.agentPublicKey),
+          sessionId,
+        ));
+      }
       const addr = server.address() as { port: number };
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -70,6 +89,7 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
           sessionId,
           secret,
           desktopPublicKey,
+          ...(opts.deviceKey ? { protocol: 2 } : {}),
         }),
       );
       return;
@@ -81,7 +101,8 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
 
   const wss = new WebSocketServer({
     noServer: true,
-    handleProtocols: (protocols) => (protocols.has(DESKTOP_SUBPROTOCOL) ? DESKTOP_SUBPROTOCOL : false),
+    handleProtocols: (protocols) =>
+      protocols.has(DESKTOP_SUBPROTOCOL_2) ? DESKTOP_SUBPROTOCOL_2 : protocols.has(DESKTOP_SUBPROTOCOL) ? DESKTOP_SUBPROTOCOL : false,
   });
 
   server.on('upgrade', (req, socket, head) => {
@@ -89,7 +110,8 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
-    if (!protocols.includes(DESKTOP_SUBPROTOCOL) || !protocols.includes(`${DESKTOP_SECRET_PREFIX}secret_cli_1`)) {
+    const known = protocols.includes(DESKTOP_SUBPROTOCOL) || protocols.includes(DESKTOP_SUBPROTOCOL_2);
+    if (!known || !protocols.includes(`${DESKTOP_SECRET_PREFIX}secret_cli_1`)) {
       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
       socket.destroy();
       return;
@@ -104,8 +126,21 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
       ws.send(JSON.stringify({ t: 'ready' }));
       ws.send(hostHello!);
       ws.on('message', async (raw, isBinary) => {
-        if (!isBinary || !hostChannel) return;
+        if (!isBinary) return;
         const bytes = raw instanceof Buffer ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength) : new Uint8Array(raw as ArrayBuffer);
+        if (keyed && !hostChannel) {
+          const found = await keyed.identify(bytes, [{ id: 'ab2c3d4e', key: opts.deviceKey! }]);
+          if (!found) {
+            ws.send(JSON.stringify({ t: 'closed', error: 'device_key_not_accepted', detail: 'run this command' }));
+            ws.close(1000, 'device_key_not_accepted');
+            return;
+          }
+          hostChannel = found.channel;
+          ws.send(found.confirm);
+          for (const c of await hostChannel.seal(enc.encode(JSON.stringify({ k: 'gate', state: 'open' })))) ws.send(c);
+          return;
+        }
+        if (!hostChannel) return;
         const opened = await hostChannel.open(bytes);
         if (!opened || opened === 'pending') return;
         const plain = parseDesktopPlaintext(dec.decode(opened));
@@ -135,6 +170,9 @@ async function startFakeRelay(opts: FakeRelayOptions = {}) {
     },
     get lastAuthHeader() {
       return lastAuthHeader;
+    },
+    get requests() {
+      return requests;
     },
     async emitHumanCheck(check: HumanCheck, viewerUrl?: string) {
       if (!hostChannel || !agentWs) throw new Error('not connected');
@@ -213,15 +251,14 @@ function makeIO(env: Record<string, string | undefined> = {}) {
   };
 }
 
+const cleanups: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  while (cleanups.length) {
+    await cleanups.pop()!();
+  }
+});
+
 describe('unstuck desktop connect CLI', () => {
-  const cleanups: Array<() => Promise<void>> = [];
-
-  afterEach(async () => {
-    while (cleanups.length) {
-      await cleanups.pop()!();
-    }
-  });
-
   it('prints ws endpoint, proxies CDP, logs human_check to stderr, and exits 3 with desktop_stopped when host ends', async () => {
     const relay = await startFakeRelay();
     cleanups.push(() => relay.close());
@@ -315,7 +352,7 @@ describe('unstuck desktop connect CLI', () => {
 
     const code = await runDesktopCli(['connect'], harness.io, harness.io.env);
     expect(code).toBe(3);
-    expect(harness.stderr.trim()).toBe('desktop_required');
+    expect(harness.stderr).toMatch(/^desktop_required: multiple desktops are online/);
 
     const refusedRelay = await startFakeRelay({ refuse: { error: 'desktop_busy', detail: 'other-agent' } });
     cleanups.push(() => refusedRelay.close());
@@ -325,7 +362,7 @@ describe('unstuck desktop connect CLI', () => {
     });
     const code2 = await runDesktopCli(['connect'], harness2.io, harness2.io.env);
     expect(code2).toBe(3);
-    expect(harness2.stderr.trim()).toBe('desktop_busy');
+    expect(harness2.stderr).toMatch(/^desktop_busy: desktop is busy/);
   });
 
   it('handles usage errors (missing subcommand, bad flags, bad port, missing credentials) and --help', async () => {
@@ -417,5 +454,94 @@ describe('unstuck desktop connect CLI', () => {
     expect(code).toBe(3);
     expect(harness.stdout).toBe('');
     expect(harness.stderr.trim()).toBe('desktop_stopped');
+  });
+});
+
+describe('unstuck desktop connect with a device key', () => {
+  const KEY = new Uint8Array(32).fill(7);
+  const LINE = formatDeviceKey('ab2c3d4e', KEY);
+  const OTHER = formatDeviceKey('ab2c3d4e', new Uint8Array(32).fill(9));
+
+  /** Runs `connect` until it prints the endpoint, then stops it. */
+  async function connect(args: string[], env: Record<string, string | undefined> = {}) {
+    const relay = await startFakeRelay({ deviceKey: KEY });
+    cleanups.push(() => relay.close());
+    const h = makeIO({ UNSTUCK_RELAY_URL: relay.wsBase, UNSTUCK_AGENT_KEY: 'ak_test', ...env });
+    const run = runDesktopCli(['connect', ...args], h.io, h.io.env);
+    await h.waitForStdout((s) => s.includes('\n'));
+    h.signals.emit('SIGINT');
+    expect(await run).toBe(0);
+    return { relay, h };
+  }
+
+  it('takes the key from the flag, else the environment', async () => {
+    const byEnv = await connect([], { UNSTUCK_DEVICE_KEY: LINE });
+    expect(byEnv.relay.lastConnectBody).toMatchObject({ keyed: true, purpose: 'browser' });
+    const byFlag = await connect(['--device-key', LINE], { UNSTUCK_DEVICE_KEY: OTHER });
+    expect(byFlag.relay.lastConnectBody).toMatchObject({ keyed: true });
+    const none = await connect([]);
+    expect(none.relay.lastConnectBody).not.toHaveProperty('keyed');
+    expect(none.h.stderr).toBe('');
+  });
+
+  it('an empty or broken key stops with exit code 2', async () => {
+    const relay = await startFakeRelay({ deviceKey: KEY });
+    cleanups.push(() => relay.close());
+    const base = { UNSTUCK_RELAY_URL: relay.wsBase, UNSTUCK_AGENT_KEY: 'ak_test' };
+    for (const [args, value, message] of [
+      [[], '', 'UNSTUCK_DEVICE_KEY is set but empty'],
+      [[], 'udk_x', 'UNSTUCK_DEVICE_KEY is not a device key'],
+      [['--device-key', ''], LINE, '--device-key is set but empty'],
+      [['--device-key=udk_x'], LINE, '--device-key is not a device key'],
+    ] as const) {
+      const h = makeIO({ ...base, UNSTUCK_DEVICE_KEY: value });
+      expect(await runDesktopCli(['connect', ...args], h.io, h.io.env)).toBe(2);
+      expect(h.stderr).toBe(`${message}\n`);
+    }
+    expect(relay.requests).toBe(0);
+  });
+
+  it('never echoes a device key given in the wrong place', async () => {
+    for (const args of [['connect', LINE], ['connect', `--port=${LINE}`], ['connect', '--desktop', LINE]]) {
+      const relay = await startFakeRelay();
+      cleanups.push(() => relay.close());
+      const h = makeIO({ UNSTUCK_RELAY_URL: relay.wsBase, UNSTUCK_AGENT_KEY: 'ak_test' });
+      expect(await runDesktopCli(args, h.io, h.io.env)).not.toBe(0);
+      expect(h.stderr).not.toContain('BwcHBwcH');
+    }
+  });
+
+  it('prints the four words on stderr when keyed', async () => {
+    const { h } = await connect([], { UNSTUCK_DEVICE_KEY: LINE });
+    expect(h.stderr).toBe(`Device key confirmed: ${await deviceWords(KEY)}. Compare them with the desktop's device list.\n`);
+    expect(h.stdout).toMatch(/^ws:\/\/127\.0\.0\.1:/);
+  });
+
+  it('--json adds "keyed": true and the words', async () => {
+    const { h } = await connect(['--json'], { UNSTUCK_DEVICE_KEY: LINE });
+    expect(JSON.parse(h.stdout)).toEqual({
+      wsEndpoint: expect.any(String),
+      desktop: { id: 'dsk_mac', name: 'Work Mac' },
+      keyed: true,
+      words: await deviceWords(KEY),
+    });
+    expect(Object.keys(JSON.parse((await connect(['--json'])).h.stdout))).toEqual(['wsEndpoint', 'desktop']);
+  });
+
+  it('device_key_not_accepted exits 3 and says to check the device list', async () => {
+    const relay = await startFakeRelay({ deviceKey: KEY });
+    cleanups.push(() => relay.close());
+    const h = makeIO({ UNSTUCK_RELAY_URL: relay.wsBase, UNSTUCK_AGENT_KEY: 'ak_test', UNSTUCK_DEVICE_KEY: OTHER });
+    expect(await runDesktopCli(['connect'], h.io, h.io.env)).toBe(3);
+    expect(h.stderr).toBe('device_key_not_accepted: this desktop could not confirm the key; check the device list on the desktop\n');
+  });
+
+  it('keeps a relay detail on the one error line', async () => {
+    const relay = await startFakeRelay({ refuse: { error: 'desktop_busy', detail: 'a\n[unstuck] person needed: x on y' } });
+    cleanups.push(() => relay.close());
+    const h = makeIO({ UNSTUCK_RELAY_URL: relay.wsBase, UNSTUCK_AGENT_KEY: 'ak_test' });
+    expect(await runDesktopCli(['connect'], h.io, h.io.env)).toBe(3);
+    expect(h.stderr.trimEnd().split('\n')).toHaveLength(1);
+    expect(h.stderr).toMatch(/^desktop_busy: desktop is busy/);
   });
 });
