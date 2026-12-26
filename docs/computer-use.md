@@ -10,6 +10,8 @@ It is all on one page: **Devices**. **This computer** is the first device; the o
 
 You need a phone with Android 13 or newer (11 and 12 were not tried) and a cable. An Android emulator that runs on this computer works too. There is nothing for the iPhone.
 
+You also need keys for two model services, which you pay directly: an API token and the account ID from Cloudflare, and an API key from TypeSafe.
+
 1. **Get adb**, a small program from Google that reaches the phone. Unstuck doesn't come with it. Download [SDK Platform-Tools](https://developer.android.com/tools/releases/platform-tools), unpack it, and put the folder `platform-tools` here:
 
    | System | Folder |
@@ -21,8 +23,8 @@ You need a phone with Android 13 or newer (11 and 12 were not tried) and a cable
    Already have it? An `adb` in your `PATH` or in the SDK of Android Studio is found too.
 2. **On the phone,** open **Settings › About phone** and tap **Build number** seven times. Then open **Developer options** and turn on **USB debugging**. Unstuck never does this for you.
 3. **Connect the phone** by cable and tap **Allow** on it.
-4. **In Unstuck,** open **Devices** and click **+ Add a phone**. Read what is sent to the model service, tick **I agree**, give the phone a name and click **Add**.
-5. **In the phone's Settings in Unstuck,** add your model key and tick the apps the agent may use. It can use no others.
+4. **In Unstuck,** open **Devices** and click **+ Add a phone**. Read what is sent to the model services, tick **I agree**, give the phone a name and click **Add**.
+5. **In the phone's Settings in Unstuck,** save both keys and the Cloudflare account ID, and tick the apps the agent may use. It can use no others. All devices share the keys.
 
 With USB debugging on, every computer you allowed can control the phone. Turn it off when you no longer need it.
 
@@ -43,8 +45,12 @@ This computer is **View only**: you can't control it from its own picture, becau
 Click **Take over** to use the phone with your mouse and keyboard. If the agent is at work, it pauses before its next step. When you see **You control this phone**, click, scroll and type in the picture. **Back** and **Home** are below it.
 
 - Press **Escape** twice to leave the picture with your keyboard. Once is **Back** on the phone.
-- Click **Give back** when you are done. If the agent was at work, it goes on.
-- Without a task under way, a takeover ends by itself after 10 minutes. During a task the agent waits until you give the phone back.
+- **Copy and paste:** Ctrl+C and Ctrl+X (Cmd on a Mac) copy and cut on the phone. Ctrl+V or Cmd+V pastes what you copied on this computer, not what you copied on the phone.
+- Click **Give back** when you are done. If the agent was at work, it goes on. Unstuck waits a moment, 3 seconds at most, so that what you just typed still arrives. After a long text, wait until you see it on the phone.
+- If you leave the page while you have the phone during a task, the agent stays paused until you come back and click **Resume**.
+- Without a task under way, a takeover ends by itself after 10 minutes. After you take over during a task, the agent waits until you give the phone back.
+
+The agent can also ask you to do something on the phone yourself, such as a sign-in. Do it and click **Done**, or click **I can't**. That question ends after 10 minutes.
 
 ## Remove a phone
 
@@ -52,10 +58,17 @@ Choose the phone, open **Settings** and click **Remove this phone**. A task that
 
 ## What leaves this computer
 
-- **To the model service you choose:** your goal, and text and pictures of the screen of the device that the agent works on. That can include names, messages and anything else on the screen. The service's own terms apply.
-- **To Unstuck: nothing of this.** No goal, picture, text or phone goes to Unstuck Cloud.
-- **The live picture** stays on this computer.
-- **Logs and pictures of questions** stay on this computer until you click **Delete logs and pictures** in the device's settings.
+Text and pictures of the phone's screen, and sound it plays when the agent listens, are sent to the model services shown in Settings: Cloudflare and TypeSafe by default. For this computer it is text and pictures of the window in front, never sound.
+
+- **Cloudflare (Workers AI)** plans the steps. It gets your goal, your answers to the agent's questions, what was done so far, the text on the screen and pictures of it.
+- **TypeSafe (api.typesafe.ai)** makes the quick decisions. It gets your goal, the step, what the agent wrote or read, and the text on the screen. To find a button by its looks or to check a result, it also gets a picture of the screen, and cut-outs of the buttons.
+- **Sound of a phone** goes to Cloudflare. When the agent listens to a piece of music or watches a video, it records what the phone plays, never its microphone. The phone is silent meanwhile.
+
+All of this can include names, messages and anything else that is on the screen. While an app that you did not tick is in front, the agent sends only its name, except for the system's own permission windows. The terms of both services apply. **Settings** shows their addresses; the app has no choice of other services.
+
+**Nothing of this goes to Unstuck:** no goal, text, picture or sound, and no question of the agent or your answer. Questions show on this computer only, not as an alert on your phone.
+
+These stay on this computer: the live picture, and the logs and pictures of questions, until you click **Delete logs and pictures** in the device's settings.
 
 ## What it can't do
 
@@ -65,9 +78,10 @@ Choose the phone, open **Settings** and click **Remove this phone**. A task that
 
 ## Build it yourself
 
-You need what [Unstuck Desktop](../apps/desktop/README.md#development) needs, and for phones also bash, curl and a JDK (11 or newer).
+You need what [Unstuck Desktop](../apps/desktop/README.md#development) needs, and for phones also a JDK (11 or newer), bash, curl and `sha256sum`. On Windows, Git for Windows has the last three. If your Mac has no `sha256sum`: `brew install coreutils`.
 
 ```bash
+pnpm install
 cd computer-use && cargo build --release --locked && cd ..   # on Linux, install libxkbcommon-dev first
 pnpm --filter @velmlabs/unstuck-engine build
 UNSTUCK_PLAN6_BIN="$PWD/computer-use/target/release/plan6" pnpm desktop:dev
