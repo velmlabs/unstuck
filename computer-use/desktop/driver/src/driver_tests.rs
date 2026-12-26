@@ -1,0 +1,207 @@
+use super::*;
+use std::{cell::RefCell, rc::Rc};
+
+/// A pretend desktop. A handle is the number of a node.
+#[derive(Default)]
+struct World { wins: Vec<Win>, front: Option<u64>, nodes: Vec<Node<usize>>, done: Vec<Input>, wrote: Vec<(usize, String)>, started: Vec<(String, Option<String>)>, raised: Vec<u64>, idle: Option<Duration>, used: Option<Instant>, takes: bool, /** What the keyboard writes into. */ cursor: Option<usize>, sick: Option<&'static str>, steal: usize, /** Enter leaves the box. */ closes: bool, kind: &'static str, /** How often it is too busy to say what it shows. */ busy: usize, /** New windows open behind the front one, or not at all. */ behind: bool, windowless: bool, /** How often raising fails. */ stiff: usize }
+#[derive(Clone, Default)] struct Fake(Rc<RefCell<World>>);
+impl Desk for Fake {
+    type Handle = usize;
+    fn check(&mut self) -> Result<(), String> { match self.0.borrow().sick { Some("check") => Err("give permission".into()), _ => Ok(()) } }
+    fn kind(&self) -> &'static str { let k = self.0.borrow().kind; if k.is_empty() { "linux" } else { k } }
+    fn area(&mut self) -> Result<Area, String> { Ok([0, 0, 1000, 800]) }
+    fn windows(&mut self) -> Result<Vec<Win>, String> { Ok(self.0.borrow().wins.clone()) }
+    fn front(&mut self) -> Result<Option<u64>, String> { Ok(self.0.borrow().front) }
+    fn nodes(&mut self, _: u32) -> Result<(Vec<Node<usize>>, bool), String> { let mut w = self.0.borrow_mut(); if w.busy > 0 { w.busy -= 1; return Err("busy".into()); } if w.sick == Some("nodes") { return Err("no answer".into()); } Ok((w.nodes.clone(), false)) }
+    fn read(&mut self, h: &usize) -> Result<String, String> { Ok(self.0.borrow().nodes[*h].value.clone()) }
+    fn write(&mut self, h: &usize, t: &str) -> Result<(), String> { let mut w = self.0.borrow_mut(); w.wrote.push((*h, t.into())); if !w.takes { return Err("cannot".into()); } w.nodes[*h].value = t.into(); Ok(()) }
+    fn focused(&mut self, h: &usize) -> bool { self.0.borrow().cursor == Some(*h) }
+    fn input(&mut self, i: &Input) -> Result<(), String> {
+        let mut w = self.0.borrow_mut(); if w.sick == Some("input") { return Err("SECRET not typed".into()); } w.done.push(i.clone()); w.used = Some(Instant::now());
+        match i { Input::Click(p, ..) => { let p = *p; w.cursor = w.nodes.iter().position(|n| n.editable && n.area.is_some_and(|a| inside(&a, p))).or(w.cursor); } Input::Text(t) => { if let Some(c) = w.cursor { w.nodes[c].value += t; } if w.steal > 0 { w.steal -= 1; if w.steal == 0 { w.cursor = None; } } } Input::Keys(k) if k == "enter" && w.closes => w.nodes[2].focused = false, Input::Keys(k) if k == "delete" => if let Some(c) = w.cursor { w.nodes[c].value.clear(); }, _ => {} } Ok(())
+    }
+    fn picture(&mut self) -> Result<Image, String> { if self.0.borrow().sick == Some("picture") { return Err("no picture".into()); } Ok(Image { width: 1000, height: 800, rgba: vec![255; 1000 * 800 * 4] }) }
+    fn apps(&mut self) -> Vec<App> { vec![App { names: vec!["app".into(), "The App".into()], start: vec!["app".into()] }, App { names: vec!["other".into()], start: vec!["other".into()] }, App { names: vec!["dead".into()], start: vec![] }] }
+    fn start(&mut self, a: &App, u: Option<&str>) -> Result<(), String> { let mut w = self.0.borrow_mut(); if a.start.is_empty() { return Err("no such file".into()); } w.started.push((a.names[0].clone(), u.map(String::from))); if w.windowless { return Ok(()); } let n = win(50, 9, [0, 0, 100, 100], &a.names[0]); if w.behind { w.wins.push(n); } else { w.wins.insert(0, n); w.front = Some(50); } Ok(()) }
+    fn raise(&mut self, x: &Win) -> Result<(), String> { let mut w = self.0.borrow_mut(); if w.stiff > 0 { w.stiff -= 1; return Err("not allowed".into()); } w.raised.push(x.id); w.front = Some(x.id); let k = w.wins.iter().position(|y| y.id == x.id).unwrap(); let x = w.wins.remove(k); w.wins.insert(0, x); Ok(()) }
+    fn idle(&mut self) -> Duration { let w = self.0.borrow(); let ours = w.used.map_or(Duration::MAX, |t| t.elapsed()); w.idle.map_or(ours, |i| i.min(ours)) }
+}
+fn win(id: u64, pid: u32, area: Area, class: &str) -> Win { Win { id, pid, area, title: format!("w{id}"), class: class.into() } }
+fn n(h: usize, parent: usize, role: &'static str, name: &str, area: Area) -> Node<usize> { Node { handle: h, parent: Some(parent), role, name: name.into(), area: Some(area), visible: true, enabled: true, ..Default::default() } }
+fn window(h: usize, name: &str, area: Area) -> Node<usize> { n(h, 0, "Window", name, area) }
+fn root() -> Node<usize> { Node { role: "Application", visible: true, ..Default::default() } }
+fn field(h: usize, p: usize, name: &str, area: Area) -> Node<usize> { Node { editable: true, ..n(h, p, "TextField", name, area) } }
+/// The app's window at 100, 100 with a box, a button and a text, and the other app behind it.
+fn world() -> Fake { let f = Fake::default(); { let mut w = f.0.borrow_mut(); w.wins = vec![win(1, 7, [100, 100, 500, 400], "App"), win(2, 8, [300, 300, 900, 700], "other")]; w.front = Some(1); w.takes = true; w.nodes = vec![root(), window(1, "w1", [100, 100, 500, 400]), field(2, 1, "Title", [110, 110, 300, 130]), n(3, 1, "Button", "Send", [110, 200, 200, 230]), n(4, 1, "StaticText", "Hello", [110, 250, 200, 270])]; } f }
+fn on(f: &Fake) -> Driver<Fake> { let mut d = Driver { desk: f.clone(), quiet: Duration::from_millis(400), last: None, mute: None, starting: None, typed: None, counter: 0, ours: None, held: None, clicked: None, apps: vec![] }; d.apps = d.desk.apps(); d }
+fn go(d: &mut Driver<Fake>, q: Value) -> Result<Value, &'static str> { d.handle(&q).map_err(|e| e.code) }
+fn act(d: &mut Driver<Fake>, mut q: Value) -> Result<Value, &'static str> { if q["screen"].is_null() { q["screen"] = go(d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); } q["cmd"] = json!("act"); q["ms"] = json!(400); go(d, q) }
+fn names(r: &Value) -> Vec<String> { r["screen"]["elements"].as_array().unwrap().iter().map(|e| ["text", "label", "hint"].iter().find_map(|k| e[*k].as_str()).unwrap_or("").to_string()).collect() }
+fn list(nodes: Vec<Node<usize>>) -> Vec<Item<usize>> { items(&nodes, &[0, 0, 500, 500], &[win(1, 7, [0, 0, 500, 500], "app")], 7, &[1]).0 }
+
+#[test] fn positions_count_from_the_corner_of_the_window() {
+    let f = world(); let mut d = on(&f); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); let s = &r["screen"]; assert_eq!((&s["app"], &s["title"], &s["size"]), (&json!("app"), &json!("w1"), &json!([400, 300]))); assert_eq!(s["elements"][1], json!({"i": 2, "kind": "Button", "box": [10, 100, 100, 130], "text": "Send", "tap": true})); assert_eq!(names(&r), ["Title", "Send", "Hello"]);
+    act(&mut d, json!({"kind": "tap", "i": 2})).unwrap(); act(&mut d, json!({"kind": "tap", "x": 20, "y": 30})).unwrap(); assert_eq!(f.0.borrow().done, [Input::Click((155, 215), Button::Left, 1), Input::Click((120, 130), Button::Left, 1)]);
+}
+#[test] fn the_whole_desktop_is_only_for_a_person() {
+    let f = world(); let mut d = on(&f); let a = go(&mut d, json!({"cmd": "look"})).unwrap(); let r = go(&mut d, json!({"cmd": "look", "whole": true, "shot": true})).unwrap(); assert_eq!(r["screen"]["size"], json!([1000, 800])); assert_eq!(r["screen"]["elements"][1]["box"], json!([110, 200, 200, 230])); assert_eq!(r["shot_size"], json!([1000, 800]));
+    assert_eq!(go(&mut d, json!({"cmd": "look"})).unwrap()["screen"]["number"], a["screen"]["number"], "the agent's own numbers stay");
+}
+#[test] fn windows_behind_are_left_out() {
+    // two windows of the same app, one behind the other, and a menu on top
+    let f = world(); { let mut w = f.0.borrow_mut(); w.wins = vec![win(3, 7, [100, 400, 200, 500], "App"), win(1, 7, [100, 100, 500, 400], "App"), win(4, 7, [120, 120, 480, 390], "App")]; w.nodes.extend([window(5, "w4", [120, 120, 480, 390]), n(6, 5, "Button", "Behind", [130, 130, 200, 150]), n(7, 0, "Menu", "", [100, 400, 200, 500]), n(8, 7, "MenuItem", "Copy", [100, 400, 200, 420])]); }
+    let mut d = on(&f); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert_eq!(names(&r), ["Title", "Send", "Hello", "Copy"]); assert_eq!(r["screen"]["size"], json!([400, 400]), "the menu is part of it");
+}
+#[test] fn a_menu_that_reaches_out_of_its_window_is_listed() {
+    let wins = [win(2, 7, [0, 20, 80, 200], "a"), win(1, 7, [0, 0, 100, 100], "a")]; let n = |menu: Area| vec![root(), window(1, "w1", [0, 0, 100, 100]), n(2, 1, "MenuItem", "File", [0, 0, 40, 20]), n(3, 2, "Menu", "", menu), n(4, 3, "MenuItem", "Quit", [0, 180, 80, 200])];
+    let l = |menu| items(&n(menu), &[0, 0, 100, 200], &wins, 7, &[2, 1]).0.iter().map(|i| i.text.clone()).collect::<Vec<_>>(); assert_eq!(l([0, 20, 80, 200]), ["File", "Quit"]); assert_eq!(l([0, 20, 8, 25]), ["File"], "a menu without a window is closed");
+}
+#[test] fn of_two_equal_windows_the_active_one_counts() {
+    let wins = [Win { title: "Doc".into(), ..win(1, 7, [0, 0, 100, 100], "a") }, Win { title: "Doc".into(), ..win(2, 7, [0, 0, 100, 100], "a") }]; let mk = |active| vec![root(), window(1, "Doc", [0, 0, 100, 100]), n(2, 1, "Button", "Behind", [0, 0, 50, 50]), Node { active, ..window(3, "Doc", [0, 0, 100, 100]) }, n(4, 3, "Button", "Front", [0, 0, 50, 50])];
+    let l = items(&mk(true), &[0, 0, 100, 100], &wins, 7, &[1]).0; assert_eq!(l.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["Front"]);
+}
+#[test] fn what_belongs_to_a_button_is_the_button() {
+    let l = list(vec![root(), window(1, "w1", [0, 0, 500, 500]), n(2, 1, "Button", "Save file", [0, 0, 90, 20]), n(3, 2, "StaticText", "Save file", [0, 0, 90, 20]), n(4, 2, "Image", "", [0, 0, 9, 9]), n(5, 1, "ListItem", "", [0, 50, 90, 70]), n(6, 5, "Group", "", [0, 50, 90, 70]), n(7, 6, "StaticText", "Anna", [0, 50, 40, 70]), n(8, 6, "StaticText", "Hi there", [40, 50, 90, 70]), n(9, 1, "Heading", "Files", [0, 80, 90, 99])]);
+    assert_eq!(l.iter().map(|i| (i.kind, i.text.as_str(), i.label.as_str(), i.tap)).collect::<Vec<_>>(), [("Button", "Save file", "", true), ("ListItem", "", "Anna, Hi there", true), ("Heading", "Files", "", false)]);
+}
+#[test] fn hidden_and_scrolled_away_things_are_left_out() {
+    let l = list(vec![root(), window(1, "w1", [0, 0, 500, 500]), n(2, 1, "List", "", [0, 0, 100, 100]), n(3, 2, "ListItem", "seen", [0, 80, 100, 110]), n(4, 2, "ListItem", "sliver", [0, 98, 100, 130]), n(5, 2, "ListItem", "below", [0, 130, 100, 160]), Node { visible: false, ..n(6, 1, "Menu", "closed", [0, 0, 100, 100]) }, n(7, 6, "MenuItem", "inside", [0, 0, 100, 20]), Node { area: None, ..n(8, 1, "Button", "nowhere", [0; 4]) }, n(9, 1, "Button", "outside", [600, 0, 700, 20])]);
+    assert_eq!(l.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["", "seen"]); assert_eq!(l[1].area, [0, 80, 100, 100], "only the part that shows");
+}
+#[test] fn boxes_and_their_words() {
+    let l = list(vec![root(), window(1, "w1", [0, 0, 500, 500]), Node { value: "typed".into(), hint: "Name".into(), ..field(2, 1, "Your name", [0, 0, 90, 20]) }, Node { password: true, value: "secret".into(), ..field(3, 1, "Password", [0, 30, 90, 50]) }, Node { editable: true, ..n(4, 1, "Group", "Message", [0, 60, 90, 99]) }, Node { editable: true, ..n(5, 4, "Group", "line one", [0, 60, 90, 70]) }, Node { value: "42".into(), ..n(6, 1, "Slider", "Volume", [0, 100, 90, 110]) }, Node { help: "Close".into(), ..n(7, 1, "Button", "", [0, 120, 20, 140]) }, Node { editable: true, ..n(8, 1, "TableCell", "cell", [0, 150, 90, 170]) }]);
+    assert_eq!(l.iter().map(|i| (i.text.as_str(), i.label.as_str(), i.hint.as_str(), i.edit, i.tap)).collect::<Vec<_>>(), [("typed", "Your name", "Name", true, false), ("", "Password", "", true, false), ("", "Message", "", true, false), ("Volume", "42", "", false, true), ("", "Close", "", false, true), ("cell", "", "", false, true)]);
+}
+#[test] fn very_full_windows_are_cut() { let mut v = vec![root(), window(1, "w1", [0, 0, 500, 500])]; v.extend((0..300).map(|k| n(k + 2, 1, "Button", &format!("b{k}"), [0, k as i32, 9, k as i32 + 9]))); let (l, more) = items(&v, &[0, 0, 500, 500], &[win(1, 7, [0, 0, 500, 500], "a")], 7, &[1]); assert_eq!(l.len(), MAX_ELEMENTS); assert!(more); }
+#[test] fn a_permission_window_over_the_app_is_the_front_one() {
+    let f = world(); { let mut w = f.0.borrow_mut(); w.wins.insert(0, win(9, 77, [200, 200, 300, 300], "UserNotificationCenter")); w.nodes = vec![root(), window(1, "w9", [200, 200, 300, 300]), n(2, 1, "Button", "Allow", [210, 210, 250, 230])]; }
+    let mut d = on(&f); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert_eq!(r["screen"]["app"], "UserNotificationCenter"); assert_eq!(names(&r), ["Allow"]); act(&mut d, json!({"kind": "tap", "i": 1})).unwrap(); act(&mut d, json!({"kind": "keys", "keys": "escape"})).unwrap();
+}
+#[test] fn a_busy_app_is_waited_for_and_a_silent_one_only_once() {
+    let f = world(); let mut d = on(&f); let look = |d: &mut Driver<Fake>| go(d, json!({"cmd": "look"})).unwrap(); f.0.borrow_mut().busy = 3; let r = look(&mut d); assert!(!names(&r).is_empty() && r["screen"].get("unread").is_none(), "{r}");
+    f.0.borrow_mut().sick = Some("nodes"); let t = Instant::now(); let r = look(&mut d); assert!(t.elapsed() >= BUSY && r["screen"]["unread"] == "no answer", "{r}"); let t = Instant::now(); look(&mut d); assert!(t.elapsed() < BUSY / 2);
+    f.0.borrow_mut().sick = None; assert!(!names(&look(&mut d)).is_empty()); f.0.borrow_mut().busy = 3; assert!(!names(&look(&mut d)).is_empty(), "waits again");
+}
+#[test] fn an_app_without_a_list_is_still_named() { let f = world(); f.0.borrow_mut().sick = Some("nodes"); let r = go(&mut on(&f), json!({"cmd": "look", "shot": true})).unwrap(); assert_eq!(r["screen"]["app"], "app"); assert!(names(&r).is_empty() && r["shot"].is_string()); }
+#[test] fn nothing_in_front() { let f = world(); f.0.borrow_mut().front = None; let mut d = on(&f); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert_eq!((&r["screen"]["app"], names(&r).len()), (&json!(""), 0)); assert_eq!(act(&mut d, json!({"kind": "tap", "x": 5, "y": 5})), Err("covered")); assert_eq!(act(&mut d, json!({"kind": "keys", "keys": "a"})), Err("old_screen")); }
+#[test] fn no_picture_is_a_refusal() { let f = world(); f.0.borrow_mut().sick = Some("picture"); assert_eq!(go(&mut on(&f), json!({"cmd": "look", "shot": true})), Err("no_screenshot")); }
+
+#[test] fn text_is_set_and_seen() { let f = world(); let mut d = on(&f); assert_eq!(act(&mut d, json!({"kind": "type", "i": 1, "text": "Hi\nyou"})).unwrap()["typed"], true); let w = f.0.borrow(); assert_eq!(w.wrote, [(2, "Hi\nyou".to_string())]); assert!(w.done.is_empty(), "no key was pressed"); }
+#[test] fn text_is_typed_when_it_cannot_be_set() {
+    let f = world(); { let mut w = f.0.borrow_mut(); w.takes = false; w.nodes[2].value = "old".into(); } let mut d = on(&f); let long = "abcdefghij".repeat(9); assert_eq!(act(&mut d, json!({"kind": "type", "i": 1, "text": long})).unwrap()["typed"], true);
+    { let w = f.0.borrow(); assert_eq!(w.nodes[2].value, long); assert_eq!(w.done[..3], [Input::Click((205, 120), Button::Left, 1), Input::Keys("ctrl+a".into()), Input::Keys("delete".into())]); assert_eq!(w.done.len(), 6); }
+    f.0.borrow_mut().kind = "macos"; act(&mut d, json!({"kind": "type", "i": 1, "text": "x"})).unwrap(); assert!(f.0.borrow().done.contains(&Input::Keys("meta+a".into())));
+}
+#[test] fn windows_gets_the_keyboard_first() {
+    let f = world(); { let mut w = f.0.borrow_mut(); w.kind = "windows"; w.nodes[2].value = "old".into(); } let mut d = on(&f); assert_eq!(act(&mut d, json!({"kind": "type", "i": 1, "text": "list.txt"})).unwrap()["typed"], true);
+    { let w = f.0.borrow(); assert!(w.wrote.is_empty() && w.done.contains(&Input::Text("list.txt".into()))); assert_eq!(w.nodes[2].value, "list.txt"); }
+    // Where the keyboard does not get through, the text is put in as elsewhere.
+    { let mut w = f.0.borrow_mut(); w.steal = 1; } assert_eq!(act(&mut d, json!({"kind": "type", "i": 1, "text": "y".repeat(60)})).unwrap()["typed"], true); assert_eq!(f.0.borrow().wrote.len(), 1);
+}
+#[test] fn a_line_break_is_never_a_key_in_a_single_line() { let f = world(); f.0.borrow_mut().takes = false; assert_eq!(act(&mut on(&f), json!({"kind": "type", "i": 1, "text": "a\nb"})).unwrap()["typed"], false); assert!(f.0.borrow().done.is_empty()); }
+#[test] fn typing_stops_when_the_cursor_leaves() { let f = world(); { let mut w = f.0.borrow_mut(); w.takes = false; w.steal = 1; } assert_eq!(act(&mut on(&f), json!({"kind": "type", "i": 1, "text": "x".repeat(100)})).unwrap()["typed"], false); assert_eq!(f.0.borrow().done.iter().filter(|i| matches!(i, Input::Text(_))).count(), 1); }
+#[test] fn what_cannot_be_written_in() {
+    let f = world(); { let mut w = f.0.borrow_mut(); w.nodes[2].password = true; let e = field(5, 1, "Off", [110, 300, 200, 320]); w.nodes.push(Node { enabled: false, ..e }); } let mut d = on(&f);
+    assert_eq!(act(&mut d, json!({"kind": "type", "i": 1, "text": "x"})), Err("password")); assert_eq!(act(&mut d, json!({"kind": "type", "i": 2, "text": "x"})), Err("not_editable")); assert_eq!(act(&mut d, json!({"kind": "type", "i": 4, "text": "x"})), Err("not_editable")); assert_eq!(act(&mut d, json!({"kind": "type", "i": 1})), Err("bad_request")); assert!(f.0.borrow().wrote.is_empty());
+    let s = go(&mut d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); assert_eq!(go(&mut d, json!({"cmd": "text", "i": 1, "screen": s})), Err("password")); assert_eq!(go(&mut d, json!({"cmd": "text", "i": 3, "screen": s})).unwrap()["text"], "Hello");
+}
+
+#[test] fn a_change_between_looking_and_clicking_stops_it() {
+    let f = world(); let mut d = on(&f); let s = go(&mut d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); let tap = |exact: bool, i: usize| json!({"cmd": "act", "kind": "tap", "i": i, "screen": s, "exact": exact, "ms": 300});
+    f.0.borrow_mut().nodes[4].name = "Changed".into(); assert_eq!(go(&mut d, tap(true, 2)), Err("old_screen")); assert_eq!(go(&mut d, tap(false, 2)), Err("old_screen"), "that number is old now");
+    let s = go(&mut d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); f.0.borrow_mut().nodes[4].name = "Again".into(); assert!(go(&mut d, json!({"cmd": "act", "kind": "tap", "i": 2, "screen": s, "ms": 300})).is_ok(), "the button itself is where it was");
+    let s = go(&mut d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); f.0.borrow_mut().nodes[3].area = Some([110, 260, 200, 290]); assert_eq!(go(&mut d, json!({"cmd": "act", "kind": "tap", "i": 2, "screen": s})), Err("old_screen"));
+    let s = go(&mut d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); f.0.borrow_mut().front = Some(2); f.0.borrow_mut().wins.reverse(); assert_eq!(go(&mut d, json!({"cmd": "act", "kind": "keys", "keys": "enter", "screen": s})), Err("old_screen")); assert_eq!(f.0.borrow().done.len(), 1);
+}
+#[test] fn a_window_that_moved_is_clicked_where_it_is() {
+    let f = world(); let mut d = on(&f); let s = go(&mut d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); { let mut w = f.0.borrow_mut(); fn by(a: Area) -> Area { [a[0] + 50, a[1] + 20, a[2] + 50, a[3] + 20] } w.wins[0].area = by(w.wins[0].area); for n in w.nodes.iter_mut().skip(1) { n.area = n.area.map(by); } }
+    go(&mut d, json!({"cmd": "act", "kind": "tap", "i": 2, "screen": s, "exact": true, "ms": 300})).unwrap(); assert_eq!(f.0.borrow().done, [Input::Click((205, 235), Button::Left, 1)]);
+}
+#[test] fn another_window_on_top_is_not_clicked() { let f = world(); f.0.borrow_mut().wins.insert(0, win(3, 8, [110, 190, 210, 240], "other")); let mut d = on(&f); assert_eq!(act(&mut d, json!({"kind": "tap", "i": 2})), Err("covered")); assert_eq!(act(&mut d, json!({"kind": "drag", "i": 3, "to": 2})), Err("covered")); assert!(act(&mut d, json!({"kind": "tap", "i": 3})).is_ok()); assert_eq!(act(&mut d, json!({"kind": "tap", "x": 900, "y": 5})), Err("off_screen")); }
+#[test] fn every_kind_of_action() {
+    let f = world(); let mut d = on(&f); for q in [json!({"kind": "double", "i": 2}), json!({"kind": "right", "i": 2}), json!({"kind": "hover", "i": 2}), json!({"kind": "drag", "i": 3, "to": 2}), json!({"kind": "key", "key": "enter"}), json!({"kind": "keys", "keys": "ctrl+s"}), json!({"kind": "scroll", "dir": "down"}), json!({"kind": "scroll", "i": 3, "dir": "left"}), json!({"kind": "hide_keyboard"})] { act(&mut d, q.clone()).unwrap_or_else(|e| panic!("{q} {e}")); }
+    let (b, t) = ((155, 215), (155, 260)); assert_eq!(f.0.borrow().done, [Input::Click(b, Button::Left, 2), Input::Click(b, Button::Right, 1), Input::Move(b), Input::Drag(t, b), Input::Keys("enter".into()), Input::Keys("ctrl+s".into()), Input::Wheel((300, 250), 0, 5), Input::Wheel(t, -5, 0)]);
+    for q in [json!({"kind": "drag", "i": 3}), json!({"kind": "key", "key": "back"}), json!({"kind": "scroll", "dir": "in"}), json!({"kind": "fly"}), json!({"kind": "tap"}), json!({"kind": "link", "app": "app", "url": "file:///x"}), json!({"kind": "link", "app": "app", "url": "https://a\"b"})] { assert_eq!(act(&mut d, q.clone()), Err("bad_request"), "{q}"); }
+}
+#[test] fn an_app_that_opens_behind_another_window_is_brought_to_the_front() {
+    let f = world(); { let mut w = f.0.borrow_mut(); w.wins.retain(|w| w.class != "other"); w.behind = true; w.stiff = 2; } let mut d = on(&f); let r = act(&mut d, json!({"kind": "open", "app": "other"})).unwrap(); assert_eq!(r["screen"]["app"], "other"); assert_eq!((f.0.borrow().raised.clone(), f.0.borrow().started.len()), (vec![50], 1));
+    let f = world(); { let mut w = f.0.borrow_mut(); w.wins.retain(|w| w.class != "other"); w.behind = true; w.stiff = usize::MAX; } let mut d = on(&f); go(&mut d, json!({"cmd": "look"})).unwrap(); let Err(e) = d.open("other", None) else { panic!() }; assert_eq!((e.code, e.why.as_str()), ("not_opened", "other was started, but its window did not come to the front; app is in front"));
+    let f = world(); f.0.borrow_mut().windowless = true; f.0.borrow_mut().wins.retain(|w| w.class != "other"); let mut d = on(&f); let Err(e) = d.open("other", None) else { panic!() }; assert!(e.why.contains("it shows no window"), "{}", e.why);
+}
+#[test] fn a_slow_app_is_started_only_once() {
+    // no window yet, however often it is asked for
+    let f = world(); { let mut w = f.0.borrow_mut(); w.windowless = true; w.wins.retain(|w| w.class != "other"); } let mut d = on(&f); let open = json!({"kind": "open", "app": "other"});
+    for _ in 0..2 { assert_eq!(act(&mut d, open.clone()), Err("not_opened")); } assert_eq!(f.0.borrow().started.len(), 1);
+    f.0.borrow_mut().wins.push(win(50, 9, [0, 0, 100, 100], "other")); act(&mut d, open.clone()).unwrap(); assert_eq!((f.0.borrow().started.len(), f.0.borrow().raised.clone()), (1, vec![50]));
+    // closed since then: it may be started again
+    { let mut w = f.0.borrow_mut(); w.windowless = false; w.wins.retain(|w| w.class != "other"); w.front = Some(1); } act(&mut d, open).unwrap(); assert_eq!(f.0.borrow().started.len(), 2);
+    // a window that is only slow to come to the front
+    let f = world(); f.0.borrow_mut().stiff = 1; act(&mut on(&f), json!({"kind": "open", "app": "other"})).unwrap(); assert!(f.0.borrow().started.is_empty());
+}
+#[test] fn an_app_that_cannot_be_raised_is_started_again() {
+    let f = world(); f.0.borrow_mut().stiff = usize::MAX; let mut d = on(&f); act(&mut d, json!({"kind": "open", "app": "other"})).unwrap(); assert_eq!(f.0.borrow().started.len(), 1);
+    let f = world(); { let mut w = f.0.borrow_mut(); w.stiff = usize::MAX; w.wins[1].class = "dead".into(); } let mut d = on(&f); assert_eq!(act(&mut d, json!({"kind": "open", "app": "dead"})), Err("not_opened"));
+}
+#[test] fn apps_are_raised_or_started() {
+    let f = world(); let mut d = on(&f); act(&mut d, json!({"kind": "open", "app": "OTHER"})).unwrap(); assert_eq!((f.0.borrow().raised.clone(), f.0.borrow().started.len()), (vec![2], 0)); act(&mut d, json!({"kind": "open", "app": "The App"})).unwrap(); assert_eq!(f.0.borrow().raised, [2, 1]);
+    act(&mut d, json!({"kind": "link", "app": "app", "url": "https://x.y/z"})).unwrap(); assert_eq!(f.0.borrow().started, [("app".to_string(), Some("https://x.y/z".to_string()))]); assert_eq!(act(&mut d, json!({"kind": "open", "app": "none"})), Err("no_app")); assert_eq!(act(&mut d, json!({"kind": "open", "app": "dead"})), Err("no_app"));
+    f.0.borrow_mut().wins.retain(|w| w.class != "other"); act(&mut d, json!({"kind": "open", "app": "other"})).unwrap(); assert_eq!(f.0.borrow().started.len(), 2); let l = go(&mut d, json!({"cmd": "apps"})).unwrap(); assert_eq!(l["apps"], json!(["app", "dead", "other"]));
+}
+#[test] fn a_person_is_told_from_ourselves() {
+    let f = world(); let mut d = on(&f); f.0.borrow_mut().idle = Some(Duration::from_millis(100)); assert_eq!(act(&mut d, json!({"kind": "tap", "i": 2})), Err("person")); assert!(f.0.borrow().done.is_empty());
+    f.0.borrow_mut().idle = Some(Duration::from_secs(9)); for _ in 0..3 { act(&mut d, json!({"kind": "tap", "i": 2})).unwrap(); } // our own clicks are not a person
+    f.0.borrow_mut().idle = Some(Duration::ZERO); assert_eq!(act(&mut d, json!({"kind": "type", "i": 1, "text": "x"})), Err("person")); d.quiet = Duration::ZERO; assert!(act(&mut d, json!({"kind": "tap", "i": 2})).is_ok(), "quiet 0 switches it off");
+}
+#[test] fn keys_right_after_a_click_wait_for_the_app() {
+    for q in [json!({"kind": "text", "text": "a"}), json!({"kind": "key", "key": "a"}), json!({"kind": "keys", "keys": "ctrl+a"})] {
+        let f = world(); let mut d = on(&f); let mut h = |q: &Value| { let mut q = q.clone(); q["cmd"] = json!("hand"); let t = Instant::now(); go(&mut d, q).unwrap(); t.elapsed() };
+        assert!(h(&q) < AFTER_CLICK / 2, "nothing to wait for"); h(&json!({"kind": "down", "x": 5, "y": 5})); assert!(h(&json!({"kind": "up", "x": 5, "y": 5})) < AFTER_CLICK / 2); assert!(h(&q) > AFTER_CLICK * 2 / 3, "{q}"); assert!(h(&q) < AFTER_CLICK / 2, "only once");
+    }
+}
+#[test] fn hands_do_what_they_are_told() {
+    let f = world(); let mut d = on(&f); let mut h = |q: Value| { let mut q = q; q["cmd"] = json!("hand"); go(&mut d, q) };
+    for q in [json!({"kind": "down", "x": 5, "y": 6, "button": "right"}), json!({"kind": "move", "x": 7, "y": 8}), json!({"kind": "up", "x": 9, "y": 9}), json!({"kind": "up", "x": 9, "y": 9}), json!({"kind": "wheel", "x": 1, "y": 1, "dx": -3, "dy": 260}), json!({"kind": "key", "key": "enter"}), json!({"kind": "keys", "keys": "ctrl+c"}), json!({"kind": "text", "text": "pw"})] { h(q.clone()).unwrap_or_else(|e| panic!("{q} {e}")); }
+    assert_eq!(f.0.borrow().done, [Input::Move((5, 6)), Input::Down(Button::Right), Input::Move((7, 8)), Input::Move((9, 9)), Input::Up(Button::Right), Input::Wheel((1, 1), -1, 3), Input::Keys("enter".into()), Input::Keys("ctrl+c".into()), Input::Text("pw".into())]);
+    assert_eq!(h(json!({"kind": "move", "x": 5000, "y": 1})), Err("off_screen")); assert_eq!(h(json!({"kind": "fly"})), Err("bad_request")); f.0.borrow_mut().sick = Some("input"); let e = d.handle(&json!({"cmd": "hand", "kind": "text", "text": "pw"})).err().unwrap(); assert!(e.code == "not_typed" && !e.why.contains("SECRET"));
+}
+#[test] fn it_talks_in_lines_until_the_end() {
+    let f = world(); let mut out = vec![]; let q = "{\"id\":1,\"cmd\":\"look\"}\n\nnot json\n{\"id\":\"b\",\"cmd\":\"hand\",\"kind\":\"down\",\"x\":1,\"y\":1}\n{\"id\":3,\"cmd\":\"act\",\"kind\":\"tap\",\"i\":1,\"screen\":99}\n"; assert!(serve(f.clone(), Duration::ZERO, q.as_bytes(), &mut out));
+    let l: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect(); assert_eq!(l[0], json!({"ready": true, "protocol": 1, "device": "linux"})); assert_eq!((&l[1]["id"], &l[2]["error"], &l[3]["id"], &l[4]["error"]), (&json!(1), &json!("failed"), &json!("b"), &json!("old_screen"))); assert!(l[4]["screen"]["number"].is_u64());
+    assert_eq!(f.0.borrow().done.last(), Some(&Input::Up(Button::Left)), "no button stays pressed"); let mut out = vec![]; f.0.borrow_mut().sick = Some("check"); assert!(!serve(f, Duration::ZERO, "".as_bytes(), &mut out)); assert!(String::from_utf8(out).unwrap().contains("give permission"));
+}
+#[test] fn an_app_s_own_name_comes_first() { let a = |n: &[&str]| App { names: n.iter().map(|s| s.to_string()).collect(), start: vec![] }; let l = [a(&["files-settings", "files"]), a(&["files", "File Manager"])]; assert_eq!(known(&l, "Files").unwrap().names[0], "files"); assert_eq!(known(&l, "file manager").unwrap().names[0], "files"); assert_eq!((called(&l, " FILES "), called(&l, "Else")), ("files".to_string(), "Else".to_string())); assert!(known(&l, "x").is_none()); }
+#[test] fn a_mac_app_may_save_by_itself_after_typing() {
+    for (kind, role, next, waits) in [("macos", "Button", json!({"kind": "keys", "keys": "meta+s"}), true), ("macos", "MenuItem", json!({"kind": "tap", "i": 2}), true), ("macos", "Button", json!({"kind": "tap", "i": 2}), false), ("macos", "Button", json!({"kind": "keys", "keys": "tab"}), false), ("linux", "Button", json!({"kind": "keys", "keys": "meta+s"}), false)] {
+        let f = world(); { let mut w = f.0.borrow_mut(); w.kind = kind; w.nodes[3].role = role; } let mut d = on(&f);
+        let act = |d: &mut Driver<_>, mut q: Value| { let s = go(d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); q["cmd"] = json!("act"); q["screen"] = s; q["ms"] = json!(1); go(d, q.clone()).unwrap_or_else(|e| panic!("{q} {e}")); };
+        act(&mut d, json!({"kind": "type", "i": 1, "text": "Milk"})); let typed = d.typed.expect("it knows when it typed"); act(&mut d, next.clone());
+        // Once waited for, it is forgotten, so nothing waits twice. A slow computer can't be told from a pause by the clock alone.
+        assert_eq!(d.typed.is_none(), waits, "{kind} {role} {next}"); if waits { assert!(typed.elapsed() >= SAVES_ITSELF); }
+    }
+    let f = world(); f.0.borrow_mut().kind = "macos"; let mut d = on(&f); go(&mut d, json!({"cmd": "hand", "kind": "text", "text": "a"})).unwrap(); let t = Instant::now(); go(&mut d, json!({"cmd": "hand", "kind": "keys", "keys": "meta+s"})).unwrap(); assert!(t.elapsed() > SAVES_ITSELF / 2, "a person's too");
+}
+#[test] fn waiting_ends_when_nothing_changes() { let f = world(); let mut d = on(&f); let t = Instant::now(); assert_eq!(go(&mut d, json!({"cmd": "wait", "ms": 3000})).unwrap()["settled"], true); assert!(t.elapsed() < Duration::from_secs(1)); assert_eq!(go(&mut d, json!({"cmd": "wait", "ms": 1})).unwrap()["settled"], false); }
+#[test] fn line_ends_and_spaces_do_not_matter_when_comparing() { assert!(same("a\r\nb\u{a0}c\n", "a\nb c") && !same("a", "b") && !same("a b", "ab")); }
+#[test] fn a_save_window_that_is_listed_in_the_window_behind_it() {
+    // as on a Mac: the sheet is a window in front, but the app lists it inside its document
+    let wins = [win(2, 7, [20, 40, 380, 260], ""), win(1, 7, [50, 10, 300, 300], "Untitled")]; let l = [root(), window(1, "Untitled", [50, 10, 300, 300]), n(2, 1, "Button", "Bold", [60, 12, 80, 30]), n(3, 1, "TextArea", "Body", [50, 50, 300, 300]), n(4, 1, "Dialog", "save", [20, 40, 380, 260]), n(5, 4, "Button", "Save", [320, 230, 370, 250]), n(6, 4, "Button", "Desktop", [25, 60, 45, 70])];
+    let names = |i: &[Item<usize>]| i.iter().map(|i| i.text.clone()).collect::<Vec<_>>(); let i = items(&l, &[20, 40, 380, 260], &wins, 7, &[2]).0; assert_eq!(names(&i), ["save", "Save", "Desktop"]); assert!(!i[0].tap); assert_eq!(i[1].area, [320, 230, 370, 250]);
+    let mut far = l.clone(); far[4].area = Some([400, 40, 700, 260]); assert!(names(&items(&far, &[20, 40, 380, 260], &wins, 7, &[2]).0).is_empty(), "a dialog that is no window in front stays out");
+}
+#[test] fn nothing_but_the_menu_can_be_used_while_it_is_open() {
+    let wins = [win(2, 7, [0, 20, 80, 200], "a"), win(1, 7, [0, 0, 100, 300], "a")]; let l = |ours: &[u64]| items(&[root(), window(1, "w1", [0, 0, 100, 300]), n(2, 1, "MenuItem", "File", [0, 0, 40, 20]), n(3, 2, "Menu", "", [0, 20, 80, 200]), n(4, 3, "MenuItem", "Quit", [0, 180, 80, 200]), n(5, 1, "Button", "Save", [0, 250, 50, 280])], &[0, 0, 100, 300], &wins[2 - ours.len()..], 7, ours).0.iter().map(|i| (i.text.clone(), i.off)).collect::<Vec<_>>();
+    assert_eq!(l(&[2, 1]), [("File".to_string(), false), ("Quit".into(), false), ("Save".into(), true)]); assert!(l(&[1]).contains(&("Save".into(), false)), "no menu is open");
+}
+#[test] fn the_list_of_files_is_fresh_after_a_rename() {
+    let keys = |app: &str, left: bool| { let f = world(); { let mut w = f.0.borrow_mut(); w.wins[0].class = app.into(); w.nodes[2].focused = true; w.closes = left; } let mut d = on(&f); act(&mut d, json!({"kind": "key", "key": "enter"})).unwrap(); let k: Vec<_> = f.0.borrow().done.iter().filter_map(|i| if let Input::Keys(k) = i { Some(k.clone()) } else { None }).collect(); k };
+    assert_eq!(keys("thunar", true), ["enter", "ctrl+r"]); assert_eq!(keys("thunar", false), ["enter"], "still writing"); assert_eq!(keys("App", true), ["enter"], "only there");
+}
+#[test] fn a_name_inside_its_own_cell_is_listed_once() {
+    let wins = [win(1, 7, [0, 0, 100, 100], "a")]; let v = [root(), window(1, "w1", [0, 0, 100, 100]), n(2, 1, "Table", "", [0, 0, 100, 90]), n(3, 2, "TableCell", "", [0, 0, 50, 20]), n(4, 3, "TableCell", "", [0, 0, 20, 20]), n(5, 3, "TableCell", "beach.png", [20, 0, 50, 20]), n(6, 2, "TableCell", "3 bytes", [50, 0, 90, 20])];
+    let l: Vec<_> = items(&v, &[0, 0, 100, 100], &wins, 7, &[1]).0.iter().filter(|i| i.kind == "TableCell").map(|i| (i.text.clone(), i.label.clone())).collect();
+    assert_eq!(l, [("".to_string(), "beach.png".to_string()), ("".into(), "".into()), ("3 bytes".into(), "".into())]); // the picture stays: it could be a box to tick
+}
+#[test] fn the_only_cell_of_a_row_is_the_row() {
+    let wins = [win(1, 7, [0, 0, 100, 100], "a")]; let l = |two: bool| { let mut v = vec![root(), window(1, "w1", [0, 0, 100, 100]), n(2, 1, "TableRow", "", [0, 0, 100, 20]), n(3, 2, "TableCell", "", [0, 0, 50, 20]), n(4, 3, "StaticText", "Meeting", [0, 0, 40, 20])]; if two { v.extend([n(5, 2, "TableCell", "", [50, 0, 100, 20]), n(6, 5, "StaticText", "Monday", [50, 0, 90, 20])]); } items(&v, &[0, 0, 100, 100], &wins, 7, &[1]).0.iter().map(|i| format!("{} {}", i.kind, i.label)).collect::<Vec<_>>() };
+    assert_eq!(l(false), ["TableRow Meeting"]); assert_eq!(l(true), ["TableRow Meeting, Monday", "TableCell Meeting", "TableCell Monday"]);
+}

@@ -1,0 +1,20 @@
+#!/bin/bash
+# Runs in the container: a screen in memory, a window manager, and what lets apps say what they show. Ends when one of them does.
+set -euo pipefail
+export DISPLAY=:0 XDG_RUNTIME_DIR=/tmp/run XDG_SESSION_TYPE=x11 XDG_CURRENT_DESKTOP=plan6 GTK_MODULES=gail:atk-bridge NO_AT_BRIDGE=0 GNOME_ACCESSIBILITY=1 QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1 ACCESSIBILITY_ENABLED=1
+rm -rf /tmp/run /tmp/.X0-lock /tmp/.X11-unix/X0; mkdir -p -m 700 /tmp/run
+Xvfb :0 -screen 0 "${SIZE:-1280x800}x24" -nolisten tcp -ac -noreset -displayfd 4 4>/tmp/run/x >/tmp/run/x.log 2>&1 &
+for _ in $(seq 200); do [ -s /tmp/run/x ] && break; sleep 0.05; done
+dbus-daemon --session --nofork --print-address=3 3>/tmp/run/bus >/tmp/run/bus.log 2>&1 &
+for _ in $(seq 200); do [ -s /tmp/run/bus ] && break; sleep 0.05; done
+DBUS_SESSION_BUS_ADDRESS=$(head -1 /tmp/run/bus); export DBUS_SESSION_BUS_ADDRESS
+/usr/libexec/at-spi-bus-launcher --launch-immediately >/tmp/run/a11y.log 2>&1 &
+# a menu of all apps for people, under the right mouse button
+mkdir -p ~/.config/openbox; { echo '<openbox_menu><menu id="root-menu" label="Apps">'
+  for f in /usr/share/applications/*.desktop; do
+    grep -q '^NoDisplay=true\|^Terminal=true' "$f" && continue; n=$(sed -n '/^Name=/{s///p;q}' "$f" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/"/\&quot;/g'); c=$(sed -n '/^Exec=/{s///p;q}' "$f" | sed 's/ %[a-zA-Z]//g; s/&/\&amp;/g; s/</\&lt;/g')
+    echo "<item label=\"$n\"><action name=\"Execute\"><command>$c</command></action></item>"; done; echo '</menu></openbox_menu>'; } > ~/.config/openbox/menu.xml
+openbox >/tmp/run/openbox.log 2>&1 &
+xset s off 2>/dev/null || true
+export -p | grep -E ' (DISPLAY|XDG_[A-Z_]*|DBUS_SESSION_BUS_ADDRESS|GTK_MODULES|NO_AT_BRIDGE|GNOME_ACCESSIBILITY|QT_LINUX_ACCESSIBILITY_ALWAYS_ON|ACCESSIBILITY_ENABLED)=' > /tmp/run/env.new; mv /tmp/run/env.new /tmp/run/env
+wait -n

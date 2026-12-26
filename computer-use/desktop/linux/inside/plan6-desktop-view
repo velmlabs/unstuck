@@ -1,0 +1,4 @@
+#!/bin/bash
+# Lets one person look at this desktop, or use it too. The password comes on standard input.
+umask 077; . /tmp/run/env; f=$(mktemp); head -1 > "$f"; [ "${1:-}" = --watch ] && set -- -viewonly || set --
+pkill x11vnc 2>/dev/null; sleep 0.3; x11vnc -display :0 -rfbport 5900 -passwdfile "rm:$f" -once -timeout 300 -noxdamage -nopw -q -bg -o /tmp/run/vnc.log "$@" >/dev/null 2>&1

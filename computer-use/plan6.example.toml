@@ -1,0 +1,45 @@
+# Copy to plan6.toml and edit. Keys are never written here, only the names of the environment variables that hold them.
+
+[phone]
+connect = "container"        # our own runtime, started with android/runtime/boot.sh
+name = "phone1"
+# connect = "adb"            # or any phone that "adb devices" lists
+# serial = "emulator-5554"
+# connect = "appium"         # or a phone behind an Appium server with the UiAutomator2 driver
+# url = "http://127.0.0.1:4723"
+# capabilities = { "appium:udid" = "emulator-5554" }
+
+# Plans the steps and writes text. Any model that can call tools works, over one of two APIs.
+[planner]
+api = "openai"               # the OpenAI-style API: Cloudflare, OpenAI, DeepSeek, OpenRouter, Ollama and many others
+url = "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+model = "@cf/deepseek-ai/deepseek-v4.1-flash-1214"
+key_env = "CLOUDFLARE_API_TOKEN"
+price_in = 0.30              # dollars per million tokens, for the spending limit
+price_out = 1.20
+
+# Claude instead: replace the block above. Fill in the current model name and prices from Anthropic's price page.
+# [planner]
+# api = "anthropic"
+# url = "https://api.anthropic.com"
+# model = "..."
+# key_env = "ANTHROPIC_API_KEY"
+# price_in = 0.0
+# price_out = 0.0
+
+# Makes the quick decisions. Without this block the planner decides every step: slower and dearer, but one key less.
+[decider]
+url = "https://api.typesafe.ai"
+model = "jev-1.16.0"
+key_env = "TYPESAFE_API_KEY"
+price_in = 0.042
+
+# Sends approvals, questions and the live phone to your own device, see docs/unstuck.md.
+# [unstuck]
+# key_env = "UNSTUCK_API_KEY"
+
+[rules]
+apps = ["org.chromium.webview_shell"]   # the only apps the agent may use; ["*"] is the whole phone
+links = []                              # sites it may open without asking
+max_steps = 60
+max_dollars = 0.25                      # per goal

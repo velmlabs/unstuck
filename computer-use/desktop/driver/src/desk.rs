@@ -1,0 +1,60 @@
+//! What every operating system has to offer. `driver.rs` does the thinking and knows none of them.
+use std::time::Duration;
+
+/// Left, top, right, bottom, in the units the system counts clicks in.
+pub type Area = [i32; 4];
+pub type At = (i32, i32);
+pub fn inside(a: &Area, (x, y): At) -> bool { x >= a[0] && x < a[2] && y >= a[1] && y < a[3] }
+pub fn cross(a: &Area, b: &Area) -> Area { [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])] }
+pub fn join(a: &Area, b: &Area) -> Area { [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])] }
+pub fn empty(a: &Area) -> bool { a[2] <= a[0] || a[3] <= a[1] }
+pub fn center(a: &Area) -> At { ((a[0] + a[2]) / 2, (a[1] + a[3]) / 2) }
+pub fn space(a: &Area) -> i64 { if empty(a) { 0 } else { (a[2] - a[0]) as i64 * (a[3] - a[1]) as i64 } }
+
+/// A window on the screen, whoever it belongs to.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Win { pub id: u64, pub pid: u32, pub area: Area, pub title: String, /** What its app calls itself, as `App::names` may hold it. */ pub class: String }
+/// Something an app shows, in the order the app lists it.
+#[derive(Clone, Debug, Default)]
+pub struct Node<H> {
+    pub handle: H, pub parent: Option<usize>, pub role: &'static str, pub name: String, pub value: String, pub hint: String, pub help: String, pub id: String, pub area: Option<Area>,
+    pub visible: bool, pub enabled: bool, pub focused: bool, pub active: bool, pub editable: bool, pub password: bool, pub checked: bool, pub selected: bool, /** The app offers to press it. */ pub press: bool,
+}
+/// An installed app. The first name is the one we use.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct App { pub names: Vec<String>, /** How the system starts it. */ pub start: Vec<String> }
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Button { Left, Middle, Right }
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input { Click(At, Button, u32), Move(At), Down(Button), Up(Button), Drag(At, At), /** Notches right and down. */ Wheel(At, i32, i32), /** "ctrl+s" */ Keys(String), Text(String) }
+/// The whole desktop, 4 bytes a pixel. It can have more pixels than the desktop has units.
+#[derive(Clone, Debug, Default)]
+pub struct Image { pub width: usize, pub height: usize, pub rgba: Vec<u8> }
+
+/// In the order the app lists them, and whether there was more than could be read.
+pub type Nodes<H> = (Vec<Node<H>>, bool);
+
+pub trait Desk {
+    type Handle: Clone + Default;
+    /// Why it cannot work here, such as a permission that is missing.
+    fn check(&mut self) -> Result<(), String>;
+    /// "linux", "macos" or "windows".
+    fn kind(&self) -> &'static str;
+    fn area(&mut self) -> Result<Area, String>;
+    /// From the top one to the bottom one, with menus and hints.
+    fn windows(&mut self) -> Result<Vec<Win>, String>;
+    /// The window that gets the keys.
+    fn front(&mut self) -> Result<Option<u64>, String>;
+    /// What an app shows, in all its windows.
+    fn nodes(&mut self, pid: u32) -> Result<Nodes<Self::Handle>, String>;
+    fn read(&mut self, h: &Self::Handle) -> Result<String, String>;
+    fn write(&mut self, h: &Self::Handle, text: &str) -> Result<(), String>;
+    fn focused(&mut self, h: &Self::Handle) -> bool;
+    fn input(&mut self, i: &Input) -> Result<(), String>;
+    fn picture(&mut self) -> Result<Image, String>;
+    fn apps(&mut self) -> Vec<App>;
+    fn start(&mut self, app: &App, url: Option<&str>) -> Result<(), String>;
+    fn raise(&mut self, w: &Win) -> Result<(), String>;
+    /// Since anyone, a person or this program, last used the mouse or keyboard.
+    fn idle(&mut self) -> Duration;
+}

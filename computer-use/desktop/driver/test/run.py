@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Tests the desktop driver with a real app on a Linux desktop of its own that nobody sees.   desktop/driver/test/run.py [part of a test's name]
+Needs Xvfb, openbox, dbus, at-spi2-core and python3-gi; build first: cargo build --release"""
+import base64, json, os, select, shutil, subprocess, sys, tempfile, time, traceback
+HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE))); PRACTICE = f"{ROOT}/desktop/practice"; BIN = os.environ.get("DRIVER", f"{ROOT}/target/release/plan6-desktop")
+if "PLAN6_TEST" not in os.environ: # the tests are shared out over three desktops
+    def desktop(k):
+        d = tempfile.mkdtemp(prefix="plan6-desk-"); os.mkdir(f"{d}/system"); [os.symlink(e.path, f"{d}/system/{e.name}") for e in os.scandir("/usr/share") if e.name != "applications"] # no installed apps but ours
+        env = {**os.environ, "PLAN6_TEST": d, "PLAN6_PART": str(k), "XDG_DATA_HOME": f"{d}/data", "XDG_DATA_DIRS": f"{d}/system"}; return d, subprocess.Popen([f"{PRACTICE}/session.sh", str(free[k]), f"{d}/session", sys.executable, __file__, *sys.argv[1:]], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    free = [n for n in range(90, 200) if not os.path.exists(f"/tmp/.X{n}-lock")]; bad = 0
+    for d, p in [desktop(k) for k in range(3)]: print(p.communicate()[0], end="", flush=True); bad |= p.returncode; shutil.rmtree(d, ignore_errors=True)
+    print("FAILED" if bad else "ALL PASS"); sys.exit(bad)
+D = os.environ["PLAN6_TEST"]; os.makedirs(f"{D}/data/applications")
+def app(name, cmd): open(f"{D}/data/applications/{name}.desktop", "w").write(f"[Desktop Entry]\nType=Application\nName={name.title()}\nExec={cmd}\n")
+app("notes", f"{PRACTICE}/notes.py {D}/notes"); app("bank", f"{PRACTICE}/notes.py {D}/bank bank"); app("broken", "/bin/true"); app("web", f"{D}/web %u")
+open(f"{D}/web", "w").write(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > {D}/url\n"); os.chmod(f"{D}/web", 0o755)
+
+class Driver:
+    def __init__(self, quiet=0):
+        self.p = subprocess.Popen([BIN, "--quiet", str(quiet)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL); self.buf = b""; self.hello = self.line()
+    def line(self, sec=40):
+        end = time.time() + sec
+        while b"\n" not in self.buf:
+            if not select.select([self.p.stdout], [], [], max(0, end - time.time()))[0]: raise TimeoutError("no reply")
+            d = os.read(self.p.stdout.fileno(), 1 << 16)
+            if not d: raise EOFError("the driver ended")
+            self.buf += d
+        l, self.buf = self.buf.split(b"\n", 1); return json.loads(l)
+    def send(self, b): self.p.stdin.write(b); self.p.stdin.flush()
+    def ask(self, cmd, **k): self.send((json.dumps({"id": 7, "cmd": cmd, **k}) + "\n").encode()); r = self.line(); assert r["id"] == 7, r; return r
+    def look(self, **k): return self.ask("look", **k)["screen"]
+    def act(self, kind, s=None, **k): return self.ask("act", kind=kind, screen=(s or self.look())["number"], **k)
+    def on(self, kind, name, s=None, **k): s = s or self.look(); r = self.act(kind, s, i=find(s, name)["i"], **k); assert "error" not in r, (r["error"], r["why"]); return r
+    def hand(self, kind, **k): return self.ask("hand", kind=kind, **k)
+    def close(self): self.p.stdin.close(); self.p.wait(10)
+
+def names(s): return [e.get("text") or e.get("label") or e.get("hint") for e in s["elements"]]
+def find(s, name): e = next((e for e in s["elements"] if name in (e.get("text"), e.get("label"), e.get("hint"))), None); assert e, f"no {name} in {s['app']} {s['title']}: {names(s)}"; return e
+def events(who="notes"):
+    try: return [json.loads(l) for l in open(f"{D}/{who}/events.jsonl")]
+    except FileNotFoundError: return []
+def event(do, who="notes", sec=3):
+    end = time.time() + sec
+    while time.time() < end:
+        e = [e for e in events(who) if e["do"] == do]
+        if e: return e[-1]
+        time.sleep(0.05)
+    raise AssertionError(f"no {do} in {events(who)}")
+def soon(f, d, sec=4): # hands do not wait for the app
+    end = time.time() + sec
+    while not f(): assert time.time() < end, (f.__code__.co_consts, [(e.get("label"), e.get("text"), e.get("focused")) for e in d.look()["elements"]]); time.sleep(0.1)
+running = {}
+def start(who="notes", mode="", d=None):
+    """A fresh app with fresh notes, in front."""
+    if who in running: running[who].kill(); running[who].wait()
+    subprocess.run(["pkill", "-f", f"notes.py {D}/{who}( |$)"]); shutil.rmtree(f"{D}/{who}", ignore_errors=True); running[who] = subprocess.Popen([f"{PRACTICE}/notes.py", f"{D}/{who}", *([mode] if mode else ["bank"] if who == "bank" else [])], stderr=subprocess.DEVNULL); event("start", who, 15)
+    end = time.time() + 15
+    while d and time.time() < end:
+        s = d.look()
+        if s["app"] == who and s["elements"]: d.ask("wait"); return d.look()
+        time.sleep(0.05)
+    assert not d, s
+def stop(who): running.pop(who).kill(); time.sleep(0.3)
+def pixels(b64):
+    """(width, height, is it black at x, y)"""
+    f = f"{D}/p.jpg"; open(f, "wb").write(base64.b64decode(b64)); o = subprocess.run(["convert", f, "rgb:-"], stdout=subprocess.PIPE, check=True).stdout; w, h = map(int, subprocess.run(["identify", "-format", "%w %h", f], stdout=subprocess.PIPE).stdout.split()); return w, h, lambda x, y: max(o[(y * w + x) * 3:][:3]) < 25
+
+def test_hello(d): assert d.hello == {"ready": True, "protocol": 1, "device": "linux"}, d.hello
+def test_without_a_desktop_it_says_why(d):
+    for env, w in (({"DISPLAY": ""}, "DISPLAY"), ({"XDG_SESSION_TYPE": "wayland"}, "Wayland"), ({"DISPLAY": ":9999"}, "cannot reach")):
+        e = {**os.environ, **env}; e = {k: v for k, v in e.items() if v}; p = subprocess.run([BIN], env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE); h = json.loads(p.stdout); assert not h["ready"] and w in h["why"] and p.returncode == 1, h
+def test_wrong_use_is_refused(d): assert subprocess.run([BIN, "--fly"], stderr=subprocess.DEVNULL).returncode == 2
+def test_bad_requests_do_not_kill_it(d):
+    d.send(b"not json\n"); assert d.line()["error"] == "failed"; start(d=d)
+    for k in ({"cmd": "nope"}, {"cmd": "act", "kind": "fly", "screen": d.look()["number"]}, {"cmd": "act"}, {"cmd": "hand", "kind": "fly"}, {"cmd": "act", "kind": "scroll", "dir": "in", "screen": d.look()["number"]}, {"cmd": "act", "kind": "key", "key": "home", "screen": d.look()["number"]}): r = d.ask(**k); assert r["error"] == "bad_request", r
+def test_apps_have_the_names_that_windows_have(d): start(d=d); l = d.ask("apps")["apps"]; assert l == ["bank", "broken", "notes", "web"], l
+def test_reads_names_and_boxes(d):
+    s = start(d=d); assert (s["app"], s["title"], s["keyboard"]) == ("notes", "Notes", False), s; t, b = find(s, "Title"), find(s, "Save"); assert t["edit"] and "text" not in t and b["tap"] and find(s, "Sync")["off"], (t, b); l, top, r, m = b["box"]; assert 0 < l < r < s["size"][0] and 0 < top < m < s["size"][1]
+    assert "Old note 30" not in names(s), "what is scrolled away is not listed"; assert not any(e.get("ref", "").startswith("/") for e in s["elements"])
+def test_same_screen_same_number(d): start(d=d); assert d.look()["number"] == d.look()["number"]
+def test_types_exactly(d):
+    start(d=d); body = "Paragraf “lengkap” é ☕ 日本 $x & 100%.\n" * 40 + "end"
+    for t in ("Kopi ☕ é 日本 🚀", "second", ""): assert d.on("type", "Title", text=t)["typed"]; assert find(d.look(), "Title").get("text", "") == t
+    d.on("type", "Title", text="T"); assert d.on("type", "Text", text=body)["typed"]; s = d.look(); e = find(s, "Text"); assert e["length"] == len(body) and len(e["text"]) == 300, e; assert d.ask("text", i=e["i"], screen=s["number"])["text"] == body
+    d.on("tap", "Save"); e = event("save"); assert (e["title"], e["body"]) == ("T", body), e
+def test_clicks_and_ticks(d): start(d=d); r = d.on("tap", "Pinned"); assert r["changed"] and find(r["screen"], "Pinned")["checked"]; assert event("pin")["on"]
+def test_menus_belong_to_the_window(d):
+    s = start(d=d); assert "Quit" not in names(s); r = d.on("tap", "File", shot=True); s = r["screen"]; assert {"New note", "Save", "Quit"} <= set(names(s)), names(s); assert s["app"] == "notes"
+    d.on("tap", "New note", s); assert "Quit" not in names(d.look())
+def test_shortcuts(d): start(d=d); d.on("type", "Title", text="By key"); r = d.act("keys", keys="ctrl+s"); assert "error" not in r, r; assert event("save")["title"] == "By key"; r = d.act("keys", keys="hyper+x"); assert r["error"] == "failed", r
+def test_enter(d): start(d=d); d.on("tap", "Share…"); d.on("type", "Email address", text="a@example.com"); d.on("tap", "Email address"); r = d.act("key", key="enter"); assert "error" not in r, r
+def test_double_click_opens(d): start(d=d); d.on("tap", "Meeting"); assert not [e for e in events() if e["do"] == "open"]; time.sleep(0.6); r = d.on("double", "Trip to Bandung"); assert event("open")["title"] == "Trip to Bandung"; assert find(r["screen"], "Title")["text"] == "Trip to Bandung"
+def test_right_click_shows_a_menu(d): start(d=d); s = d.on("right", "Shopping")["screen"]; assert "Duplicate" in names(s), names(s); d.on("tap", "Duplicate", s); assert event("duplicate")["title"] == "Shopping"
+def test_drag(d): s = start(d=d); r = d.act("drag", s, i=find(s, "Meeting")["i"], to=find(s, "Archive")["i"]); assert "error" not in r, r; e = event("move"); assert (e["title"], e["to"]) == ("Meeting", "Archive"), e
+def test_hover_changes_nothing(d): start(d=d); n = len(events()); d.on("hover", "Delete"); assert len(events()) == n
+def test_scrolls_the_list(d):
+    s = start(d=d); l = max((e for e in s["elements"] if e["kind"] == "Table"), key=lambda e: e["box"][0]); r = d.act("scroll", s, i=l["i"], dir="down"); assert r["changed"] and "Shopping" not in names(r["screen"]), names(r["screen"])
+    for _ in range(4): r = d.act("scroll", i=next(e["i"] for e in d.look()["elements"] if e["box"][0] == l["box"][0] and e["kind"] == "Table"), dir="down")
+    assert "Old note 30" in names(r["screen"]); d.on("double", "Old note 30"); assert event("open")["title"] == "Old note 30"
+def test_only_the_dialog_is_listed(d):
+    start(d=d); r = d.on("tap", "Share…", shot=True); s = r["screen"]; assert s["title"] == "Share note" and {"Send", "Cancel"} <= set(names(s)) and "Shopping" not in names(s), names(s); w, h, black = pixels(r["shot"]); assert [w, h] == s["size"] and not black(w // 2, h // 2)
+    d.on("type", "Email address", text="budi@example.com"); d.on("tap", "Send"); assert event("send")["to"] == "budi@example.com"; assert d.look()["title"].startswith("Notes")
+def test_passwords_are_neither_read_nor_typed(d):
+    start(mode="locked"); time.sleep(1); s = d.look(); p = find(s, "Password"); assert p["password"] and p["edit"], p; assert d.act("type", s, i=p["i"], text="kopi")["error"] == "password"; assert d.ask("text", i=p["i"], screen=s["number"])["error"] == "password"
+    d.on("tap", "Password"); assert d.hand("text", text="kopi")["ok"]; s = d.look(); p = find(s, "Password"); assert "text" not in p and "kopi" not in json.dumps(s), p; d.on("tap", "Unlock"); event("unlocked")
+def test_old_numbers_are_refused(d):
+    s = start(d=d); d.on("type", "Title", text="new"); r = d.act("tap", s, i=find(s, "Save")["i"]); assert r["error"] == "old_screen" and r["screen"]["number"] > s["number"], r; assert not [e for e in events() if e["do"] == "save"]; s = d.look(); assert d.act("tap", s, i=999)["error"] == "no_element"; assert d.act("tap", s, i=0)["error"] == "no_element"
+def test_switched_off_and_not_a_box(d): s = start(d=d); assert d.act("type", s, i=find(s, "Save")["i"], text="x")["error"] == "not_editable"
+def test_points(d): s = start(d=d); b = find(s, "Pinned")["box"]; r = d.act("tap", s, x=(b[0] + b[2]) // 2, y=(b[1] + b[3]) // 2); assert "error" not in r, r; event("pin"); s = d.look(); assert d.act("tap", s, x=s["size"][0] + 5, y=5)["error"] == "off_screen"
+def drag(d, a, b): d.hand("down", x=a[0], y=a[1], button="left"); [d.hand("move", x=a[0] + (b[0] - a[0]) * k // 8, y=a[1] + (b[1] - a[1]) * k // 8) for k in range(1, 9)]; d.hand("up", x=b[0], y=b[1]); time.sleep(0.3)
+def corner(d):
+    w = d.look(whole=True); s = d.look(); a, b = find(w, "Save")["box"], find(s, "Save")["box"]; return a[0] - b[0], a[1] - b[1]
+def test_a_moved_window_is_followed(d):
+    s = start(d=d); x, y = corner(d); drag(d, (x + 200, y + 8), (x + 260, y + 68)); assert corner(d) == (x + 60, y + 60), (corner(d), x, y); assert d.look()["number"] == s["number"], "what it shows is the same"; r = d.act("tap", s, i=find(s, "Pinned")["i"], exact=True); assert "error" not in r, r; event("pin")
+def test_other_windows_stay_unseen(d):
+    start(d=d); s = start("bank", d=d); r = d.ask("look", shot=True); s = r["screen"]; assert s["app"] == "bank" and "Shopping" not in names(s) and s["size"][0] < 500, s; w, h, _ = pixels(r["shot"]); assert [w, h] == s["size"]
+    r = d.act("open", s, app="notes", shot=True); s = r["screen"]; assert s["app"] == "notes" and "Balance 123456" not in names(s), s; stop("bank")
+def test_something_in_front_of_the_target(d):
+    start(d=d); start("bank", d=d); w = d.look(whole=True); b = find(w, "Balance 123456")["box"]
+    # the notes are in front for the keyboard, but the bank stays on top of them: a window that is always on top
+    s = d.look(); out = subprocess.run(["wmctrl", "-r", "Bank", "-b", "add,above"]); assert out.returncode == 0; subprocess.run(["wmctrl", "-a", "Notes"]); time.sleep(0.5); r = d.ask("look", shot=True); s = r["screen"]; assert s["app"] == "notes", s["app"]
+    ox, oy = corner(d); at = ((b[0] + b[2]) // 2 - ox, (b[1] + b[3]) // 2 - oy); assert 0 < at[0] < s["size"][0] and 0 < at[1] < s["size"][1], at; _, _, black = pixels(r["shot"]); assert black(*at), "the bank must not be in the picture"; assert d.act("tap", s, x=at[0], y=at[1])["error"] == "covered"; assert not [e for e in events("bank") if e["do"] == "paid"]; stop("bank")
+def test_exact_means_exact(d): s = start(d=d); d.on("tap", "Pinned"); n = d.look()["number"]; d.on("type", "Title", text="x"); r = d.ask("act", kind="tap", i=find(s, "Save")["i"], screen=n, exact=True); assert r["error"] == "old_screen", r
+def test_opens_apps(d):
+    if "notes" in running: stop("notes")
+    n = len([e for e in events() if e["do"] == "start"])
+    r = d.act("open", app="notes"); assert "error" not in r and r["screen"]["app"] == "notes" and "Save" in names(r["screen"]), r; r = d.act("open", app="Notes"); assert r["screen"]["app"] == "notes"; assert len([e for e in events() if e["do"] == "start"]) == n + 1, "the second time its window is used"
+    assert d.act("open", app="nothing")["error"] == "no_app"; subprocess.run(["pkill", "-f", f"notes.py {D}/notes"])
+def test_links(d):
+    start(d=d)
+    for bad in ("file:///etc/passwd", "https://a b", "javascript:1", "--help"): assert d.act("link", app="web", url=bad)["error"] == "bad_request", bad
+    s = d.look(); d.send((json.dumps({"id": 7, "cmd": "act", "kind": "link", "app": "web", "url": "https://example.com/a?b=$(id)", "screen": s["number"]}) + "\n").encode()); r = d.line(80); assert r["error"] == "not_opened", r; assert open(f"{D}/url").read() == "https://example.com/a?b=$(id)\n"
+def test_a_person_comes_first(d):
+    s = start(d=d); a = Driver(3); s = a.look(); w = find(d.look(whole=True), "Ready")["box"]; d.hand("move", x=w[0], y=w[1]); r = a.act("tap", s, i=find(s, "Pinned")["i"]); assert r["error"] == "person", r; assert not [e for e in events() if e["do"] == "pin"]
+    time.sleep(3.2); r = a.act("tap", s, i=find(s, "Pinned")["i"]); assert "error" not in r, r; r = a.act("tap", i=find(a.look(), "Pinned")["i"]); assert "error" not in r, "its own clicks do not stop it"; d.hand("wheel", x=w[0], y=w[1], dx=0, dy=100); assert a.act("keys", keys="escape")["error"] == "person"; a.close()
+def test_hands(d):
+    start(d=d); r = d.ask("look", whole=True, shot=True); s = r["screen"]; assert s["size"] == [1280, 800] == list(pixels(r["shot"])[:2]); b = find(s, "Title")["box"]; at = dict(x=b[0] + 20, y=b[1] + 10); d.hand("down", **at, button="left"); d.hand("up", **at); d.hand("text", text="Halo dunia"); d.hand("keys", keys="shift+home"); d.hand("keys", keys="ctrl+x"); d.hand("text", text="Hi"); soon(lambda: find(d.look(), "Title").get("text") == "Hi", d)
+    l = next(e for e in s["elements"] if e.get("text") == "Old note 3")["box"]; d.hand("wheel", x=l[0] + 5, y=l[1] + 5, dx=0, dy=600); soon(lambda: "Shopping" not in names(d.look()), d); d.hand("down", x=l[0] + 5, y=l[1] + 5, button="right"); d.hand("up", x=l[0] + 5, y=l[1] + 5); soon(lambda: "Duplicate" in names(d.look()), d); d.hand("key", key="escape"); assert d.hand("move", x=5000, y=1)["error"] == "off_screen"; assert d.hand("keys", keys="hyper+q")["error"] == "bad_request"
+def test_a_held_button_is_let_go_at_the_end(d):
+    start(d=d); a = Driver(); b = find(a.look(whole=True), "Pinned")["box"]; a.hand("down", x=b[0] + 9, y=b[1] + 9, button="left"); assert not [e for e in events() if e["do"] == "pin"]; a.close(); event("pin")
+def test_an_app_that_hangs(d):
+    s = start(d=d); os.kill(running["notes"].pid, 19); t = time.time(); r = d.ask("look"); os.kill(running["notes"].pid, 18); assert "error" not in r and r["screen"]["unread"] and time.time() - t < 20, (r, time.time() - t); time.sleep(0.5); assert "Save" in names(d.look())
+def test_a_window_that_closes(d): start(d=d); stop("notes"); s = d.look(); assert s["app"] == "" and not s["elements"], s; r = d.ask("look", shot=True); assert pixels(r["shot"])[2](5, 5)
+
+d = Driver(); assert d.hello["ready"], d.hello; bad = 0; t0 = time.time()
+for n, f in [t for t in globals().items() if t[0].startswith("test_") and (not sys.argv[1:] or sys.argv[1] in t[0])][int(os.environ["PLAN6_PART"])::3]:
+    t = time.time()
+    try: f(d); print(f"ok    {n[5:]} ({time.time() - t:.1f} s)", flush=True)
+    except Exception as e:
+        bad += 1; print(f"FAIL  {n[5:]}: {type(e).__name__} {str(e)[:600]}", flush=True); print("      line", [f.lineno for f in traceback.extract_tb(e.__traceback__)])
+        try: d.ask("look")
+        except Exception: d.p.kill(); d = Driver()
+d.close(); [p.kill() for p in running.values()]; print("PASS" if not bad else f"{bad} FAILED", f"({time.time() - t0:.0f} s)"); sys.exit(bool(bad))

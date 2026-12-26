@@ -1,0 +1,31 @@
+# For the agent on your own Mac. Copy to plan6.toml and edit. Keys are never written here, only the names of the environment variables that hold them.
+
+[desktop]
+connect = "here"             # this Mac's own desktop
+quiet = 5                    # the agent waits until you left the mouse and keyboard alone for so many seconds
+
+# Plans the steps and writes text. More about models, and Claude as an example, in plan6.example.toml.
+[planner]
+api = "openai"
+url = "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1"
+model = "@cf/deepseek-ai/deepseek-v4.1-flash-1214"
+key_env = "CLOUDFLARE_API_TOKEN"
+price_in = 0.30              # dollars per million tokens, for the spending limit
+price_out = 1.20
+
+# Makes the quick decisions. Without this block the planner decides every step.
+[decider]
+url = "https://api.typesafe.ai"
+model = "jev-1.16.0"
+key_env = "TYPESAFE_API_KEY"
+price_in = 0.042
+
+# Sends approvals, questions and the live desktop to your own phone, see docs/unstuck.md.
+# [unstuck]
+# key_env = "UNSTUCK_API_KEY"
+
+[rules]
+apps = ["TextEdit"]          # the only apps the agent may use, as "plan6 apps" names them; ["*"] is all but terminals and the like
+links = []                   # sites it may open without asking
+max_steps = 60
+max_dollars = 0.25           # per goal

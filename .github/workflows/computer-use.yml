@@ -1,0 +1,52 @@
+# Builds and tests the computer-use engine (computer-use/, a Cargo workspace of its own) on each desktop system.
+# On macOS and Windows the last step also runs the example app against the real desktop: it lists the apps and takes
+# a picture, and needs no model keys.
+name: Computer use
+on:
+  push:
+    paths:
+      - 'computer-use/**'
+      - '.github/workflows/computer-use.yml'
+  pull_request:
+    paths:
+      - 'computer-use/**'
+      - '.github/workflows/computer-use.yml'
+permissions:
+  contents: read
+concurrency:
+  group: computer-use-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+          - os: macos-latest
+            settings: plan6.mac.example.toml
+          - os: windows-latest
+            settings: plan6.windows.example.toml
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+        working-directory: computer-use
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Install Rust 1.97
+        run: rustup toolchain install 1.97.0 --profile minimal && rustup default 1.97.0
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Look at the desktop with the example app
+        if: matrix.settings
+        timeout-minutes: 5
+        run: node examples/try.mjs "${{ matrix.settings }}"

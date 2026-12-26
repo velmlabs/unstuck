@@ -1,0 +1,5 @@
+#!/bin/bash
+# Runs a command on the desktop of this container; without one, plan6's driver.
+for _ in $(seq 100); do [ -f /tmp/run/env ] && break; sleep 0.1; done; . /tmp/run/env; cd ~
+[ $# -gt 0 ] || set -- plan6-desktop --quiet "${QUIET:-5}"
+exec "$@"

@@ -1,0 +1,7 @@
+target/
+__pycache__/
+runs/
+plan6.toml
+screen.jpg
+android/*/lib/
+android/*/bin/

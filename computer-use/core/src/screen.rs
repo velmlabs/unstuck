@@ -1,0 +1,64 @@
+//! What is on the screen, as the driver reports it. On a desktop that is the front window with its menus and dialogs.
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind { #[default] Android, Linux, Macos, Windows }
+impl Kind {
+    /// The computer this program runs on.
+    pub fn here() -> Kind { if cfg!(target_os = "macos") { Kind::Macos } else if cfg!(windows) { Kind::Windows } else { Kind::Linux } }
+    pub fn desktop(self) -> bool { self != Kind::Android }
+    /// What the owner calls it.
+    pub fn word(self) -> &'static str { if self.desktop() { "computer" } else { "phone" } }
+    /// Who asks for permissions.
+    pub fn system(self) -> &'static str { match self { Kind::Android => "Android", Kind::Macos => "macOS", Kind::Windows => "Windows", Kind::Linux => "the system" } }
+    /// What a picture shows.
+    pub fn picture(self) -> &'static str { if self.desktop() { "a window on a computer" } else { "a phone's screen" } }
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct Element {
+    pub i: usize, pub kind: String, #[serde(rename = "box")] pub area: [i32; 4],
+    pub text: String, pub label: String, pub hint: String, #[serde(rename = "ref")] pub id: String,
+    /// Full length of `text`, when the driver cut it.
+    pub length: Option<usize>,
+    pub edit: bool, pub tap: bool, pub scroll: bool, pub password: bool,
+    pub checked: bool, pub selected: bool, pub focused: bool, pub off: bool,
+}
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
+pub struct Screen { pub number: u64, pub app: String, /** Of the front window, on a desktop. */ #[serde(skip_serializing_if = "String::is_empty")] pub title: String, #[serde(skip)] pub kind: Kind, pub keyboard: bool, pub cut: bool, /** The device waits for its owner's PIN or password. */ #[serde(skip_serializing_if = "std::ops::Not::not")] pub locked: bool, /** Why the app in front has no list. */ #[serde(skip_serializing_if = "String::is_empty")] pub unread: String, pub size: [i32; 2], pub elements: Vec<Element> }
+/// A JPEG in base64 and its size, which can be smaller than the screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shot { pub jpeg: String, pub size: [i32; 2] }
+
+impl Element {
+    pub fn center(&self) -> (i32, i32) { ((self.area[0] + self.area[2]) / 2, (self.area[1] + self.area[3]) / 2) }
+    pub fn holds(&self, (x, y): (i32, i32)) -> bool { self.area[0] <= x && x < self.area[2] && self.area[1] <= y && y < self.area[3] }
+    fn space(&self) -> i64 { (self.area[2] - self.area[0]) as i64 * (self.area[3] - self.area[1]) as i64 }
+    /// How a person would call it. Empty when nothing on screen says what it is.
+    pub fn name(&self) -> &str { [&self.label, &self.text, &self.hint, &self.id].into_iter().find(|s| !s.trim().is_empty()).map_or("", |s| s.trim()) }
+    /// One line for a model.
+    pub fn line(&self) -> String {
+        let mut o = self.kind.clone();
+        for (k, v) in [("", &self.text), (" label=", &self.label), (" hint=", &self.hint), (" id=", &self.id)] {
+            if !v.is_empty() { o += if k.is_empty() { " " } else { k }; o += &serde_json::to_string(v).unwrap(); }
+        }
+        if self.name().is_empty() { o += " (no name)"; }
+        if self.edit && self.text.is_empty() { o += if self.password { " (password)" } else { " (empty)" }; }
+        for (k, v) in [("text box", self.edit), ("scrolls", self.scroll), ("on", self.checked), ("selected", self.selected), ("focused", self.focused), ("disabled", self.off)] { if v { o += ", "; o += k; } }
+        if self.tap && !self.edit { o += ", can be tapped"; }
+        o
+    }
+}
+impl Screen {
+    pub fn get(&self, i: usize) -> Option<&Element> { self.elements.iter().find(|e| e.i == i) }
+    /// What a touch at this point would most likely hit: the smallest tappable element there.
+    pub fn at(&self, p: (i32, i32)) -> Option<&Element> { self.elements.iter().filter(|e| (e.tap || e.edit) && e.holds(p)).min_by_key(|e| e.space()) }
+    /// The same, without anything that an app shows.
+    pub fn hidden(&self) -> Screen { Screen { elements: vec![], title: String::new(), ..self.clone() } }
+    /// How a model is told what is in front.
+    pub fn place(&self) -> String { if self.title.is_empty() { format!("app {}", self.app) } else { format!("app {}, window {}", self.app, serde_json::to_string(&self.title).unwrap()) } }
+    pub fn lines(&self) -> String { self.elements.iter().map(|e| format!("{} {} at {:?}\n", e.i, e.line(), e.area)).collect() }
+}

@@ -1,0 +1,159 @@
+//! The owner: approves, signs in, answers and pauses. Runs in a separate program that no model can reach.
+use crate::{config::UnstuckConfig, hands::Hands, host::Link, device::{Device, DeviceError}, screen::Shot, unstuck::{Event, Far, Page, Session}};
+use serde_json::json;
+use serde::{Deserialize, Serialize};
+use std::{io, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering::SeqCst}, Arc}, thread::sleep, time::{Duration, Instant}};
+
+/// What the owner sees before saying yes.
+#[derive(Clone, Debug, Default)]
+pub struct Approval { pub action: String, pub app: String, pub reasons: Vec<String>, /** Every text box on screen, in full. */ pub texts: Vec<String>, pub warnings: Vec<String>, pub shot: Option<Shot> }
+pub trait Owner {
+    fn approve(&mut self, a: &Approval) -> bool;
+    /// The last question got no answer at all.
+    fn unanswered(&self) -> bool { false }
+    /// Ask the owner to do something on the device themselves. True when they say it is done, an error when the device is lost.
+    fn hand_over(&mut self, why: &str, phone: &mut dyn Device) -> Result<bool, String>;
+    fn ask(&mut self, question: &str) -> Option<String>;
+    /// Blocks while the owner has paused the agent. They may use the device meanwhile. An error when it is lost.
+    fn pause_point(&mut self, _: &mut dyn Device) -> Result<(), String> { Ok(()) }
+    /// The one who gave the task has cancelled it.
+    fn stopped(&self) -> bool { false }
+}
+
+/// Talks to the owner's program through files in a private folder.
+pub struct Files { pub dir: PathBuf, pub minutes: f64, /** Set when the task is cancelled. */ pub stop: Arc<AtomicBool>, /** Asks on the owner's own device too. */ pub unstuck: Option<(UnstuckConfig, String)>, /** The app that started us shows the questions too. */ pub host: Option<Link>, silent: bool }
+#[derive(Serialize, Deserialize)]
+struct Question { id: String, kind: String, text: String }
+#[derive(Serialize, Deserialize)]
+struct Answer { id: String, text: String }
+
+/// Appears complete or not at all.
+fn put(p: &Path, b: &[u8]) -> io::Result<()> { let t = p.with_extension("new"); std::fs::write(&t, b)?; std::fs::rename(t, p) }
+fn get<T: for<'a> Deserialize<'a>>(p: &Path) -> Option<T> { serde_json::from_slice(&std::fs::read(p).ok()?).ok() }
+fn now() -> u128 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()) }
+
+impl Files {
+    pub fn new(dir: &Path, minutes: f64) -> io::Result<Files> {
+        std::fs::create_dir_all(dir)?;
+        #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?; }
+        Ok(Files { dir: dir.into(), minutes, stop: Default::default(), unstuck: None, host: None, silent: false })
+    }
+    /// Held while an agent works, because approvals and the device cannot be shared.
+    pub fn lock(&self) -> Result<std::fs::File, String> { let f = std::fs::File::create(self.dir.join("lock")).map_err(|e| e.to_string())?; f.try_lock().map_err(|_| "another agent is already using this device".to_string())?; Ok(f) }
+    /// Opens a link and sends it to the owner's phones. The note is for the window where `plan6 owner` runs, never for the agent's own output: whoever has the link can answer.
+    fn send(&self, page: Page) -> (Option<Session>, String) {
+        let Some((cfg, key)) = &self.unstuck else { return (None, String::new()) };
+        match Session::open(cfg, key, page, Duration::from_secs_f64(self.minutes * 60.0)) {
+            Err(e) => { eprintln!("Unstuck: {e}"); (None, format!("\nThis could not be sent to your phone: {e}\n")) }
+            Ok(mut s) => match s.alert() {
+                Ok(n) => { eprintln!("Sent to {n} phone(s) through Unstuck."); (Some(s), format!("\nAlso sent to {n} phone(s) through Unstuck.\n")) }
+                Err(e) => { let l = s.link(); (Some(s), format!("\nOr open this link on any device ({e}). Whoever has it can answer:\n  {l}\n")) }
+            },
+        }
+    }
+    /// Asks here and on the owner's own device; the first answer counts. None when nobody answers in time or the folder does not work.
+    fn question(&mut self, kind: &str, text: String, page: Page, shot: Option<&Shot>, mut phone: Option<&mut dyn Device>) -> Result<Option<String>, String> {
+        let choices = match &page { Page::Question { choices, .. } => choices.clone(), _ => vec![] }; let time = Duration::from_secs_f64(self.minutes * 60.0); let mut far: Vec<(Box<dyn Far>, Hands)> = vec![]; let mut gone = None;
+        if let Some(h) = &self.host { far.push((Box::new(h.ask(&page, shot, time)), Hands::default())); } let (s, note) = self.send(page); if let Some(s) = s { far.push((Box::new(s), Hands::default())); }
+        let q = Question { id: format!("{}-{}", now(), std::process::id()), kind: kind.into(), text: text + &note }; let (ask, answer) = (self.dir.join("ask.json"), self.dir.join("answer.json"));
+        let _ = std::fs::remove_file(&answer); let Some(()) = serde_json::to_vec(&q).ok().and_then(|b| put(&ask, &b).ok()) else { return Ok(None) };
+        eprintln!("Waiting for you, at most {} minutes: answer in the window where `plan6 owner` runs{}.", self.minutes, if !far.is_empty() { " or on your own device" } else { "" });
+        let end = Instant::now() + time; let mut got = None; let mut how = ("cancelled", None);
+        'ask: while Instant::now() < end && !self.stop.load(SeqCst) && got.is_none() {
+            if let Some(a) = get::<Answer>(&answer).filter(|a| a.id == q.id) { if a.text == "done" { how.0 = "resolved"; } got = Some(a.text); break; }
+            if far.is_empty() { sleep(Duration::from_millis(100)); }
+            let mut over = None;
+            for (n, (s, hands)) in far.iter_mut().enumerate() { match s.poll(Duration::from_millis(20)) {
+                Some(Event::Choice(i)) => { how = ("answered", Some(json!({"choice": i, "label": choices[i]}))); got = Some(if i == 0 { "yes" } else { "no" }.into()); }
+                Some(Event::Text(t)) => { how = ("answered", Some(json!({"text": t}))); got = Some(t); }
+                Some(Event::Done) => { how.0 = "resolved"; got = Some("done".into()); }
+                Some(Event::CannotSolve) => got = Some("the person could not do it".into()),
+                Some(Event::Over(w)) => { eprintln!("Unstuck: {w}. You can still answer in the `plan6 owner` window."); over = Some(n); }
+                Some(Event::Input(i)) => if let Some(p) = &mut phone { if let Err(e) = hands.input(&mut **p, i) { gone = Some(e); break 'ask; } },
+                None => if let Some(p) = &mut phone { if let Err(e) = hands.tick(&mut **p, &mut **s) { gone = Some(e); break 'ask; } },
+            } if got.is_some() { break; } }
+            if let Some(n) = over { far.remove(n); }
+        }
+        if got.is_none() && Instant::now() >= end { how.0 = "timed_out"; }
+        for (s, mut hands) in far { if let Some(p) = &mut phone { if gone.is_none() { gone = hands.lift(&mut **p).err(); } } s.end(how.0, how.1.clone()); }
+        let _ = std::fs::remove_file(ask); let _ = std::fs::remove_file(answer); self.silent = got.is_none();
+        gone.map_or(Ok(got), |e| Err(words(e)))
+    }
+}
+fn words(e: DeviceError) -> String { match e { DeviceError::Lost(e) => e, DeviceError::Refused { why, .. } => why } }
+/// The buttons of an approval. The first one allows.
+const ALLOW: [&str; 2] = ["Allow once", "No"];
+impl Owner for Files {
+    fn approve(&mut self, a: &Approval) -> bool {
+        let list = |t: &str, v: &[String]| if v.is_empty() { String::new() } else { format!("\n{t}\n{}\n", v.iter().map(|x| format!("  {}", x.replace('\n', "\n  "))).collect::<Vec<_>>().join("\n")) };
+        let pic = a.shot.as_ref().and_then(|s| { use base64::Engine; let p = self.dir.join("ask.jpg"); put(&p, &base64::engine::general_purpose::STANDARD.decode(&s.jpeg).ok()?).ok()?; Some(format!("\nPicture of the screen: {}\n", p.display())) }).unwrap_or("\nThere is no picture of this screen.\n".into());
+        // On the phone the warnings come first, so that a long text cannot push them out of sight. The whole text is there, above the buttons.
+        let (why, texts, warn) = (list("Why you are asked:", &a.reasons), list("Text on the screen:", &a.texts), list("WARNING:", &a.warnings)); let what = format!("The agent wants to {}\nin {}\n", a.action, a.app);
+        let page = Page::Question { text: plain(&format!("Allow plan6 to {}?", a.action)).chars().take(200).collect(), details: plain(&format!("{what}{warn}{why}{texts}")), choices: ALLOW.map(String::from).to_vec() };
+        self.question("approve", format!("{what}{why}{texts}{warn}{pic}"), page, a.shot.as_ref(), None).ok().flatten().as_deref() == Some("yes")
+    }
+    fn hand_over(&mut self, why: &str, phone: &mut dyn Device) -> Result<bool, String> { let page = Page::Live { reason: plain(why).chars().take(300).collect(), kind: phone.kind() }; Ok(self.question("hand_over", format!("The {} needs you: do this on it yourself.\n{why}\n", phone.kind().word()), page, None, Some(phone))?.as_deref() == Some("done")) }
+    fn ask(&mut self, q: &str) -> Option<String> { let page = Page::Question { text: plain(q), details: String::new(), choices: vec![] }; self.question("ask", format!("The agent asks: {q}\n"), page, None, None).ok().flatten().filter(|a| !a.is_empty()) }
+    fn pause_point(&mut self, phone: &mut dyn Device) -> Result<(), String> {
+        let paused = |me: &Self| me.dir.join("paused").exists() && !me.stop.load(SeqCst); if !paused(self) { return Ok(()); }
+        let Some(mut far) = self.host.as_ref().map(|h| h.hold()) else { while paused(self) { sleep(Duration::from_millis(200)); } return Ok(()) }; let mut hands = Hands::default();
+        while paused(self) { match far.poll(Duration::from_millis(50)) { Some(Event::Input(i)) => hands.input(phone, i), _ => hands.tick(phone, &mut far) }.map_err(words)?; }
+        hands.lift(phone).map_err(words)
+    }
+    fn unanswered(&self) -> bool { self.silent }
+    fn stopped(&self) -> bool { self.stop.load(SeqCst) }
+}
+
+/// Screen text made safe to print: no terminal commands, no invisible or direction-changing characters.
+pub fn plain(s: &str) -> String { s.chars().map(|c| if (c.is_control() && c != '\n') || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}') { '□' } else { c }).collect() }
+
+/// One question from the agent, if there is one waiting. `read` gets one line from the owner.
+pub fn serve_once(dir: &Path, out: &mut dyn io::Write, read: &mut dyn FnMut() -> Option<String>) -> io::Result<bool> {
+    let ask = dir.join("ask.json"); let Some(q) = get::<Question>(&ask) else { return Ok(false) };
+    let how = match q.kind.as_str() { "approve" => "Type yes to allow it once. Anything else means no: ", "hand_over" => "Type done when finished. Anything else stops the agent: ", _ => "Your answer: " };
+    write!(out, "\n----------------------------------------\n{}\n{how}", plain(&q.text))?; out.flush()?;
+    let text = read().unwrap_or_default().trim().to_string();
+    if get::<Question>(&ask).is_none_or(|n| n.id != q.id) { writeln!(out, "too late: the agent has stopped waiting")?; return Ok(true); }
+    put(&dir.join("answer.json"), &serde_json::to_vec(&Answer { id: q.id.clone(), text })?)?;
+    // wait until it is taken, so the same question is not shown twice
+    for _ in 0..50 { if get::<Question>(&ask).is_none_or(|n| n.id != q.id) { break; } sleep(Duration::from_millis(100)); }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    struct NoPhone;
+    impl Device for NoPhone {
+        fn look(&mut self, _: bool) -> Result<(crate::screen::Screen, Option<Shot>), DeviceError> { unreachable!() }
+        fn wait(&mut self, _: u64) -> Result<crate::screen::Screen, DeviceError> { unreachable!() }
+        fn text(&mut self, _: usize, _: u64) -> Result<String, DeviceError> { unreachable!() }
+        fn act(&mut self, _: &crate::device::Act, _: u64, _: bool) -> Result<crate::device::Acted, DeviceError> { unreachable!() }
+    }
+    fn dir(n: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("plan6-owner-{n}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); d }
+    /// Runs `ask` against an owner who types `line`. Gives back the answer and what the owner saw.
+    fn with<T: Send + 'static>(n: &str, line: &str, ask: impl FnOnce(&mut Files) -> T + Send + 'static) -> (T, String) {
+        let d = dir(n); let mut f = Files::new(&d, 0.1).unwrap(); let h = thread::spawn(move || ask(&mut f)); let mut out = vec![]; let end = Instant::now() + Duration::from_secs(5);
+        while !serve_once(&d, &mut out, &mut || Some(line.into())).unwrap() { if Instant::now() > end || h.is_finished() { break; } thread::sleep(Duration::from_millis(20)); }
+        (h.join().unwrap(), String::from_utf8(out).unwrap())
+    }
+    fn a() -> Approval { Approval { action: "tap \"Publish\"".into(), app: "app".into(), reasons: vec!["REASON".into()], texts: vec!["Body: line one\nline two \u{1b}[2Jend".into()], warnings: vec!["WARN".into()], shot: Some(Shot { jpeg: "QUJD".into(), size: [1, 1] }) } }
+    #[test] fn yes_is_yes_and_the_owner_sees_everything() {
+        let (ok, seen) = with("yes", "yes", |f| f.approve(&a())); assert!(ok); for w in ["Publish", "app", "REASON", "line two", "WARN", ".jpg"] { assert!(seen.contains(w), "{w}: {seen}"); } assert!(!seen.contains('\u{1b}'));
+    }
+    #[test] fn anything_else_is_no() { for (k, l) in ["", "y", "no", "yes please", "maybe"].iter().enumerate() { assert!(!with(&format!("no{k}"), l, |f| f.approve(&a())).0, "{l}"); } }
+    #[test] fn no_answer_in_time_is_no() { let d = dir("late"); let mut f = Files::new(&d, 0.005).unwrap(); assert!(!f.approve(&a())); assert!(f.unanswered()); let mut out = vec![]; assert!(!serve_once(&d, &mut out, &mut || Some("yes".into())).unwrap(), "the old question is gone"); }
+    #[test] fn an_answer_to_an_earlier_question_does_not_count() {
+        let d = dir("old"); let mut f = Files::new(&d, 0.005).unwrap(); std::fs::write(d.join("answer.json"), r#"{"id":"1","text":"yes"}"#).unwrap(); assert!(!f.approve(&a()));
+        let mut f = Files::new(&d, 0.02).unwrap(); let h = thread::spawn(move || f.approve(&a())); thread::sleep(Duration::from_millis(300)); let mut out = vec![];
+        // the owner answers after the question ran out
+        serve_once(&d, &mut out, &mut || { thread::sleep(Duration::from_millis(1500)); Some("yes".into()) }).unwrap(); assert!(!h.join().unwrap()); assert!(String::from_utf8(out).unwrap().contains("too late"));
+    }
+    #[test] fn questions_and_hand_over() { assert_eq!(with("ask", "blue", |f| f.ask("COLOUR?")).0, Some("blue".into())); let (ok, seen) = with("hand", "done", |f| f.hand_over("PASSWORD", &mut NoPhone).unwrap()); assert!(ok && seen.contains("PASSWORD")); assert!(!with("hand2", "stop", |f| f.hand_over("x", &mut NoPhone).unwrap()).0); }
+    #[test] fn a_cancelled_question_is_taken_back_at_once() { let d = dir("cancel"); let mut f = Files::new(&d, 1.0).unwrap(); let stop = f.stop.clone(); let h = thread::spawn(move || f.approve(&a())); thread::sleep(Duration::from_millis(300)); assert!(d.join("ask.json").exists()); stop.store(true, SeqCst); let t = Instant::now(); assert!(!h.join().unwrap()); assert!(t.elapsed() < Duration::from_secs(1) && !d.join("ask.json").exists()); }
+    #[test] fn one_agent_at_a_time() { let d = dir("lock"); let f = Files::new(&d, 1.0).unwrap(); let one = f.lock().unwrap(); assert!(f.lock().unwrap_err().contains("already")); drop(one); assert!(f.lock().is_ok()); }
+    #[cfg(unix)] #[test] fn only_the_owner_can_read_the_folder() { use std::os::unix::fs::PermissionsExt; let d = dir("mode"); Files::new(&d, 1.0).unwrap(); assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700); }
+    #[test] fn pausing_holds_the_agent() { let d = dir("pause"); let mut f = Files::new(&d, 1.0).unwrap(); std::fs::write(d.join("paused"), "").unwrap(); let d2 = d.clone(); thread::spawn(move || { thread::sleep(Duration::from_millis(400)); std::fs::remove_file(d2.join("paused")).unwrap(); }); let t = Instant::now(); f.pause_point(&mut NoPhone).unwrap(); assert!(t.elapsed() >= Duration::from_millis(350)); }
+    #[test] fn hidden_characters_are_shown_as_boxes() { assert_eq!(plain("a\u{1b}b\u{202e}c\u{200b}d\ne é ☕"), "a□b□c□d\ne é ☕"); }
+}

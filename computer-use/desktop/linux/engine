@@ -1,0 +1,6 @@
+# Docker, or Podman where there is no Docker. Sourced by the scripts here.
+D=docker; case $(docker --version 2>/dev/null) in ''|*[Pp]odman*) command -v podman >/dev/null && D=podman ;; esac
+$D info >/dev/null 2>&1 || { echo "$D does not answer. Start it first. On a Mac with Podman: podman machine start" >&2; exit 1; }
+case ${N:-} in ''|-*|*[!A-Za-z0-9_.-]*) sed -n '2,/^[^#]/s/^# //p' "$0" >&2; exit 2 ;; esac
+running() { [ "$($D inspect -f '{{.State.Running}}' "$N" 2>/dev/null)" = true ]; }
+ours() { [ "$($D inspect -f '{{index .Config.Labels "plan6"}}' "$N" 2>/dev/null)" = desktop ]; }
