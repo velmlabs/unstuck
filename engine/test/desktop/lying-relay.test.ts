@@ -527,10 +527,13 @@ describe('starting a session', () => {
 
     // An agent with a wrong key fares no better, and hears why.
     expect(await refused({ deviceKey: formatDeviceKey(ID, GUESS) })).toBe('device_key_not_accepted');
+    const { sessionId } = relay.agentMessages.at(-1)!;
+    expect(relay.desktopSaid.at(-1)).toEqual({ t: 'end', sessionId, error: 'device_key_not_accepted' });
     desktop.untouched();
 
     // The desktop is fine: the right key gets in.
     await (await openAgent()).call(urlOf('one'));
+    await nothingLeaked();
   });
 
   it('playing back a recorded session gets nowhere, also after the desktop started again', async () => {
@@ -645,6 +648,7 @@ describe('turning keyed into unkeyed fails; nothing is sent in the old format', 
     expect(relay.desktopSaid.at(-1)).toMatchObject({ t: 'refuse', detail: 'this desktop only accepts agents with a device key' });
     expect(relay.from('desktop')).toEqual([]);
     desktop.untouched();
+    await nothingLeaked();
   });
 
   it('when the relay itself plays a desktop that knows no device keys', async () => {
