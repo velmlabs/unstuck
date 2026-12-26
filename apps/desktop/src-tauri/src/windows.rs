@@ -1,4 +1,5 @@
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
 use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindowBuilder};
@@ -22,6 +23,8 @@ struct AuxiliaryPrompts {
 #[derive(Default)]
 pub struct AuxiliaryPromptState {
     inner: Mutex<AuxiliaryPrompts>,
+    /// The windows that were told to close and are still there, and whether to open each again once it is gone.
+    closing: Mutex<HashMap<String, bool>>,
 }
 
 impl AuxiliaryPromptState {
@@ -51,12 +54,36 @@ impl AuxiliaryPromptState {
         self.set(label, None);
     }
 
-    /// A computer-use question stays until its engine says `closed`: the person can open the window again, and the
-    /// next question may have arrived before the window of the last one was closed.
+    /// A question that its engine closes itself (`approval_closed`, or `closed` for computer use) stays until then:
+    /// the person can open the window again, and the next question may have arrived before the window of the last one
+    /// was closed.
     fn window_closed(&self, label: &str) {
-        if label != CU_APPROVE_WINDOW_LABEL && label != CU_NEEDS_YOU_WINDOW_LABEL {
+        if label == NEEDS_YOU_WINDOW_LABEL {
             self.clear(label);
         }
+    }
+
+    fn closing_windows(&self) -> MutexGuard<'_, HashMap<String, bool>> {
+        self.closing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn closing(&self, label: &str) {
+        self.closing_windows()
+            .entry(label.to_string())
+            .or_insert(false);
+    }
+
+    /// Whether the window is still closing. It is then opened again once it is gone.
+    fn open_after_closing(&self, label: &str) -> bool {
+        self.closing_windows()
+            .get_mut(label)
+            .map(|open| *open = true)
+            .is_some()
+    }
+
+    /// The window is gone. Returns whether to open it again: only while there is something to show.
+    fn closed(&self, label: &str) -> bool {
+        self.closing_windows().remove(label) == Some(true) && self.get(label).is_some()
     }
 }
 
@@ -142,6 +169,12 @@ pub fn show_main_window(app: &AppHandle) {
 
 pub fn open_auxiliary_window(app: &AppHandle, spec: &AuxiliaryWindowSpec) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window(spec.label) {
+        if app
+            .state::<AuxiliaryPromptState>()
+            .open_after_closing(spec.label)
+        {
+            return Ok(());
+        }
         let _ = existing.show();
         let _ = existing.set_focus();
         return Ok(());
@@ -177,8 +210,38 @@ pub fn close_auxiliary_window(app: &AppHandle, label: &str) {
         return;
     }
     if let Some(window) = app.get_webview_window(label) {
-        let _ = window.close();
+        // Only asks for it: the window is there until `window_gone`.
+        if window.close().is_ok() {
+            window_closing(app, label);
+        }
     }
+}
+
+pub fn window_closing(app: &AppHandle, label: &str) {
+    if is_auxiliary(label) {
+        app.state::<AuxiliaryPromptState>().closing(label);
+    }
+}
+
+/// Opens the window again when something new to show arrived while it was closing.
+pub fn window_gone(app: &AppHandle, label: &str) {
+    let spec = match label {
+        APPROVE_WINDOW_LABEL => approve_window_spec(),
+        NEEDS_YOU_WINDOW_LABEL => needs_you_window_spec(),
+        CU_APPROVE_WINDOW_LABEL => cu_approve_window_spec(),
+        CU_NEEDS_YOU_WINDOW_LABEL => cu_needs_you_window_spec(),
+        _ => return,
+    };
+    if !app.state::<AuxiliaryPromptState>().closed(label) {
+        return;
+    }
+    let app = app.clone();
+    // Not from inside the event loop, where building a window can hang on Windows.
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = open_auxiliary_window(&app, &spec) {
+            eprintln!("unstuck-desktop: {e}");
+        }
+    });
 }
 
 /// Shows the approve window. Its content comes from the engine's `approve_request`
@@ -364,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_computer_use_window_keeps_its_open_question() {
+    fn closing_a_window_keeps_a_question_that_its_engine_has_not_closed() {
         let state = AuxiliaryPromptState::default();
         for label in ["approve", "needs-you", "cu-approve", "cu-needs-you"] {
             state.set(label, Some(serde_json::json!({ "from": label })));
@@ -373,7 +436,7 @@ mod tests {
             assert_eq!(state.get(label).unwrap()["from"], label);
             state.window_closed(label);
         }
-        assert_eq!(state.get("approve"), None);
+        assert!(state.get("approve").is_some());
         assert_eq!(state.get("needs-you"), None);
         assert!(state.get("cu-approve").is_some());
         assert!(state.get("cu-needs-you").is_some());
@@ -438,5 +501,30 @@ mod tests {
                 "expected viewer URL to be rejected: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_window_that_is_still_closing_opens_again_for_a_new_request() {
+        let state = AuxiliaryPromptState::default();
+        let request = || Some(serde_json::json!({ "sessionId": "s" }));
+        state.set("approve", request());
+        // Open, or not there at all: nothing to wait for.
+        assert!(!state.open_after_closing("approve"));
+
+        state.closing("approve");
+        assert!(state.open_after_closing("approve"));
+        assert!(!state.open_after_closing("cu-approve"));
+        // The second close, by the main window, does not take that back.
+        state.closing("approve");
+        assert!(state.closed("approve"));
+        assert!(!state.open_after_closing("approve"));
+
+        // Closed by the person, or over before the window was gone: it stays closed.
+        state.closing("approve");
+        assert!(!state.closed("approve"));
+        state.closing("approve");
+        assert!(state.open_after_closing("approve"));
+        state.clear("approve");
+        assert!(!state.closed("approve"));
     }
 }

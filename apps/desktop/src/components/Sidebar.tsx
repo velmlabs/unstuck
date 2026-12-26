@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import type { AuthMode } from '../auth';
 import type { SidecarAgentInfo, SidecarStatusState } from '../bridge';
 import { statusLabel, visibleTabsForMode, type HubTab, type TabDescriptor } from '../state';
+import { AgentName } from './AgentName';
 
 export interface SidebarProps {
   mode: AuthMode | 'signed-out';
@@ -194,7 +195,13 @@ export function Sidebar({
             </span>
           </div>
           <div className="muted" style={{ fontSize: 11.5 }}>
-            {agent ? `${agent.keyName} · ${agent.profileName}` : modeLabel}
+            {agent ? (
+              <>
+                <AgentName agent={agent} /> · {agent.profileName}
+              </>
+            ) : (
+              modeLabel
+            )}
           </div>
         </div>
         {mode === 'signed-out' && activeTab !== 'overview' && onConnectAccount ? (

@@ -11,6 +11,7 @@ import type {
 import { createCloudApi, type CloudApi, type CloudTransport } from './cloud-api';
 import { createCuState, type CuBridge } from './computer-use';
 import { EngineError } from './components/EngineError';
+import { AgentName } from './components/AgentName';
 import { KeyBadge } from './components/KeyBadge';
 import { Sidebar } from './components/Sidebar';
 import { UpdateBanner } from './components/UpdateBanner';
@@ -831,7 +832,7 @@ export function App({
             ) : null}
             {sidecarState.agent ? (
               <button type="button" className="btn btn-danger btn-sm" onClick={() => void bridge.stopAgent()}>
-                Stop {sidecarState.agent.keyName}
+                Stop {sidecarState.agent.keyed === true ? sidecarState.agent.keyName : 'agent'}
               </button>
             ) : null}
             <span className={`badge badge-${sidecarState.status}`}>
@@ -847,7 +848,7 @@ export function App({
             {sidecarState.pendingApproval ? (
               <div className="connect-banner" role="status">
                 <span>
-                  <strong>{sidecarState.pendingApproval.keyName}</strong> wants to use{' '}
+                  <strong><AgentName agent={sidecarState.pendingApproval} /></strong> wants to use{' '}
                   {sidecarState.pendingApproval.profileName}. <KeyBadge keyed={sidecarState.pendingApproval.keyed} />
                 </span>
                 <button type="button" className="btn btn-primary btn-sm" onClick={() => void windows?.openApprove()}>

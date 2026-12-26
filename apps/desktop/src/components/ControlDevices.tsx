@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import type { ControlDevice, ControlDevicesApi } from '../control-devices';
+import type { ControlDevice, ControlDevicesApi, OnlyKeyed } from '../control-devices';
 
 export interface ControlDevicesProps {
   devices: ControlDevicesApi;
@@ -250,14 +250,14 @@ function NewLine({ line, onCopy, onDone }: { line: string; onCopy: ControlDevice
 
 /** Shows what Rust enforces, also after a change that could not be saved. */
 export function OnlyKeyedSwitch({ devices }: { devices: ControlDevicesApi }) {
-  const [on, setOn] = useState<boolean | null>(null);
+  const [state, setState] = useState<OnlyKeyed | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const read = useCallback(async () => {
     try {
-      setOn(await devices.onlyKeyed());
+      setState(await devices.onlyKeyed());
     } catch (err) {
-      setOn(null);
+      setState(null);
       setError(textOf(err));
     }
   }, [devices]);
@@ -266,7 +266,7 @@ export function OnlyKeyedSwitch({ devices }: { devices: ControlDevicesApi }) {
 
   async function change(next: boolean) {
     setError(null);
-    setOn(next);
+    setState({ on: next, afterDamage: false });
     await devices.setOnlyKeyed(next).catch((err) => setError(textOf(err)));
     await read();
   }
@@ -274,9 +274,14 @@ export function OnlyKeyedSwitch({ devices }: { devices: ControlDevicesApi }) {
   return (
     <>
       <label className="row">
-        <input type="checkbox" checked={on === true} disabled={on === null} onChange={(e) => void change(e.target.checked)} />
+        <input type="checkbox" checked={state?.on === true} disabled={state === null} onChange={(e) => void change(e.target.checked)} />
         <span>Only accept agents with a device key</span>
       </label>
+      {state?.afterDamage ? (
+        <p className="muted" style={{ margin: 0 }}>
+          Turned on because the settings file was damaged. Your other settings are back to their defaults.
+        </p>
+      ) : null}
       {error ? (
         <div className="error-banner" role="alert">
           {error}

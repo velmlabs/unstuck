@@ -17,13 +17,19 @@ export interface NewAgent {
   line: string;
 }
 
+export interface OnlyKeyed {
+  /** Whether agents without a device key are refused, as it is enforced now. */
+  on: boolean;
+  /** It is on because the settings file was damaged. */
+  afterDamage: boolean;
+}
+
 export interface ControlDevicesApi {
   list(): Promise<ControlDevice[]>;
   addAgent(name: string): Promise<NewAgent>;
   /** The device is out also when this fails; the error then says what is left of it. */
   remove(id: string): Promise<void>;
-  /** Whether agents without a device key are refused, as it is enforced now. */
-  onlyKeyed(): Promise<boolean>;
+  onlyKeyed(): Promise<OnlyKeyed>;
   setOnlyKeyed(on: boolean): Promise<void>;
   onChange(handler: () => void): Promise<() => void>;
 }
@@ -33,7 +39,7 @@ export function createControlDevicesApi({ invoke, listen }: TauriIpcDeps): Contr
     list: () => invoke<ControlDevice[]>('devices_list'),
     addAgent: (name) => invoke<NewAgent>('devices_add_agent', { name }),
     remove: (id) => invoke<void>('devices_remove', { id }),
-    onlyKeyed: () => invoke<boolean>('devices_only_keyed'),
+    onlyKeyed: () => invoke<OnlyKeyed>('devices_only_keyed'),
     setOnlyKeyed: (on) => invoke<void>('devices_set_only_keyed', { on }),
     onChange: (handler) => listen('devices-changed', () => handler()),
   };

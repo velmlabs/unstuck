@@ -1231,7 +1231,8 @@ describe('runDesktopHost', () => {
         { mode: 'ordinary', restoreTabs: false },
         { mode: 'controlled', restoreTabs: true, headless: undefined },
       ]);
-      expect(h.out).toContainEqual({ t: 'activity', at: 1700000000000, text: 'Restarted the Agent browser so Claude can use it' });
+      expect(h.out).toContainEqual({ t: 'activity', at: 1700000000000, text: 'Restarted the Agent browser so an agent that calls itself “Claude” can use it' });
+      expect(h.out).toContainEqual({ t: 'activity', at: 1700000000000, text: 'An agent that calls itself “Claude” connected (Agent)' });
       await quit(h);
     });
 

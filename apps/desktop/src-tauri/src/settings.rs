@@ -160,6 +160,8 @@ struct SettingsFile {
     damaged: bool,
     /// The last save failed, so the file is older than the settings in memory.
     behind: bool,
+    /// `only_keyed` is on, and the rest at its defaults, because of damage found in this run.
+    reset: bool,
 }
 
 /// In-memory settings plus the file they persist to.
@@ -204,7 +206,12 @@ impl SettingsStore {
             path: Some(path),
             damaged,
             behind: false,
+            reset: damaged,
         };
+    }
+
+    pub fn turned_on_by_damage(&self) -> bool {
+        self.file().reset
     }
 
     pub fn get(&self) -> HostSettings {
@@ -217,6 +224,7 @@ impl SettingsStore {
 
     /// Takes over what the main window sends and returns the result. The switch for device keys has its own command.
     pub fn set_from_window(&self, next: HostSettings) -> HostSettings {
+        self.file().reset = false;
         self.change(|s| {
             *s = HostSettings {
                 only_keyed: s.only_keyed,
@@ -246,6 +254,7 @@ impl SettingsStore {
         self.save(&next)
             .map_err(|e| format!("The setting could not be saved: {e}"))?;
         *current = next;
+        self.file().reset = false;
         Ok(())
     }
 
@@ -522,5 +531,26 @@ mod tests {
         std::fs::remove_file(folder.file()).unwrap();
         store.forget_device("ab2c3d4e");
         assert!(!folder.file().exists());
+    }
+
+    #[test]
+    fn says_that_damage_turned_the_switch_on_until_that_is_no_longer_so() {
+        let folder = Folder::new("says");
+        assert!(!folder.start().turned_on_by_damage());
+        std::fs::write(folder.file(), b"{").unwrap();
+        let store = folder.start();
+        assert!(store.turned_on_by_damage());
+        // A save alone changes nothing about it.
+        store.allow(grant("k"));
+        assert!(store.turned_on_by_damage());
+        store.set_only_keyed(true).unwrap();
+        assert!(!store.turned_on_by_damage());
+
+        // The window sent its own settings: they are not the defaults any more.
+        std::fs::write(folder.file(), b"{").unwrap();
+        let store = folder.start();
+        store.set_from_window(HostSettings::default());
+        assert!(!store.turned_on_by_damage());
+        assert!(store.get().only_keyed);
     }
 }

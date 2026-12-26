@@ -603,7 +603,21 @@ impl SidecarManager {
 /// Sends the windows an event about the engine process itself, and keeps it for windows that open later.
 fn report(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
     inner.last.record(ev);
+    if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
+        keep_prompt(&prompts, ev);
+    }
     let _ = app.emit(SIDECAR_EVENT_NAME, &ev.0);
+}
+
+/// Keeps the open prompt for the window that shows it. An approval ends with its engine too.
+fn keep_prompt(prompts: &AuxiliaryPromptState, ev: &SidecarEvent) {
+    match ev.event_type() {
+        Some("approve_request") => prompts.set(APPROVE_WINDOW_LABEL, Some(ev.0.clone())),
+        Some("approval_closed") => prompts.clear(APPROVE_WINDOW_LABEL),
+        Some("status") if ev.0["state"] == "offline" => prompts.clear(APPROVE_WINDOW_LABEL),
+        Some("needs_you") => prompts.set(NEEDS_YOU_WINDOW_LABEL, Some(ev.0.clone())),
+        _ => {}
+    }
 }
 
 /// Side effects Rust applies itself before forwarding an event to the webview: sleep
@@ -615,12 +629,7 @@ fn handle_event(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
         inner.keepawake.set_active(active);
     }
     if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
-        match ev.event_type() {
-            Some("approve_request") => prompts.set(APPROVE_WINDOW_LABEL, Some(ev.0.clone())),
-            Some("approval_closed") => prompts.clear(APPROVE_WINDOW_LABEL),
-            Some("needs_you") => prompts.set(NEEDS_YOU_WINDOW_LABEL, Some(ev.0.clone())),
-            _ => {}
-        }
+        keep_prompt(&prompts, ev);
     }
     if let (Some(pair), Some(settings)) =
         (ev.always_allowed_pair(), app.try_state::<SettingsStore>())
@@ -1139,5 +1148,24 @@ mod tests {
             assert_eq!(n, i);
             assert_ne!(thread, std::thread::current().id());
         }
+    }
+
+    #[test]
+    fn an_approval_is_kept_until_the_engine_closes_it_or_is_gone() {
+        let prompts = AuxiliaryPromptState::default();
+        let say = |v| keep_prompt(&prompts, &SidecarEvent(v));
+        let ask = || say(serde_json::json!({ "t": "approve_request", "sessionId": "s1" }));
+        let kept = || prompts.get(APPROVE_WINDOW_LABEL).is_some();
+
+        ask();
+        say(serde_json::json!({ "t": "status", "state": "ready" }));
+        assert!(kept());
+        say(serde_json::json!({ "t": "approval_closed", "sessionId": "s1" }));
+        assert!(!kept());
+        ask();
+        say(serde_json::json!({ "t": "status", "state": "offline" }));
+        assert!(!kept());
+        say(serde_json::json!({ "t": "needs_you", "site": "x.com", "kind": "2fa" }));
+        assert!(prompts.get(NEEDS_YOU_WINDOW_LABEL).is_some());
     }
 }

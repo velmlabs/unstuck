@@ -120,14 +120,21 @@ pub fn run() {
                 if window.label() == windows::MAIN_WINDOW_LABEL {
                     api.prevent_close();
                     let _ = window.hide();
+                } else {
+                    windows::window_closing(window.app_handle(), window.label());
                 }
             }
         })
         .build(tauri::generate_context!())
         .expect("error while building Unstuck Desktop");
 
-    app.run(|app, event| {
-        if let tauri::RunEvent::Exit = event {
+    app.run(|app, event| match event {
+        tauri::RunEvent::WindowEvent {
+            label,
+            event: tauri::WindowEvent::Destroyed,
+            ..
+        } => windows::window_gone(app, &label),
+        tauri::RunEvent::Exit => {
             // Covers exits that did not go through the tray's Quit (e.g. Cmd+Q).
             // Computer use first: its agent must leave the mouse and keyboard alone.
             app.state::<ComputerUseManager>()
@@ -136,5 +143,6 @@ pub fn run() {
                 .quit_and_wait(Duration::from_secs(2));
             updates::install_on_quit(app);
         }
+        _ => {}
     });
 }

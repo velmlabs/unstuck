@@ -93,7 +93,15 @@ export function Browsers({
         <section className="card stack">
           <div className="between">
             <div>
-              <strong>Active agent: {agent.keyName}</strong>
+              <strong>
+                {agent.keyed === true ? (
+                  `Active agent: ${agent.keyName}`
+                ) : (
+                  <>
+                    Active agent calls itself “<bdi>{agent.keyName}</bdi>”
+                  </>
+                )}
+              </strong>
               <div className="muted" style={{ fontSize: 12 }}>
                 Profile: {agent.profileName}
                 {agent.site ? ` · ${agent.site}` : ''}

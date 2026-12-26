@@ -80,7 +80,7 @@ const LINE = 'udk_nw2c3d4e_not-a-real-key';
 
 /** Rust, as the window sees it. */
 function fakeDevices(list: ControlDevice[] = [], onlyKeyed = false) {
-  const state = { list: [...list], onlyKeyed, changed: () => {} };
+  const state = { list: [...list], onlyKeyed, afterDamage: false, changed: () => {} };
   const off = vi.fn();
   const api = {
     list: vi.fn(async () => [...state.list]),
@@ -92,7 +92,7 @@ function fakeDevices(list: ControlDevice[] = [], onlyKeyed = false) {
     remove: vi.fn(async (id: string) => {
       state.list = state.list.filter((d) => d.id !== id);
     }),
-    onlyKeyed: vi.fn(async () => state.onlyKeyed),
+    onlyKeyed: vi.fn(async () => ({ on: state.onlyKeyed, afterDamage: state.afterDamage })),
     setOnlyKeyed: vi.fn(async (on: boolean) => {
       state.onlyKeyed = on;
     }),
@@ -321,6 +321,20 @@ describe('who may control this computer', () => {
     expect(state.onlyKeyed).toBe(true);
   });
 
+  it('says why the switch is on after damage, until the person uses it', async () => {
+    const { api, state } = fakeDevices([], true);
+    const why = 'Turned on because the settings file was damaged. Your other settings are back to their defaults.';
+    await render(devicesCard(api));
+    expect(container.textContent).not.toContain(why);
+    unmount();
+    state.afterDamage = true;
+    await render(devicesCard(api));
+    expect(container.textContent).toContain(why);
+    state.afterDamage = false;
+    await click(onlyKeyedBox());
+    expect(container.textContent).not.toContain(why);
+  });
+
   it('the switch cannot be used while its state is not known', async () => {
     const { api } = fakeDevices();
     api.onlyKeyed.mockRejectedValue('no answer');
@@ -440,7 +454,7 @@ describe('in the app', () => {
     );
     expect([...container.querySelectorAll('li span')].map((s) => s.textContent)).toEqual([
       'Posting agent (device key) on Work',
-      'Claude (…1234) on Work',
+      'An agent that calls itself “Claude” (…1234) on Work',
     ]);
   });
 
@@ -520,9 +534,34 @@ describe('device key or not', () => {
     const app = await renderApp({ auth: createFakeAuth(SELF_HOSTED_SESSION) });
     app.emit({ t: 'approve_request', ...REQUEST, keyed: false });
     const banner = () => container.querySelector('.connect-banner')?.textContent;
+    expect(banner()).toContain('An agent that calls itself “Posting agent” wants to use Work.');
     expect(banner()).toContain('No device key');
     app.emit({ t: 'approve_request', ...REQUEST, sessionId: 's2', keyed: true });
     expect(banner()).toContain('Device key confirmed');
+    expect(banner()).toMatch(/^Posting agent wants to use Work\./);
+  });
+
+  it.each([
+    [true, false],
+    [false, true],
+    [undefined, true],
+  ])('no place shows the name of an agent without a key as a fact (keyed: %s)', async (keyed, quoted) => {
+    const app = await renderApp({ auth: createFakeAuth(SELF_HOSTED_SESSION) });
+    app.emit({ t: 'status', state: 'agent', agent: { keyName: 'Posting agent', profileId: 'p', profileName: 'Work', keyed } });
+    const names = () => {
+      const text = container.textContent!;
+      const all = text.split('Posting agent').length - 1;
+      return { all, quoted: text.split('calls itself “Posting agent”').length - 1 };
+    };
+    for (const page of ['Overview', 'Browsers & Sessions', 'Setup guide']) {
+      if (page === 'Setup guide') await click(button('Overview'));
+      await click(button(page));
+      if (page === 'Setup guide') for (let i = 0; i < 2; i++) await click(button('Next'));
+      const found = names();
+      expect(found.all).toBeGreaterThan(0);
+      expect(found.quoted).toBe(quoted ? found.all : 0);
+      if (page !== 'Setup guide') expect(button(quoted ? 'Stop agent' : 'Stop Posting agent')).toBeTruthy();
+    }
   });
 
   it('only a real true or false from the engine is read', () => {

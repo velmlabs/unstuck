@@ -188,6 +188,10 @@ interface Agent {
   keyed?: { device: Device; link: Link };
 }
 
+/** For the activity list. Without a device key the name is only what the agent says. */
+const nameInText = ({ keyed, keyName }: Agent, article: 'An' | 'an'): string =>
+  keyed ? keyName : `${article} agent that calls itself “${keyName}”`;
+
 /** A keyed attempt until the person is asked or Chrome starts. */
 interface Confirming {
   req: AgentRequest;
@@ -465,8 +469,9 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       }
     });
 
-  const ensureChrome = (profile: ProfileEntry, keyName: string): Promise<LaunchedDesktopChrome | { error: string }> =>
+  const ensureChrome = (agent: Agent): Promise<LaunchedDesktopChrome | { error: string }> =>
     inBrowserQueue(async () => {
+      const { profile } = agent;
       const existing = browsers.get(profile.id);
       if (existing) return existing;
       const match = findBrowser();
@@ -490,7 +495,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
           }
         });
         if (restoreTabs) {
-          emit({ t: 'activity', at: now(), text: `Restarted the ${profile.name} browser so ${keyName} can use it` });
+          emit({ t: 'activity', at: now(), text: `Restarted the ${profile.name} browser so ${nameInText(agent, 'an')} can use it` });
         }
         emitProfiles();
         return launched;
@@ -521,7 +526,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
     const aborted = () => starting.cancelled || socket !== agent.sock || quitting || !wsOpen;
 
     try {
-      const browser = await ensureChrome(profile, agent.keyName);
+      const browser = await ensureChrome(agent);
       if (aborted()) return;
       if ('error' in browser) {
         const detail = browser.error === 'chrome_missing' ? undefined : browser.error;
@@ -623,7 +628,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
 
     activeSession = session;
     emitAgentStatus(session);
-    emit({ t: 'activity', at: now(), text: `${agent.keyName} connected (${profile.name})` });
+    emit({ t: 'activity', at: now(), text: `${nameInText(agent, 'An')} connected (${profile.name})` });
     emitProfiles();
   };
 
@@ -761,7 +766,7 @@ export function runDesktopHost(io: DesktopHostIO, deps: DesktopHostDeps = {}): P
       if (pendingApproval?.agent !== agent) return;
       clearPendingApproval();
       turnAway(agent, 'desktop_not_approved');
-      emit({ t: 'activity', at: now(), text: `Approval timed out for ${keyName}` });
+      emit({ t: 'activity', at: now(), text: `Approval timed out for ${nameInText(agent, 'an')}` });
     }, DESKTOP_LIMITS.approvalMs);
 
     pendingApproval = { agent, timer };

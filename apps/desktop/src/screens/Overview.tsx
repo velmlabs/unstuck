@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { AuthMode } from '../auth';
 import type { ActivityEntry, SidecarAgentInfo, SidecarStatusState } from '../bridge';
 import type { CloudApi, CloudTakeoverStats } from '../cloud-api';
+import { AgentName } from '../components/AgentName';
 import { KeyBadge } from '../components/KeyBadge';
 import { buildConnectSnippet, statusLabel, type HubTab } from '../state';
 
@@ -94,7 +95,7 @@ export function Overview({
           <div className="kpi-value" style={{ fontSize: 18 }}>
             {statusLabel(status)}
           </div>
-          <span className="kpi-sub">{agent ? `${agent.keyName} active` : 'Waiting for agent'}</span>
+          <span className="kpi-sub">{agent ? `${agent.keyed === true ? agent.keyName : 'Agent'} active` : 'Waiting for agent'}</span>
         </div>
 
         <div className="kpi-card">
@@ -165,7 +166,7 @@ export function Overview({
               <div className="stack" style={{ gap: 8 }}>
                 <div className="between">
                   <div>
-                    <strong>{agent.keyName}</strong>
+                    <strong><AgentName agent={agent} /></strong>
                     <div className="muted" style={{ fontSize: 12 }}>
                       Profile: <strong>{agent.profileName}</strong>
                       {agent.site ? ` · ${agent.site}` : ''}

@@ -146,6 +146,8 @@ struct State {
     path: Option<PathBuf>,
     /// Read when first needed, since the secure store may ask the person.
     entries: Option<Vec<Entry>>,
+    /// The engine got an empty list because this one could not be read.
+    engine_got_none: bool,
 }
 
 pub struct DeviceStore<B: SecretBackend = SystemBackend> {
@@ -175,6 +177,7 @@ impl<B: SecretBackend> DeviceStore<B> {
         *self.lock() = State {
             path: Some(path),
             entries: None,
+            engine_got_none: false,
         };
     }
 
@@ -200,8 +203,10 @@ impl<B: SecretBackend> DeviceStore<B> {
         state: &'a mut State,
     ) -> Result<(&'a Path, &'a mut Vec<Entry>, bool), String> {
         let first = state.entries.is_none();
+        let engine_got_none = state.engine_got_none;
         let (path, entries) = self.open(state)?;
-        let more = !first && self.read_keys(entries);
+        let more = (!first && self.read_keys(entries))
+            || (engine_got_none && entries.iter().any(|e| e.key.is_some()));
         Ok((path, entries, more))
     }
 
@@ -369,7 +374,8 @@ impl<B: SecretBackend> DeviceStore<B> {
 
     /// `HostDevice[]` of `engine/src/desktop/app-protocol.ts`. Holds the keys: for the engine only.
     pub fn for_engine(&self) -> Vec<serde_json::Value> {
-        self.read(Vec::new(), |entries| {
+        let mut state = self.lock();
+        let opened = self.open(&mut state).map(|(_, entries)| {
             let host_device = |e: &Entry| {
                 let (kind, key) = e.key.as_ref()?;
                 let Record { id, name, .. } = &e.record;
@@ -378,6 +384,11 @@ impl<B: SecretBackend> DeviceStore<B> {
                 )
             };
             entries.iter().filter_map(host_device).collect()
+        });
+        state.engine_got_none = opened.is_err();
+        opened.unwrap_or_else(|e: String| {
+            eprintln!("unstuck-desktop: {e}");
+            Vec::new()
         })
     }
 
@@ -520,9 +531,23 @@ pub async fn devices_set_only_keyed(app: AppHandle, on: bool) -> Result<(), Stri
 }
 
 /// The switch as it is enforced.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OnlyKeyed {
+    on: bool,
+    after_damage: bool,
+}
+
 #[tauri::command]
-pub async fn devices_only_keyed(app: AppHandle) -> Result<bool, String> {
-    in_background(app, |app| Ok(app.state::<SettingsStore>().get().only_keyed)).await
+pub async fn devices_only_keyed(app: AppHandle) -> Result<OnlyKeyed, String> {
+    in_background(app, |app| {
+        let settings = app.state::<SettingsStore>();
+        Ok(OnlyKeyed {
+            on: settings.get().only_keyed,
+            after_damage: settings.turned_on_by_damage(),
+        })
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1116,5 +1141,44 @@ mod tests {
         let list = serde_json::to_string(&listed(&store)).unwrap();
         assert!(!list.contains(&secret));
         assert_eq!(json!(DEVICES_CHANGED), "devices-changed");
+    }
+
+    #[test]
+    fn devices_that_the_engine_never_got_are_told_once_they_can_be_read() {
+        let computer = Computer::new("late");
+        let id = computer
+            .start()
+            .add("a", DeviceKind::Agent, 1)
+            .unwrap()
+            .0
+            .id;
+        let saved = computer.stored();
+        std::fs::remove_file(computer.file()).unwrap();
+        std::fs::create_dir_all(computer.file()).unwrap();
+        // Read first by the list itself, or by another question in between.
+        for other_first in [false, true] {
+            let store = computer.start();
+            assert!(store.for_engine().is_empty());
+            std::fs::remove_dir(computer.file()).unwrap();
+            std::fs::write(computer.file(), &saved).unwrap();
+            if other_first {
+                assert!(!store.is_gone(&id));
+            }
+
+            let told = std::cell::Cell::new(0);
+            let list = || {
+                list_devices(&store, || {
+                    told.set(told.get() + 1);
+                    assert_eq!(store.for_engine().len(), 1);
+                })
+            };
+            assert_eq!(list().unwrap().len(), 1);
+            assert_eq!(told.get(), 1);
+            list().unwrap();
+            assert_eq!(told.get(), 1);
+
+            std::fs::remove_file(computer.file()).unwrap();
+            std::fs::create_dir_all(computer.file()).unwrap();
+        }
     }
 }

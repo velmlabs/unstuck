@@ -316,7 +316,7 @@ describe('Phase 1 individual screens', () => {
       await render(el);
       await click(findButton('Next'));
       await click(findButton('Next'));
-      expect(container.querySelector('[role="status"]')?.textContent).toContain('tiktok-bot is connected');
+      expect(container.querySelector('[role="status"]')?.textContent).toContain('An agent that calls itself “tiktok-bot” is connected');
     });
 
     it.each([
@@ -658,7 +658,7 @@ describe('Phase 1 individual screens', () => {
     await click(checkboxes[2]!);
     expect(onUpdateSettings).toHaveBeenCalledWith(expect.objectContaining({ allowPrivate: true }));
 
-    expect(container.textContent).toContain('Claude (…1234) on Work');
+    expect(container.textContent).toContain('An agent that calls itself “Claude” (…1234) on Work');
     await click(findButton('Remove'));
     expect(onUpdateSettings).toHaveBeenCalledWith(expect.objectContaining({ allowedKeys: [] }));
 
@@ -953,7 +953,7 @@ describe('Hub shell integration (App)', () => {
     fake.emit({ t: 'needs_you', site: 'bank.example', kind: '2fa' });
     // The main window only points at the prompt windows; it cannot approve or answer.
     expect(container.textContent).not.toContain('Approve agent connection');
-    expect(container.textContent).toContain('Claude wants to use Default');
+    expect(container.textContent).toContain('An agent that calls itself “Claude” wants to use Default');
     expect(container.textContent).toContain('Your agent needs you: Enter a code on bank.example');
     expect(findButton('Allow once')).toBeNull();
     expect(findButton('Done')).toBeNull();
@@ -975,7 +975,7 @@ describe('Hub shell integration (App)', () => {
     expect(container.textContent).toContain('Email-alert subscription');
 
     await click(findButton('Settings'));
-    expect(container.textContent).toContain('Auto Bot (…auto) on Default');
+    expect(container.textContent).toContain('An agent that calls itself “Auto Bot” (…auto) on Default');
     const nameInput = container.querySelector('input[aria-label="Computer name"]') as HTMLInputElement;
     await setInputValue(nameInput, 'Renamed Mac');
     await click(findButton('Save name'));

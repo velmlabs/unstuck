@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { AuthMode } from '../auth';
 import type { SidecarAgentInfo, SidecarErrorState } from '../bridge';
+import { AgentName } from '../components/AgentName';
 import { OnlyKeyedSwitch } from '../components/ControlDevices';
 import { SetupScene, type SetupFocus } from '../components/SetupScene';
 import type { ControlDevicesApi } from '../control-devices';
@@ -218,7 +219,13 @@ function Connect({
       ) : null}
       <div className="setup-live" role="status">
         <span className={`status-dot status-dot-${agent ? 'agent' : 'offline'}`} aria-hidden="true" />
-        {agent ? `${agent.keyName} is connected to ${agent.profileName}.` : 'Waiting for your agent. You can also connect it later.'}
+        {agent ? (
+          <span>
+            <AgentName agent={agent} /> is connected to {agent.profileName}.
+          </span>
+        ) : (
+          'Waiting for your agent. You can also connect it later.'
+        )}
       </div>
     </>
   );
