@@ -374,6 +374,7 @@ export class DesktopHub {
       this.closeSessionWithError(m.error, m.detail, now, false);
       return;
     }
+    if (m.t === 'admitted') return; // version 2 only
     this.closeSessionWithError(m.error, undefined, now, false);
   }
 

@@ -48,6 +48,15 @@ beforeEach(() => {
 });
 
 describe('DesktopHub', () => {
+  it('a version 1 hub ignores `admitted`, which is not `end`', () => {
+    const { hub, host, agent, grant } = acceptedSession();
+    hub.onMessage('host', JSON.stringify({ t: 'admitted', sessionId: grant.sessionId }), now);
+    expect(agent.closed).toBeNull();
+    hub.onMessage('host', new Uint8Array([1]), now);
+    expect(agent.bytes()).toEqual([new Uint8Array([1])]);
+    expect(host.closed).toBeNull();
+  });
+
   it('forwards binary chunks host↔agent unchanged and counts bytes', () => {
     const { hub, host, agent, grant } = acceptedSession({ profile: 'Work' });
 

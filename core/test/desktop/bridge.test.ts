@@ -394,6 +394,8 @@ describe('connectDesktopBridge', () => {
 
   it('handles wrapped { desktops } response, corrupt ciphertext, unexpected close, timeout, and invalid CDP', async () => {
     expect(formatDesktopError('desktop_offline')).toBe('desktop is offline');
+    expect(formatDesktopError('device_key_not_accepted')).toBe('this desktop could not confirm the key');
+    expect(formatDesktopError('desktop_too_old')).toBe('this desktop (or relay) is too old for device keys');
     expect(formatDesktopError('desktop_offline', 'dropped')).toContain('dropped');
     expect(formatDesktopError('desktop_busy', 'ci')).toContain('ci');
     expect(formatDesktopError('desktop_required', 'A, B')).toContain('A, B');

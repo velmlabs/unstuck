@@ -4,9 +4,14 @@ import {
   DESKTOP_LIMITS,
   DESKTOP_SECRET_PREFIX,
   DESKTOP_SUBPROTOCOL,
+  DESKTOP_SUBPROTOCOL_2,
   DESKTOP_TOKEN_PREFIX,
   Methods,
   PROTOCOL_MINOR,
+  desktopSubprotocol,
+  pickDesktopProtocol,
+  tagFrame,
+  untagFrame,
   parseDesktopPlaintext,
   parseHostToRelay,
   parseRelayToDesktopAgent,
@@ -32,6 +37,8 @@ describe('desktop relay constants and protocol minor 4', () => {
       bytesPerWindow: 64 * 1024 * 1024,
       byteWindowMs: 10_000,
       approvalMs: 120_000,
+      confirmMs: 10_000,
+      admitMs: 160_000,
     });
     expect(DESKTOP_ERRORS).toEqual([
       'desktop_offline',
@@ -42,6 +49,8 @@ describe('desktop relay constants and protocol minor 4', () => {
       'desktop_required',
       'relay_quota_exceeded',
       'chrome_missing',
+      'device_key_not_accepted',
+      'desktop_too_old',
     ]);
     expect(PROTOCOL_MINOR).toBe(4);
     expect(Methods.desktopConnect).toBe('desktop.connect');
@@ -71,6 +80,21 @@ describe('parseRelayToHost', () => {
       credential: 'uds_credential123',
       profile: 'Work',
     },
+    ...(
+      [
+        { keyed: true, purpose: 'browser', channel: 1 },
+        { keyed: false, purpose: 'computer-use', channel: 2 ** 32 - 1 },
+      ] as const
+    ).map((extra): RelayToHost => ({
+      t: 'agent',
+      sessionId: 's1',
+      keyId: 'key_01HZX',
+      keyName: 'k',
+      keyHint: 'h',
+      agentPublicKey: 'pk',
+      credential: 'c',
+      ...extra,
+    })),
     { t: 'agent_gone', sessionId: 'sess_1234567890abcdef', reason: 'socket_closed' },
     { t: 'ping' },
   ])('parses valid frame %j', (frame) => {
@@ -93,6 +117,16 @@ describe('parseRelayToHost', () => {
     '{"t":"agent","sessionId":"s1","keyName":"k","keyHint":"h","agentPublicKey":"pk","credential":"c","extra":true}',
     '{"t":"agent_gone","sessionId":"s1"}',
     '{"t":"agent_gone","sessionId":"s1","reason":99}',
+    ...[
+      '"keyed":"yes"',
+      '"purpose":"x"',
+      '"purpose":1',
+      '"channel":0',
+      '"channel":-1',
+      '"channel":1.5',
+      '"channel":"1"',
+      `"channel":${2 ** 32}`,
+    ].map((extra) => `{"t":"agent","sessionId":"s1","keyId":"i","keyName":"k","keyHint":"h","agentPublicKey":"pk","credential":"c",${extra}}`),
   ])('rejects invalid frame %s', (raw) => {
     expect(parseRelayToHost(raw)).toBeNull();
   });
@@ -101,6 +135,7 @@ describe('parseRelayToHost', () => {
 describe('parseHostToRelay', () => {
   it.each<HostToRelay>([
     { t: 'accept', sessionId: 'sess_1' },
+    { t: 'admitted', sessionId: 'sess_1' },
     { t: 'refuse', sessionId: 'sess_1', error: 'desktop_denied' },
     { t: 'refuse', sessionId: 'sess_1', error: 'desktop_denied', detail: 'unknown profile: foo' },
     { t: 'pong' },
@@ -127,6 +162,9 @@ describe('parseHostToRelay', () => {
     '{"t":"unknown"}',
     '{"t":"pong","x":1}',
     '{"t":"accept"}',
+    '{"t":"admitted"}',
+    '{"t":"admitted","sessionId":""}',
+    '{"t":"admitted","sessionId":"s1","extra":1}',
     '{"t":"accept","sessionId":""}',
     '{"t":"accept","sessionId":7}',
     '{"t":"refuse","sessionId":"s1","error":"not_a_desktop_error"}',
@@ -193,6 +231,8 @@ describe('parseDesktopPlaintext', () => {
       },
       viewerUrl: 'https://view.unstuck.sh/#t=tok',
     },
+    { k: 'gate', state: 'waiting' },
+    { k: 'gate', state: 'open' },
   ])('parses valid plaintext envelope %j', (msg) => {
     expect(parseDesktopPlaintext(JSON.stringify(msg))).toEqual(msg);
   });
@@ -200,6 +240,9 @@ describe('parseDesktopPlaintext', () => {
   it.each([
     'not json',
     '{"k":"other","m":{}}',
+    '{"k":"gate"}',
+    '{"k":"gate","state":"closed"}',
+    '{"k":"gate","state":"open","extra":1}',
     '{"k":"cdp","m":null}',
     '{"k":"cdp","m":[1,2]}',
     '{"k":"cdp","m":"str"}',
@@ -212,5 +255,47 @@ describe('parseDesktopPlaintext', () => {
     '{"k":"event","name":"human_check","check":{"kind":"challenge","ruleId":"r","evidence":[],"url":"u","site":"s"},"viewerUrl":123}',
   ])('rejects invalid plaintext envelope %s', (raw) => {
     expect(parseDesktopPlaintext(raw)).toBeNull();
+  });
+});
+
+describe('relay protocol versions', () => {
+  it('names version 2 beside the unchanged version 1', () => {
+    expect(DESKTOP_SUBPROTOCOL_2).toBe('unstuck-desktop.2');
+    expect(desktopSubprotocol(1)).toBe(DESKTOP_SUBPROTOCOL);
+    expect(desktopSubprotocol(2)).toBe(DESKTOP_SUBPROTOCOL_2);
+  });
+
+  it.each([
+    [['unstuck-desktop.2', 'unstuck-desktop.1', 'dtok.x'], 2],
+    [['unstuck-desktop.1', 'unstuck-desktop.2'], 2],
+    [['unstuck-desktop.2'], 2],
+    [['unstuck-desktop.1', 'dtok.x'], 1],
+    [['dtok.x'], null],
+    [['unstuck-desktop.3', 'unstuck-desktop.20'], null],
+    [[], null],
+  ] as const)('picks from %j: %j', (offered, version) => {
+    expect(pickDesktopProtocol([...offered])).toBe(version);
+  });
+});
+
+describe('tagged frames', () => {
+  it.each([1, 7, 0x01020304, 2 ** 32 - 1])('round-trips channel %i', (channel) => {
+    const chunk = new Uint8Array([9, 8, 7]);
+    const frame = tagFrame(channel, chunk);
+    expect(frame).toHaveLength(7);
+    expect(untagFrame(frame)).toEqual({ channel, chunk });
+  });
+
+  it('writes the channel big-endian, then the chunk', () => {
+    expect([...tagFrame(0x01020304, new Uint8Array([5]))]).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('reads a frame that starts inside a larger buffer', () => {
+    const buffer = new Uint8Array([0xff, 0xff, 0, 0, 0, 7, 42, 0xff]);
+    expect(untagFrame(buffer.subarray(2, 7))).toEqual({ channel: 7, chunk: new Uint8Array([42]) });
+  });
+
+  it.each([[[]], [[0, 0, 0]], [[0, 0, 0, 7]], [[0, 0, 0, 0, 1]]])('refuses %j', (bytes) => {
+    expect(untagFrame(new Uint8Array(bytes))).toBeNull();
   });
 });

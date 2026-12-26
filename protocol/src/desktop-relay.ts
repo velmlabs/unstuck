@@ -1,9 +1,19 @@
 // Unstuck Desktop relay wire protocol: host/agent socket control frames, limits, errors, and channel plaintext envelope.
 import { Type } from '@sinclair/typebox';
 import { Value } from '@sinclair/typebox/value';
+import type { DesktopPurpose } from './desktop-keyed';
 import type { HumanCheck } from './guard';
 
 export const DESKTOP_SUBPROTOCOL = 'unstuck-desktop.1';
+/** Tagged frames, the keyed and purpose hints, and `admitted`. */
+export const DESKTOP_SUBPROTOCOL_2 = 'unstuck-desktop.2';
+export type DesktopProtocolVersion = 1 | 2;
+export const desktopSubprotocol = (v: DesktopProtocolVersion): string => (v === 2 ? DESKTOP_SUBPROTOCOL_2 : DESKTOP_SUBPROTOCOL);
+/** The newest version among the offered subprotocols, or null when none is one of ours. */
+export function pickDesktopProtocol(offered: string[]): DesktopProtocolVersion | null {
+  if (offered.includes(DESKTOP_SUBPROTOCOL_2)) return 2;
+  return offered.includes(DESKTOP_SUBPROTOCOL) ? 1 : null;
+}
 export const DESKTOP_TOKEN_PREFIX = 'dtok.';
 export const DESKTOP_SECRET_PREFIX = 'dsec.';
 
@@ -15,6 +25,8 @@ export const DESKTOP_LIMITS = {
   bytesPerWindow: 64 * 1024 * 1024,
   byteWindowMs: 10_000,
   approvalMs: 120_000,
+  confirmMs: 10_000,
+  admitMs: 160_000,
 } as const;
 
 export const DESKTOP_ERRORS = [
@@ -26,6 +38,8 @@ export const DESKTOP_ERRORS = [
   'desktop_required',
   'relay_quota_exceeded',
   'chrome_missing',
+  'device_key_not_accepted',
+  'desktop_too_old',
 ] as const;
 export type DesktopError = (typeof DESKTOP_ERRORS)[number];
 
@@ -40,12 +54,18 @@ export type RelayToHost =
       agentPublicKey: string;
       credential: string;
       profile?: string;
+      /** Version 2 only, as are `purpose` and `channel`. */
+      keyed?: boolean;
+      purpose?: DesktopPurpose;
+      /** Tags this session's binary frames on the host socket (see tagFrame); 1 to 2^32-1. */
+      channel?: number;
     }
   | { t: 'agent_gone'; sessionId: string; reason: string }
   | { t: 'ping' };
 
 export type HostToRelay =
   | { t: 'accept'; sessionId: string }
+  | { t: 'admitted'; sessionId: string }
   | { t: 'refuse'; sessionId: string; error: DesktopError; detail?: string }
   | { t: 'pong' }
   | { t: 'end'; sessionId: string; error: DesktopError };
@@ -57,7 +77,8 @@ export type RelayToDesktopAgent =
 export type DesktopPlaintext =
   | { k: 'cdp'; m: object }
   | { k: 'rpc'; m: object }
-  | { k: 'event'; name: 'human_check'; check: HumanCheck; viewerUrl?: string };
+  | { k: 'event'; name: 'human_check'; check: HumanCheck; viewerUrl?: string }
+  | { k: 'gate'; state: 'waiting' | 'open' };
 export type DesktopChannelMessage = DesktopPlaintext;
 
 const strict = { additionalProperties: false } as const;
@@ -101,6 +122,9 @@ const RelayToHostSchema = Type.Union([
       agentPublicKey: Type.String({ minLength: 1, maxLength: 256 }),
       credential: Type.String({ minLength: 1, maxLength: 256 }),
       profile: Type.Optional(Type.String({ maxLength: 128 })),
+      keyed: Type.Optional(Type.Boolean()),
+      purpose: Type.Optional(Type.Union([Type.Literal('browser'), Type.Literal('computer-use')])),
+      channel: Type.Optional(Type.Integer({ minimum: 1, maximum: 0xffffffff })),
     },
     strict,
   ),
@@ -117,6 +141,7 @@ const RelayToHostSchema = Type.Union([
 
 const HostToRelaySchema = Type.Union([
   Type.Object({ t: Type.Literal('accept'), sessionId: NonEmptyId }, strict),
+  Type.Object({ t: Type.Literal('admitted'), sessionId: NonEmptyId }, strict),
   Type.Object(
     {
       t: Type.Literal('refuse'),
@@ -161,6 +186,7 @@ const DesktopPlaintextSchema = Type.Union([
     },
     strict,
   ),
+  Type.Object({ k: Type.Literal('gate'), state: Type.Union([Type.Literal('waiting'), Type.Literal('open')]) }, strict),
 ]);
 
 function parse<T>(schema: Parameters<typeof Value.Check>[0], raw: string): T | null {
@@ -177,3 +203,18 @@ export const parseRelayToHost = (raw: string) => parse<RelayToHost>(RelayToHostS
 export const parseHostToRelay = (raw: string) => parse<HostToRelay>(HostToRelaySchema, raw);
 export const parseRelayToDesktopAgent = (raw: string) => parse<RelayToDesktopAgent>(RelayToDesktopAgentSchema, raw);
 export const parseDesktopPlaintext = (raw: string) => parse<DesktopPlaintext>(DesktopPlaintextSchema, raw);
+
+/** A version 2 binary frame on the host socket: 4 bytes of channel number, big-endian, then the chunk. */
+export function tagFrame(channel: number, chunk: Uint8Array): Uint8Array {
+  const frame = new Uint8Array(4 + chunk.length);
+  new DataView(frame.buffer).setUint32(0, channel);
+  frame.set(chunk, 4);
+  return frame;
+}
+
+/** Null for a frame shorter than 5 bytes or with channel 0. The chunk is a view into the frame. */
+export function untagFrame(frame: Uint8Array): { channel: number; chunk: Uint8Array } | null {
+  if (frame.length < 5) return null;
+  const channel = new DataView(frame.buffer, frame.byteOffset).getUint32(0);
+  return channel ? { channel, chunk: frame.subarray(4) } : null;
+}

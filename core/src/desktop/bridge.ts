@@ -76,6 +76,8 @@ const DESKTOP_ERROR_LABELS: Record<DesktopError, string> = {
   desktop_required: "multiple desktops are online; specify { desktop: '<name>' }",
   relay_quota_exceeded: 'relay quota exceeded',
   chrome_missing: 'Chrome not found on desktop',
+  device_key_not_accepted: 'this desktop could not confirm the key',
+  desktop_too_old: 'this desktop (or relay) is too old for device keys',
 };
 
 export function formatDesktopError(code: DesktopError, detail?: string): string {
