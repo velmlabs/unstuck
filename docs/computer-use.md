@@ -1,6 +1,6 @@
 # Computer use in Unstuck Desktop
 
-An agent works for you in the apps on an Android phone or on this computer. You give it a goal, watch it, and can stop it at any time. It asks you before it does anything that others will see.
+An agent works for you in the apps on an Android phone or on this computer. You give it a goal, watch it, and can stop it at any time. [An agent of yours](#let-your-agent-use-this-computer) can give this computer a goal too. It asks you before it does anything that others will see.
 
 It is all on one page: **Devices**. **This computer** is the first device; the others are the phones you add.
 
@@ -58,6 +58,65 @@ Click **Take over** to use the phone with your mouse and keyboard. If the agent 
 
 The agent can also ask you to do something on the phone yourself, such as a sign-in. Do it and click **Done**, or click **I can't**. That question ends after 10 minutes.
 
+## Let your agent use this computer
+
+An agent that runs somewhere else can give this computer a goal, for example from a server. Unstuck Desktop does the work in the apps you ticked, and you approve what needs approval, the same as for a goal that you type yourself. It works for this computer only, not for your phones.
+
+**Not in a release yet.** You need a version of Unstuck Desktop, of the agent's Unstuck package and, if you use one, of your own relay that has it. The installed command has it when `unstuck desktop goal --help` shows its options.
+
+1. In Unstuck, open **Devices › This computer** and switch on computer use. No other device can switch it on.
+2. Under **Who may control this computer**, add the agent. Copy its [device key](https://unstuck.sh/docs/desktop/#device-keys) and set it as `UNSTUCK_DEVICE_KEY` where the agent runs. Without a device key it can't use this computer.
+3. Give it a goal from the agent's shell:
+
+```bash
+unstuck desktop goal "Write a note"
+```
+
+```text
+Device key confirmed: river-salt-moon-east. Compare them with the desktop's device list.
+Goal: Write a note
+Planned 4 steps
+Waiting for a person to answer on the desktop.
+The note "Meeting notes" is saved.
+Done in 17 s.
+```
+
+In TypeScript:
+
+```ts
+import { openComputer } from '@velmlabs/unstuck';
+
+const computer = await openComputer(); // reads UNSTUCK_DEVICE_KEY
+try {
+  const result = await computer.goal('Write a note');
+  console.log(result.ok, result.text);
+} finally {
+  computer.close();
+}
+```
+
+**What you see.** The device's page and every question say **Started by** and the name you gave the agent. Goals without that label are your own. **Stop** works on both. **Connected now** in the list of devices shows which agents are connected. The computer stays awake while an agent's goal runs or waits for you.
+
+**What the agent can do**
+
+| Command | What it does |
+|---|---|
+| `goal "<text>"` | Starts a goal and waits for its result. Ctrl+C stops the goal |
+| `status` | Shows what the computer is doing, and the agent's own goal |
+| `pause`, `resume` | Pauses its own goal, or goes on with it. It can't undo a pause that you made |
+| `stop` | Stops its own goal |
+| `apps` | Lists the apps and which ones you ticked. Refused while a goal runs |
+
+All of them start with `unstuck desktop`.
+
+**What it can't do.** It can never approve anything or answer a question; only you can, on this computer. It gets the progress of its own goal, but no questions and no answers: it is only told that a person has to answer. After you wrote an answer, it is only told whether the goal succeeded. After an approval or a takeover, the text of the result can still say what happened. It can't see or stop the goals of others, yours included.
+
+**One connection at a time.** For now, one agent at a time can be connected to this computer, for a browser or for computer use. So while `goal` runs in one shell, another shell can't connect to stop it. Press Ctrl+C in the first shell, or click **Stop** on the desktop; both always work. A stopped goal ends before its next step; while the model is still thinking, that can take until it has answered. When a shell has ended, it can take up to 30 seconds until the next one gets in; until then it is told `desktop_busy`. If the connection was lost, the goal goes on: connect again with `status` or `stop`. A result that came in the meantime is shown then.
+
+**Remove an agent** under **Devices** and its connection ends at once. A goal of it that is under way is stopped.
+
+**What it costs.** Nothing on your own relay. Through Unstuck Cloud, a goal of an agent costs 1 credit once the work begins on the computer: it has looked at the screen and made its plan. If it never gets that far, it costs nothing. A goal that is stopped while it makes its plan can still cost 1 credit, because the plan is finished first. Goals that you type on the desktop are free, and so is stopping. The first 100 takeovers and goals of agents in a month are free. You pay the model services yourself, as always.
+
 ## Remove a phone
 
 Choose the phone, open **Settings** and click **Remove this phone**. A task that is under way ends, and the phone's activity and pictures on this computer are deleted. Your apps and data on the phone stay. Then turn off USB debugging on the phone.
@@ -72,7 +131,7 @@ Text and pictures of the phone's screen, and sound it plays when the agent liste
 
 All of this can include names, messages and anything else that is on the screen. While an app that you did not tick is in front, the agent sends only its name, except for the system's own permission windows. The terms of both services apply. **Settings** shows their addresses; the app has no choice of other services.
 
-**Nothing of this goes to Unstuck:** no goal, text, picture or sound, and no question of the agent or your answer. Questions show on this computer only, not as an alert on your phone.
+**Nothing of this goes to Unstuck:** no goal, text, picture or sound, and no question of the agent or your answer. When [an agent of yours](#let-your-agent-use-this-computer) starts a goal, the goal, its progress and its result travel between that agent and this computer, encrypted with the device key. Unstuck Cloud can't read them; it only counts that there was a goal. Questions show on this computer only, not as an alert on your phone.
 
 These stay on this computer: the live picture, and the logs and pictures of questions, until you click **Delete logs and pictures** in the device's settings.
 
