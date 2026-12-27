@@ -350,8 +350,6 @@ const LOOK_AGAIN_MS = 3000;
 
 /** Longer than this, what ends the person's turn does not wait for their input. */
 const INPUT_WAIT_MS = 3000;
-/** A picture that comes sooner after an input can have been taken before it. */
-const PICTURE_TAKES_MS = 300;
 /** Longer than this, a pause that was to end does not keep the buttons away. */
 const RESUME_TAKES_MS = 5000;
 
@@ -371,9 +369,10 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   let last = 0;
   /** The last input is on its way. */
   let inputSent: Promise<void> = Promise.resolve();
-  let inputAt = -Infinity;
-  /** The device still works on what was typed. Ends with a picture: the engine takes none while more input waits. */
-  let working: { done: Promise<void>; end: () => void } | null = null;
+  /** The device can still work on what was typed. */
+  let isTyping = false;
+  /** Called when the engine tells the focus. */
+  let focusTold: (() => void) | null = null;
   /** A resume that waits for the input. */
   let pendingResume: { done: Promise<void>; callOff: () => void } | null = null;
   let resumeTakesLong: ReturnType<typeof setTimeout> | undefined;
@@ -401,11 +400,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
       // Everything arrives in order, so a lower number is not a late picture but a new count.
       if (event.n === last) return;
       last = event.n;
-      if (performance.now() - inputAt >= PICTURE_TAKES_MS) {
-        working?.end();
-        working = null;
-      }
-    }
+    } else if (event.t === 'focus') focusTold?.();
     const wasPaused = state.status?.paused;
     setState(reduceCuEvent(state, event));
     if (event.t === 'status' && !event.paused) {
@@ -440,18 +435,27 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     clearTimeout(timer);
   }
 
+  /** Until the device has done all input. Letting go of no button does nothing there, but the engine tells the focus after it. Pictures come at any time. */
+  async function inputDone(): Promise<void> {
+    await inputSent;
+    const told = new Promise<void>((resolve) => void (focusTold = resolve));
+    await transport.send({ t: 'mouse', action: 'up', x: 0, y: 0, button: 'left' }).catch(() => undefined);
+    await told;
+  }
+
   function resume(how: NonNullable<CuState['resuming']> = 'resume'): Promise<void> {
     if (pendingResume) return pendingResume.done;
     // At the end of a pause the engine drops the input that it has not come to. After an answer it does not.
     const isHeld = state.status?.takeover && state.status.state === 'agent';
-    const input = isHeld ? inputSent.then(() => working?.done) : inputSent;
+    const input = isHeld && isTyping ? inputDone() : inputSent;
     let stopWaiting = () => undefined as void;
     const calledOff = new Promise<void>((resolve) => void (stopWaiting = resolve));
     const mine = {
       done: waitFor(Promise.race([input, calledOff])).then(async () => {
         if (pendingResume !== mine) return;
         pendingResume = null;
-        working = null;
+        isTyping = false;
+        focusTold = null;
         const { pausedByTakeover } = state;
         setState({ ...state, pausedByTakeover: false });
         try {
@@ -614,11 +618,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     takeOver,
 
     input(input) {
-      if (input.t !== 'key' || input.action === 'down') inputAt = performance.now();
-      if (!working && (input.t === 'text' || (input.t === 'key' && input.action === 'down'))) {
-        let end = () => undefined as void;
-        working = { done: new Promise((resolve) => void (end = resolve)), end: () => end() };
-      }
+      if (input.t === 'text' || (input.t === 'key' && input.action === 'down')) isTyping = true;
       inputSent = inputSent.then(() => transport.send(input)).catch(() => undefined);
       return inputSent;
     },

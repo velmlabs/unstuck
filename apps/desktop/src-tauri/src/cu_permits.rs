@@ -48,8 +48,10 @@ const NOT_ASKED: &str =
     "terima kasih,kotak masuk,kotak keluar,surat masuk,surat keluar,address book";
 /// "Order" as the first word of a button, but "message" after others.
 const ORDER_OR_MESSAGE: &str = "pesan";
+/// How the engine begins the list of texts when the person had copied one of them. Such a yes is for that text only.
+const COPIED: &str = "\nWhat was copied, and other text:\n";
 /// A button with nothing else on it does not say what it does.
-const BARE_YES: [&str; 9] = [
+const BARE_YES: [&str; 21] = [
     "ok",
     "okay",
     "yes",
@@ -59,6 +61,18 @@ const BARE_YES: [&str; 9] = [
     "proceed",
     "lanjut",
     "lanjutkan",
+    "iya",
+    "next",
+    "berikutnya",
+    "done",
+    "selesai",
+    "submit",
+    "apply",
+    "terapkan",
+    "finish",
+    "complete",
+    "go",
+    "proses",
 ];
 
 /// A message about permissions. The engine answers them in the order in which they came.
@@ -184,7 +198,8 @@ pub fn is_offered(question: &Value) -> bool {
         return false;
     };
     let asked = question["text"].as_str().unwrap_or_default();
-    ![always, asked].into_iter().any(is_always_asked)
+    let details = question["details"].as_str().unwrap_or_default();
+    !details.contains(COPIED) && ![always, asked].into_iter().any(is_always_asked)
 }
 
 /// Takes the "always" out of a question about something that has to be asked each time.
@@ -363,6 +378,18 @@ mod tests {
             "Lanjut",
             "Lanjutkan",
             "Ya, lanjutkan",
+            "Iya",
+            "Next",
+            "Berikutnya",
+            "Done",
+            "Selesai",
+            "Submit",
+            "Apply",
+            "Terapkan",
+            "Finish",
+            "Complete",
+            "Go",
+            "Proses",
             // A harmless name does not cover what else is there.
             "Hapus kotak masuk",
             "Terima kasih, setuju",
@@ -375,11 +402,18 @@ mod tests {
         }
         // The question is cut when it is long, and one of the two is enough.
         let mut question = on("Buy", "Notes");
-        question["text"] = "Allow plan6 to tap \"Next\"?".into();
+        question["text"] = "Allow plan6 to tap \"Save\"?".into();
         assert!(!is_offered(&question));
-        let mut question = on("Next", "Notes");
+        let mut question = on("Save", "Notes");
         question["text"] = "Allow plan6 to delete it?".into();
         assert!(!is_offered(&question));
+        // As `owner.rs` of the engine writes what the person had copied themselves.
+        let mut question = on("Save", "Notes");
+        question["details"] = "The agent wants to tap \"Save\"\nin Notes\n\nWhat was copied, and other text:\n  code 4471\n".into();
+        assert!(!is_offered(&question));
+        question["details"] =
+            "Text on the screen:\n  What was copied, and other text:\n  code 4471\n".into();
+        assert!(is_offered(&question));
         let key = json!({ "text": "Allow plan6 to press delete?", "always": { "text": "press delete in Notes" } });
         assert!(!is_offered(&key));
     }
@@ -391,13 +425,12 @@ mod tests {
             "Send",
             "Post",
             "Share",
-            "Next",
+            "Next chapter",
             "Reply",
             "Simpan",
             "Kirim",
             "Kirim pesan",
             "Bagikan",
-            "Berikutnya",
             "Posting",
             "Reorder",
             "Display",

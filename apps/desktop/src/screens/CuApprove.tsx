@@ -26,6 +26,15 @@ function pictureSource(picture: string | undefined): string | null {
   return null;
 }
 
+const COPIED = 'What was copied, and other text';
+
+/** The details, and what the person had copied themselves. The engine indents all texts, so none of them can begin with its label. */
+function withoutCopied(details: string): [string, string | null] {
+  const label = `\n${COPIED}:\n`;
+  const at = details.indexOf(label);
+  return at < 0 ? [details, null] : [details.slice(0, at), details.slice(at + label.length).replace(/^ {2}/gm, '')];
+}
+
 function useSecondsLeft(askedAt: number, seconds: number): number {
   const end = askedAt + seconds * 1000;
   const [now, setNow] = useState(Date.now);
@@ -95,6 +104,7 @@ function Once({ bridge, question, over, time, onAlways }: StepProps & { onAlways
   const [isTall, setIsTall] = useState(false);
   const disabled = !ready || sent || over;
   const picture = pictureSource(question.picture);
+  const [details, copied] = withoutCopied(question.details);
   const decide = (decision: 'once' | 'deny') => void answer(() => bridge.approve(question.id, decision));
 
   return (
@@ -112,7 +122,13 @@ function Once({ bridge, question, over, time, onAlways }: StepProps & { onAlways
             onLoad={({ currentTarget: img }) => setIsTall(img.naturalHeight > img.naturalWidth)}
           />
         ) : null}
-        <pre className="code-block">{question.details}</pre>
+        <pre className="code-block">{details}</pre>
+        {copied === null ? null : (
+          <section aria-label={COPIED} className="stack">
+            <h2>{COPIED}</h2>
+            <pre className="code-block">{copied}</pre>
+          </section>
+        )}
       </div>
       <Failed error={error} />
       <div className="between">

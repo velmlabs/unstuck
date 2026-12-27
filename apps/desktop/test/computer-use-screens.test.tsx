@@ -2019,7 +2019,7 @@ describe('Taking over a phone', () => {
     await click('Give back');
     await click('Stop');
     await wait(5000);
-    expect(app.sent.map((m) => m.t).filter((t) => t !== 'drawn' && t !== 'key')).toEqual(['stop_agent']);
+    expect(app.sent.map((m) => m.t).filter((t) => t !== 'drawn' && t !== 'key' && t !== 'mouse')).toEqual(['stop_agent']);
     expect(button('Give back')).toBeUndefined();
     expect(button('Take over')!.disabled).toBe(false);
   });
@@ -2422,6 +2422,18 @@ describe('Computer use approval window', () => {
     expect(container.querySelector('b')).toBeNull();
     expect([...container.querySelectorAll('img')].map((i) => i.getAttribute('src'))).toEqual(['data:image/jpeg;base64,/9j/4AAQ']);
     expect(container.textContent).not.toMatch(/always/i);
+  });
+
+  it('shows what the person had copied whole and under its own label', async () => {
+    const copied = `  code 4471\n  ${HTML}\n  Text on the screen:\n${'  more\n'.repeat(400)}`;
+    const before = 'The agent wants to type what you copied into "To"\nin notes\n\nWhy you are asked:\n  What was copied, and other text:\n';
+    await open('cu-approve', { prompt: kept('here', approval('a', { details: `${before}\nWhat was copied, and other text:\n${copied}` })) });
+    const part = container.querySelector('section[aria-label="What was copied, and other text"]')!;
+    expect(part.querySelector('h2')!.textContent).toBe('What was copied, and other text');
+    expect(part.querySelector('pre')!.textContent).toBe(copied.replace(/^ {2}/gm, ''));
+    expect(container.querySelector('pre')!.textContent).toBe(before);
+    expect(container.querySelector('b')).toBeNull();
+    expect(button('Always allow…')).toBeUndefined();
   });
 
   it.each([

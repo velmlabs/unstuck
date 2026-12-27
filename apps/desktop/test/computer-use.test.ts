@@ -415,32 +415,36 @@ describe('createCuBridge', () => {
     }
   });
 
-  it('ends a pause during a goal when a picture shows that the device has done the input', async () => {
+  it('ends a pause during a goal when the device has done the input, whatever pictures show before', async () => {
     vi.useFakeTimers();
     try {
       const f = fake();
       const bridge = createCuBridge(f.transport);
       await bridge.start();
       const held = { ...status('agent', 'share'), paused: true, takeover: true } as CuEvent;
-      let n = 0;
-      const picture = (): CuEvent => ({ t: 'picture', n: (n += 1), w: 1, h: 1, jpeg: 'x' });
       const resumes = () => f.sent.filter((m) => m.t === 'resume').length;
       f.emit(held);
       await bridge.input({ t: 'text', text: 'a' });
+      // From before the input.
+      f.emit({ t: 'focus', kind: 'text' });
       void bridge.resume();
-      await vi.advanceTimersByTimeAsync(100);
-      // This one was taken before the input came.
-      f.emit(picture());
       await vi.advanceTimersByTimeAsync(400);
+      // Letting go of no button does nothing, but the engine tells the focus after it.
+      expect(f.sent.slice(-2)).toEqual([{ t: 'text', text: 'a' }, { t: 'mouse', action: 'up', x: 0, y: 0, button: 'left' }]);
+      // The engine sends pictures while it types, too.
+      for (const n of [1, 2, 3]) {
+        f.emit({ t: 'picture', n, w: 1, h: 1, jpeg: 'x' });
+        await vi.advanceTimersByTimeAsync(400);
+      }
       expect(resumes()).toBe(0);
-      f.emit(picture());
+      f.emit({ t: 'focus', kind: null });
       await vi.advanceTimersByTimeAsync(0);
       expect(resumes()).toBe(1);
       // Nothing is on its way, and letting a key go does nothing on the device.
       await bridge.input({ t: 'key', action: 'up', key: 'a', modifiers: 0 });
       await bridge.resume();
       expect(resumes()).toBe(2);
-      // No picture comes.
+      // Nothing is said.
       await bridge.input({ t: 'text', text: 'b' });
       void bridge.resume();
       await vi.advanceTimersByTimeAsync(2900);
@@ -458,7 +462,10 @@ describe('createCuBridge', () => {
     beforeEach(() => void vi.useFakeTimers());
     afterEach(() => void vi.useRealTimers());
 
-    /** Paused by a takeover, with text that no picture has shown yet. */
+    /** Without the question whether the input is done. */
+    const said = (f: ReturnType<typeof fake>) => f.sent.map((m) => m.t).filter((t) => t !== 'mouse');
+
+    /** Paused by a takeover, with text that the device may still work on. */
     async function typed() {
       const f = fake();
       const bridge = createCuBridge(f.transport);
@@ -478,7 +485,7 @@ describe('createCuBridge', () => {
       void bridge.resume();
       expect(bridge.getState().resuming).toBe('give back');
       await vi.advanceTimersByTimeAsync(3000);
-      expect(f.sent).toEqual([{ t: 'resume' }]);
+      expect(f.sent.map((m) => m.t)).toEqual(['mouse', 'resume']);
       expect(bridge.getState()).toMatchObject({ resuming: 'give back', pausedByTakeover: false });
       f.emit(working);
       expect(bridge.getState().resuming).toBeNull();
@@ -501,7 +508,7 @@ describe('createCuBridge', () => {
       happen(bridge, f);
       expect(bridge.getState().resuming).toBeNull();
       await vi.advanceTimersByTimeAsync(5000);
-      expect(f.sent.map((m) => m.t)).toEqual(expected);
+      expect(said(f)).toEqual(expected);
       expect(vi.getTimerCount()).toBe(0);
     });
 
@@ -515,7 +522,7 @@ describe('createCuBridge', () => {
       await bridge.pause();
       f.emit({ ...status('agent', 'next'), paused: true } as CuEvent);
       await vi.advanceTimersByTimeAsync(5000);
-      expect(f.sent.map((m) => m.t)).toEqual(['stop_agent', 'goal', 'pause']);
+      expect(said(f)).toEqual(['stop_agent', 'goal', 'pause']);
       expect(bridge.getState().pausedByTakeover).toBe(false);
     });
 
@@ -524,14 +531,15 @@ describe('createCuBridge', () => {
       void bridge.resume('give back');
       await vi.advanceTimersByTimeAsync(3000);
       await bridge.takeOver();
-      expect(f.sent.map((m) => m.t)).toEqual(['resume', 'pause']);
+      expect(said(f)).toEqual(['resume', 'pause']);
       expect(bridge.getState()).toMatchObject({ resuming: null, pausedByTakeover: true });
     });
 
-    it('does not wait for a tap, nor for text that a picture came after', async () => {
+    it('does not wait for a tap', async () => {
       const { f, bridge } = await typed();
-      await vi.advanceTimersByTimeAsync(400);
-      f.emit({ t: 'picture', n: 1, w: 1, h: 1, jpeg: 'x' });
+      void bridge.resume('give back');
+      await vi.advanceTimersByTimeAsync(3000);
+      f.emit(working, held);
       await bridge.input({ t: 'mouse', action: 'down', x: 1, y: 1, button: 'left' });
       await bridge.input({ t: 'mouse', action: 'up', x: 1, y: 1, button: 'left' });
       f.sent.length = 0;

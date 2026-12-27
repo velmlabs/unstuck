@@ -1386,7 +1386,8 @@ body {
   container-type: inline-size;
 }
 
-.storage h2 {
+.storage h2,
+.cu-question-body h2 {
   margin: 0;
   font-size: 15px;
 }

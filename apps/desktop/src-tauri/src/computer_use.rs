@@ -247,6 +247,7 @@ impl CuReports {
     /// goal. `None` when it says no more than that it knows none.
     fn sort_out(&self, mut ev: Value) -> Option<Value> {
         cu_permits::offer_only_what_can_be_undone(&mut ev);
+        name_the_nameless(&mut ev);
         let mut kept = lock(&self.0);
         let mut said = cu_permits::said(&ev, kept.permits_asked.front());
         if said == Said::Unknown && kept.knows_permits == Some(true) {
@@ -825,6 +826,52 @@ fn of_device(device: &str, ev: &Value) -> Value {
         }
     }
     ev
+}
+
+/// What an app without a name is called. The engine gives the app that started it none, so it is mostly this one.
+const NAMELESS: &str = "an app without a name";
+
+/// The engine leaves a gap in its words where such an app is meant.
+fn name_the_nameless(ev: &mut Value) {
+    if let Some(details) = ev["details"].as_str() {
+        // Its second line. What follows can come from the screen.
+        if let Some((what, rest)) = details.split_once("\nin ") {
+            let is_nameless = rest.is_empty() || rest.starts_with(['\n', ',']);
+            if is_nameless && !what.contains('\n') {
+                ev["details"] = format!("{what}\nin {NAMELESS}{rest}").into();
+            }
+        }
+    }
+    if let Some(text) = ev["text"].as_str() {
+        let gaps = [
+            (" is on screen", "An app without a name is on screen"),
+            (
+                "Planning again:  is on screen",
+                "Planning again: An app without a name is on screen",
+            ),
+            (
+                "Not done:  is on screen",
+                "Not done: An app without a name is on screen",
+            ),
+            (
+                "the answer came from another window, so  was",
+                "the answer came from another window, so an app without a name was",
+            ),
+            (
+                "Did: brought  to the front",
+                "Did: brought an app without a name to the front",
+            ),
+        ];
+        let gap = gaps
+            .iter()
+            .find_map(|(gap, whole)| Some((text.strip_prefix(gap)?, whole)));
+        if let Some((rest, whole)) = gap {
+            ev["text"] = format!("{whole}{rest}").into();
+        }
+    }
+    if let Some(apps) = ev.get_mut("apps").and_then(Value::as_array_mut) {
+        apps.retain(|app| app["name"] != "");
+    }
 }
 
 /// The live picture, where its text boxes are, and names of files are for the main window only. This holds because each
@@ -1683,6 +1730,33 @@ mod tests {
         for ev in [status("ready"), question("1"), json!("no type")] {
             assert_eq!(receiver(&ev), EventTarget::any(), "{ev}");
         }
+    }
+
+    /// The engine has no name for the app that started it, which is this one.
+    #[test]
+    fn an_app_without_a_name_reads_well() {
+        for (field, said, shown) in [
+            ("details", "The agent wants to press home\nin \n\nWhy", "The agent wants to press home\nin an app without a name\n\nWhy"),
+            ("details", "The agent wants to press home\nin , on the device \"a\"\n", "The agent wants to press home\nin an app without a name, on the device \"a\"\n"),
+            ("details", "The agent wants to press home\nin notes\nin \n", "The agent wants to press home\nin notes\nin \n"),
+            ("text", "Planning again:  is on screen and is not an allowed app. Open an allowed app first.", "Planning again: An app without a name is on screen and is not an allowed app. Open an allowed app first."),
+            ("text", " is on screen, so nothing was listened to.", "An app without a name is on screen, so nothing was listened to."),
+            ("text", "Planning again: notes is on screen, so this could not be read: x", "Planning again: notes is on screen, so this could not be read: x"),
+            ("text", "the answer came from another window, so  was brought back", "the answer came from another window, so an app without a name was brought back"),
+            ("text", "Did: brought  to the front, whose notification says \"x\"", "Did: brought an app without a name to the front, whose notification says \"x\""),
+            ("text", "Did: type \"so  was brought back\" into \"To\"", "Did: type \"so  was brought back\" into \"To\""),
+        ] {
+            let mut ev = json!({ "t": "x", field: said });
+            name_the_nameless(&mut ev);
+            assert_eq!(ev, json!({ "t": "x", field: shown }));
+        }
+        let mut ev = json!({ "t": "apps", "apps": [{ "name": "" }, { "name": "notes" }] });
+        name_the_nameless(&mut ev);
+        assert_eq!(ev["apps"], json!([{ "name": "notes" }]));
+        // Everything from the engine goes through it.
+        let kept = CuReports::default();
+        let ev = kept.sort_out(json!({ "t": "activity", "at": 1, "text": " is on screen" }));
+        assert_eq!(ev.unwrap()["text"], "An app without a name is on screen");
     }
 
     #[test]
