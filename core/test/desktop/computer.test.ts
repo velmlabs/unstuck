@@ -75,9 +75,14 @@ describe('openComputer', () => {
 
     const silent = await fakeComputer({ onOpen: () => {} });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const { setTimeout } = globalThis;
+    let timers = 0;
+    globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => (timers++, setTimeout(...args))) as typeof setTimeout;
     const opening = error(openComputer(options(silent)));
     while (!silent.sessions.length) await new Promise((r) => setImmediate(r));
-    for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+    // One timer for the connection, and the one for the first status only when that is up: later on a busy machine.
+    while (timers < 2) await new Promise((r) => setImmediate(r));
+    globalThis.setTimeout = setTimeout;
     await vi.advanceTimersByTimeAsync(20_000);
     expect((await opening).code).toBe('desktop_offline');
     expect(silent.sessions).toHaveLength(0);
