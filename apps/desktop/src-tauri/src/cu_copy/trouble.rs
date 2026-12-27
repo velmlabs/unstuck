@@ -13,6 +13,7 @@ const COMPUTER_FULL: &str =
     "This computer's disk is full: less than 100 MB is free. Make space on it and try once more.";
 const STOOD_STILL: &str = "Nothing moved for 5 minutes, so copying was ended. What has arrived stays. The next copy may compare all files first, which takes longer.";
 const CUT: &str = "A file from the phone did not arrive whole here. The next copy brings it once more, with \"(phone)\" in its name.";
+const CUT_THERE: &str = "A file on the phone is not whole, although it looks so. That happens when the phone was full. Restart the phone and copy once more; the file here stays.";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Trouble {
@@ -26,6 +27,8 @@ pub enum Trouble {
     StoodStill,
     /// A file here is shorter than on the phone.
     Cut,
+    /// Only the memory of the phone still has all of a file, not its disk.
+    CutThere,
 }
 
 impl Trouble {
@@ -39,6 +42,7 @@ impl Trouble {
             Self::ComputerFull => COMPUTER_FULL,
             Self::StoodStill => STOOD_STILL,
             Self::Cut => CUT,
+            Self::CutThere => CUT_THERE,
         }
     }
 }

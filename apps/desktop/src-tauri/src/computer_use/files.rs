@@ -1277,6 +1277,7 @@ pub(crate) mod tests {
             Trouble::ComputerFull,
             Trouble::StoodStill,
             Trouble::Cut,
+            Trouble::CutThere,
         ] {
             // It must be true, and helps nobody without a way out.
             assert!(!why.text().contains("The rest is copied"));

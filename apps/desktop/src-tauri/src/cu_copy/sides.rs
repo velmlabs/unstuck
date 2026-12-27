@@ -12,6 +12,8 @@ use crate::cu_storage::in_time;
 const PATIENCE: Duration = Duration::from_secs(5);
 /// With less than this on one side nothing is copied. Android itself says that its storage is full a little later.
 const LEAST: u64 = 100_000_000;
+/// Bytes. Where files lie in blocks, some may be counted in another way.
+const SMALL: u64 = 64 * 1024;
 /// The engine writes each file into one with this name first, on both sides.
 const PART: &str = ".plan6-part";
 
@@ -140,6 +142,21 @@ impl Both {
         }
     }
 
+    /// When a phone is full, it takes in files whose end its disk does not have. They look whole until it starts again;
+    /// then they are shorter, and would count as newer than the ones here.
+    fn has_cut_file(&self, wanted: &dyn Fn() -> bool) -> bool {
+        // Small numbers: its shell counts with 32 bits. `%b` is in blocks of 512 bytes.
+        let cmd = format!(
+            "find {} -type f -size +{SMALL}c -size -{}c -exec stat -c '%b %s' {{}} + 2>/dev/null | \
+             while read b s; do if [ $((b / 2 + {})) -lt $((s / 1024)) ]; then echo cut; break; fi; done",
+            self.there(),
+            self.most,
+            SMALL / 1024,
+        );
+        let said = self.ask(&["shell", "-T", &cmd], wanted);
+        said.is_some_and(|said| said.out.trim() == "cut")
+    }
+
     fn free_here_soon(&self) -> Option<u64> {
         let here = self.here.clone();
         in_time(&self.here, "space", PATIENCE, move || free_here(&here)).flatten()
@@ -183,7 +200,11 @@ impl Sides for Both {
     fn after(&self, sent: bool, wanted: &dyn Fn() -> bool) -> Result<(), Trouble> {
         self.check_connected(wanted)?;
         let there = self.free_there(sent, wanted)?;
-        enough(self.free_here_soon(), there)
+        enough(self.free_here_soon(), there)?;
+        if self.has_cut_file(wanted) {
+            return Err(Trouble::CutThere);
+        }
+        Ok(())
     }
 }
 
@@ -291,6 +312,22 @@ Otherwise check for a confirmation dialog on your device.' >&2; exit 1";
             ..rig.phone("", "", "")
         };
         assert_eq!(no_adb.after(false, &always), Err(Trouble::NotConnected));
+    }
+
+    #[test]
+    fn a_file_that_only_the_memory_of_the_phone_has_is_noticed() {
+        let rig = Rig::new("cut there");
+        for (found, trouble) in [
+            ("echo cut", Err(Trouble::CutThere)),
+            ("true", Ok(())),
+            // Nobody knows.
+            ("exit 1", Ok(())),
+        ] {
+            for sent in [false, true] {
+                let phone = rig.phone(CONNECTED, PLENTY, found);
+                assert_eq!(phone.after(sent, &always), trouble, "{found}");
+            }
+        }
     }
 
     #[test]
@@ -432,6 +469,19 @@ cat '{}/there'",
         phone.on_phone = "Unstuck".into();
         assert!(phone.look().signs[1].is_some());
         assert_eq!(phone.before(&always), Ok(()));
+        assert!(!phone.has_cut_file(&always), "not there");
+        phone.on_phone = "DCIM/Camera".into();
+        fs::write(there.join("whole"), [1; 300_000]).unwrap();
+        fs::write(there.join("small"), "x").unwrap();
+        assert!(!phone.has_cut_file(&always));
+        // More than it has on the disk, which is what a full phone leaves behind.
+        File::create(there.join("cut"))
+            .unwrap()
+            .set_len(400_000)
+            .unwrap();
+        assert!(!phone.has_cut_file(&always), "too large to be copied");
+        phone.most = 500_000_000;
+        assert!(phone.has_cut_file(&always));
         let space = phone.free_there(true, &always).unwrap().unwrap();
         let real = free_here(&rig.0).unwrap();
         assert!(space.abs_diff(real) < 1_000_000_000, "{space} {real}");
