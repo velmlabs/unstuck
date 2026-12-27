@@ -239,9 +239,9 @@ jobs:
         if: matrix.triple == 'aarch64-apple-darwin'
         working-directory: apps/desktop/src-tauri
         run: cargo test --lib
-      # Which folders may be shared, and links to folders, work differently on Windows. A test program has no manifest of
+      # Which folders may be shared, links to folders, and ending a copy with its adb work differently on Windows. A test program has no manifest of
       # its own, and without this one Windows cannot start it: Tauri needs the newer common controls.
-      - name: Rust tests of folders and links (Windows)
+      - name: Rust tests of folders, links and copies (Windows)
         if: runner.os == 'Windows'
         # It has never run, so it may not hold up a release. Remove this line after the first green run.
         continue-on-error: true
@@ -253,7 +253,7 @@ jobs:
             "-Clink-arg=/MANIFEST:EMBED"
             "-Clink-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
           ) -join [char]0x1f
-          cargo test --lib --target $env:TRIPLE -- cu_storage deleting_the_logs_deletes_a_link_to_a_folder
+          cargo test --lib --target $env:TRIPLE -- cu_storage cu_copy deleting_the_logs_deletes_a_link_to_a_folder
       # Launch what people download, not the build folder: the app must find its engines where the installer puts them.
       - name: Check the installed app starts its engine (macOS)
         if: runner.os == 'macOS'

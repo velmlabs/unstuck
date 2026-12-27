@@ -2,7 +2,7 @@
 //! program says holds names of files and folders: it is for the person only and never goes into a log.
 
 use std::collections::BTreeMap;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
@@ -14,6 +14,9 @@ use crate::computer_use::{hide_serial, lock, read_lines, signal, CuSpawn, DRAIN,
 use crate::sidecar::{exit_detail, remember_stderr};
 
 pub(crate) mod record;
+mod tree;
+
+use tree::Tree;
 
 /// A copy that takes longer is ended.
 const MOST_TIME: Duration = Duration::from_secs(30 * 60);
@@ -90,7 +93,7 @@ struct State {
 pub(crate) struct Current {
     cancelled: AtomicBool,
     /// While it runs.
-    program: Mutex<Option<Child>>,
+    program: Mutex<Option<Tree>>,
 }
 
 impl Current {
@@ -98,29 +101,13 @@ impl Current {
     pub fn cancel(&self) {
         self.cancelled.store(true, SeqCst);
         if let Some(program) = lock(&self.program).as_mut() {
-            kill(program);
+            program.kill();
         }
     }
 
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(SeqCst)
     }
-}
-
-/// With its `adb`, which could go on for as long as a large file takes. adb's own server is not in its group.
-#[cfg(unix)]
-fn kill(program: &mut Child) {
-    use rustix::process::{kill_process_group, Pid, Signal};
-    if let Some(group) = i32::try_from(program.id()).ok().and_then(Pid::from_raw) {
-        let _ = kill_process_group(group, Signal::KILL);
-    }
-    let _ = program.kill();
-}
-
-/// As with the engine, an `adb` that it has just started ends by itself.
-#[cfg(not(unix))]
-fn kill(program: &mut Child) {
-    let _ = program.kill();
 }
 
 /// The right to copy for one phone, until it is dropped.
@@ -213,7 +200,7 @@ enum Said {
     Error(Vec<u8>),
 }
 
-fn start(spawn: &CuSpawn) -> std::io::Result<(Child, Receiver<Said>)> {
+fn start(spawn: &CuSpawn) -> std::io::Result<(Tree, Receiver<Said>)> {
     let mut command = Command::new(&spawn.program);
     command
         .args(&spawn.args)
@@ -224,10 +211,9 @@ fn start(spawn: &CuSpawn) -> std::io::Result<(Child, Receiver<Said>)> {
     if let Some(path) = &spawn.path {
         command.env("PATH", path);
     }
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     without_console(&mut command);
-    let mut child = command.spawn()?;
+    let mut tree = Tree::start(&mut command)?;
+    let child = tree.program();
     let (tx, said) = sync_channel(64);
     if let Some(stdout) = child.stdout.take() {
         let tx = tx.clone();
@@ -236,7 +222,7 @@ fn start(spawn: &CuSpawn) -> std::io::Result<(Child, Receiver<Said>)> {
     if let Some(stderr) = child.stderr.take() {
         thread::spawn(move || read_lines(stderr, |line| tx.send(Said::Error(line)).is_ok()));
     }
-    Ok((child, said))
+    Ok((tree, said))
 }
 
 impl Turn {
@@ -293,7 +279,7 @@ impl Turn {
             }
             let now = Instant::now();
             if gone_by.is_none() && (now >= deadline || self.is_cancelled()) {
-                kill(child);
+                child.kill();
                 gone_by = Some(now + KILL_WAIT);
             }
             if gone_by.is_some_and(|gone_by| now >= gone_by) {
@@ -504,21 +490,16 @@ pub(crate) mod tests {
         let (copies, copier) = (Arc::new(Copies::default()), Copier::new());
         let spawn = copier.spawn();
         thread::scope(|scope| {
-            // On Windows, as with the engine, only the program itself.
             let mut two = copier.spawn();
-            if cfg!(unix) {
-                two.args.push("with another one".into());
-            }
+            two.args.push("with another one".into());
             let copies = &copies;
             let copy = scope.spawn(move || copies.run("phone-1", &two));
             let copying = copier.started();
-            let other = cfg!(unix).then(|| copier.started());
+            let other = copier.started();
             copies.stop("phone-1");
             assert_eq!(copy.join().unwrap(), Err(CopyError::Cancelled));
             copying.wait_gone();
-            if let Some(other) = other {
-                other.wait_gone();
-            }
+            other.wait_gone();
         });
         // One that was ended before its program started starts none.
         let turn = copies.begin("phone-1").unwrap();

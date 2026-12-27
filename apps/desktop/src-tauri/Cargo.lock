@@ -5364,6 +5364,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "toml",
+ "windows-sys 0.61.2",
  "xattr",
 ]
 
