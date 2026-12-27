@@ -260,7 +260,8 @@ fn save_change<R: Runtime>(
         return Err(CHANGED.into());
     }
     let stored = &mut list.get_mut(id)?.storage.shared;
-    if stored.as_ref() != Some(&shared) {
+    let folders = |shared: &Shared| (shared.here(), shared.on_phone.clone());
+    if stored.as_ref().map(folders) != Some(folders(&shared)) {
         // Before it is saved: with notes about another folder the next copy could replace newer files with older ones.
         forget_copied(&engine_dir(&data_dir(app)?, id)).map_err(|_| NOT_FORGOTTEN)?;
     }

@@ -361,24 +361,21 @@ fn what_was_copied_before_is_forgotten_with_the_folder() {
     let (first, second) = (rig.home.make("first"), rig.home.make("second"));
     assert_eq!(rig.choose(&Person::picks(&first)), Ok(true));
     type Change<'a> = &'a dyn Fn() -> Result<bool, String>;
-    let changes: [(&str, Change); 4] = [
-        ("on", &|| rig.share(true, &nobody())),
+    let changes: [(&str, Change); 2] = [
         ("here", &|| rig.choose(&Person::picks(&second))),
         ("on the phone", &|| rig.on_phone("DCIM")),
-        ("on again", &|| {
-            rig.share(false, &nobody())?;
-            rig.share(true, &nobody())
-        }),
     ];
     for (what, change) in changes {
         let notes = note_a_copy(&rig);
         assert_eq!(change(), Ok(true), "{what}");
         assert!(!notes.exists(), "{what}");
     }
-    // Nothing is copied from now on, so they do no harm, and this has to work always.
+    // The same folders again: a file that was deleted on one side must not come back.
     let notes = note_a_copy(&rig);
-    assert_eq!(rig.share(false, &nobody()), Ok(true));
-    assert!(notes.exists());
+    for on in [true, false, true] {
+        assert_eq!(rig.share(on, &nobody()), Ok(true));
+        assert!(notes.exists(), "{on}");
+    }
 }
 
 #[test]
@@ -391,7 +388,6 @@ fn a_folder_is_not_changed_when_the_last_copy_cannot_be_forgotten() {
     std::fs::create_dir(&notes).unwrap();
     let before = rig.file();
     let refused = || Err(NOT_FORGOTTEN.to_string());
-    assert_eq!(rig.share(true, &nobody()), refused());
     let second = rig.home.make("second");
     assert_eq!(rig.choose(&Person::picks(&second)), refused());
     assert_eq!(rig.on_phone("DCIM"), refused());
@@ -436,6 +432,29 @@ fn write(file: &Path, text: &str, seconds: u64) {
     let time = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
     let file = std::fs::File::options().write(true).open(file).unwrap();
     file.set_modified(time).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_was_deleted_stays_deleted_after_sharing_was_off() {
+    let Some(real) = RealRig::new("real off") else {
+        return;
+    };
+    let RealRig { rig, phone } = &real;
+    let first = rig.home.make("first");
+    assert_eq!(rig.choose(&Person::picks(&first)), Ok(true));
+    assert_eq!(rig.share(true, &nobody()), Ok(true));
+    write(&first.join("Unstuck/a.txt"), "a", 1_000);
+    write(&first.join("Unstuck/b.txt"), "b", 1_000);
+    real.copy();
+    std::fs::remove_file(phone.join("Unstuck/a.txt")).unwrap();
+    std::fs::remove_file(first.join("Unstuck/b.txt")).unwrap();
+    assert_eq!(rig.share(false, &nobody()), Ok(true));
+    assert_eq!(rig.share(true, &nobody()), Ok(true));
+    let copied = real.copy();
+    assert_eq!(copied, crate::cu_copy::Copied::default());
+    assert!(!phone.join("Unstuck/a.txt").exists());
+    assert!(!first.join("Unstuck/b.txt").exists());
 }
 
 #[cfg(target_os = "linux")]
