@@ -36,7 +36,7 @@ The program ends by itself when its input closes. After `quit` it takes at most 
 | `apps` | `apps`: `name`, `allowed`, `commands` | Answer to `apps`. `commands`: it can run commands, so everything in it needs a yes |
 | `picture` | `n`, `w`, `h`, `jpeg` | The live picture. `w` and `h` are the size of the device's screen, which can be more than the JPEG has. One comes whenever the screen changed, about 0.3 s later, also while a model thinks, a step is being done or a question is open. An unchanged screen is sent again every 5 s. Through Appium, pictures come only when the agent looks itself |
 | `fields`, `focus` | as in Unstuck's viewer | Where text boxes are and which one has the cursor, never what is in them. For the keyboard on a touch screen |
-| `error` | `error`, `detail` | `busy`, `bad_message`, `too_late` (that question is no longer open), `device`, `models` (such as a missing key), `failed` |
+| `error` | `error`, `detail` (one of our fixed sentences; the real error is in the log in `runs`) | `busy`, `bad_message`, `too_late` (that question is no longer open), `device`, `models` (such as a missing key), `failed` |
 
 The order can surprise:
 

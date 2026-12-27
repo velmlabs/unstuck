@@ -69,6 +69,7 @@ impl Desk for Here {
     fn kind(&self) -> &'static str { system::KIND }
     fn area(&mut self) -> Result<Area, String> { self.system()?.area() }
     fn windows(&mut self) -> Result<Vec<Win>, String> { self.system()?.windows() }
+    fn housed(&mut self) -> Result<Vec<u32>, String> { self.system()?.housed() }
     fn front(&mut self) -> Result<Option<u64>, String> { self.system()?.front() }
     fn nodes(&mut self, pid: u32) -> Result<Nodes<Self::Handle>, String> {
         let app = Its::by_pid(pid, PATIENCE).map_err(say)?;

@@ -10,13 +10,14 @@ const TRIES: usize = 3;
 /// The eyes of whichever connection there is now.
 #[derive(Default)] struct Slot(Mutex<Option<Arc<dyn Eyes>>>);
 impl Eyes for Slot { fn peek(&self, fresh: bool) -> Result<Option<([i32; 2], String)>, String> { let e = self.0.lock().unwrap().clone(); e.ok_or("the connection is broken")?.peek(fresh) } }
-pub struct Steady { eyes: Arc<Slot>, /** What the cameras see, for a new driver too. */ sight: Option<String>, connect: Connect, device: Option<Box<dyn Device>>, kind: Kind, /** A new driver counts its screens from 1. These two keep an old number from meaning a new screen. */ base: u64, top: u64, second: Duration }
+pub struct Steady { eyes: Arc<Slot>, /** What the cameras see, for a new driver too. */ sight: Option<String>, /** A step was done that could have brought up what the owner copied, and they did not allow that. */ acted: bool, connect: Connect, device: Option<Box<dyn Device>>, kind: Kind, /** A new driver counts its screens from 1. These two keep an old number from meaning a new screen. */ base: u64, top: u64, second: Duration }
 
 impl Steady {
-    pub fn new(mut connect: Connect) -> Result<Steady, String> { let mut d = connect()?; Ok(Steady { eyes: Arc::new(Slot(Mutex::new(d.eyes()))), sight: None, kind: d.kind(), device: Some(d), connect, base: 0, top: 0, second: Duration::from_secs(1) }) }
+    pub fn new(mut connect: Connect) -> Result<Steady, String> { let mut d = connect()?; Ok(Steady { eyes: Arc::new(Slot(Mutex::new(d.eyes()))), sight: None, acted: false, kind: d.kind(), device: Some(d), connect, base: 0, top: 0, second: Duration::from_secs(1) }) }
     fn again(&mut self, why: &str) -> Result<(), DeviceError> {
         *self.eyes.0.lock().unwrap() = None; self.device = None; let mut last = String::new(); // the old one has to be gone first
-        for w in WAITS { if !stop::nap(self.second * w as u32) { return Err(DeviceError::cancelled()); } match (self.connect)() { Ok(mut d) => { if let Some(f) = &self.sight { let _ = d.camera(f); } *self.eyes.0.lock().unwrap() = d.eyes(); self.device = Some(d); self.base = self.top; return Ok(()); } Err(e) => last = e } }
+        for w in WAITS { if !stop::nap(self.second * w as u32) { return Err(DeviceError::cancelled()); } match (self.connect)() { Ok(mut d) => { if self.acted { if let Err(DeviceError::Lost(e)) = d.hide_clip() { last = e; continue; } }
+            if let Some(f) = &self.sight { let _ = d.camera(f); } *self.eyes.0.lock().unwrap() = d.eyes(); self.device = Some(d); self.base = self.top; return Ok(()); } Err(e) => last = e } }
         Err(DeviceError::Lost(format!("{why}; connecting again failed {} times: {last}", WAITS.len())))
     }
     fn seen(&mut self, s: &mut Screen) { s.number += self.base; self.top = self.top.max(s.number); }
@@ -33,7 +34,7 @@ impl Steady {
         }
     }
     fn done(&mut self, number: u64, f: impl FnOnce(&mut dyn Device, u64) -> Result<Acted, DeviceError>) -> Result<Acted, DeviceError> {
-        Self::go()?; let Some(n) = self.own(number) else { return Err(old()) };
+        Self::go()?; let Some(n) = self.own(number) else { return Err(old()) }; self.acted = true;
         match f(self.device.as_mut().unwrap().as_mut(), n) { Ok(mut a) => { self.seen(&mut a.screen); Ok(a) } Err(DeviceError::Lost(w)) => { self.again(&w)?; Err(DeviceError::Lost(w)) } Err(e) => Err(self.refused(e)) }
     }
     /// The driver's own number of this screen. None when an earlier driver gave it.
@@ -62,8 +63,8 @@ impl Device for Steady {
     /// A new driver knows of no step that copied, so after a break nothing is ours.
     fn clip(&mut self, own: Option<u64>) -> Result<Clip, DeviceError> { self.ask(|d| d.clip(own)) }
     fn ours(&mut self, own: u64) -> Result<(), DeviceError> { self.ask(|d| d.ours(own)) }
-    fn lend(&mut self, number: u64) -> Result<(), DeviceError> { self.ask(|d| d.lend(number)) }
-    fn forget_clip(&mut self) -> Result<(), DeviceError> { self.ask(|d| d.forget_clip()) }
+    fn lend(&mut self, number: u64) -> Result<(), DeviceError> { self.ask(|d| d.lend(number))?; self.acted = false; Ok(()) }
+    fn forget_clip(&mut self) -> Result<(), DeviceError> { self.ask(|d| d.forget_clip())?; self.acted = false; Ok(()) }
     fn paste(&mut self, act: &Act, number: u64, exact: bool, clip: u64) -> Result<Acted, DeviceError> { self.done(number, |d, n| d.paste(act, n, exact, clip)) }
     fn quick(&mut self) -> Result<Vec<Tile>, DeviceError> { self.ask(|d| d.quick()) }
     fn switch(&mut self, name: &str, on: bool) -> Result<(Screen, bool), DeviceError> { Self::go()?; match self.device.as_mut() { None => { self.again("the connection is broken")?; Err(DeviceError::Lost("the connection was made again".into())) } Some(d) => match d.switch(name, on) { Ok((mut s, on)) => { self.seen(&mut s); Ok((s, on)) } Err(DeviceError::Lost(w)) => { self.again(&w)?; Err(DeviceError::Lost(w)) } Err(e) => Err(self.refused(e)) } } }
@@ -87,7 +88,7 @@ mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
     /// What each new connection does: how many calls work before it breaks. Everything that was done, by connection.
-    #[derive(Default)] struct Log { works: Vec<usize>, starts: usize, acts: Vec<(usize, u64)>, shown: Vec<(usize, String)> }
+    #[derive(Default)] struct Log { works: Vec<usize>, starts: usize, acts: Vec<(usize, u64)>, shown: Vec<(usize, String)>, hid: Vec<usize>, deaf: usize }
     struct Fake { log: Rc<RefCell<Log>>, me: usize, left: usize, n: u64 }
     impl Fake { fn go(&mut self) -> Result<Screen, DeviceError> { if self.left == 0 { return Err(DeviceError::Lost("gone".into())); } self.left -= 1; self.n += 1; Ok(Screen { number: self.n, ..Default::default() }) } }
     struct One(usize); impl Eyes for One { fn peek(&self, _: bool) -> Result<Option<([i32; 2], String)>, String> { Ok(Some(([1, 1], self.0.to_string()))) } }
@@ -105,6 +106,8 @@ mod tests {
         fn act(&mut self, _: &Act, n: u64, _: bool) -> Result<Acted, DeviceError> { self.log.borrow_mut().acts.push((self.me, n)); if n != self.n { return Err(DeviceError::Refused { code: "old_screen".into(), why: String::new(), screen: Some(Box::new(self.go()?)) }); } Ok(Acted { screen: self.go()?, changed: true, typed: None, copied: None, same: false }) }
         fn apps(&mut self) -> Result<Vec<String>, DeviceError> { self.go()?; Ok(vec!["app".into()]) }
         fn hand(&mut self, _: &Hand) -> Result<(), DeviceError> { self.go().map(|_| ()) }
+        fn lend(&mut self, _: u64) -> Result<(), DeviceError> { Ok(()) }
+        fn hide_clip(&mut self) -> Result<(), DeviceError> { let mut l = self.log.borrow_mut(); l.hid.push(self.me); if l.deaf > 0 { l.deaf -= 1; return Err(DeviceError::Lost("gone".into())); } Ok(()) }
         fn camera(&mut self, f: &str) -> Result<(), DeviceError> { self.log.borrow_mut().shown.push((self.me, f.into())); Ok(()) }
         fn hear(&mut self, _: usize, n: u64, _: u64) -> Result<Sound, DeviceError> { self.log.borrow_mut().acts.push((self.me, n)); self.go()?; Ok(Sound { wav: "W".into(), peak: 0.1 }) }
     }
@@ -122,6 +125,11 @@ mod tests {
         assert!(matches!(s.act(&TAP, n, true), Err(DeviceError::Refused { code, .. }) if code == "old_screen")); assert_eq!(log.borrow().acts.len(), 1, "an old number never reaches the new driver");
         let n = s.wait(1).unwrap().number; assert_eq!(n, 2); assert_eq!(s.act(&TAP, n, false).unwrap().screen.number, 3); assert_eq!(log.borrow().acts[1], (1, 1), "the new driver gets its own number");
         assert!(matches!(s.act(&TAP, 9, false), Err(DeviceError::Refused { screen: Some(s), .. }) if s.number == 4)); assert_eq!(s.text(1, 3).unwrap(), "2");
+    }
+    #[test] fn a_new_driver_hides_what_a_step_before_may_have_brought_up() {
+        let (mut s, log) = steady(&[1, 1, 5]); s.wait(1).unwrap(); s.wait(1).unwrap(); assert!(log.borrow().hid.is_empty(), "no step was done"); let n = s.wait(1).unwrap().number; s.act(&TAP, n, true).unwrap(); s.device = None; s.wait(1).ok(); assert!(log.borrow().hid.is_empty());
+        let (mut s, log) = steady(&[1, 9, 9, 2, 9, 9]); let n = s.wait(1).unwrap().number; log.borrow_mut().deaf = 1; assert!(s.act(&TAP, n, true).is_err()); assert_eq!(log.borrow().hid, [1, 2], "a driver that cannot do it is not used"); let n = s.wait(1).unwrap().number; assert!(n > 1);
+        s.lend(1).unwrap(); s.device = None; s.wait(1).unwrap(); assert_eq!(log.borrow().hid.len(), 2, "the owner allowed it"); s.forget_clip().unwrap(); s.act(&TAP, s.top, true).unwrap(); s.device = None; s.wait(1).unwrap(); assert_eq!(log.borrow().hid.len(), 3);
     }
     #[test] fn a_text_from_an_old_screen_is_not_read() { let (mut s, _) = steady(&[1, 5]); let n = s.wait(1).unwrap().number; for _ in 0..2 { assert!(matches!(s.text(1, n), Err(DeviceError::Refused { code, .. }) if code == "old_screen")); } }
     #[test] fn it_does_not_try_forever() {

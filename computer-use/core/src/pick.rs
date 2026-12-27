@@ -194,7 +194,7 @@ impl Agent<'_> {
         if let Some((w, h, _)) = want_shape.filter(|s| s.2) {
             let items: Vec<&Item> = chosen.iter().map(|c| &all[c.0]).collect(); self.note(json!({"making": format!("{w}x{h} video"), "from": items.len()}));
             let (file, how) = match sight.make(&items, w, h, &mut || self.go_on())? { Ok(m) => m, Err(e) => return Ok(Next::Replan(format!("The video could not be made: {e}. Tell the owner; do not post something else instead."))) };
-            let stem = items[0].name.rsplit_once('.').map_or("", |n| n.0); let name = format!("{}-{}x{}.mp4", if fine(stem) { stem } else { "video" }, w, h); if let Err(e) = store.end.put(&file, &format!("Pictures/Plan6/{name}")) { return Ok(Next::Replan(format!("{name} could not be put on the {}: {e}. Tell the owner.", st.screen.kind.word()))); }
+            let stem = items[0].name.rsplit_once('.').map_or("", |n| n.0); let name = format!("{}-{}x{}.mp4", if fine(stem) { stem } else { "video" }, w, h); if let Err(e) = store.end.put(&file, &format!("Pictures/Plan6/{name}")) { return Ok(Next::Replan(format!("{name} could not be put on the {}: {}. Tell the owner.", st.screen.kind.word(), told::files(&e)))); }
             let from = chosen.iter().map(|(i, s)| if s.is_empty() { all[*i].name.clone() } else { format!("{}, which shows {s}", all[*i].name) }).collect::<Vec<_>>().join("; then "); self.note(json!({"picked": items.iter().map(|i| i.path.display().to_string()).collect::<Vec<_>>()})); there.push((name.clone(), format!("{name}, a video, {how}, made from {from}")));
         }
         let chosen = if there.is_empty() { chosen } else { vec![] };
@@ -202,7 +202,7 @@ impl Agent<'_> {
             self.go_on()?; let it = &all[*i]; let end = it.name.rsplit('.').next().unwrap_or("jpg"); let mut name = if fine(&it.name) { it.name.clone() } else { format!("photo-{}.{end}", k + 1) }; if there.iter().any(|(n, _): &(String, String)| *n == name) { name = format!("{}-{name}", k + 1); }
             let mut from = it.path.clone(); let was = name.clone(); if heic(&it.path) { if let Some(j) = sight.jpeg(&it.path) { from = j; name = format!("{}.jpg", name.rsplit_once('.').map_or(name.as_str(), |n| n.0)); if there.iter().any(|(n, _)| *n == name) { name = format!("{}-{name}", k + 1); } } }
             if let (Some((w, h, _)), false) = (want_shape, it.video) { if let Some(p) = sight.photo(it).filter(|p| (p.width() as f64 / p.height() as f64 / (w as f64 / h as f64) - 1.0).abs() > 0.02) { let j = sight.file("jpg"); if framed(&p, w, h).save(&j).is_ok() { from = j; name = format!("{}-{w}x{h}.jpg", name.rsplit_once('.').map_or(name.as_str(), |n| n.0)); } } }
-            if let Err(e) = store.end.put(&from, &format!("Pictures/Plan6/{name}")) { return Ok(Next::Replan(format!("{name} could not be put on the {}: {e}. Tell the owner.", st.screen.kind.word()))); }
+            if let Err(e) = store.end.put(&from, &format!("Pictures/Plan6/{name}")) { return Ok(Next::Replan(format!("{name} could not be put on the {}: {}. Tell the owner.", st.screen.kind.word(), told::files(&e)))); }
             let said = format!("{name}{}, {} of {}{}", if name == was { String::new() } else { format!(" (made from {was})") }, if it.video { "video" } else { "photo" }, it.taken, if shows.is_empty() { String::new() } else { format!(", shows {shows}") }); self.note(json!({"picked": it.path.display().to_string(), "shows": shows})); there.push((name, said));
         }
         let listed = store.end.scan(); let said = there.iter().map(|t| t.1.as_str()).collect::<Vec<_>>().join("; "); let n = format!("picked from the owner's folders and put on the {}: {said}", st.screen.kind.word()); self.note(json!({"did": n})); st.done.push(n);
@@ -219,9 +219,9 @@ impl Agent<'_> {
         if only && all.iter().any(|i| i.video) { all.retain(|i| i.video); }
         all.sort_by(|a, b| b.taken.cmp(&a.taken).then_with(|| a.name.cmp(&b.name))); let total = all.len();
         // A name that the owner said is enough.
-        let sight = match Sight::new() { Ok(s) => s, Err(e) => return Ok(Err(Next::Replan(format!("The photos could not be looked at: {e}.")))) }; let mut blind = 0; let low = want.to_lowercase(); let named: Vec<usize> = all.iter().enumerate().filter(|(_, i)| i.name.len() > 4 && low.contains(&i.name.to_lowercase())).map(|x| x.0).collect();
+        let sight = match Sight::new() { Ok(s) => s, Err(e) => return Ok(Err(Next::Replan(format!("The photos could not be looked at: {}.", told::files(&e))))) }; let mut blind = 0; let low = want.to_lowercase(); let named: Vec<usize> = all.iter().enumerate().filter(|(_, i)| i.name.len() > 4 && low.contains(&i.name.to_lowercase())).map(|x| x.0).collect();
         let chosen: Vec<(usize, String)> = if !named.is_empty() { named.into_iter().take(count).map(|i| (i, String::new())).collect() } else {
-            all.truncate(store.newest); self.note(json!({"looking_at": all.len(), "of": total, "for": want})); let wish = if film { format!("{want}\nThe post has to be a video. When a video fits as well as a photo, the video is better.") } else { want.to_string() }; match self.choose(&sight, &all, &wish, count, &mut blind) { Ok(c) => c, Err(e) => return Ok(Err(Next::Replan(format!("The photos could not be looked at: {e}.")))) } };
+            all.truncate(store.newest); self.note(json!({"looking_at": all.len(), "of": total, "for": want})); let wish = if film { format!("{want}\nThe post has to be a video. When a video fits as well as a photo, the video is better.") } else { want.to_string() }; match self.choose(&sight, &all, &wish, count, &mut blind) { Ok(c) => c, Err(e) => return Ok(Err(Next::Replan(format!("The model for pictures did not look at the photos: {}.", told::model(&e))))) } };
         let unseen = if blind == 0 { String::new() } else { let mut miss = vec![]; if sight.tools[0].is_none() && all.iter().any(|i| i.video) { miss.push("ffmpeg"); }
         if sight.tools[2].is_none() && all.iter().any(|i| heic(&i.path)) { miss.push("libheif"); }
             format!(" {blind} of them could not be opened, so only their names and dates were known{}.", if miss.is_empty() { String::new() } else { format!("; to see videos and HEIC photos, {} must be installed on the owner's computer", miss.join(" and ")) }) }; if blind > 0 { self.note(json!({"unseen": unseen.trim()})); }
@@ -281,7 +281,7 @@ mod tests {
     }
     #[test] fn a_name_needs_no_model_and_nothing_fitting_is_said() {
         let mut a = t("name", vec![]); a.photo("Kopi 1.png", 5); a.photo("b.png", 6); a.newest = 1; assert!(a.pick("the photo kopi 1.PNG please", 1).contains("Kopi 1.png")); assert!(a.eyes.1.is_empty()); assert_eq!(a.there(), ["Kopi 1.png"]);
-        let mut b = t("none", vec![json!({"best": []}), json!({"best": [1]}), json!({"chosen": []})]); b.photo("b.png", 6); for _ in 0..2 { assert!(b.pick("a dog", 1).contains("None of the 1 newest")); } assert!(b.there().is_empty()); assert!(b.pick("a puppy", 1).contains("looked through the owner's photos twice")); b.st.nothing = 0; assert!(b.pick("a dog", 1).contains("could not be looked at: down")); assert!(b.pick(" ", 1).contains("needs `text`"));
+        let mut b = t("none", vec![json!({"best": []}), json!({"best": [1]}), json!({"chosen": []})]); b.photo("b.png", 6); for _ in 0..2 { assert!(b.pick("a dog", 1).contains("None of the 1 newest")); } assert!(b.there().is_empty()); assert!(b.pick("a puppy", 1).contains("looked through the owner's photos twice")); b.st.nothing = 0; assert!(b.pick("a dog", 1).contains("did not look at the photos: it could not be reached.")); assert!(b.pick(" ", 1).contains("needs `text`"));
         std::fs::remove_file(b.dir.join("own/b.png")).unwrap(); let r = b.pick("a dog", 1); assert!(r.contains("no photos or videos") && !r.contains(&b.dir.display().to_string()), "where the folders are is not told: {r}");
     }
     #[test] fn many_photos_are_shown_in_numbered_overviews() {
@@ -305,6 +305,11 @@ mod tests {
     #[test] fn without_the_programs_only_names_are_known() {
         let mut t = t("blind", vec![json!({"best": []})]); t.file("a.mov", b"x", 5); t.file("b.heic", b"x", 6); let w = t.pick("a dog", 1); assert!(w.contains("2 of them could not be opened"), "{w}"); assert_eq!(t.eyes.1[0].1, 0);
         let s = Sight::with([None, None, None, None]).unwrap(); for (n, video) in [("a.mov", true), ("b.heic", false)] { assert!(s.see(&Item { path: t.dir.join("own").join(n), name: n.into(), taken: String::new(), video, ..Default::default() }, 99, true).is_none()); }
+    }
+    #[test] fn why_a_copy_failed_stays_in_the_log() {
+        // The phone is gone, or something is in the way: what the system says about it names the phone or the owner's folders.
+        let mut t = t("why", vec![]); t.photo("cat.png", 5); std::fs::write(t.dir.join("phone/Pictures"), "in the way").unwrap(); let w = t.pick("cat.png", 1); assert_eq!(w, "cat.png could not be put on the phone: it did not work. Tell the owner."); 
+        let real = told::real(); assert!(real.len() == 1 && real[0].contains("os error"), "{real:?}");
     }
     #[test] fn the_date_comes_from_the_camera_when_it_wrote_one() {
         assert_eq!(exif_time(b"..Exif\0\0MM rubbish 2026:12:20 14:03:11\0"), Some("2026-12-20 14:03".into())); assert_eq!(exif_time(b"2026:12:20 14:03:11"), None); assert_eq!((day(0), day(951_782_400), day(1_798_279_935)), ("1970-01-01 00:00".into(), "2000-02-29 00:00".into(), "2026-12-26 10:12".into()));

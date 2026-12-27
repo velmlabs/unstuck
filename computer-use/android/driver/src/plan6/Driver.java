@@ -149,6 +149,8 @@ public final class Driver {
             // Someone else had the phone, so what we copied before counts no longer.
             case "forget": copied = 0; guard.over(); Tape.away(); return new JSONObject().put("ok", true);
             // They saw what they had copied and allowed it.
+            // After a break, for a driver that knows nothing of the steps before.
+            case "again": { know(); look(); guard.again(last.pieces(said(last.app)), last.app); look(); return new JSONObject().put("ok", true); }
             case "lend": { long n = stamp(); if (n <= 0 || n != q.optLong("number", -1)) throw new Refused("not_yours", "something else was copied meanwhile"); know(); if (stamp() != n) throw new Refused("not_yours", "something else was copied meanwhile"); guard.lend(); look(); return new JSONObject().put("ok", true); }
             case "apps": return new JSONObject().put("apps", new JSONArray(apps()));
             case "hand": hand(q); return new JSONObject().put("ok", true);
@@ -392,7 +394,7 @@ public final class Driver {
         // A step that pastes was allowed for one thing that was copied, and for no other.
         if (q.has("paste") && (held < 0 || held != q.optLong("paste", -2))) throw new Refused("not_yours", "something else was copied meanwhile");
         // Any touch or key can paste, whatever its button says.
-        boolean came = guard.came; if (copies || kind.equals("drag")) know(); if ((copies || kind.equals("drag")) && !q.has("paste")) guard.before(last.pieces(said(last.app))); else guard.free(); Screen then = last;
+        boolean came = guard.came; if (copies || kind.equals("drag")) know(); if ((copies || kind.equals("drag")) && !q.has("paste")) guard.before(last.pieces(said(last.app))); else guard.other(); Screen then = last;
         if (kind.equals("type") || kind.equals("share")) guard.wrote(q.getString("text")); if (kind.equals("link")) guard.wrote(q.getString("url"));
         Boolean typed = null; JSONObject said = null;
         switch (kind) {
@@ -445,7 +447,7 @@ public final class Driver {
                 // Where Android does not say who copied, only a text that the person did not copy before is from our step.
                 if (ours && !told) { boolean other = false; try { String t = clerk("all").getString("text"); other = !guard.wasTheirs(t); twice = !other; } catch (Refused e) { } ours = other; } copied = ours ? at : 0; for (long till = SystemClock.uptimeMillis() + 800; ours && !tidy() && SystemClock.uptimeMillis() < till; ) SystemClock.sleep(50); } // another app that copied meanwhile is not our step
         }
-        boolean undone = guard.came && !came && undo(then);
+        boolean undone = (copies || kind.equals("drag")) && guard.came && !came && undo(then);
         JSONObject r = reply(q).put("changed", last.number != number || told(last.app)).put("settled", settled);
         if (undone) r.getJSONObject("screen").put("undone", true); if (twice) r.put("same", true); if (ours) r.put("copied", copied); if (typed != null) r.put("typed", typed); if (said != null) r.put("recorded", said);
         return r;

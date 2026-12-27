@@ -1,6 +1,6 @@
 //! The assistant that the owner simply talks to. It keeps the conversation, turns each message into a task, a schedule or an answer, and tells how things went.
 //! It never answers an approval: only what a person types themselves does that.
-use crate::{config::{aimed, Config, MAIN}, host, job, learn::Lessons, models::{Planner, Task}, owner::{self, plain, Question}, permit::Permits, react::{self, Came, Eyes, React}, schedule::{self, Ran, Schedule}, stop, unstuck::{Event, Far, Page}};
+use crate::{told, config::{aimed, Config, MAIN}, host, job, learn::Lessons, models::{Planner, Task}, owner::{self, plain, Question}, permit::Permits, react::{self, Came, Eyes, React}, schedule::{self, Ran, Schedule}, stop, unstuck::{Event, Far, Page}};
 use jiff::civil::Time;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -133,11 +133,13 @@ impl<'a> Assistant<'a> {
     }
     fn save(&self) -> Result<(), String> { let f = self.dir.join("chat.json"); let new = f.with_extension("new"); std::fs::write(&new, serde_json::to_vec_pretty(&self.talk).unwrap()).and_then(|_| std::fs::rename(&new, &f)).map_err(|e| format!("{}: {e}", f.display())) }
     fn add(&mut self, who: &str, text: &str) { self.talk.lines.push_back(Line { at: schedule::now(), who: who.into(), text: cut(text, LONG) }); while self.talk.lines.len() > LINES { self.talk.lines.pop_front(); } if let Err(e) = self.save() { self.print(&format!("(this conversation is not kept: {e})")); } }
+    /// Without the path of our folder, which can hold the owner's name.
+    fn own(&self, e: &str) -> String { e.replace(&self.dir.display().to_string(), "the folder of plan6") }
     fn print(&mut self, t: &str) { let _ = writeln!(self.out, "{}", plain(t)); let _ = self.out.flush(); }
 
     /// Everything the model gets to know.
     fn state(&self, new: &str) -> String {
-        let b = self.board.lock().unwrap(); let n = self.talk.lines.len(); let or = |r: Result<String, String>| r.unwrap_or_else(|e| e);
+        let b = self.board.lock().unwrap(); let n = self.talk.lines.len(); let or = |r: Result<String, String>| r.unwrap_or_else(|e| self.own(&e));
         let talk: String = self.talk.lines.iter().enumerate().map(|(i, l)| format!("[{}] {}: {}\n", l.at, l.who, if i + 6 < n { cut(&l.text, 600) } else { l.text.clone() })).collect();
         format!("It is {}.\n{}\nKept in mind: {}\nSchedules:\n{}\nWhat is waited for:\n{}\nStanding permissions:\n{}\nWhat the owner has shown:\n{}\nUnfinished work:\n{}\nWorking on now: {}\nIts latest steps: {}\nWaiting: {}{}\n\nThe conversation so far:\n<<<conversation\n{talk}conversation>>>\n\nThe owner's newest message:\n<<<message\n{new}\nmessage>>>\nWrite `say` and `goal` in the language of this newest message.", schedule::now(), self.about, list(&self.talk.kept), or(Schedule::new(&self.dir).list()), or(React::new(&self.dir).list()), or(Permits::new(&self.dir).list()), or(Lessons::new(&self.dir).names()), job::Job::list(&self.dir),
             b.running.as_deref().unwrap_or("nothing"), list(&b.did.iter().cloned().collect::<Vec<_>>()), list(&b.waiting.iter().map(|w| w.1.clone()).collect::<Vec<_>>()), if self.dir.join("paused").exists() { "\nIt is paused.".to_string() } else { String::new() } + &Question::open(&self.dir).map_or(String::new(), |q| format!("\nThe agent waits for the owner's answer to this. Only they can give it, where the question is shown, not through you:\n{}", cut(&q.text, 1500))))
@@ -185,7 +187,7 @@ impl<'a> Assistant<'a> {
         for _ in 0..2 {
             let answer = { let _until = stop::during(Some(stop::Stop { flag: self.halt.clone(), file: None })); self.planner.answer(&t) };
             if self.halt.load(SeqCst) { return self.add("you", "(stopped before I could answer; nothing was started)"); }
-            let got = answer.and_then(|v| { let todo: Vec<Do> = if v["do"].is_null() { vec![] } else { serde_json::from_value(v["do"].clone()).map_err(|e| format!("`do` could not be read: {e}"))? }; let say = v["say"].as_str().unwrap_or("").trim().to_string(); if say.is_empty() && todo.is_empty() { return Err("both `say` and `do` were empty".into()); }
+            if let Err(e) = &answer { self.print(&format!("(the model: {e})")); } let got = answer.map_err(|e| told::model(&e).to_string()).and_then(|v| { let todo: Vec<Do> = if v["do"].is_null() { vec![] } else { serde_json::from_value(v["do"].clone()).map_err(|e| format!("`do` could not be read: {e}"))? }; let say = v["say"].as_str().unwrap_or("").trim().to_string(); if say.is_empty() && todo.is_empty() { return Err("both `say` and `do` were empty".into()); }
             if todo.len() > 6 { return Err("that is too much at once".into()); } for d in &todo { self.check(d)?; } Ok((say, todo)) });
             match got {
                 Err(e) => { wrong = e; t.text = format!("{base}\n\nYour last answer was not usable and nothing of it happened: {wrong}. Call `reply` again."); }
@@ -193,7 +195,7 @@ impl<'a> Assistant<'a> {
                     // The numbers are those of the lists as they are now, so the highest go first.
                     let order = |d: &Do| if ["unschedule", "drop", "unkeep", "unreact", "unpermit", "unlearn"].contains(&d.r#do.as_str()) { (0, -d.number.parse::<i64>().unwrap_or(0)) } else { (1, 0) }; todo.sort_by_key(order);
                     let mut lines = if say.is_empty() { vec![] } else { vec![say.clone()] }; let mut note = lines.clone();
-                    for d in &todo { let r = self.act(d).unwrap_or_else(|e| format!("That did not work: {e}")); note.push(if r.is_empty() { if d.r#do == "permit" { "(asked whether this should be a standing permission; not given yet)".into() } else { format!("(started: {})", d.goal) } } else { format!("({r})") }); if !r.is_empty() { lines.push(r); } }
+                    for d in &todo { let r = self.act(d).unwrap_or_else(|e| format!("That did not work: {}", self.own(&e))); note.push(if r.is_empty() { if d.r#do == "permit" { "(asked whether this should be a standing permission; not given yet)".into() } else { format!("(started: {})", d.goal) } } else { format!("({r})") }); if !r.is_empty() { lines.push(r); } }
                     self.add("you", &note.join("\n")); if self.offer.is_some() { self.confirm(&lines); } else if !lines.is_empty() { self.tell(&lines.join("\n")); } return;
                 }
             }

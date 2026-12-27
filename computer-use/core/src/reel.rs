@@ -60,7 +60,7 @@ impl Agent<'_> {
         let n = |d: &str| json!({"type": "number", "description": d}); let form = json!({"type": "object", "required": ["clips"], "properties": {"clips": {"type": "array", "items": {"type": "object", "required": ["post", "file", "shows"], "properties": {"post": n("The number of the post."), "file": n("The number of its file."), "from": n("Of a video: the second where it begins."), "to": n("Of a video: the second where it ends."), "shows": {"type": "string", "description": "What it says, with its numbers."}}}}, "why_not": {"type": "string", "description": "When nothing fits: why."}}});
         let mut wrong = String::new(); let mut clips = vec![];
         for _ in 0..3 {
-            let v = match self.ask(&Task { name: "clips", about: "The clips of the new post, in order.", form: form.clone(), rules: CHOOSE.into(), text: if wrong.is_empty() { text.clone() } else { format!("{text}\n\nYour last answer cannot be used: {wrong}. Choose again.") }, shots: shots.iter().collect(), quick: false }) { Ok(v) => v, Err(e) => return Ok(Next::Replan(format!("The clips could not be chosen: {e}."))) };
+            let v = match self.ask(&Task { name: "clips", about: "The clips of the new post, in order.", form: form.clone(), rules: CHOOSE.into(), text: if wrong.is_empty() { text.clone() } else { format!("{text}\n\nYour last answer cannot be used: {wrong}. Choose again.") }, shots: shots.iter().collect(), quick: false }) { Ok(v) => v, Err(e) => return Ok(Next::Replan(format!("The clips could not be chosen by the model: {}.", told::model(&e)))) };
             match chosen(&v, &st.posts, &have, video, most) { Ok(c) if c.is_empty() => return Ok(Next::Replan(format!("None of the kept posts fits \"{want}\": {}. Watch other ones, or tell the owner.", or(v["why_not"].as_str().unwrap_or(""), "no reason was given")))), Ok(c) => { clips = c; wrong.clear(); break; } Err(e) => { self.note(json!({"wrong_clips": e})); wrong = e; } }
         }
         if !wrong.is_empty() { return Ok(Next::Replan(format!("The clips could not be chosen: {wrong}."))); } clips.truncate(if video { 40 } else { 10 });
@@ -76,8 +76,8 @@ impl Agent<'_> {
         } else { for it in &items { self.go_on()?; match sight.still(it, w, h) { Some(f) => made.push((f, "jpg".into())), None => return Ok(Next::Replan(format!("{} could not be made into a picture. Tell the owner.", it.name))) } } }
         let mut names = vec![]; st.media.clear();
         for (k, (f, e)) in made.iter().enumerate() {
-            let to = keep::fresh(&dir, &if made.len() > 1 { format!("made-{stem}-{}", k + 1) } else { format!("made-{stem}") }, e); if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(f, &to)) { return Ok(Next::Replan(format!("The new post could not be kept: {e}. Tell the owner."))); } let name = keep::name(&to);
-            if let Err(e) = end.put(f, &format!("Pictures/Plan6/{name}")) { return Ok(Next::Replan(format!("{name} could not be put on the {}: {e}. Tell the owner.", st.screen.kind.word()))); }
+            let to = keep::fresh(&dir, &if made.len() > 1 { format!("made-{stem}-{}", k + 1) } else { format!("made-{stem}") }, e); if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::copy(f, &to)) { return Ok(Next::Replan(format!("The new post could not be kept: {}. Tell the owner.", told::files(&e.to_string())))); } let name = keep::name(&to);
+            if let Err(e) = end.put(f, &format!("Pictures/Plan6/{name}")) { return Ok(Next::Replan(format!("{name} could not be put on the {}: {}. Tell the owner.", st.screen.kind.word(), told::files(&e)))); }
             if st.media.len() < 4 { st.media.extend(sight.close(f, e == "mp4")); } names.push(name);
         }
         for c in &clips { name_source(&mut st.sources, source(&st.posts[c.post])); let p = &st.posts[c.post]; st.told += &format!("{} {} {} {}\n", c.shows, p["caption"].as_str().unwrap_or(""), p["said"].as_str().unwrap_or(""), p["facts"]); }

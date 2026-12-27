@@ -275,6 +275,18 @@ def test_the_persons_own_box_is_never_undone(p):
     tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="my own words 4711"); time.sleep(0.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); n = p.ask("clip")["number"]; assert own()["text"] == "my own words 4711" and own().get("focused"), own()
     for _ in range(2): r = tap(text="Keep"); s = r["screen"]; assert s.get("theirs") is True and not s.get("undone"), (s.get("theirs"), s.get("undone"), [(e.get("text"), e.get("hint")) for e in s["elements"]][5:])
     assert p.ask("lend", number=n).get("ok"); assert own()["text"] == "my own words 4711", own()
+def test_late_after_another_step_and_after_a_restart_it_is_hidden_too(p):
+    if WIRE: return
+    p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); copy = lambda: ([p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")], time.sleep(0.5), p.ask("act", kind="hide_keyboard", screen=p.look()["number"]))
+    tap(hint="Own"); time.sleep(0.5); copy(); p.ask("wait"); shown = lambda s: [e for e in s["elements"] if "4711" in json.dumps(e) and e.get("hint") != "Own" and e.get("label") != "Own"]
+    r = tap(text="Late"); assert not r["screen"].get("theirs"); r = p.ask("act", kind="scroll", dir="down", screen=r["screen"]["number"]); assert not r["screen"].get("theirs") and not shown(r["screen"]), "too slow for this test"; time.sleep(3); s = p.look(); assert s.get("theirs") is True and not shown(s), s
+    p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); assert "4711" in json.dumps(p.look()), "their own box, which was there before"; assert p.ask("again").get("ok"); s = p.look(); assert "4711" not in json.dumps(s) and not s.get("theirs"), s
+    # A common word on the screen ends nothing.
+    p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="Jakarta"); time.sleep(0.5); copy(); assert p.ask("clip").get("text") == "Jakarta"
+    for b in ("Show", "Insert", "Late"):
+        if b == "Late": p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
+        r = tap(text=b); assert "error" not in r and not r["screen"].get("theirs"), (b, r)
+    time.sleep(3); s = p.look(); assert not s.get("theirs") and sum("jakarta" in json.dumps(e).lower() for e in s["elements"]) >= 3, s
 def differ(a, b): # more than a blinking cursor
     from PIL import Image, ImageChops; import io; a, b = (Image.open(io.BytesIO(base64.b64decode(x))).convert("L") for x in (a, b)); return sum(ImageChops.difference(a, b).histogram()[40:]) > 1500
 def test_androids_card_about_a_copied_text_goes_or_is_grey(p):

@@ -117,6 +117,8 @@ pub trait Device {
     /// The owner saw what they had copied and allowed it: it may be shown from now on.
     fn lend(&mut self, _number: u64) -> Result<(), DeviceError> { Err(no_clip()) }
     /// Someone else had the device: what our own steps copied before counts no longer.
+    /// After a break: hide what the owner copied, wherever it is on the screen now. The driver before may have brought it up.
+    fn hide_clip(&mut self) -> Result<(), DeviceError> { Ok(()) }
     fn forget_clip(&mut self) -> Result<(), DeviceError> { Ok(()) }
     /// Like `act`, for a step that pastes: only if what was copied last has this number.
     fn paste(&mut self, _act: &Act, _number: u64, _exact: bool, _clip: u64) -> Result<Acted, DeviceError> { Err(no_clip()) }

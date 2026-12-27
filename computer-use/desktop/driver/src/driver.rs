@@ -190,6 +190,8 @@ impl<D: Desk> Driver<D> {
             // Someone else had the computer, so what we copied before counts no longer.
             "forget" => { self.copied = None; self.film = None; self.guard.over(); Ok(json!({"ok": true})) }
             // They saw what they had copied and said yes to it.
+            // After a break, for a driver that knows nothing of the steps before.
+            "again" => { self.know(); let (p, app) = { let s = self.look()?; (s.pieces(), s.app.clone()) }; self.guard.again(p, &app); self.look()?; Ok(json!({"ok": true})) }
             "lend" => { let n = self.stamp(); if n.is_none() || n != q["number"].as_u64() { return no(NOT_OURS, "something else was copied meanwhile"); } self.know(); if self.stamp() != n { return no(NOT_OURS, "something else was copied meanwhile"); } self.guard.lend(); if let Some(l) = &mut self.last { l.title_hidden = false; for i in &mut l.items { i.hidden = false; } } Ok(json!({"ok": true})) }
             "notices" => self.notices(q),
             "listen" => self.listen(q),
@@ -284,8 +286,14 @@ impl<D: Desk> Driver<D> {
         Ok(Screen { number: 0, app, title, region, ours, items, cut: cut || more, windows: wins, print, unread, pid, title_hidden: false })
     }
 
-    /// Whether this window belongs to the app that plan6 was started from.
-    fn starter(&mut self, w: &Win) -> bool { let desk = &mut self.desk; w.pid != 0 && self.hosts.get_or_insert_with(|| desk.starters()).contains(&w.pid) && !SHELLS.contains(&w.class.to_lowercase().as_str()) }
+    /// Whether this window belongs to the app that plan6 was started from. That is the nearest program above us that has a window: a browser may have started that app by a link, and is an app like any other.
+    fn starter(&mut self, w: &Win) -> bool {
+        let desk = &mut self.desk; let hosts = self.hosts.get_or_insert_with(|| desk.starters()); if w.pid == 0 || !hosts.contains(&w.pid) || SHELLS.contains(&w.class.to_lowercase().as_str()) { return false; }
+        // Without an answer it is better to leave all of them alone.
+        let Ok(with) = self.desk.housed() else { return true };
+        // It may open its window only later, or close it for a while. Then nothing further away takes its place.
+        if let Some(k) = hosts.iter().position(|p| with.contains(p) || *p == w.pid) { hosts.truncate(k + 1); } hosts.last() == Some(&w.pid)
+    }
 
     // ---- waiting ----
     /// True once nothing has changed for a moment; false if that never happens within `ms`.
@@ -331,7 +339,7 @@ impl<D: Desk> Driver<D> {
         // A step that pastes was allowed for one thing that was copied, and for no other.
         if !q["paste"].is_null() && (held.is_none() || held != q["paste"].as_u64()) { return no(NOT_OURS, "something else was copied meanwhile"); }
         // A step that is not a paste must not bring up what the person copied.
-        let came = self.guard.came; if copies || kind == "drag" { self.know(); } if (copies || kind == "drag") && q["paste"].is_null() { self.guard.before(now.pieces()); } else { self.guard.free(); }
+        let came = self.guard.came; let pastes = copies || kind == "drag"; if pastes || kind == "hover" { self.know(); } if (pastes || kind == "hover") && q["paste"].is_null() { self.guard.before(now.pieces()); } else { self.guard.other(); } // a pointer that rests somewhere can bring up a preview of it
         if let Some(t) = match kind { "type" => q["text"].as_str(), "link" => q["url"].as_str(), _ => None } { self.guard.wrote(t); }
         match kind {
             "tap" => { let p = place(self)?; self.send(Input::Click(p, Button::Left, 1))?; }
@@ -368,7 +376,7 @@ impl<D: Desk> Driver<D> {
                 if !self.touched() && may && new { if windows { let _ = self.desk.clip(false); } self.copied = self.stamp(); copied = self.copied; } same = may && !new;
             }
         }
-        let undone = self.guard.came && !came && self.undo(&now)?; let mut r = self.reply(q)?; if undone { r["screen"]["undone"] = json!(true); } if let Some(n) = copied { r["copied"] = json!(n); } if same { r["same"] = json!(true); } r["changed"] = json!(self.last.as_ref().unwrap().number != number_then); r["settled"] = json!(settled);
+        let undone = pastes && self.guard.came && !came && self.undo(&now)?; let mut r = self.reply(q)?; if undone { r["screen"]["undone"] = json!(true); } if let Some(n) = copied { r["copied"] = json!(n); } if same { r["same"] = json!(true); } r["changed"] = json!(self.last.as_ref().unwrap().number != number_then); r["settled"] = json!(settled);
         if let Some(t) = typed { r["typed"] = json!(t); } Ok(r)
     }
     /// Takes back what a step of ours pasted, if that is certain to change nothing else: only in text boxes whose text before is known. True when they hold that again.

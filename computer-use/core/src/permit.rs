@@ -20,6 +20,13 @@ pub const NAMES: &str = " This `permission` was given by saying \"always\" to on
 const NEVER: &str = "pay,buy,purchase,checkout,check out,place order,order now,transfer,withdraw,top up,subscribe,donate,bid,delete,remove,discard,password,log out,sign out,deactivate,permission,allow,install,uninstall,call,bayar,beli,beli sekarang,buat pesanan,transfer,tarik,isi saldo,langganan,donasi,hapus,keluar,izinkan,pasang,telepon,reset,erase,block,report,blokir,laporkan,\
 order,orders,reorder,preorder,pre order,book,book now,booking,reserve,rent,payment,cart,basket,coins,gift,tip,send money,trash,bin,wipe,clear,empty,unsend,destroy,\
 pesan sekarang,pesan lagi,pesanan,pembayaran,keranjang,checkout sekarang,sewa,koin,hadiah,kirim uang,sampah,buang,kosongkan,bersihkan,batal kirim,hilangkan";
+/// Places whose names only look like one of these. Only at the end of a name: "Address, book now" is no place.
+const PLACES: [&str; 5] = ["kotak keluar", "surat keluar", "address book", "phone book", "contact book"];
+/// The word in it that always needs the owner.
+fn deed(text: &str) -> Option<&'static str> {
+    let mut w = words(text); let end = w.iter().rposition(|w| !w.is_empty() && !w.chars().all(|c| c.is_numeric())).map_or(0, |i| i + 1); if let Some(p) = PLACES.iter().map(|p| words(p)).find(|p| w[..end].ends_with(p)) { w[end - p.len()] = String::new(); w.truncate(end - p.len() + 1); }
+    NEVER.split(',').find(|n| position(&w, n).is_some())
+}
 /// These name no deed: the same button orders in one place and deletes in another.
 const VAGUE: [&str; 30] = ["ok", "okay", "oke", "yes", "ya", "iya", "confirm", "konfirmasi", "continue", "lanjut", "lanjutkan", "next", "berikutnya", "done", "selesai", "submit", "apply", "terapkan", "agree", "setuju", "accept", "terima", "proceed", "proses", "finish", "complete", "go", "pesan", "swipe to confirm", "slide to confirm"];
 /// Screens that say these are about ordering or deleting, whatever the button is called.
@@ -40,9 +47,9 @@ pub struct Permits { dir: PathBuf }
 
 /// Why this can never be done without asking.
 pub fn never(a: &Approval, reasons_ok: bool) -> Option<String> {
-    let w = words(&a.action); if let Some(n) = NEVER.split(',').find(|n| position(&w, n).is_some()) { return Some(format!("\"{n}\" always needs the owner")); }
+    if let Some(n) = deed(&a.action) { return Some(format!("\"{n}\" always needs the owner")); }
     // A picture without words can say what it does only in a name that nobody sees.
-    let hid: Vec<&str> = a.reasons.iter().filter_map(|r| r.rsplit_once("\" contains \"")?.1.strip_suffix('"')).collect(); if let Some(n) = NEVER.split(',').find(|n| hid.iter().any(|h| position(&words(h), n).is_some())) { return Some(format!("\"{n}\" always needs the owner")); }
+    let hid: Vec<&str> = a.reasons.iter().filter_map(|r| r.rsplit_once("\" contains \"")?.1.strip_suffix('"')).collect(); if let Some(n) = hid.iter().find_map(|h| deed(h)) { return Some(format!("\"{n}\" always needs the owner")); }
     if !a.warnings.is_empty() { return Some("there is a warning".into()); }
         if !reasons_ok { return Some("this screen or button always needs the owner".into()); }
     let t = a.texts.join("\n"); let low = t.to_lowercase(); if ["http", "www.", ".com", ".id/", "bit.ly", "wa.me"].iter().any(|l| low.contains(l)) { return Some("there is a link in the text".into()); }
@@ -138,6 +145,8 @@ mod tests {
         for (action, text) in [("tap \"Pay\"", ""), ("tap \"Beli sekarang\"", ""), ("tap \"Delete\"", ""), ("tap \"Send\"", "see www.shop.id"), ("tap \"Send\"", "It costs Rp 25.000"), ("tap \"Send\"", "cuma 50rb kak"), ("tap \"Send\"", "rp25000"), ("tap \"Send\"", "$5"), ("tap \"Send\"", "10 dollars"), ("tap \"Kirim\"", "2 juta")] { assert!(never(&a(action, text), true).is_some(), "{action} {text}"); }
         for (action, text) in [("tap \"Send\"", "We are open 8 to 21, closed on Monday"), ("tap \"Kirim\"", "Kami buka jam 8 sampai 21"), ("tap \"Comment\"", ""), ("tap \"Like\"", "")] { assert_eq!(never(&a(action, text), true), None, "{action} {text}"); }
         for t in ["Order", "Order now", "Place your order", "Reorder", "Pesan sekarang", "Buat Pesanan", "Move to Trash", "Empty bin", "Clear all", "Unsend", "Book now", "Kosongkan sampah", "btnDeleteAll", "Hapus", "Kirim uang"] { assert!(never(&a(&format!("tap \"{t}\""), ""), true).is_some(), "{t}"); }
+        for t in ["Kotak keluar", "Kotak Keluar (3)", "Address book", "Open address book", "Phone book", "btnAddressBook"] { assert_eq!(never(&a(&format!("tap \"{t}\""), ""), true), None, "{t}"); }
+        for t in ["Keluar", "Keluar dari akun", "Kosongkan kotak keluar", "Kotak keluar, keluar", "Delete address book", "Book", "Address, book now", "Address\nBook a table"] { assert!(never(&a(&format!("tap \"{t}\""), ""), true).is_some(), "{t}"); }
         let by = |w: &str| never(&Approval { reasons: vec![format!("\"icon\" contains \"{w}\"")], ..a("tap \"icon\"", "") }, true); assert!(by("delete").is_some() && by("beli").is_some() && by("send").is_none());
         for t in ["OK", "Yes", "Confirm", "Continue", "Submit", "Pesan", "Lanjutkan", "Swipe to confirm"] { assert_eq!(Exact::of(&Approval { action: format!("tap \"{t}\""), app: "x".into(), ..Default::default() }, ""), None, "{t}"); } assert!(Exact::of(&Approval { action: "tap \"Like\"".into(), app: "x".into(), ..Default::default() }, "").is_some());
         for s in ["Order total\nSend", "Metode pembayaran: transfer", "Are you sure you want to delete 3 photos?", "This can't be undone.", "Pesan ini akan dihapus"] { assert!(about(s).is_some(), "{s}"); } for s in ["Hi! Are you open on Sunday?", "Kirim pesan", "Delete\nReply\nForward", "Order"] { assert_eq!(about(s), None, "{s}"); }

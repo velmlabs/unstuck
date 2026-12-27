@@ -1,5 +1,5 @@
 //! For an app that lets a person control plan6, such as Unstuck Desktop: one JSON message per line on standard input and output, each with its type in `t`. See docs/unstuck-desktop.md.
-use crate::{config::Config, device::*, ears::{Ears, Omni}, hands::{self, Hands}, memory::Memory, models::Decider, owner::{plain, Files, Owner}, permit::{Permits, DAILY, MOST}, run::{Agent, Outcome}, screen::{Kind, Screen, Shot}, tools::{Connect, Models}, unstuck::{line, Event, Far, Input, Page}};
+use crate::{config::Config, device::*, ears::{Ears, Omni}, hands::{self, Hands}, memory::Memory, models::Decider, owner::{plain, Files, Owner}, permit::{Permits, DAILY, MOST}, run::{Agent, Outcome}, screen::{Kind, Screen, Shot}, tools::{Connect, Models}, unstuck::{line, Event, Far, Input, Page}, told};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{collections::VecDeque, io::{BufRead, BufReader, Read, Write}, path::PathBuf, sync::{atomic::{AtomicBool, Ordering::SeqCst}, Arc, Condvar, Mutex, MutexGuard}, thread::{sleep, spawn}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
@@ -159,7 +159,7 @@ pub(crate) fn words(v: &Value) -> Option<String> {
     let s = |k: &str| v[k].as_str().map(String::from);
     if let Some(p) = v["plan"].as_array() { return Some(format!("Planned {} step{}", p.len(), if p.len() == 1 { "" } else { "s" })); }
     if v["post"].is_object() { return Some(format!("Watched: {} — {}", v["post"]["author"].as_str().unwrap_or(""), v["post"]["about"].as_str().unwrap_or(""))); }
-    for (k, before) in [("goal", "Goal: "), ("did", "Did: "), ("not_done", "Not done: "), ("replan", "Planning again: "), ("owner_needed", "Needs you: "), ("asking_owner", "Asks you: "), ("permitted", "By your standing permission: "), ("approved", "You allowed: "), ("approval_void", "The approval no longer counts: "), ("waiting", "Waiting: "), ("back_to_app", ""), ("decider_failed", "The decision model failed: "), ("done", "Done: "), ("stopped", "Stopped: ")] { if let Some(t) = s(k) { return Some(format!("{before}{t}")); } }
+    for (k, before) in [("goal", "Goal: "), ("did", "Did: "), ("not_done", "Not done: "), ("replan", "Planning again: "), ("owner_needed", "Needs you: "), ("asking_owner", "Asks you: "), ("permitted", "By your standing permission: "), ("approved", "You allowed: "), ("approval_void", "The approval no longer counts: "), ("waiting", "Waiting: "), ("back_to_app", ""), ("decider_failed", "The decision model failed: "), ("done", "Done: "), ("stopped", "Stopped: ")] { if let Some(t) = s(k) { return Some(format!("{before}{}", if k == "decider_failed" { told::model(&t).into() } else { t })); } }
     None
 }
 
@@ -206,10 +206,10 @@ pub fn serve(input: Box<dyn Read + Send>, out: Box<dyn Write + Send>, mut host: 
         let job = { let n = link.now(); let mut n = link.now.1.wait_timeout_while(n, Duration::from_millis(100), |n| n.job.is_none() && !n.quit).unwrap().0; if n.quit { return; } n.job.take() };
         let Some(job) = job else {
             // the pause can come from another window
-            link.status(); if let Some((d, _)) = &mut device { if let Err(DeviceError::Lost(e)) = hands.tick(d.as_mut(), &mut link.clone()) { device = None; link.away(); link.error("device", &e); link.status(); } } continue
+            link.status(); if let Some((d, _)) = &mut device { if let Err(DeviceError::Lost(e)) = hands.tick(d.as_mut(), &mut link.clone()) { device = None; link.away(); host.gone(&link, &e); link.status(); } } continue
         };
-        if device.is_none() { match host.files.lock().and_then(|l| Ok(((host.connect)()?, l))) { Ok(d) => { device = Some(d); { let mut n = link.now(); n.there = true; n.eyes = device.as_mut().and_then(|(d, _)| d.eyes()); } } Err(e) => { link.away(); if !matches!(job, Job::Goal(..)) { link.free(); } link.error("device", &e); } } } // a goal still gets its result
-        if let Some((d, _)) = &mut device { if let Err(e) = host.work(job, d.as_mut(), &link, &mut hands) { device = None; link.away(); link.free(); link.error("device", &e); } }
+        if device.is_none() { match host.files.lock().and_then(|l| Ok(((host.connect)()?, l))) { Ok(d) => { device = Some(d); { let mut n = link.now(); n.there = true; n.eyes = device.as_mut().and_then(|(d, _)| d.eyes()); } } Err(e) => { link.away(); if !matches!(job, Job::Goal(..)) { link.free(); } host.gone(&link, &e); } } } // a goal still gets its result
+        if let Some((d, _)) = &mut device { if let Err(e) = host.work(job, d.as_mut(), &link, &mut hands) { device = None; link.away(); link.free(); host.gone(&link, &e); } }
         else if let Job::Goal(..) = job { link.finish(&json!({"t": "result", "ok": false, "confirmed": false, "cancelled": host.files.stopped(), "text": "the device cannot be reached", "seconds": 0, "dollars": 0})); }
         link.free(); link.status();
     }
@@ -219,14 +219,14 @@ impl Host<'_> {
     fn work(&mut self, job: Job, device: &mut dyn Device, link: &Link, hands: &mut Hands) -> Result<(), String> {
         match job {
             Job::Connect => Ok(()),
-            Job::Apps => match device.apps() { Ok(l) => { link.finish(&json!({"t": "apps", "apps": l.iter().map(|a| json!({"name": a, "allowed": self.cfg.rules.allows(a), "commands": self.cfg.rules.commands(a)})).collect::<Vec<_>>()})); Ok(()) } Err(DeviceError::Refused { why, .. }) => { link.free(); link.error("failed", &why); Ok(()) } Err(DeviceError::Lost(e)) => Err(e) },
+            Job::Apps => match device.apps() { Ok(l) => { link.finish(&json!({"t": "apps", "apps": l.iter().map(|a| json!({"name": a, "allowed": self.cfg.rules.allows(a), "commands": self.cfg.rules.commands(a)})).collect::<Vec<_>>()})); Ok(()) } Err(DeviceError::Refused { why, code, .. }) => { link.free(); link.error("failed", &told::refusal(&code, &why)); Ok(()) } Err(DeviceError::Lost(e)) => Err(e) },
             // They are here already, so their other devices stay quiet.
             Job::Takeover => { let phones = self.files.unstuck.take(); let r = self.files.hand_over("You asked for it.", device); self.files.unstuck = phones; r.map(|_| ()) }
             Job::Goal(goal, from) => {
                 let mut rules = self.cfg.rules.clone(); (rules.permits, rules.from) = (Some(self.files.dir.clone()), from); if rules.from.is_some() { rules.for_others(); }
                 self.files.fresh(); link.now().goal = Some(goal.clone()); link.status(); let start = Instant::now();
-                let (planner, mut decider) = match (self.models)(true) { Ok((Some(p), d)) => (p, d), Ok((None, _)) => return self.failed(link, "there is no planning model"), Err(e) => return self.failed(link, &e) }; let mut planner = planner; let mut ears = match Omni::of(self.cfg) { Ok(e) => e, Err(e) => return self.failed(link, &e) };
-                let mut memory = match Memory::of(self.cfg) { Ok(m) => m, Err(e) => return self.failed(link, &e) }; let log = &mut self.log; let mut note = |v: Value| { link.activity(&v); log(v); }; let mut seen = Seen { inner: device, link: link.clone(), hands };
+                let (planner, mut decider) = match (self.models)(true) { Ok((Some(p), d)) => (p, d), Ok((None, _)) => return self.failed(link, "there is no planning model"), Err(e) => return self.failed(link, &told::unusable(&e)) }; let mut planner = planner; let mut ears = match Omni::of(self.cfg) { Ok(e) => e, Err(e) => return self.failed(link, &told::unusable(&e)) };
+                let mut memory = match Memory::of(self.cfg) { Ok(m) => m, Err(e) => return self.failed(link, told::memory(&e)) }; let log = &mut self.log; let mut note = |v: Value| { link.activity(&v); log(v); }; let mut seen = Seen { inner: device, link: link.clone(), hands };
                 let o = Agent { rules: &rules, device: &mut seen, planner: planner.as_mut(), decider: decider.as_mut().map(|d| d.as_mut() as &mut dyn Decider), ears: ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.files, log: &mut note, memory: memory.as_mut(), job: None, pause: Duration::from_secs(1) }.run(&goal);
                 let dollars = planner.spent() + decider.map_or(0.0, |d| d.spent()) + ears.map_or(0.0, |e| e.spent()); let (ok, confirmed, text) = match o { Outcome::Done { summary, confirmed } => (true, confirmed, summary), Outcome::Stopped(w) => (false, false, w) };
                 let lost = text.contains("lost the connection"); if lost { link.away(); }
@@ -235,7 +235,10 @@ impl Host<'_> {
             }
         }
     }
-    fn failed(&mut self, link: &Link, why: &str) -> Result<(), String> { link.error("models", why); link.finish(&json!({"t": "result", "ok": false, "confirmed": false, "cancelled": false, "text": plain(why), "seconds": 0, "dollars": 0})); Ok(()) }
+    /// Unstuck may show it to an agent, so it gets one of our own sentences. The real one is in the log.
+    fn gone(&mut self, link: &Link, why: &str) { link.error("device", told::device(why)); self.write(); }
+    fn write(&mut self) { for e in told::real() { (self.log)(json!({"real_error": e})); } }
+    fn failed(&mut self, link: &Link, why: &str) -> Result<(), String> { self.write(); link.error("models", why); link.finish(&json!({"t": "result", "ok": false, "confirmed": false, "cancelled": false, "text": plain(why), "seconds": 0, "dollars": 0})); Ok(()) }
 }
 
 #[cfg(test)]

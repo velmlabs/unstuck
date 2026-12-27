@@ -37,7 +37,7 @@ impl T {
 }
 #[test] fn it_records_for_so_long_with_the_sound() {
     let mut t = t("record"); let b = Instant::now(); let r = t.go(step("video", "live", 2)); assert!(b.elapsed() >= Duration::from_secs(2)); assert!(r.contains("for 2 s with its sound, and kept it as") && r.contains("-live.mp4"), "{r}"); assert_eq!((t.phone.asked.clone(), t.kept().len(), t.left()), (vec![2000], 1, 0)); assert_eq!(std::fs::read(t.dir.join("kept").join(&t.kept()[0])).unwrap(), b"FILM");
-    t.phone.tape.peak = 0.0; assert!(t.go(step("video", "", 1)).contains("nothing could be heard")); t.phone.tape.mute = Some("needs Android 12".into()); assert!(t.go(step("video", "", 1)).contains("without sound (needs Android 12)"));
+    t.phone.tape.peak = 0.0; assert!(t.go(step("video", "", 1)).contains("nothing could be heard")); t.phone.tape.mute = Some("needs Android 12".into()); assert!(t.go(step("video", "", 1)).contains("without sound (the sound cannot be recorded)"));
 }
 #[test] fn sound_is_recorded_only_where_the_owner_allows_it() { let mut t = t("loud"); t.go(step("video", "", 1)); t.rules.keep.as_mut().unwrap().sound = false; t.go(step("video", "", 1)); assert_eq!(t.phone.loud, [true, false]); }
 #[test] fn the_folder_is_named_nowhere() {
@@ -54,7 +54,7 @@ impl T {
     t.st.screen = t.phone.screen(); for to in ["picture", "video"] { assert!(t.go(step(to, "", 1)).contains("Only allowed apps")); } t.phone.turn = None; t.st.screen = t.phone.screen(); t.phone.tape.covered = true; assert!(t.go(step("video", "x", 1)).contains("a notification of the owner's")); assert_eq!((t.kept().len(), t.left()), (0, 0), "not even what was fetched stays");
 }
 #[test] fn it_says_why_it_cannot() {
-    let mut t = t("cannot"); assert!(t.go(step("stop", "", 0)).contains("nothing is being recorded")); t.phone.deaf = true; assert!(t.go(step("video", "", 3)).contains("it does not run here")); t.rules.keep.as_mut().unwrap().end = None; assert!(t.go(step("video", "", 3)).contains("cannot record the screen")); t.rules.keep = None; assert!(t.go(step("picture", "", 0)).contains("switched off"));
+    let mut t = t("cannot"); assert!(t.go(step("stop", "", 0)).contains("nothing is being recorded")); t.phone.deaf = true; assert!(t.go(step("video", "", 3)).contains("the screen could not be recorded.")); t.rules.keep.as_mut().unwrap().end = None; assert!(t.go(step("video", "", 3)).contains("cannot record the screen")); t.rules.keep = None; assert!(t.go(step("picture", "", 0)).contains("switched off"));
 }
 #[test] fn it_records_what_the_agent_does_until_told_to_stop() {
     let tap = || Step { what: Do::Tap, target: "Kopi".into(), element: Some(1), ..Default::default() }; let done = || Step { what: Do::Done, text: "Made it".into(), ..Default::default() };

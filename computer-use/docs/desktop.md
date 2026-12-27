@@ -139,7 +139,7 @@ What it never does by itself: press what needs your approval, type a password, o
 The same as on a phone ([agent.md](agent.md)): publishing, sending, deleting, paying, installing, links to sites that are not in `rules.links`. In addition:
 
 - **Terminals and other apps that run commands** are not part of `apps = ["*"]`. If you name one, you are asked before everything the agent does in it.
-- **The app you start plan6 from**, such as Unstuck or a terminal, is never read, shown to a model or used, even if you name it in `apps`. While it is in front, the agent sees nothing there and opens the app it needs. A terminal under `tmux` or `screen` can't be told that way.
+- **The app you start plan6 from**, such as Unstuck or a terminal, is never read, shown to a model or used, even if you name it in `apps`. While it is in front, the agent sees nothing there and opens the app it needs. That is only the nearest program above plan6 that has a window: a browser whose link opened Unstuck can be used as usual. A terminal under `tmux` or `screen` can't be told that way.
 - **Passwords, codes, and the system's own permission windows:** you do these yourself. The agent never types a password.
 
 A browser needs a special word of care: with Firefox or Chrome in the list, the agent can also type an address into the address bar, and `rules.links` does not cover that. It still asks before it sends, buys or publishes something. If that is too much, use a separate desktop whose browser is signed in to nothing you would miss.

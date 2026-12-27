@@ -64,7 +64,7 @@ fn run(goal: &str) -> Value { json!({"say": "Oke", "do": [{"do": "run", "goal": 
         let t = T::new("bad"); t.with(false, vec![bad.clone(), run("c")], |a| a.typed("x")); assert_eq!(t.waiting(), [Work::Goal("c".into())], "{bad}"); assert!(t.asked.borrow()[1].contains("nothing of it happened"));
     }
     let t = T::new("blind"); let react = || json!({"say": "", "do": [{"do": "react", "when": "a mail comes", "goal": "x"}]}); t.with(false, vec![react(), run("c")], |a| { a.blind = true; a.typed("x"); }); assert!(t.asked.borrow()[1].contains("switched off in the settings"), "notifications that are not read cannot be waited for");
-    let t = T::new("never"); t.with(false, vec![], |a| a.typed("x")); assert!(t.waiting().is_empty() && t.said().contains("nothing was started: no model"));
+    let t = T::new("never"); t.with(false, vec![], |a| a.typed("x")); assert!(t.waiting().is_empty() && t.said().contains("nothing was started: it could not be reached") && t.said().contains("(the model: no model)"));
 }
 #[test] fn only_a_typed_yes_answers_an_approval() {
     let t = T::new("yes"); t.ask("approve"); t.with(false, vec![json!({"say": "ok", "do": [{"do": "stop"}]}), json!({"say": "hm", "do": []})], |a| {
@@ -102,7 +102,7 @@ fn run(goal: &str) -> Value { json!({"say": "Oke", "do": [{"do": "run", "goal": 
     let d = dir("toil"); let board = Arc::new(Mutex::new(Board::default())); { let mut b = board.lock().unwrap(); b.waiting.push_back((Work::Goal("a".into()), "a".into())); b.waiting.push_back((Work::Continue("2".into()), "old".into())); } let s = Schedule::new(&d); s.add("every 30m", "due", schedule::seconds() - 1801).unwrap();
     let (tx, rx) = channel(); let (b, e) = (board.clone(), d.clone()); std::thread::spawn(move || toil(&e, &b, &|args| { let mut c = Command::new("sh"); c.args(["-c", r#"echo '{"did":"tap x"}'; echo noise; [ "$1" = 2 ] && { echo 'plan6: no phone' >&2; exit 2; }; echo "Done: $0 $1"; echo second line"#]).args(args); c }, &mut Eye(0), &tx));
     let mut got = vec![]; while got.iter().filter(|g: &&String| g.starts_with("end")).count() < 3 { match rx.recv_timeout(Duration::from_secs(10)).unwrap() { News::Began(g) => got.push(format!("began {g}")), News::Did(t) => got.push(t), News::Ended { goal, how } => got.push(format!("end {goal}: {how}")), News::Note(t) => got.push(t), _ => {} } }
-    assert_eq!(got, ["began a", "Did: tap x", "end a: Done: run a\nsecond line", "began old", "Did: tap x", "end old: Stopped: it could not begin: no phone", "began due", "Did: tap x", "end due: Done: run due\nsecond line"]); assert!(s.hold().is_err()); for _ in 0..100 { if s.list().unwrap().contains("Done: run due") { break; } std::thread::sleep(Duration::from_millis(50)); } assert!(s.list().unwrap().contains("Done: run due") && !s.list().unwrap().contains("second"));
+    assert_eq!(got, ["began a", "Did: tap x", "end a: Done: run a\nsecond line", "began old", "Did: tap x", "end old: Stopped: it could not begin: the device reported an error", "began due", "Did: tap x", "end due: Done: run due\nsecond line"]); assert!(s.hold().is_err()); for _ in 0..100 { if s.list().unwrap().contains("Done: run due") { break; } std::thread::sleep(Duration::from_millis(50)); } assert!(s.list().unwrap().contains("Done: run due") && !s.list().unwrap().contains("second"));
 }
 #[cfg(unix)]
 #[test] fn a_notification_starts_what_the_owner_wants_for_it() {

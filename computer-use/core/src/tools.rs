@@ -1,5 +1,5 @@
 //! What other agents can do with the device: look, act, or hand over a whole goal.
-use crate::{config::Config, ears::{Ears, Omni}, mcp::{self, Tools}, memory::Memory, models::*, owner::Files, device::Device, run::*, screen::*};
+use crate::{config::Config, ears::{Ears, Omni}, mcp::{self, Tools}, memory::Memory, models::*, owner::Files, device::Device, run::*, screen::*, told};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -37,8 +37,8 @@ impl DeviceTools<'_> {
             "act" => { let n = args.as_object_mut().and_then(|a| a.remove("screen")); if args["do"].is_null() { return Err("wrong arguments: `do` is missing".into()); } Job::Act(read(args)?, n.and_then(|n| n.as_u64())) }
             _ => Job::Run(read::<Goal>(args)?.goal),
         };
-        self.files.fresh(); let (planner, mut decider) = (self.models)(matches!(job, Job::Run(_)))?; let mut planner = planner.unwrap_or(Box::new(NoPlanner)); let mut ears = if matches!(job, Job::Run(_)) { Omni::of(self.cfg)? } else { None }; let mut memory = if matches!(job, Job::Run(_)) { Memory::of(self.cfg)? } else { None };
-        if self.state.phone.is_none() { let lock = self.files.lock()?; self.state.session.forget_screen(); self.state.phone = Some(((self.connect)()?, lock)); }
+        self.files.fresh(); let (planner, mut decider) = (self.models)(matches!(job, Job::Run(_))).map_err(|e| told::unusable(&e))?; let mut planner = planner.unwrap_or(Box::new(NoPlanner)); let mut ears = if matches!(job, Job::Run(_)) { Omni::of(self.cfg).map_err(|e| told::unusable(&e))? } else { None }; let mut memory = if matches!(job, Job::Run(_)) { Memory::of(self.cfg).map_err(|e| told::memory(&e).to_string())? } else { None };
+        if self.state.phone.is_none() { let lock = self.files.lock().map_err(|e| told::device(&e).to_string())?; self.state.session.forget_screen(); self.state.phone = Some(((self.connect)().map_err(|e| format!("no connection to the device: {}", told::device(&e)))?, lock)); }
         let (phone, st) = (&mut self.state.phone.as_mut().unwrap().0, &mut self.state.session);
         let mut rules = self.cfg.rules.clone(); rules.for_others();
         let mut agent = Agent { rules: &rules, device: phone.as_mut(), planner: planner.as_mut(), decider: decider.as_mut().map(|d| d.as_mut() as &mut dyn Decider), ears: ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.files, log: &mut self.log, memory: memory.as_mut(), job: None, pause: Duration::from_secs(1) };
@@ -46,7 +46,7 @@ impl DeviceTools<'_> {
             Job::Look(picture) => agent.look(st, picture).map(|(s, shot)| { let mut o = vec![text(show(&s) + &shot.as_ref().map_or(String::new(), |p| format!("\nThe picture is {} x {} pixels.", p.size[0], p.size[1])))]; if let Some(p) = shot { o.push(json!({"type": "image", "data": p.jpeg, "mimeType": "image/jpeg"})); } o }),
             // What was done must be told even when the screen after it cannot be read.
             Job::Act(step, n) => agent.one(st, step, n).map(|did| vec![text(format!("Done: {did}.\n{}", match agent.look(st, false) { Ok((s, _)) => show(&s), Err(e) => format!("The screen after it could not be read: {e}") }))]),
-            Job::Run(goal) => { let o = agent.run(&goal); st.forget_screen(); match o { Outcome::Done { summary, confirmed } => { let summary = if summary.is_empty() { "the goal is reached".into() } else { summary }; Ok(vec![text(format!("{}: {summary}", if confirmed { "Done" } else { "Done, but the result was not seen on screen. Check with `look`" }))]) } Outcome::Stopped(w) => Err(format!("Stopped: {w}")) } }
+            Job::Run(goal) => { let o = agent.run(&goal); st.forget_screen(); match o { Outcome::Done { summary, confirmed } => { let summary = if summary.is_empty() { "the goal is reached".into() } else { summary }; Ok(vec![text(format!("{}: {summary}", if confirmed { "Done" } else { "Done, but the result was not seen on screen. Check with `look`" }))]) } Outcome::Stopped(w) => Err(format!("Stopped: {}", w)) } }
         };
         let gone = |t: &str| t.contains("lost the connection"); // connect again at the next call
         if match &r { Err(e) => gone(e), Ok(o) => o[0]["text"].as_str().is_some_and(|t| t.starts_with("Done: ") && t.contains("could not be read: lost the connection")) } { self.state.phone = None; }
@@ -74,7 +74,7 @@ impl Tools for DeviceTools<'_> {
             "inputSchema": {"type": "object", "additionalProperties": false, "required": ["goal"], "properties": {"goal": s("The task in full, with the app and any exact text.")}}})); }
         json!(l)
     }
-    fn call(&mut self, name: &str, args: Value) -> Option<Result<Vec<Value>, String>> { (matches!(name, "look" | "act") || (name == "run" && self.goals)).then(|| self.answer(name, args)) }
+    fn call(&mut self, name: &str, args: Value) -> Option<Result<Vec<Value>, String>> { (matches!(name, "look" | "act") || (name == "run" && self.goals)).then(|| { let r = self.answer(name, args); for e in told::real() { (self.log)(json!({"real_error": e})); } r }) }
 }
 
 #[cfg(test)]
@@ -101,6 +101,11 @@ mod tests {
     #[test] fn look_gives_the_list_and_a_picture() { with("look", false, |t, p| {
         let r = t.call("look", Value::Null).unwrap().unwrap(); assert!(r[0]["text"].as_str().unwrap().contains("Screen 7") && r[0]["text"].as_str().unwrap().contains("Next")); assert_eq!(r[1], json!({"type": "image", "data": "abc", "mimeType": "image/jpeg"}));
         assert_eq!(t.call("look", json!({"picture": false})).unwrap().unwrap().len(), 1); assert_eq!(p.borrow().starts, 1, "one connection for all calls"); }) }
+    #[test] fn other_agents_never_hear_the_real_error() { with("told", true, |t, p| {
+        let log = Rc::new(RefCell::new(vec![])); let l = log.clone(); t.log = Box::new(move |v| l.borrow_mut().push(v.to_string())); let q = p.clone(); t.connect = Box::new(move || if q.borrow().starts == 0 { Err("adb: device 'R58N30' not found".into()) } else { Ok(Box::new(Fake(q.clone()))) });
+        for (n, a) in [("look", Value::Null), ("run", json!({"goal": "x"}))] { assert_eq!(t.call(n, a).unwrap().unwrap_err(), "no connection to the device: the device cannot be reached; it may be off or not connected"); } assert_eq!(log.borrow().iter().filter(|l| l.contains("R58N30")).count(), 2);
+        p.borrow_mut().starts = 1; p.borrow_mut().lost = true; let e = t.call("run", json!({"goal": "x"})).unwrap().unwrap_err(); assert!(e.contains("lost the connection: the device reported an error") && !e.contains("gone"), "{e}");
+        t.models = Box::new(|_| Err("the environment variable ANAS_KEY is not set".into())); let e = t.call("run", json!({"goal": "x"})).unwrap().unwrap_err(); assert!(e.starts_with("a model cannot be used: its key") && !e.contains("ANA"), "{e}"); }) }
     #[test] fn act_does_one_thing_and_shows_the_screen_after_it() { with("act", false, |t, p| {
         t.call("look", Value::Null); let r = t.call("act", json!({"do": "tap", "screen": 7, "element": 1})).unwrap().unwrap(); let r = r[0]["text"].as_str().unwrap(); assert!(r.starts_with("Done: tap \"Next\"") && r.contains("Screen 7"), "{r}"); assert_eq!(p.borrow().taps, 1);
         for bad in [json!({"do": "tap", "element": 1}), json!({"do": "tap", "screen": 7, "element": 9}), json!({"do": "fly"}), json!({"do": "done"}), json!({"screen": 7}), json!([1]), json!("x")] { assert!(t.call("act", bad.clone()).unwrap().is_err(), "{bad}"); } assert_eq!(p.borrow().taps, 1); }) }

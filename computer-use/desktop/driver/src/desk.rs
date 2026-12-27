@@ -57,6 +57,8 @@ pub trait Desk {
     fn windows(&mut self) -> Result<Vec<Win>, String>;
     /// The window that gets the keys.
     fn front(&mut self) -> Result<Option<u64>, String>;
+    /// The programs that have a window of an app at all, also when it is minimized or hidden.
+    fn housed(&mut self) -> Result<Vec<u32>, String>;
     /// The programs that started us, one after the other.
     fn starters(&mut self) -> Vec<u32> { crate::starter::parents() }
     /// What an app shows, in all its windows.

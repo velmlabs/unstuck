@@ -1,5 +1,5 @@
 //! The loop: plan, pick, check the rules, act, look again.
-use crate::{config::{ContentConfig, Rules, SHADE}, ears::Ears, files::{self, Lent}, models::*, owner::*, device::*, job::Job, memory::{Memory, Trip}, permit, rules::{self, Verdict}, screen::*, stop};
+use crate::{config::{ContentConfig, Rules, SHADE}, ears::Ears, files::{self, Lent}, models::*, owner::*, device::*, job::Job, memory::{Memory, Trip}, permit, rules::{self, Verdict}, screen::*, stop, told};
 use serde_json::json;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -178,7 +178,7 @@ fn nudge(s: &Step, i: Option<usize>, at: Option<(i32, i32)>) -> Act { Act::Nudge
 const OLD: &str = "{old}";
 const CONFIRMS: &str = "Someone did `action` in an app, and right after it the app showed `message` for a moment. Does `message` say that `action` worked, such as that it was saved, sent, posted, deleted or done? It does not when it names an error, a missing thing, something that is still going on, or something else.";
 fn aimed(d: Do) -> bool { matches!(d, Do::Tap | Do::Long | Do::Double | Do::Swipe | Do::Set | Do::Nudge | Do::Copy | Do::Right | Do::Hover | Do::Drag | Do::Type | Do::Record | Do::Hear) }
-fn lost(e: DeviceError) -> String { match e { DeviceError::Refused { why, .. } => format!("the device refused: {why}"), DeviceError::Lost(w) => format!("lost the connection: {w}") } }
+fn lost(e: DeviceError) -> String { match e { DeviceError::Refused { why, code, .. } => format!("the device refused: {}", told::refusal(&code, &why)), DeviceError::Lost(w) => format!("lost the connection: {}", told::device(&w)) } }
 fn cut_short(name: &str) -> String { format!("The app stopped before everything was heard: {name}. A part is missing in the recording. If it was sent already, tell the owner; otherwise delete it and record something shorter.") }
 fn short(s: &str) -> String { let mut o: String = s.chars().take(80).collect(); if o.len() < s.len() { o.push('…'); } o }
 /// Seconds between tries when the planning model cannot be reached. Each of them is several tries itself.
@@ -243,13 +243,16 @@ impl Agent<'_> {
     /// Work on the goal until it is done or something says stop.
     pub fn run(&mut self, goal: &str) -> Outcome {
         let mut n = json!({"goal": goal}); if let Some(v) = option_env!("PLAN6_VERSION") { n["version"] = json!(v); } self.note(n);
-        let _until = stop::during(self.owner.stop()); let mut o = self.work(goal).unwrap_or_else(Outcome::Stopped); if let Some(c) = stop::unknown_costs() { self.note(json!({"cost": c})); }
+        let _until = stop::during(self.owner.stop()); let mut o = self.work(goal).unwrap_or_else(|e| Outcome::Stopped(told::ended(&e))); if let Some(c) = stop::unknown_costs() { self.note(json!({"cost": c})); }
         if let Outcome::Stopped(w) = &mut o { if self.owner.stopped() && !w.contains("lost the connection") { *w = CANCELLED.into(); } } let spent = self.spent();
         if let Some(j) = self.job.as_mut() { j.dollars = j.before + spent; if let Err(e) = j.end(match &o { Outcome::Stopped(w) => Some(w), _ => None }) { self.note(json!({"not_kept": e})); } }
         self.note(match &o { Outcome::Done { summary, confirmed } => json!({"done": summary, "confirmed": confirmed}), Outcome::Stopped(w) => json!({"stopped": w}) }); o
     }
     /// A request that a stop broke off is no failure of the model, so nothing is said about it.
-    fn note(&mut self, v: serde_json::Value) { if self.owner.stopped() && ["decider_failed", "waiting", "replan", "not_done", "failed", "not_permitted"].iter().any(|k| !v[*k].is_null()) { return; } (self.log)(v) }
+    fn note(&mut self, v: serde_json::Value) {
+        for e in told::real() { (self.log)(json!({"real_error": e})); }
+        if self.owner.stopped() && ["decider_failed", "waiting", "replan", "not_done", "failed", "not_permitted"].iter().any(|k| !v[*k].is_null()) { return; } (self.log)(v)
+    }
     fn spent(&self) -> f64 { self.planner.spent() + self.decider.as_ref().map_or(0.0, |d| d.spent()) + self.ears.as_ref().map_or(0.0, |e| e.spent()) }
     /// Write down how far this is.
     fn keep(&mut self, st: &Session) {
@@ -307,7 +310,7 @@ impl Agent<'_> {
                     match self.planner.plan(&Situation { goal, apps: &apps, done: &st.done, why: &why, screen: &screen, shot: shot.as_ref(), read: &read, music: self.ears.as_ref().map(|e| e.theme()), places: &places, store: self.rules.store.is_some(), keep: self.rules.keep.is_some(), notices: self.rules.notifications, business: self.rules.content.business, known: &known }) {
                         // Later steps lose their numbers, which are for this screen only. Keep what they stood for.
                         Ok(mut p) => { if !hidden { for s in p.iter_mut().skip(1) { if let Some(n) = s.element.and_then(|i| stood_for(&s.target, i, &st.screen)) { s.target = n; } } } break p.into() }
-                        Err(e) => { self.halt()?; let Some(w) = waits.next().filter(|_| passes(&e)) else { return Err(e) }; self.note(json!({"waiting": format!("{e}; trying again in {w} s")})); for _ in 0..*w { self.go_on()?; self.rest(self.pause)?; } }
+                        Err(e) => { self.halt()?; let Some(w) = waits.next().filter(|_| passes(&e)) else { return Err(e) }; self.note(json!({"waiting": format!("{}; trying again in {w} s", told::ended(&e))})); for _ in 0..*w { self.go_on()?; self.rest(self.pause)?; } }
                     }
                 };
                 self.note(json!({"plan": plan, "why": why})); first = true; st.seek = None; st.hunt = None; st.judging = why.contains(JUDGE); why = "The steps of the last plan were carried out, but it did not end with `done`. Plan everything that is still missing.".into();
@@ -495,7 +498,7 @@ impl Agent<'_> {
     /// Remember what it says, in full.
     fn copy(&mut self, i: usize, st: &mut Session) -> Res<Next> {
         let Some(e) = st.screen.get(i).cloned() else { return Ok(Next::Replan(format!("There is no element {i} to copy."))) }; if e.password { return Ok(Next::Replan("Passwords are not copied.".into())); }
-        let t = if e.length.is_some() { match self.device.text(i, st.screen.number) { Ok(t) => t, Err(DeviceError::Refused { why, .. }) => return Ok(Next::Replan(format!("It could not be read in full: {why}."))), Err(e) => return Err(lost(e)) } } else if e.text.is_empty() { e.label.clone() } else { e.text.clone() };
+        let t = if e.length.is_some() { match self.device.text(i, st.screen.number) { Ok(t) => t, Err(DeviceError::Refused { why, code, .. }) => return Ok(Next::Replan(format!("It could not be read in full: {}.", told::refusal(&code, &why)))), Err(e) => return Err(lost(e)) } } else if e.text.is_empty() { e.label.clone() } else { e.text.clone() };
         if t.trim().is_empty() { return Ok(Next::Replan(format!("\"{}\" holds no text to copy.", e.name()))); } let n = format!("copied {{copied{}}}: \"{}\"", st.copied.len() + 1, short(&t)); st.trip.texts.push(t.clone()); st.copied.push(t); Ok(Next::On(n))
     }
     /// Whether the screen speaks against an answer about something that was approved and done.
@@ -601,7 +604,7 @@ impl Agent<'_> {
     /// See the quick settings, or switch one of them after the owner said yes: it changes the whole phone, not just an app. True when it stands as wanted.
     fn quick(&mut self, step: &Step, st: &mut Session) -> Res<(String, bool)> {
         if st.screen.kind.desktop() { return Ok(("Only phones have quick settings.".into(), false)); }
-        let refused = |e| match e { DeviceError::Refused { why, .. } => Ok((format!("The quick settings could not be used: {why}."), false)), e => Err(lost(e)) }; let word = |on| if on { "on" } else { "off" };
+        let refused = |e| match e { DeviceError::Refused { why, code, .. } => Ok((format!("The quick settings could not be used: {}.", told::refusal(&code, &why)), false)), e => Err(lost(e)) }; let word = |on| if on { "on" } else { "off" };
         let all = match self.device.quick() { Ok(t) => t, Err(e) => return refused(e) }; let list = all.iter().map(|t| format!("{}: {}", t.name, t.on.map_or("not a switch", word))).collect::<Vec<_>>().join("\n");
         let want = plain(&step.target); if want.is_empty() { self.note(json!({"quick_settings": all.len()})); st.done.push(format!("looked at the quick settings: {}", list.replace('\n', ", "))); return Ok((format!("The quick settings now:\n{list}\nTo switch one, use `quick_settings` with its name as `target` and `direction` on or off."), false)); }
         let mut fits: Vec<&Tile> = all.iter().filter(|t| plain(&t.name) == want).collect(); if fits.is_empty() { fits = all.iter().filter(|t| { let n = plain(&t.name); n.contains(&want) || want.contains(&n) }).collect(); }
@@ -614,13 +617,13 @@ impl Agent<'_> {
         self.halt()?; self.note(json!({"approved": name}));
         self.halt()?; match self.device.switch(&t.name, on) {
             Ok((s, is)) => { st.screen = s; Ok(if is == on { (format!("{name} (approved by the owner)"), true) } else { (format!("Tried to {name}, but it is still {}. It may need something else first, or this phone does not have it.", word(is)), false) }) }
-            Err(DeviceError::Lost(w)) => { st.screen = self.device.wait(3000).map_err(|e| format!("{} after this: {name}. That may be the reason", lost(e)))?; Ok((format!("The connection broke during this: {name} ({w}). See how it stands now with `quick_settings`."), false)) }
+            Err(DeviceError::Lost(w)) => { st.screen = self.device.wait(3000).map_err(|e| format!("{} after this: {name}. That may be the reason", lost(e)))?; Ok((format!("The connection broke during this: {name} ({}). See how it stands now with `quick_settings`.", told::device(&w)), false)) }
             Err(e) => refused(e),
         }
     }
     /// Read the notifications of the allowed apps, or open one of them. True when one was opened.
     fn notices(&mut self, step: &Step, st: &mut Session) -> Res<(String, bool)> {
-        let refused = |e| match e { DeviceError::Refused { why, .. } => Ok((format!("The notifications could not be read: {why}. Find it in the app itself."), false)), e => Err(lost(e)) };
+        let refused = |e| match e { DeviceError::Refused { why, code, .. } => Ok((format!("The notifications could not be read: {}. Find it in the app itself.", told::refusal(&code, &why)), false)), e => Err(lost(e)) };
         if !self.rules.notifications { return Ok(("The owner has switched off that notifications are read. Find it in the app itself.".into(), false)); }
         let (apps, all, others) = match self.rules.notices(self.device) { Ok(r) => r, Err(e) => return refused(e) };
         let line = |n: &Notice| format!("{}: {}{}, {} ago", n.app, short(&n.title), if n.text.is_empty() { String::new() } else { format!(": \"{}\"", n.text.chars().take(400).collect::<String>().replace('\n', " / ")) }, match n.minutes { 0 => "just now, less than a minute".into(), m if m < 120 => format!("{m} minutes"), m => format!("{} hours", m / 60) });
@@ -630,7 +633,7 @@ impl Agent<'_> {
         let fits: Vec<&Notice> = all.iter().filter(|n| { let (t, w) = (plain(&n.title), plain(&format!("{}{}", n.title, n.text))); w.contains(&want) || t.chars().count() > 3 && want.contains(&t) }).collect();
         let Some(n) = fits.first() else { return Ok((format!("No notification says \"{}\". There are:\n{list}\n{more}", step.target), false)) };
         if fits.len() > 1 && fits.iter().any(|f| (&f.title, &f.text) != (&n.title, &n.text)) { return Ok((format!("More than one notification fits \"{}\". Say more of its words:\n{}", step.target, fits.iter().map(|n| line(n)).collect::<Vec<_>>().join("\n")), false)); }
-        self.go_on()?; match self.device.open_notice(&apps, &n.key) { Ok(s) => st.screen = s, Err(DeviceError::Lost(w)) => { st.screen = self.device.wait(3000).map_err(lost)?; return Ok((format!("The connection broke while the notification was opened ({w}). Look at the screen."), false)); } Err(e) => return refused(e) }
+        self.go_on()?; match self.device.open_notice(&apps, &n.key) { Ok(s) => st.screen = s, Err(DeviceError::Lost(w)) => { st.screen = self.device.wait(3000).map_err(lost)?; return Ok((format!("The connection broke while the notification was opened ({}). Look at the screen.", told::device(&w)), false)); } Err(e) => return refused(e) }
         let name = if st.screen.kind.desktop() { format!("brought {} to the front, whose notification says \"{}\"; go to what it is about yourself", n.app, short(&n.title)) } else { format!("opened the notification \"{}\" of {}", short(&n.title), n.app) }; if self.private(&st.screen) { return Ok((format!("{name}, but {} is on screen now, which is not an allowed app.", st.screen.app), false)); } Ok((name, true))
     }
     fn check(&mut self, step: Step, st: &mut Session) -> Res<Next> {
@@ -687,7 +690,7 @@ impl Agent<'_> {
             self.go_on()?;
             match self.device.listen(long) {
                 Ok(s) if s.peak >= SILENT => { sound = Some(s.wav); break; } Ok(_) => {}
-                Err(DeviceError::Refused { why, .. }) => return Ok(Next::Replan(format!("Could not listen: {why}. Do not choose by the names; ask the owner which piece to take."))),
+                Err(DeviceError::Refused { why, code, .. }) => return Ok(Next::Replan(format!("Could not listen: {}. Do not choose by the names; ask the owner which piece to take.", told::refusal(&code, &why)))),
                 Err(e) => return Err(lost(e)),
             }
         }
@@ -697,7 +700,7 @@ impl Agent<'_> {
             return Ok(Next::Replan(format!("Nothing could be heard at \"{name}\". Is it playing? A second tap may have stopped it.")));
         };
         st.silent.clear();
-        let h = match self.ears.as_mut().unwrap().hear(&wav, &theme) { Ok(h) => h, Err(e) => return Ok(Next::Replan(format!("The music could not be judged: {e}{}", if ["answered 401", "answered 403", "environment variable"].iter().any(|w| e.contains(w)) { ". Listening again would fail the same way. Do not choose by the names; ask the owner which piece to take." } else { "" }))) };
+        let h = match self.ears.as_mut().unwrap().hear(&wav, &theme) { Ok(h) => h, Err(e) => return Ok(Next::Replan(format!("The music could not be judged: {}{}", told::model(&e), if ["answered 401", "answered 403", "environment variable"].iter().any(|w| e.contains(w)) { ". Listening again would fail the same way. Do not choose by the names; ask the owner which piece to take." } else { "" }))) };
         st.heard.retain(|x| x.0 != name); st.heard.push((name.clone(), h.fits)); st.heard.sort_by(|a, b| b.1.total_cmp(&a.1));
         let n = format!("listened to \"{name}\": it fits {:.0}%, singing {:.0}%", h.fits * 100.0, h.singing * 100.0);
         if st.more { return Ok(Next::On(n)); }
@@ -825,11 +828,11 @@ impl Agent<'_> {
         }
         let paste = st.pasting.take().map(|p| p.0); match self.press(&act, st.screen.number, false, paste)? {
             Err(DeviceError::Refused { code, why, screen }) => {
-                if let Some(s) = screen { st.screen = *s; }
+                let why = told::refusal(&code, &why); if let Some(s) = screen { st.screen = *s; }
                 match code.as_str() { "not_yours" => Ok(Next::Replan(clip::NOT_COPIED.into())), "covered" if st.screen.keyboard => { self.hide_keyboard(st)?; Ok(self.again(&act, step, &before)) } "old_screen" => { st.moved = true; Ok(self.again(&act, step, &before)) } "not_recording" => Ok(Next::Replan(format!("Could not {name}: {why}. So nothing was recorded. If a picture is on the screen now, that button took a photo: go back and look for the button or mode for videos. Say that something was recorded only after it was."))),
                     _ => Ok(Next::Replan(format!("Could not {name}: {why}."))) }
             }
-            Err(DeviceError::Lost(w)) => { st.screen = self.device.wait(3000).map_err(lost)?; Ok(Next::Replan(format!("The connection broke during this: {name} ({w}). It works again, but it is unknown whether that was done. Look at the screen first."))) }
+            Err(DeviceError::Lost(w)) => { st.screen = self.device.wait(3000).map_err(lost)?; Ok(Next::Replan(format!("The connection broke during this: {name} ({}). It works again, but it is unknown whether that was done. Look at the screen first.", told::device(&w)))) }
             Ok(a) => {
                 self.note_copy(&a, &before, st); st.screen = a.screen; if !matches!(act, Act::Scroll { .. }) { st.tapped = name.clone(); }
                 if let Act::Type { i, text } = &act { return Ok(Self::typed(st, &before, *i, text, a.typed, name)); }
@@ -963,6 +966,7 @@ impl Agent<'_> {
         if let Err(DeviceError::Refused { code, .. }) = &tried { if code == "old_screen" && st.screen.kind.desktop() { if let Some(n) = self.as_shown(&st.screen)? { tried = self.press(&act, n, true, paste)?; } } }
         match tried {
             Err(DeviceError::Refused { why, screen, code }) => {
+                let why = told::refusal(&code, &why);
                 st.once.remove(&key); if code == "not_yours" { return Ok(Next::Replan(clip::NOT_COPIED.into())); } st.moved |= code == "old_screen"; if let Some(s) = screen { st.screen = *s; } self.note(json!({"approval_void": why}));
                 Ok(if code == "old_screen" || code == "covered" { self.again(&act, step, &before) } else { Next::Replan(format!("Could not {name}: {why}.")) })
             }
@@ -970,7 +974,7 @@ impl Agent<'_> {
                 st.checked = false; if serious { st.open.push(name.clone()); } st.typed.clear(); st.unsure.clear(); st.done.push(format!("{name} ({ok}; the connection broke, so it may or may not have happened)"));
                 st.screen = self.device.wait(3000).map_err(|e| format!("{}, during an approved action ({name}). It may or may not have happened. Look at the device; it will not be repeated", lost(e)))?;
                 if !serious { st.once.remove(&key); st.maybe.insert(key); }
-                Ok(Next::Replan(format!("The connection broke during this: {name} ({w}). It may or may not have happened. {}", if serious { "Look for the result; do not repeat it." } else { "Look at the screen: if it did not happen, do it again." })))
+                Ok(Next::Replan(format!("The connection broke during this: {name} ({}). It may or may not have happened. {}", told::device(&w), if serious { "Look for the result; do not repeat it." } else { "Look at the screen: if it did not happen, do it again." })))
             }
             Ok(a) => {
                 self.note_copy(&a, &before, st); st.screen = a.screen; if let Act::Type { i, text } = &act { return Ok(Self::typed(st, &before, *i, text, a.typed, name)); }

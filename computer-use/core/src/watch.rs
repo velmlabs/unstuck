@@ -103,7 +103,7 @@ impl Agent<'_> {
             // Back at the top after a break: what an earlier run has watched is passed without asking a model.
             if st.passing && passed < 40 + 6 * first { let m = marks(&st.screen); if m.len() > 2 && m.iter().all(|t| st.seen.contains(t)) { passed += 1; if self.further(st)? { quiet = 0; } else { quiet += 1; if quiet == 2 { end = " There are no more posts."; break; } } continue; } }
             if looks > 4 * count + 6 { end = " There seem to be no more posts."; break; } looks += 1;
-            let shot = self.see(st)?; let spots = match self.spots(shot.as_ref(), st) { Ok(s) => s, Err(e) => { self.note(json!({"not_done": e})); return Ok(self.watched(first, count, &format!(" Then the screen could not be judged: {e}."), st)); } };
+            let shot = self.see(st)?; let spots = match self.spots(shot.as_ref(), st) { Ok(s) => s, Err(e) => { let e = told::model(&e); self.note(json!({"not_done": e})); return Ok(self.watched(first, count, &format!(" Then the model could not judge the screen: {e}."), st)); } };
             st.pending.push((spots.iter().filter(|s| !s.known).map(|s| s.author.clone()).collect(), marks(&st.screen)));
             // One that never fits on the screen as a whole is taken as it is.
             let new = |s: &&Spot| !s.known; let next = spots.iter().filter(new).find(|s| s.whole).or_else(|| spots.iter().find(new).filter(|s| half.0 == s.author && half.1 >= 2));
@@ -151,7 +151,7 @@ impl Agent<'_> {
                 if let Some(Ok(p)) = self.decider.as_mut().and_then(|d| d.judge(json!({"button": e.line()}), "In a social media app, does tapping `button` only open or show comments or replies, without sending, liking or deleting anything?")) { if p < 0.6 { return Ok(false); } } }
             _ => { self.note(json!({"left_alone": e.name()})); return Ok(false); }
         }
-        Ok(match self.press(&act, st.screen.number, false, None)? { Ok(a) => { let c = a.changed; st.screen = a.screen; if c { self.note(json!({"did": format!("tap \"{}\"", short(e.name()))})); } c } Err(DeviceError::Refused { screen, why, .. }) => { self.note(json!({"not_done": format!("tap \"{}\": {why}", short(e.name()))})); if let Some(s) = screen { st.screen = *s; } false } Err(DeviceError::Lost(w)) => return Err(lost(DeviceError::Lost(w))) })
+        Ok(match self.press(&act, st.screen.number, false, None)? { Ok(a) => { let c = a.changed; st.screen = a.screen; if c { self.note(json!({"did": format!("tap \"{}\"", short(e.name()))})); } c } Err(DeviceError::Refused { screen, why, code }) => { self.note(json!({"not_done": format!("tap \"{}\": {}", short(e.name()), told::refusal(&code, &why))})); if let Some(s) = screen { st.screen = *s; } false } Err(DeviceError::Lost(w)) => return Err(lost(DeviceError::Lost(w))) })
     }
 
     /// Everything about one post.
@@ -169,7 +169,7 @@ impl Agent<'_> {
             for _ in 0..FILMS {
                 self.go_on()?; let f = self.device.film(FILM, 3000, self.ears.is_some()).map_err(lost)?; all.extend(f.shots);
                 let Some(w) = f.sound.filter(|w| w.peak >= SILENT) else { if keeps { continue } else { break } }; let Some(ears) = self.ears.as_mut() else { if keeps { continue } else { break } };
-                match ears.said(&w.wav) { Err(e) => { self.note(json!({"not_done": format!("could not understand the sound: {e}")})); if keeps { continue } else { break } }
+                match ears.said(&w.wav) { Err(e) => { self.note(json!({"not_done": format!("could not understand the sound: {}", told::model(&e))})); if keeps { continue } else { break } }
                     Ok(Said { words, music: m }) => { heard = true; music = f64::max(music, m); let Some(w) = words else { if keeps { continue } else { break } };
                         // The same words again: the video has started from the beginning.
                         let (old, new) = (plain(&said), plain(&w).chars().collect::<Vec<_>>()); if new.windows(25).any(|c| old.contains(&c.iter().collect::<String>())) { again = true; break; }

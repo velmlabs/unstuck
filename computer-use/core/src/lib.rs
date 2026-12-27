@@ -22,5 +22,6 @@ pub mod schedule;
 pub mod screen;
 pub mod steady;
 pub mod stop;
+pub mod told;
 pub mod tools;
 pub mod unstuck;

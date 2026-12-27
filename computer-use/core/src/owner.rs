@@ -100,7 +100,7 @@ impl Files {
         gone.filter(|e| !e.is_cancelled()).map_or(Ok(got), |e| Err(words(e)))
     }
 }
-fn words(e: DeviceError) -> String { match e { DeviceError::Lost(e) => e, DeviceError::Refused { why, .. } => why } }
+fn words(e: DeviceError) -> String { match e { DeviceError::Lost(e) => crate::told::device(&e).into(), DeviceError::Refused { why, code, .. } => crate::told::refusal(&code, &why) } }
 /// The buttons of an approval. The first one allows.
 const ALLOW: [&str; 2] = ["Allow once", "No"];
 impl Owner for Files {

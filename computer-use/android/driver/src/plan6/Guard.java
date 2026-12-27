@@ -13,22 +13,27 @@ final class Guard {
     static final int RUN = 24;
     /** Or so many, when all that something says is a part of it. */
     static final int LINE = 16;
+    /** How long after its step a text may come up, while other steps follow, in milliseconds. */
+    static final long LATE = 10_000;
 
     /** What was copied: the hash of all, and of each run of letters. */
     private final class Mark {
-        final int length, run; final long whole; final Set<Long> runs = new HashSet<>(), starts = new HashSet<>(), bits = new HashSet<>(); final boolean digits, bare;
+        final int length, run; final long whole; final Set<Long> runs = new HashSet<>(), starts = new HashSet<>(), bits = new HashSet<>(); final boolean digits, bare, /** A word such as "Jakarta", which many screens say by themselves. */ common;
         Mark(String t) {
             int[] l = letters(t); bare = l.length == 0; if (bare) l = signs(t); length = l.length; run = length < SHORT ? length : Math.max(SHORT, Math.min(RUN, length * 6 / 10)); whole = hash(l, 0, length);
             for (int k = 0; run > 0 && k + run <= length; k++) runs.add(hash(l, k, run)); for (int n = 4; n <= Math.min(RUN, length); n++) starts.add(hash(l, 0, n)); for (int k = 0; k + SHORT <= length; k++) bits.add(hash(l, k, SHORT));
-            boolean d = false; for (int c : l) d |= Character.isDigit(c); digits = d;
+            boolean d = false; for (int c : l) d |= Character.isDigit(c); digits = d; common = common(t);
         }
         int[] of(String t) { return bare ? signs(t) : letters(t); }
-        boolean plain() { return length >= SHORT || length >= 4 && digits; }
+        /** It counts wherever it comes up, not only in a text box that took exactly it. */
+        boolean plain() { return !common && (length >= SHORT || length >= 4 && digits); }
     }
+    /** One or two short words, written as words are. Codes and passwords mostly have digits, signs or capitals in the middle. */
+    private static boolean common(String t) { return letters(t).length < LINE && t.trim().replaceAll("['’]", "").matches("[\\p{Lu}\\p{Ll}]\\p{Ll}*(?:[ -][\\p{Lu}\\p{Ll}]\\p{Ll}*)?"); }
     /** Something of theirs that a step brought up and that may still be there: with the text boxes, and the hash of what they held before. */
     private static final class Seen { Mark mark; final Map<String, Long> keys = new HashMap<>(); String app; }
 
-    private final long salt, times; private long number = Long.MIN_VALUE; private Mark theirs, mark; private List<Piece> was; private Long lent;
+    private final long salt, times; private long number = Long.MIN_VALUE; private Mark theirs, mark; private List<Piece> was; private long since; private Long lent;
     private final Set<Long> past = new HashSet<>(); private final ArrayDeque<int[]> wrote = new ArrayDeque<>(); private final List<Seen> seen = new ArrayList<>();
     /** A step brought it up, and nobody has dealt with that yet. */
     boolean came;
@@ -60,7 +65,14 @@ final class Guard {
     /** Before a step: from now on it must not come up. */
     void before(List<Piece> now) {
         free(); if (theirs == null || lent != null && lent == theirs.whole) return; int n = theirs.length;
-        for (int[] w : wrote) for (int k = 0; k + n <= w.length; k++) if (hash(w, k, n) == theirs.whole) return; was = now; mark = theirs;
+        for (int[] w : wrote) for (int k = 0; k + n <= w.length; k++) if (hash(w, k, n) == theirs.whole) return; was = now; mark = theirs; since = android.os.SystemClock.uptimeMillis();
+    }
+    /** Before a step that brings up nothing itself. What the one before did can still come. */
+    void other() { if (was != null && android.os.SystemClock.uptimeMillis() - since > LATE) free(); }
+    /** The driver before this one ended, and its last steps are not known. What is there now is hidden, and what comes later is found. */
+    void again(List<Piece> now, String app) {
+        before(new ArrayList<>()); if (was == null) return; Set<Integer> hit = come(mark, was, now); was = now;
+        if (!hit.isEmpty()) { Seen s = new Seen(); s.mark = mark; s.app = app; for (Piece p : now) if (p.edit && hit.contains(p.of)) s.keys.put(p.key, hash(mark.of(""))); seen.add(s); }
     }
     /** The elements that hold it now. */
     Set<Integer> look(List<Piece> now, String app) {
@@ -80,7 +92,12 @@ final class Guard {
         return out;
     }
     private Map<Object, Integer> count(Mark m, List<Piece> l) { Map<Object, Integer> n = new HashMap<>(); for (Object[] r : runs(m, l)) n.merge(r[0], 1, Integer::sum); return n; }
+    /** A short word that could be seen before the step is no secret: the agent may have put it in itself, by a suggestion. */
+    private boolean says(Mark m, Piece p) {
+        int[] last = {}; for (String w : p.text.split("[^\\p{L}\\p{N}'’]+")) { int[] l = letters(w); if (l.length == 0) continue; int[] both = Arrays.copyOf(last, last.length + l.length); System.arraycopy(l, 0, both, last.length, l.length); if (hash(l) == m.whole || hash(both) == m.whole) return true; last = l; } return false;
+    }
     @SuppressWarnings("unchecked") private Set<Integer> come(Mark m, List<Piece> was, List<Piece> now) {
+        if (!m.plain() && !m.digits && !m.bare) for (Piece p : was) if (says(m, p)) return new HashSet<>();
         Map<String, Integer> had = new HashMap<>(); for (Piece p : was) had.merge(p.edit + p.text, 1, Integer::sum); List<Piece> fresh = new ArrayList<>(); for (Piece p : now) if (!p.text.isEmpty() && had.merge(p.edit + p.text, -1, Integer::sum) < 0) fresh.add(p);
         Set<Integer> out = new HashSet<>();
         if (m.plain()) { List<Object[]> hits = runs(m, fresh); if (!hits.isEmpty()) { Map<Object, Integer> a = count(m, was), b = count(m, now); for (Object[] h : hits) if (Math.max(1, b.getOrDefault(h[0], 0)) > a.getOrDefault(h[0], 0)) out.addAll((Set<Integer>) h[1]); } }
@@ -88,7 +105,7 @@ final class Guard {
         Map<String, Integer> nth = new HashMap<>(); List<Integer> boxes = new ArrayList<>(); int[] all = {};
         for (Piece p : now) if (p.edit) {
             int k = nth.merge(p.key, 1, Integer::sum); int[] old = {}; for (Piece o : was) if (o.edit && o.key.equals(p.key) && --k == 0) { old = m.of(o.text); break; } int[] w = m.of(p.text); if (Arrays.equals(w, old) || w.length == 0) continue;
-            int[] d = put(old, w); for (int[] x : new int[][]{d, w}) if (x.length == m.length && hash(x) == m.whole || m.length >= SHORT && m.starts.contains(hash(x))) out.add(p.of);
+            int[] d = put(old, w); for (int[] x : new int[][]{d, w}) if (x.length == m.length && hash(x) == m.whole || m.length >= SHORT && !m.common && m.starts.contains(hash(x))) out.add(p.of);
             int n = all.length; all = Arrays.copyOf(all, n + d.length); System.arraycopy(d, 0, all, n, d.length); boxes.add(p.of);
         }
         if (all.length == m.length && hash(all) == m.whole) out.addAll(boxes);

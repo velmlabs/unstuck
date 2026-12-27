@@ -47,7 +47,7 @@ impl Driver {
     /// Copy the driver to the phone and start it.
     pub fn start(cfg: &PhoneConfig, jar: &Path) -> Result<Driver, String> {
         let file = || File::open(jar).map_err(|e| format!("{}: {e}. Run android/driver/build.sh first", jar.display())); file()?;
-        let ran = |c: &mut Command| { let o = c.output().map_err(|e| format!("{:?}: {e}", c.get_program()))?; if o.status.success() { Ok(()) } else { Err(format!("could not copy the driver to the phone: {}", String::from_utf8_lossy(&o.stderr).trim())) } };
+        let ran = |c: &mut Command| { let o = c.output().map_err(|e| format!("{:?}: {e}", c.get_program()))?; if o.status.success() { Ok(()) } else { Err(format!("could not copy the driver to the phone: {}", complaint(&o))) } };
         let start = format!("CLASSPATH={ON_PHONE} exec app_process / plan6.Driver");
         let d = match cfg {
             PhoneConfig::Appium { .. } => return Err("Appium brings its own driver".into()),
@@ -113,6 +113,8 @@ impl Driver {
     }
 }
 pub(crate) fn good_name(n: &str) -> bool { !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) && !n.starts_with(['.', '-']) }
+/// Why a program failed. adb says some of it on its normal output.
+pub(crate) fn complaint(o: &std::process::Output) -> String { let t = [&o.stderr, &o.stdout].map(|t| String::from_utf8_lossy(t).lines().filter(|l| !l.starts_with("* daemon ")).collect::<Vec<_>>().join("\n").trim().chars().take(300).collect::<String>()); t.into_iter().find(|t| !t.is_empty()).unwrap_or_else(|| o.status.to_string()) }
 fn spawn(c: &mut Command) -> Result<Driver, String> { let mut c = c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| e.to_string())?; Ok(Driver::over(Box::new(c.stdout.take().unwrap()), Box::new(c.stdin.take().unwrap()), Some(c))) }
 /// Our program for the desktop lies next to this one. If not, the system looks for it.
 fn beside() -> std::path::PathBuf { let n = if cfg!(windows) { "plan6-desktop.exe" } else { "plan6-desktop" }; std::env::current_exe().ok().map(|p| p.with_file_name(n)).filter(|p| p.exists()).unwrap_or_else(|| n.into()) }
@@ -159,6 +161,7 @@ impl Device for Driver {
     fn paste(&mut self, act: &Act, number: u64, exact: bool, clip: u64) -> Result<Acted, DeviceError> { self.done(act, number, exact, Some(clip)) }
     fn ours(&mut self, own: u64) -> Result<(), DeviceError> { self.send(json!({"cmd": "clip", "own": own, "check": true})).map(|_| ()) }
     fn lend(&mut self, number: u64) -> Result<(), DeviceError> { self.send(json!({"cmd": "lend", "number": number})).map(|_| ()) }
+    fn hide_clip(&mut self) -> Result<(), DeviceError> { self.send(json!({"cmd": "again"})).map(|_| ()) }
     fn forget_clip(&mut self) -> Result<(), DeviceError> { self.send(json!({"cmd": "forget"})).map(|_| ()) }
     fn apps(&mut self) -> Result<Vec<String>, DeviceError> { let r = self.send(json!({"cmd": "apps"}))?; Ok(serde_json::from_value(r["apps"].clone()).unwrap_or_default()) }
     fn unheard(&mut self) { if std::mem::take(&mut self.listens) { let _ = self.send(json!({"cmd": "notices", "stop": true})); } }
@@ -205,6 +208,7 @@ mod tests {
         let (a, b) = UnixStream::pair().unwrap(); let mut w = b.try_clone().unwrap(); std::thread::spawn(move || for (l, ms) in BufReader::new(b).lines().zip(ms) { let Ok(l) = l else { return }; let q: Value = serde_json::from_str(&l).unwrap(); std::thread::sleep(Duration::from_millis(*ms)); let _ = writeln!(w, "{}", json!({"id": q["id"], "changed": true, "screen": {"number": q["id"], "app": "a", "size": [1, 1], "elements": []}})); });
         Driver::over(Box::new(a.try_clone().unwrap()), Box::new(a), None)
     }
+    #[cfg(unix)] #[test] fn what_a_program_says_is_found_wherever_it_says_it() { for (c, want) in [("echo a; echo b >&2; exit 1", "b"), ("echo \"adb: device 'X' not found\"; exit 1", "adb: device 'X' not found"), ("echo '* daemon started successfully' >&2; echo gone; exit 1", "gone"), ("exit 3", "exit status: 3")] { assert_eq!(complaint(&Command::new("sh").args(["-c", c]).output().unwrap()), want); } }
     #[test] fn a_peek_is_answered_while_something_else_is_done() {
         let (a, b) = UnixStream::pair().unwrap(); let mut w = b.try_clone().unwrap(); writeln!(w, r#"{{"ready":true,"protocol":1,"eyes":true}}"#).unwrap();
         std::thread::spawn(move || { let mut slow = None; for l in BufReader::new(b).lines() { let Ok(l) = l else { return }; let q: Value = serde_json::from_str(&l).unwrap(); if q["cmd"] != "peek" { slow = Some(q["id"].clone()); continue; }
@@ -265,11 +269,11 @@ mod tests {
         for (l, w) in [(r#"{"ready":false,"why":"allow Accessibility"}"#, "allow Accessibility"), (r#"{"ready":true,"protocol":2}"#, "did not start"), (r#"{"ready":true,"protocol":1,"device":"toaster"}"#, "unknown kind")] { let e = hello(l).err().unwrap(); assert!(e.contains(w), "{e}"); }
     }
     #[test] fn what_was_copied_goes_by_its_number() {
-        let (mut d, rx) = fake(&[r#"{"id":1,"changed":false,"copied":5,"screen":{"number":2}}"#, r#"{"id":2,"text":"x","number":5}"#, r#"{"id":3,"error":"not_yours","why":"w"}"#, r#"{"id":4,"ok":true}"#, r#"{"id":5,"changed":true,"screen":{"number":3}}"#, r#"{"id":6,"text":"y","number":6}"#]); let q = || serde_json::from_str::<Value>(&rx.recv().unwrap()).unwrap();
+        let (mut d, rx) = fake(&[r#"{"id":1,"changed":false,"copied":5,"screen":{"number":2}}"#, r#"{"id":2,"text":"x","number":5}"#, r#"{"id":3,"error":"not_yours","why":"w"}"#, r#"{"id":4,"ok":true}"#, r#"{"id":5,"ok":true}"#, r#"{"id":6,"changed":true,"screen":{"number":3}}"#, r#"{"id":7,"text":"y","number":6}"#]); let q = || serde_json::from_str::<Value>(&rx.recv().unwrap()).unwrap();
         assert_eq!(d.act(&Act::Tap { i: 1 }, 1, false).unwrap().copied, Some(5)); assert!(q()["paste"].is_null());
         let c = d.clip(Some(5)).unwrap(); assert_eq!((c.text.as_str(), c.number), ("x", 5)); let m = q(); assert_eq!((m["cmd"].as_str(), m["own"].as_u64()), (Some("clip"), Some(5)));
         assert!(matches!(d.ours(5), Err(DeviceError::Refused { code, .. }) if code == "not_yours")); assert_eq!(q()["check"], true);
-        d.forget_clip().unwrap(); assert_eq!(q()["cmd"], "forget");
+        d.forget_clip().unwrap(); assert_eq!(q()["cmd"], "forget"); d.hide_clip().unwrap(); assert_eq!(q()["cmd"], "again");
         assert_eq!(d.paste(&Act::Tap { i: 1 }, 2, true, 5).unwrap().copied, None); let m = q(); assert_eq!((m["paste"].as_u64(), m["exact"].as_bool()), (Some(5), Some(true)));
         assert_eq!(d.clip(None).unwrap().number, 6); assert!(q()["own"].is_null());
     }

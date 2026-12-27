@@ -71,7 +71,7 @@ fn simple(by: &str) -> Value { json!({"author": by, "kind": "photo", "ad": false
 }
 #[test] fn a_silent_video_is_only_looked_at() {
     for (sound, ears) in [(Some(0.0), true), (None, true), (Some(0.5), false)] { let mut t = t(vec![spot("roti", json!({"video": true}))], vec![simple("roti")]); t.phone.0.borrow_mut().sounds = sound.into_iter().collect(); t.ears = ears.then(|| Voice([].into())); t.go(1); assert_eq!((t.phone.0.borrow().films.len(), &t.st.posts[0]["silent"]), (1, &json!(true))); }
-    let mut t = self::t(vec![spot("roti", json!({"video": true}))], vec![simple("roti")]); t.phone.0.borrow_mut().sounds = [0.5].into(); t.ears = Some(Voice([Err("down".into())].into())); t.go(1); assert!(t.log.iter().any(|v| v["not_done"].as_str().is_some_and(|n| n.contains("down")))); assert_eq!(t.st.posts.len(), 1);
+    let mut t = self::t(vec![spot("roti", json!({"video": true}))], vec![simple("roti")]); t.phone.0.borrow_mut().sounds = [0.5].into(); t.ears = Some(Voice([Err("down".into())].into())); t.go(1); assert!(t.log.iter().any(|v| v["not_done"].as_str().is_some_and(|n| n.contains("could not understand the sound: it could not be reached")))); assert_eq!(t.st.posts.len(), 1);
 }
 #[test] fn it_goes_from_post_to_post_and_stops_where_the_feed_ends() {
     let known = |a: &str| { let mut s = spot(a, json!({})); s["posts"][0]["known"] = json!(true); s }; let mut t = t(vec![spot("kopi", json!({})), spot("roti", json!({})), spot("cat", json!({})), known("cat"), known("cat"), known("cat")], vec![simple("kopi"), simple("roti"), simple("cat")]);
@@ -93,7 +93,7 @@ fn simple(by: &str) -> Value { json!({"author": by, "kind": "photo", "ad": false
 #[test] fn it_stops_for_money_other_apps_and_models_that_fail() {
     let mut a = t(vec![spot("kopi", json!({})), spot("roti", json!({}))], vec![simple("kopi")]); a.rules.max_dollars = 0.015; assert!(a.go(3).contains("spending limit")); assert_eq!(a.st.posts.len(), 1);
     let mut b = t(vec![], vec![]); b.phone.0.borrow_mut().away = true; assert!(b.go(3).contains("mail is on screen")); assert!(b.eyes.asked.is_empty(), "nothing of another app goes to a model");
-    let mut c = t(vec![], vec![]); let w = c.go(3); assert!(w.contains("No post could be watched") && w.contains("nothing"), "{w}"); assert_eq!(c.eyes.asked.len(), 2, "asked twice");
+    let mut c = t(vec![], vec![]); let w = c.go(3); assert!(w.contains("No post could be watched") && w.contains("could not judge the screen"), "{w}"); assert_eq!(c.eyes.asked.len(), 2, "asked twice");
     let mut d = t(vec![spot("kopi", json!({}))], vec![]); d.go(1); assert_eq!((&d.st.posts[0]["author"], &d.st.posts[0]["incomplete"]), (&json!("kopi"), &json!(true)), "a post without a description is still counted");
 }
 #[test] fn pictures_are_cut_to_the_post_and_compared_there() {

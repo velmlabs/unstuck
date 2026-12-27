@@ -1,6 +1,6 @@
 //! Learning by watching: the owner does a task once on the phone, and it is written down as steps that they confirm.
 //! Passwords and codes are never recorded, and nothing from apps that are not allowed.
-use crate::{config::Rules, device::{Device, DeviceError, Seen}, models::{Planner, Task}, owner::Owner, rules::{position, words}};
+use crate::{told, config::Rules, device::{Device, DeviceError, Seen}, models::{Planner, Task}, owner::Owner, rules::{position, words}};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -54,7 +54,7 @@ impl Lessons {
     pub fn known(&self, rules: &Rules) -> Result<String, String> { Ok(self.read()?.iter().filter(|l| l.apps.iter().all(|a| rules.allows(a))).map(|l| format!("- shown by the owner: {}: {}\n", l.name, l.steps.join(" > "))).collect()) }
 }
 fn numbered(s: &[String], before: &str) -> String { s.iter().enumerate().map(|(i, s)| format!("{before}{}. {s}", i + 1)).collect::<Vec<_>>().join("\n") }
-fn why(e: DeviceError) -> String { match e { DeviceError::Lost(w) | DeviceError::Refused { why: w, .. } => w } }
+fn why(e: DeviceError) -> String { match e { DeviceError::Lost(w) => told::device(&w).into(), DeviceError::Refused { why, code, .. } => told::refusal(&code, &why) } }
 
 /// Watch the owner once, write it down, and keep it when they agree.
 pub fn teach(name: &str, device: &mut dyn Device, planner: &mut dyn Planner, owner: &mut dyn Owner, rules: &Rules, dir: &Path, log: &mut dyn FnMut(Value)) -> Result<String, String> {

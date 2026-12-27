@@ -13,6 +13,11 @@ impl System {
     pub fn new() -> Result<System, String> { Ok(System) }
     pub fn eyes() -> Result<System, String> { Ok(System) }
     pub fn area(&mut self) -> Result<Area, String> { let m = |i| unsafe { GetSystemMetrics(i) }; let (x, y) = (m(SM_XVIRTUALSCREEN), m(SM_YVIRTUALSCREEN)); Ok([x, y, x + m(SM_CXVIRTUALSCREEN), y + m(SM_CYVIRTUALSCREEN)]) }
+    pub fn housed(&mut self) -> Result<Vec<u32>, String> {
+        // Nearly every program has hidden windows without a frame, which no person ever sees.
+        let app = |w: &HWND| unsafe { let s = GetWindowLongPtrW(*w, GWL_STYLE) as u32; s & WS_CAPTION.0 == WS_CAPTION.0 && s & WS_CHILD.0 == 0 && GetWindowTextLengthW(*w) > 0 }; let all = all()?;
+        Ok(all.iter().filter(|w| app(w)).map(|w| owner(*w)).chain(all.iter().filter_map(|w| window(*w)).filter(|w| !w.title.is_empty()).map(|w| w.pid)).collect())
+    }
     pub fn windows(&mut self) -> Result<Vec<Win>, String> {
         Ok(all()?.into_iter().filter_map(window).collect())
     }
@@ -146,6 +151,10 @@ mod tests {
         let l = store_apps(); eprintln!("{} apps from the Store: {:?}", l.len(), l.iter().map(|a| &a.names[0]).collect::<Vec<_>>());
     }
     #[test] fn there_are_always_apps() { let l = apps(); for n in ["explorer", "Notepad"] { assert!(l.iter().any(|a| a.names[0].eq_ignore_ascii_case(n)), "{n}"); } }
+    #[test] fn a_hidden_window_of_an_app_counts_and_a_helper_window_does_not() {
+        let me = std::process::id(); let has = || System::new().unwrap().housed().unwrap().contains(&me); let make = |style| unsafe { CreateWindowExW(Default::default(), windows::core::w!("STATIC"), windows::core::w!("Mine"), style, 0, 0, 300, 200, None, None, None, None).unwrap() };
+        let h = make(WS_POPUP); assert!(!has()); let w = make(WS_OVERLAPPEDWINDOW); assert!(has(), "hidden"); unsafe { let _ = ShowWindow(w, SW_MINIMIZE); } assert!(has(), "minimized"); unsafe { DestroyWindow(w).unwrap(); DestroyWindow(h).unwrap(); } assert!(!has());
+    }
     #[test] fn starting_something_that_is_not_there_says_so() { assert!(start(&App { names: vec!["x".into()], start: vec![r"C:\nowhere\x.exe".into()] }, None).unwrap_err().starts_with("x: ")); assert!(start(&App::default(), None).is_err()); }
     #[test] fn the_last_use_and_the_size_are_known() { let mut s = System::new().unwrap(); assert!(s.idle().is_ok()); let a = s.area().unwrap(); assert!(a[2] > a[0] && a[3] > a[1]); s.windows().unwrap(); s.front().unwrap(); }
 }

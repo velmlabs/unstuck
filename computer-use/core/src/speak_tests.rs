@@ -98,7 +98,7 @@ fn whole(t: &mut T, stopped: bool) -> Outcome {
     let r = t.go(rec("Record", "", "wedding")); assert!(r.contains("no recording called \"wedding\"") && r.contains("shop.mp3") && !r.contains("notes") && !r.contains("secret"), "{r}"); t.rules.voice.from.clear(); assert!(t.go(rec("Record", "", "x")).contains("set up no folder")); assert!(t.voice.as_ref().unwrap().spoke.is_empty());
 }
 #[test] fn it_says_why_nothing_can_be_recorded() {
-    let mut t = t("cannot"); assert!(t.go(rec("Record", "", "")).contains("`record` needs `text`")); assert!(t.go(rec("Record", &"a".repeat(901), "")).contains("at most 900")); t.voice.as_mut().unwrap().mute = true; assert!(t.go(rec("Record", "x", "")).contains("could not be spoken: down")); t.voice = None; assert!(t.go(rec("Record", "x", "")).contains("No voice is set up"));
+    let mut t = t("cannot"); assert!(t.go(rec("Record", "", "")).contains("`record` needs `text`")); assert!(t.go(rec("Record", &"a".repeat(901), "")).contains("at most 900")); t.voice.as_mut().unwrap().mute = true; assert!(t.go(rec("Record", "x", "")).contains("could not speak the words: it could not be reached.")); t.voice = None; assert!(t.go(rec("Record", "x", "")).contains("No voice is set up"));
     t.rules.end = None; assert!(t.go(rec("Record", "x", "")).contains("Nothing can be recorded")); assert!(t.phone.acts.is_empty());
     let mut b = self::t("refused"); b.phone.fault = "not_recording"; assert!(b.go(rec("Record", "x", "")).contains("So nothing was recorded")); assert!(b.st.voiced.is_empty());
 }
@@ -112,7 +112,7 @@ fn whole(t: &mut T, stopped: bool) -> Outcome {
 }
 #[test] fn it_says_why_the_camera_sees_nothing() {
     let mut t = t("no camera"); assert!(t.go(step(Do::Camera, "", "")).contains("needs `text`")); assert!(t.go(step(Do::Camera, "", "a cat")).contains("no photos or videos")); std::fs::write(t.dir.join("photos/broken.jpg"), "x").unwrap(); assert!(t.go(step(Do::Camera, "", "broken.jpg")).contains("could not be opened"));
-    image::RgbImage::new(9, 9).save(t.dir.join("photos/wall.png")).unwrap(); t.phone.fault = "no_camera"; assert!(t.go(step(Do::Camera, "", "wall.png")).contains("this phone has none")); assert!(t.st.sight.is_none()); t.rules.store = None; assert!(t.go(step(Do::Camera, "", "wall.png")).contains("no folder with photos"));
+    image::RgbImage::new(9, 9).save(t.dir.join("photos/wall.png")).unwrap(); t.phone.fault = "no_camera"; assert!(t.go(step(Do::Camera, "", "wall.png")).contains("nothing can be shown to the camera")); assert!(t.st.sight.is_none()); t.rules.store = None; assert!(t.go(step(Do::Camera, "", "wall.png")).contains("no folder with photos"));
 }
 #[test] fn a_video_of_the_owner_is_made_ready_for_the_camera() {
     let mut t = t("video"); let f = t.dir.join("photos/rocket.mp4"); let made = std::process::Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc=s=160x90:d=1", "-pix_fmt", "yuv420p"]).arg(&f).status(); if !made.is_ok_and(|s| s.success()) { eprintln!("ffmpeg is not here, so this was not tested"); return; }
@@ -128,7 +128,7 @@ fn whole(t: &mut T, stopped: bool) -> Outcome {
 }
 #[test] fn a_voice_message_is_heard_and_written_down() {
     let mut t = t("hear"); t.voice.as_mut().unwrap().says = [Ok(Some("Are you coming at 8?".into())), Ok(None), Err("down".into())].into(); let h = || step(Do::Hear, "Play voice message", ""); t.phone.fault = "old_screen"; let r = t.go(h()); assert!(r.contains("not the owner's"), "{r}"); assert!(t.st.read[0].contains("Are you coming at 8?")); assert_eq!(t.st.voices, ["Play voice message: \"Are you coming at 8?\""]);
-    assert!(t.go(h()).contains("nobody speaks")); assert!(t.go(h()).contains("could not be understood")); t.phone.peak = 0.0; assert!(t.go(h()).contains("nothing could be heard")); t.phone.fault = "deaf"; assert!(t.go(h()).contains("lost the connection")); t.voice = None; assert!(t.go(h()).contains("cannot be heard here"));
+    assert!(t.go(h()).contains("nobody speaks")); assert!(t.go(h()).contains("could not write down the sound: ")); t.phone.peak = 0.0; assert!(t.go(h()).contains("nothing could be heard")); t.phone.fault = "deaf"; assert!(t.go(h()).contains("lost the connection")); t.voice = None; assert!(t.go(h()).contains("cannot be heard here"));
 }
 #[test] fn a_play_button_without_a_name_needs_the_owner() {
     let mut t = t("unnamed"); t.voice.as_mut().unwrap().says = [Ok(Some("Hi".into()))].into(); let h = || Step { element: Some(7), ..step(Do::Hear, "the arrow", "") }; assert!(t.go(h()).contains("written down")); assert!(t.boss.seen[0].action.starts_with("play and listen to")); t.boss.no = true; assert!(t.go(h()).contains("did not approve"));

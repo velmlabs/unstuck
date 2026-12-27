@@ -24,7 +24,7 @@ impl Agent<'_> {
     /// Begin to record. The words say why that is not possible.
     pub(super) fn roll(&mut self, most: u64, st: &mut Session) -> Res<Result<(), String>> {
         if self.rules.keep.as_ref().is_none_or(|k| k.end.is_none()) { return Ok(Err("this connection cannot record the screen".into())); }
-        match self.device.tape(most * 1000, self.rules.keep.as_ref().is_some_and(|k| k.sound)) { Ok(()) => { st.rolling = Some(Rolling { since: Instant::now(), most, spoiled: None }); Ok(Ok(())) } Err(DeviceError::Refused { why, .. }) => Ok(Err(why)), Err(e) => Err(lost(e)) }
+        match self.device.tape(most * 1000, self.rules.keep.as_ref().is_some_and(|k| k.sound)) { Ok(()) => { st.rolling = Some(Rolling { since: Instant::now(), most, spoiled: None }); Ok(Ok(())) } Err(DeviceError::Refused { why, code, .. }) => Ok(Err(told::refusal(&code, &why))), Err(e) => Err(lost(e)) }
     }
     /// The recording must hold nothing but the allowed apps. Called whenever a new screen came.
     pub(super) fn rolls(&mut self, st: &mut Session) {
@@ -35,9 +35,9 @@ impl Agent<'_> {
     /// End it and get the file. Gives its place, how long it is in ms, and why it is without sound.
     pub(super) fn cut_here(&mut self, what: &str, st: &mut Session) -> Res<Result<(PathBuf, Tape), String>> {
         self.rolls(st); let Some(r) = st.rolling.take() else { return Ok(Err("nothing is being recorded".into())) }; if let Some(w) = r.spoiled { return Ok(Err(format!("the recording was thrown away: {w}"))); }
-        let t = match self.device.taped() { Ok(t) => t, Err(DeviceError::Refused { why, .. }) => return Ok(Err(why)), Err(e) => return Err(lost(e)) };
+        let t = match self.device.taped() { Ok(t) => t, Err(DeviceError::Refused { why, code, .. }) => return Ok(Err(told::refusal(&code, &why))), Err(e) => return Err(lost(e)) };
         let Some(files::Keep { dir, end: Some(end), .. }) = self.rules.keep.clone() else { return Ok(Err("nothing is kept".into())) }; let to = fresh(&dir, what, "mp4");
-        if let Err(e) = end.fetch(&t.file, &to) { self.note(json!({"not_kept": e})); let e = e.replace(&dir.display().to_string(), "its folder").replace(&t.file, "the recording"); return Ok(Err(format!("the recording could not be brought to the owner's computer: {e}"))); }
+        if let Err(e) = end.fetch(&t.file, &to) { return Ok(Err(format!("the recording could not be brought to the owner's computer: {}", told::files(&e)))); }
         if t.covered { let _ = std::fs::remove_file(&to); return Ok(Err("the recording was thrown away, because a notification of the owner's came over the app. It can be made again".into())); } Ok(Ok((to, t)))
     }
     /// Take a picture of the screen, or record it.
@@ -53,13 +53,13 @@ impl Agent<'_> {
             while st.rolling.as_ref().is_some_and(|r| r.spoiled.is_none() && r.since.elapsed() < Duration::from_secs(r.most)) { let left = st.rolling.as_ref().map_or(0, |r| (r.most * 1000).saturating_sub(r.since.elapsed().as_millis() as u64)); self.rest(Duration::from_millis(left.min(900)))?; self.go_on()?; st.screen = self.device.look(false).map_err(lost)?.0; self.rolls(st); }
             return self.captured(&what, st);
         }
-        let (s, shot) = match self.device.snap() { Err(DeviceError::Refused { why, .. }) => return Ok(Next::Replan(format!("No picture could be taken: {why}."))), r => r.map_err(lost)? }; st.screen = s; if self.private(&st.screen) { return Ok(Next::Again(step)); }
+        let (s, shot) = match self.device.snap() { Err(DeviceError::Refused { why, code, .. }) => return Ok(Next::Replan(format!("No picture could be taken: {}.", told::refusal(&code, &why)))), r => r.map_err(lost)? }; st.screen = s; if self.private(&st.screen) { return Ok(Next::Again(step)); }
         let Some(shot) = shot else { return Ok(Next::Replan("The app does not allow pictures of its screen. Tell the owner.".into())) };
-        match self.save(&shot, None, st.screen.size, &what) { Ok(p) => { self.note(json!({"kept": p.display().to_string()})); Ok(Next::On(format!("took a picture of the screen and kept it as {}", name(&p)))) } Err(e) => Ok(Next::Replan(format!("The picture could not be kept: {e}. Tell the owner."))) }
+        match self.save(&shot, None, st.screen.size, &what) { Ok(p) => { self.note(json!({"kept": p.display().to_string()})); Ok(Next::On(format!("took a picture of the screen and kept it as {}", name(&p)))) } Err(e) => Ok(Next::Replan(format!("The picture could not be kept: {}. Tell the owner.", told::files(&e)))) }
     }
     pub(super) fn captured(&mut self, what: &str, st: &mut Session) -> Res<Next> {
         Ok(match self.cut_here(what, st)? { Err(e) => Next::Replan(format!("There is no recording: {e}.")), Ok((p, t)) => { self.note(json!({"kept": p.display().to_string(), "ms": t.ms, "peak": t.peak, "mute": t.mute}));
-            Next::On(format!("recorded the screen for {:.0} s {}, and kept it as {}", t.ms as f64 / 1000.0, match &t.mute { Some(w) => format!("without sound ({w})"), None if t.peak < SILENT => "(nothing could be heard meanwhile)".into(), None => "with its sound".into() }, name(&p))) } })
+            Next::On(format!("recorded the screen for {:.0} s {}, and kept it as {}", t.ms as f64 / 1000.0, match &t.mute { Some(w) => format!("without sound ({})", told::refusal("no_sound", w)), None if t.peak < SILENT => "(nothing could be heard meanwhile)".into(), None => "with its sound".into() }, name(&p))) } })
     }
 }
 pub(super) fn name(p: &Path) -> String { p.file_name().unwrap_or_default().to_string_lossy().into() }

@@ -107,7 +107,8 @@ def test_a_long_text_is_read_whole(d): start(d=d); t = "line of text\n"; p = per
 def test_what_the_person_copied_stays_hidden_when_a_step_pastes_it(d):
     start(d=d); p = person("the PIN is 4711"); n = d.ask("clip")["number"]; d.on("type", "Title", text="Dear Ana"); d.on("tap", "Title"); t = time.time(); r = d.act("keys", keys="ctrl+v"); print(f"      a paste that was taken back took {time.time() - t:.2f} s")
     assert r["screen"]["theirs"] and r["screen"].get("undone") is True and "4711" not in json.dumps(r), r; assert find(r["screen"], "Title")["text"] == "Dear Ana"; assert "4711" not in json.dumps(d.look()); d.ask("forget"); assert "theirs" not in d.look()
-    r = d.act("keys", keys="ctrl+v", paste=n); assert "4711" in json.dumps(r) and "theirs" not in r["screen"], "a paste that was allowed is shown"; p.kill()
+    r = d.act("keys", keys="ctrl+v", paste=n); assert "4711" in json.dumps(r) and "theirs" not in r["screen"], "a paste that was allowed is shown"
+    d.ask("again"); s = d.look(); assert "4711" not in json.dumps(s) and "theirs" not in s, "a new driver after a break hides it"; p.kill()
 def test_shortcuts(d): start(d=d); d.on("type", "Title", text="By key"); r = d.act("keys", keys="ctrl+s"); assert "error" not in r, r; assert event("save")["title"] == "By key"; r = d.act("keys", keys="hyper+x"); assert r["error"] == "failed", r
 def test_enter(d): start(d=d); d.on("tap", "Share…"); d.on("type", "Email address", text="a@example.com"); d.on("tap", "Email address"); r = d.act("key", key="enter"); assert "error" not in r, r
 def test_double_click_opens(d): start(d=d); d.on("tap", "Meeting"); assert not [e for e in events() if e["do"] == "open"]; time.sleep(0.6); r = d.on("double", "Trip to Bandung"); assert event("open")["title"] == "Trip to Bandung"; assert find(r["screen"], "Title")["text"] == "Trip to Bandung"
@@ -196,6 +197,25 @@ p = subprocess.Popen(["/bin/sh", "-c", '"$@"; exit', "sh", {old!r}, *sys.argv[1:
         while d.look()["title"] != "Secret talk": assert time.time() < end, d.look(); time.sleep(0.1)
         assert "Approve the payment" in names(d.look()), "another driver does see it"; r = e.ask("look", shot=True); s = r["screen"]; assert s["app"] == "" and not s["elements"] and "Secret" not in json.dumps(s), s; assert r["shot"] != d.ask("look", shot=True)["shot"]
         assert e.act("keys", s, keys="ctrl+s")["error"] == "old_screen"; assert e.act("open", s, app="notes")["screen"]["app"] == "notes" and "Save" in names(e.look())
+    finally: e.close()
+def test_a_browser_that_opened_the_app_that_started_us_can_be_used(d):
+    # A link in the browser starts the app, which starts the driver over a shell. The app is also hidden when the driver first looks.
+    global BIN; old = BIN; py = next(p for p in sorted(glob.glob("/usr/bin/python3*[0-9]")) if not subprocess.run([p, "-c", "import gi"], capture_output=True).returncode)
+    def host(name, button, then): p = f"{D}/{name}"; open(p, "w").write(f"""#!{py}
+import gi, os, signal, subprocess, sys, threading; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk, GLib
+GLib.set_prgname("{name}"); w = Gtk.Window(title="{name} window"); w.add(Gtk.Button(label="{button}")); w.set_default_size(500, 300); w.show_all(); open("{p}.pid", "w").write(str(os.getpid()))
+GLib.unix_signal_add(0, signal.SIGUSR1, lambda: w.hide() or True); GLib.unix_signal_add(0, signal.SIGUSR2, lambda: w.show_all() or w.present() or True)
+p = subprocess.Popen(["/bin/sh", "-c", '"$@"; exit', "sh", {then!r}, *sys.argv[1:]]); threading.Thread(target=lambda: (p.wait(), GLib.idle_add(Gtk.main_quit)), daemon=True).start(); Gtk.main()
+"""); os.chmod(p, 0o755); return p
+    def sign(name, s): os.kill(int(open(f"{D}/{name}.pid").read()), s)
+    def front(title): end = time.time() + 15; [time.sleep(0.1) for _ in iter(lambda: d.look()["title"] != title and time.time() < end, False)]; assert d.look()["title"] == title, d.look()
+    BIN = host("surfer", "Read the news", host("starter", "Approve the payment", old))
+    try: e = Driver()
+    finally: BIN = old
+    try:
+        import signal; front("starter window"); sign("starter", signal.SIGUSR1); sign("surfer", signal.SIGUSR2); front("surfer window"); assert "Read the news" in names(e.look()), e.look()
+        sign("starter", signal.SIGUSR2); front("starter window"); assert "Approve the payment" in names(d.look()); s = e.look(); assert s["app"] == "" and not s["elements"], s
+        sign("surfer", signal.SIGUSR2); front("surfer window"); assert e.on("tap", "Read the news")["screen"]["title"] == "surfer window"
     finally: e.close()
 def test_a_window_that_closes(d): start(d=d); stop("notes"); s = d.look(); assert s["app"] == "" and not s["elements"], s; r = d.ask("look", shot=True); assert pixels(r["shot"])[2](5, 5)
 

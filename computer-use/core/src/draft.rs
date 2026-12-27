@@ -95,7 +95,7 @@ impl Agent<'_> {
         for round in 0..3 {
             let text = if wrong.is_empty() { base.clone() } else { format!("{base}\n\nYour last text cannot be used: {}. Write it again.", wrong.join("; ")) };
             let shots: Vec<&Shot> = st.media.iter().chain(&screen).collect();
-            let v = match self.ask(&Task { name: "post_text", about: "The text of the post.", form: form.clone(), rules: RULES.into(), text, shots, quick: true }) { Ok(v) => v, Err(e) => return Ok(Next::Replan(format!("The text could not be written: {e}."))) };
+            let v = match self.ask(&Task { name: "post_text", about: "The text of the post.", form: form.clone(), rules: RULES.into(), text, shots, quick: true }) { Ok(v) => v, Err(e) => return Ok(Next::Replan(format!("The model did not write the text: {}.", told::model(&e)))) };
             let seen = v["writing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" "); let (d, w) = draft(&v, p, &self.rules.content, &known, &seen, &st.sources); self.note(json!({"draft": d, "wrong": w})); wrong = w; if !wrong.is_empty() { continue; }
             // What is made up reads well, so a second model looks for it.
             let judged = if shows.is_empty() { None } else { self.decider.as_mut().and_then(|j| j.judge(json!({"text": format!("{}\n{}", d.title, d.text), "about": self.rules.content.about, "goal": st.goal, "wish": step.text, "picture": format!("{shows} {}", st.told)}), CLAIMS)) }; st.claims = false;

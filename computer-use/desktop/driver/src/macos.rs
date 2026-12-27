@@ -69,6 +69,7 @@ impl System {
         let at = self.front()?.and_then(|f| raw().into_iter().find(|w| w.id == f)).map(|w| center(&w.area)); let all = displays();
         Ok(at.and_then(|p| all.iter().find(|d| inside(d, p)).copied()).unwrap_or_else(|| whole(unsafe { CGDisplayBounds(CGMainDisplayID()) })))
     }
+    pub fn housed(&mut self) -> Result<Vec<u32>, String> { Ok(drawn(16).into_iter().filter(|w| w.layer == 0 && w.area[2] - w.area[0] > 1 && w.area[3] - w.area[1] > 1).map(|w| w.pid).collect()) }
     pub fn windows(&mut self) -> Result<Vec<Win>, String> {
         let raw = raw(); let front = foreground(); let all = displays(); let mut out = vec![];
         // The menu bar is drawn by the system. Its left part belongs to the app in front.
@@ -113,8 +114,10 @@ fn displays() -> Vec<Area> { let (mut l, mut n) = ([0u32; 16], 0); unsafe { if C
 fn foreground() -> Option<u32> { xa11y::App::foreground(Duration::from_millis(300)).ok().and_then(|a| a.pid).or_else(|| topmost(&raw())) }
 fn topmost(raw: &[Raw]) -> Option<u32> { raw.iter().find(|w| w.layer == 0 && w.alpha > 0.0 && w.owner != "Window Server").map(|w| w.pid) }
 /// All windows on screen, from the top one to the bottom one, without the desktop's icons.
-fn raw() -> Vec<Raw> {
-    let l = unsafe { CGWindowListCopyWindowInfo(1 | 16, 0) }; if l.is_null() { return vec![]; } let l: CFArray<CFDictionary<CFString, CFType>> = unsafe { CFArray::wrap_under_create_rule(l) };
+fn raw() -> Vec<Raw> { drawn(1 | 16) }
+/// The same with those that are minimized or hidden, when `what` is without the 1.
+fn drawn(what: u32) -> Vec<Raw> {
+    let l = unsafe { CGWindowListCopyWindowInfo(what, 0) }; if l.is_null() { return vec![]; } let l: CFArray<CFDictionary<CFString, CFType>> = unsafe { CFArray::wrap_under_create_rule(l) };
     l.iter().filter_map(|w| {
         let get = |k: &'static str| w.find(CFString::from_static_string(k)); let number = |k| get(k).and_then(|v| v.downcast::<CFNumber>()); let words = |k| get(k).and_then(|v| v.downcast::<CFString>()).map(|s| s.to_string()).unwrap_or_default();
         let mut r = Rect::default(); let b = get("kCGWindowBounds")?; if !b.instance_of::<CFDictionary>() || !unsafe { CGRectMakeWithDictionaryRepresentation(b.as_CFTypeRef() as CFDictionaryRef, &mut r) } { return None; }

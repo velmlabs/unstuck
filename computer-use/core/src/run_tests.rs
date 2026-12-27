@@ -184,7 +184,7 @@ fn done(confirmed: bool) -> Outcome { Outcome::Done { summary: "posted".into(), 
 #[test] fn after_a_break_during_a_harmless_step_the_screen_is_looked_at_again() {
     let mut t = t("home", vec![post(), post()[1..].to_vec()]).fault("breaks"); assert_eq!(t.go(), done(true)); assert_eq!((t.posts(), t.boss.seen.len()), (1, 1)); assert!(t.plans.why[1].contains("unknown whether"), "{:?}", t.plans.why);
 }
-#[test] fn an_app_that_does_not_open_at_once_is_opened_another_time() { let mut t = t("home", vec![post(), post()]).fault("hidden"); assert_eq!(t.go(), done(true)); assert!(t.plans.why[1].contains("Could not open app: no window"), "{:?}", t.plans.why); }
+#[test] fn an_app_that_does_not_open_at_once_is_opened_another_time() { let mut t = t("home", vec![post(), post()]).fault("hidden"); assert_eq!(t.go(), done(true)); assert!(t.plans.why[1].contains("Could not open app: the app was started, but its window did not come up in time"), "{:?}", t.plans.why); }
 #[test] fn trouble_that_repeats_is_left_before_the_owner_is_asked() {
     let no = || vec![step(Do::Tap, "Nowhere", "")]; for d in [false, true] {
         let mut t = t("form", vec![no(), no(), no(), no(), post()[1..].to_vec()]); t.app.0.borrow_mut().desk = d; assert_eq!(t.go(), done(true)); assert_eq!(t.boss.handed, 0); let a = t.app.0.borrow().acts.clone();
@@ -198,7 +198,7 @@ fn done(confirmed: bool) -> Outcome { Outcome::Done { summary: "posted".into(), 
 #[test] fn an_outside_agent_may_go_in_circles() { let mut t = t("form", vec![]).fault("circle"); let mut st = Session::default(); for _ in 0..10 { let n = t.agent(|a| a.look(&mut st, false)).unwrap().0.number; t.agent(|a| a.one(&mut st, el(4, step(Do::Tap, "", "")), Some(n))).unwrap(); } }
 #[test] fn a_planner_that_is_away_for_a_moment_is_asked_again() {
     let down = "planning model: the server answered 503: busy"; let mut t = t("home", vec![post()]); t.plans.down = vec![down; 4]; assert_eq!(t.go(), done(true)); assert_eq!(t.log.iter().filter(|l| l["waiting"].is_string()).count(), 4);
-    let mut t = self::t("home", vec![post()]); t.plans.down = vec![down; 5]; assert!(stopped(&t.go(), "503"));
+    let mut t = self::t("home", vec![post()]); t.plans.down = vec![down; 5]; assert!(stopped(&t.go(), "planning model: it could not be reached")); assert_eq!(t.log.iter().filter(|l| l["real_error"].as_str().is_some_and(|e| e.contains("503"))).count(), 5, "the real one is in the log");
     for (e, again) in [("planning model: the server answered 401: no", false), ("planning model: the server answered 429: slow down", true), ("planning model: the environment variable X is not set", false), ("planning model: model addresses must start with https://", false), ("planning model: timed out", true), ("the planning model gave no usable plan: x", true), ("something else", false)] { assert_eq!(passes(e), again, "{e}"); }
 }
 #[test] fn no_visible_result_is_looked_into_not_repeated() {
@@ -591,9 +591,9 @@ fn hear(name: &str) -> Step { step(Do::Listen, name, "calm") }
 #[test] fn it_says_why_it_cannot_listen() {
     let two = || vec![vec![hear("A")], vec![step(Do::GiveUp, "", "x")]];
     let mut a = t("form", two()); a.go(); assert!(a.plans.why[1].contains("cannot listen here"));
-    let mut b = fan(t("form", two()), "", &[]); b.app.0.borrow_mut().sounds = [Err(DeviceError::Refused { code: "no_sound".into(), why: "too old".into(), screen: None })].into(); b.go(); assert!(b.plans.why[1].contains("too old"));
+    let mut b = fan(t("form", two()), "", &[]); b.app.0.borrow_mut().sounds = [Err(DeviceError::Refused { code: "no_sound".into(), why: "too old".into(), screen: None })].into(); b.go(); assert!(b.plans.why[1].contains("Could not listen: the sound cannot be recorded."));
     let mut c = fan(t("form", two()), "", &[]); c.app.0.borrow_mut().sounds = [Err(DeviceError::Lost("gone".into()))].into(); assert!(matches!(c.go(), Outcome::Stopped(w) if w.contains("lost the connection")));
-    let mut d = fan(t("form", two()), "", &[]); d.ears.as_mut().unwrap().scores = [Err("down".to_string())].into(); d.go(); assert!(d.plans.why[1].contains("could not be judged: down"));
+    let mut d = fan(t("form", two()), "", &[]); d.ears.as_mut().unwrap().scores = [Err("down".to_string())].into(); d.go(); assert!(d.plans.why[1].contains("could not be judged: it could not be reached"));
     let mut e = fan(t("bank", two()), "", &[]); e.go(); assert!(e.ears.unwrap().asked.is_empty(), "nothing is recorded in an app that is not allowed");
 }
 #[test] fn listening_costs_count_towards_the_limit() { let mut t = fan(t("form", vec![vec![hear("A"), hear("B")]]), "", &[0.1, 0.1]); t.rules.max_dollars = 0.0105; assert!(matches!(t.go(), Outcome::Stopped(w) if w.contains("spending limit"))); }
@@ -738,7 +738,7 @@ fn end() -> Vec<Step> { vec![step(Do::Done, "", "Dewi agreed")] }
     let mut c = chat(vec![]); c.typed = "half a though".into(); let (t, _) = talk(&mut c, vec![vec![step(Do::Reply, "Dewi", "ask")], vec![step(Do::Type, "Message", "{reply}"), step(Do::Tap, "Send", "")], vec![step(Do::GiveUp, "", "x")]], vec![json!({"text": "Hi"})], &[0.1], |_| ());
     assert!(t.plans.why[1].contains("not in its box yet"), "{:?}", t.plans.why); assert_eq!(c.lines[1].1, "Hi");
 }
-#[test] fn a_failed_answer_of_the_model_is_asked_for_again() { let mut c = chat(vec![]); let (t, _) = talk(&mut c, vec![say(vec![]), vec![step(Do::GiveUp, "", "x")]], vec![], &[], |_| ()); assert!(t.plans.wrote.len() >= 3); assert!(t.plans.why[1].contains("could not be written")); }
+#[test] fn a_failed_answer_of_the_model_is_asked_for_again() { let mut c = chat(vec![]); let (t, _) = talk(&mut c, vec![say(vec![]), vec![step(Do::GiveUp, "", "x")]], vec![], &[], |_| ()); assert!(t.plans.wrote.len() >= 3); assert!(t.plans.why[1].contains("The model did not write the message: ")); }
 fn permitted(name: &str, says: &[f64], most: usize) -> (T, permit::Permits) {
     let d = std::env::temp_dir().join(format!("plan6-run-permit-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); let p = permit::Permits::new(&d); p.add("publish short notes about coffee", most).unwrap();
     let mut t = t("home", vec![post()]); t.rules.permits = Some(d); t.picks.as_mut().unwrap().says = says.iter().copied().collect(); (t, p)

@@ -112,7 +112,7 @@ pub(crate) fn work(mut c: std::process::Command, see: &mut dyn FnMut(&str), loud
     let mut end = String::new();
     for l in BufReader::new(p.stdout.take().unwrap()).lines().map_while(Result::ok) { see(&l); if ["Done", "Stopped"].iter().any(|w| l.starts_with(w)) { end = l; } else if !end.is_empty() && !l.starts_with("This can go on where it ended") { end = format!("{end}\n{l}"); } }
     let code = p.wait().ok().and_then(|s| s.code()); let e = e.join().unwrap_or_default(); let short = |t: &str| t.chars().take(300).collect::<String>();
-    if code == Some(2) { Ran::NotNow(short(e.trim_start_matches("plan6: "))) } else if end.is_empty() { Ran::Ended("it broke off".into()) } else { Ran::Ended(end.trim_end().chars().take(4000).collect()) }
+    if code == Some(2) { Ran::NotNow(short(&crate::told::begin(e.trim_start_matches("plan6: ")))) } else if end.is_empty() { Ran::Ended("it broke off".into()) } else { Ran::Ended(end.trim_end().chars().take(4000).collect()) }
 }
 
 #[cfg(test)]

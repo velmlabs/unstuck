@@ -27,6 +27,10 @@ impl System {
         self.x.query_tree(w).ok()?.reply().ok()?.children.into_iter().rev().find_map(|c| self.client(c, depth - 1))
     }
     pub fn area(&mut self) -> Result<Area, String> { let g = self.x.get_geometry(self.root).map_err(say)?.reply().map_err(say)?; Ok([0, 0, g.width as i32, g.height as i32]) }
+    pub fn housed(&mut self) -> Result<Vec<u32>, String> {
+        let all = self.x.query_tree(self.root).map_err(say)?.reply().map_err(say)?.children;
+        Ok(all.into_iter().filter_map(|w| self.client(w, 2)).filter(|w| !self.words(*w, AtomEnum::WM_CLASS.into()).is_empty()).filter_map(|w| self.number(w, "_NET_WM_PID")).collect())
+    }
     pub fn windows(&mut self) -> Result<Vec<Win>, String> {
         let all = self.x.query_tree(self.root).map_err(say)?.reply().map_err(say)?.children; let mut out = vec![];
         let asked: Vec<_> = all.iter().rev().filter_map(|w| Some((*w, self.x.get_window_attributes(*w).ok()?, self.x.get_geometry(*w).ok()?))).collect();
