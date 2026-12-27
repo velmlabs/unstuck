@@ -2157,7 +2157,7 @@ describe('Taking over a phone', () => {
     await choose('Brand A');
     expect(button('Giving back…')!.disabled).toBe(true);
     expect(app.sent.filter((m) => m.t === 'resume')).toEqual([]);
-    await wait(2000);
+    await wait(14_000);
     expect(app.sent.filter((m) => m.t === 'resume')).toHaveLength(1);
     expect(button('Giving back…')).toBeDefined();
     await say(working);
@@ -2184,6 +2184,22 @@ describe('Taking over a phone', () => {
       act(() => root?.unmount());
       root = null;
     }
+  });
+
+  it('says that a long text is still being typed, and gives back at once when the person wants that', async () => {
+    const { app, say, working } = await typeDuringGoal();
+    await click('Give back');
+    expect(button('Give back now')).toBeUndefined();
+    await wait(2000);
+    const note = [...container.querySelectorAll('[role="status"]')].find((el) => el.textContent!.includes('still being typed'));
+    expect(note!.textContent).toBe('Your text is still being typed on the phone.');
+    expect(container.textContent).toContain('If you give back now, the rest of it is lost.');
+    await click('Give back now');
+    expect(app.sent.filter((m) => m.t === 'resume')).toHaveLength(1);
+    expect(button('Give back now')).toBeUndefined();
+    await say({ t: 'error', error: 'failed', detail: 'up to 1800 letters were not typed' }, working);
+    expect(alertText()).toContain('Up to 1800 letters were not typed.');
+    expect(container.textContent).not.toContain('may not have arrived');
   });
 
   it('stops at once while it gives back', async () => {

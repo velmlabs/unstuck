@@ -78,6 +78,8 @@ export interface CuState {
   startedBy: string | null;
   /** A pause is about to end, by Resume or because the person gives the device back. */
   resuming: 'resume' | 'give back' | null;
+  /** That waits for what the person typed, and has for a moment. */
+  stillTyping: boolean;
   /** The pause of the goal came from taking over, not from Pause. */
   pausedByTakeover: boolean;
   /** A pause ended before the device had said that all was done that was typed, and the engine drops the rest then. Until the person has read it. */
@@ -113,6 +115,7 @@ export function createCuState(): CuState {
     goalSent: false,
     startedBy: null,
     resuming: null,
+    stillTyping: false,
     pausedByTakeover: false,
     typingUnsure: false,
     handsNotice: null,
@@ -328,6 +331,8 @@ export interface CuBridge {
   pause(): Promise<void>;
   /** Once the input has arrived. Whatever needs the pause again calls it off. */
   resume(how?: 'resume' | 'give back'): Promise<void>;
+  /** Ends the wait of `resume` for what was typed. The rest of it is lost. */
+  giveBackNow(): void;
   /** Gives the person the device: at once without a goal, else by pausing it. Not again while that is under way. */
   takeOver(): Promise<void>;
   /** What the person does on the live picture, in order. Never fails: what was typed must not get into a message about it. */
@@ -370,10 +375,15 @@ export const isMost = (n: number | undefined): n is number => Number.isInteger(n
 
 const LOOK_AGAIN_MS = 3000;
 
-/** Longer than this, what ends the person's turn does not wait for their input. */
+/** Longer than this, what ends the person's turn does not wait until their input is sent. */
 const INPUT_WAIT_MS = 3000;
-/** The same while the device shows that it is still at it. */
-const INPUT_MOST_MS = 30_000;
+/**
+ * Longer than this without a sign of the device, it does not wait for what was typed. Slow apps take 15 letters a second,
+ * and the engine can put in 200 before it says anything.
+ */
+const INPUT_STILL_MS = 15_000;
+/** Shorter than this, nobody has to know that it waits. */
+const STILL_TYPING_MS = 1500;
 /** Letting go of no button does nothing on the device, but the engine tells the focus after it, once it has done all input. */
 const ASK_FOCUS = { t: 'mouse', action: 'up', x: 0, y: 0, button: 'left' } as const;
 /** Longer than this, a pause that was to end does not keep the buttons away. */
@@ -389,10 +399,14 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   let generation = 0;
   /** Somebody looks at the live picture. */
   let watching = false;
+  /** Nobody looks any more, but what was typed is still arriving, and only pictures show that. */
+  let watchingInput = false;
   /** The engine did not take the end of it. */
   let stopFailed = false;
   /** The number of the last picture. */
   let last = 0;
+  /** What was on it. */
+  let lastJpeg = '';
   /** The last input is on its way. */
   let inputSent: Promise<void> = Promise.resolve();
   /** The device can still work on what was typed. */
@@ -416,12 +430,14 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   }
 
   const apply = (event: CuEvent): void => {
-    waitingForInput?.heard(event);
+    // The engine repeats a picture that stays the same.
+    if (event.t === 'focus' || (event.t === 'picture' && event.jpeg !== lastJpeg)) waitingForInput?.heard(event);
+    if (event.t === 'picture') lastJpeg = event.jpeg;
     if (event.t === 'status') {
       // All pictures from before have arrived now.
       if (!event.watching) last = 0;
       // It fails when the engine has just ended. The first status of the next one brings it here again.
-      if (event.watching !== watching) sayWatchAgain();
+      if (event.watching !== (watching || watchingInput)) sayWatchAgain();
     } else if (event.t === 'picture') {
       if (stopFailed) sayWatchAgain();
       // Everything arrives in order, so a lower number is not a late picture but a new count.
@@ -463,8 +479,8 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   }
 
   /**
-   * Until the device has done all input. False when it did not say so. Pictures come at any time, so they only show that
-   * it is still at it. The engine looks for the focus only when no input waits, and one look can have been under way
+   * Until the device has done all input, however long that takes. False when it did not say so. Pictures come at any
+   * time, so they only show that it is still at it. The engine looks for the focus only when no input waits, and one look can have been under way
    * when the input came: so the second answer is the one that counts.
    */
   function inputDone(): Promise<boolean> {
@@ -472,15 +488,14 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
       let answers = 0;
       let isAsked = false;
       let quiet: ReturnType<typeof setTimeout> | undefined;
-      const most = setTimeout(() => mine.end(false), INPUT_MOST_MS);
+      const moment = setTimeout(() => setState({ ...state, stillTyping: true }), STILL_TYPING_MS);
       const goOn = () => {
         clearTimeout(quiet);
-        quiet = setTimeout(() => mine.end(false), INPUT_WAIT_MS);
+        quiet = setTimeout(() => mine.end(false), INPUT_STILL_MS);
       };
       const askFocus = () => void transport.send(ASK_FOCUS).catch(() => undefined);
       const mine = {
         heard(event: CuEvent) {
-          if (event.t !== 'focus' && event.t !== 'picture') return;
           goOn();
           if (event.t !== 'focus' || !isAsked) return;
           answers += 1;
@@ -489,8 +504,13 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
         },
         end(isDone: boolean) {
           clearTimeout(quiet);
-          clearTimeout(most);
+          clearTimeout(moment);
           waitingForInput = null;
+          if (state.stillTyping) setState({ ...state, stillTyping: false });
+          if (watchingInput) {
+            watchingInput = false;
+            sayWatchAgain();
+          }
           resolve(isDone);
         },
       };
@@ -566,7 +586,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   }
 
   async function sayWatch(): Promise<void> {
-    const on = watching;
+    const on = watching || watchingInput;
     stopFailed = false;
     if (on) last = 0;
     try {
@@ -683,6 +703,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     stopCopy: () => transport.send({ t: 'stop_copy' }),
     pause: () => pause(false),
     resume,
+    giveBackNow: () => waitingForInput?.end(false),
 
     askApps: () => ask('appsAsked', 'apps'),
     takeOver,
@@ -695,7 +716,9 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
 
     async watch(on: boolean): Promise<void> {
       watching = on;
+      watchingInput = !on && waitingForInput !== null;
       lookAgainWhileOffline();
+      if (watchingInput) return;
       await sayWatch();
     },
 

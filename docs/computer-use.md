@@ -53,7 +53,7 @@ Click **Take over** to use the phone with your mouse and keyboard. If the agent 
 
 - Press **Escape** twice to leave the picture with your keyboard. Once is **Back** on the phone.
 - **Copy and paste:** Ctrl+C and Ctrl+X (Cmd on a Mac) copy and cut on the phone. Ctrl+V or Cmd+V pastes what you copied on this computer, not what you copied on the phone.
-- Click **Give back** when you are done. If the agent was at work, it goes on. Unstuck waits until what you just typed has arrived, 30 seconds at most. If the phone does not say so, the page tells you to check the text.
+- Click **Give back** when you are done. If the agent was at work, it goes on. Unstuck first waits until what you typed has arrived. A long text can take minutes in some apps; the page says that it is still being typed, and **Give back now** ends that, but the rest of the text is lost. If nothing changes on the phone for 15 seconds, Unstuck gives it back without waiting any longer, and the page tells you to check the text.
 - If you leave the page while you have the phone during a task, the agent stays paused until you come back and click **Resume**.
 - Without a task under way, a takeover ends by itself after 10 minutes. After you take over during a task, the agent waits until you give the phone back.
 

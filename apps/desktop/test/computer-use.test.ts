@@ -448,7 +448,7 @@ describe('createCuBridge', () => {
       return { f, bridge };
     }
     let n = 0;
-    const picture = (): CuEvent => ({ t: 'picture', n: (n += 1), w: 1, h: 1, jpeg: 'x' });
+    const picture = (jpeg = `${n}`): CuEvent => ({ t: 'picture', n: (n += 1), w: 1, h: 1, jpeg });
     const later = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
 
     it('waits for two answers, because the first can be from before', async () => {
@@ -475,15 +475,19 @@ describe('createCuBridge', () => {
       expect(f.sent).toEqual([{ t: 'resume' }]);
     });
 
-    it('waits as long as pictures show that the device still works on it', async () => {
+    it('waits as long as pictures change or the focus comes, however long that takes', async () => {
       const { f, bridge } = await typed();
       void bridge.resume();
-      for (let i = 0; i < 9; i += 1) {
-        await later(2900);
+      for (let i = 0; i < 20; i += 1) {
+        await later(14_900);
         f.emit(picture());
       }
       expect(f.sent).toEqual([up]);
-      f.emit(focus, focus);
+      for (let i = 0; i < 2; i += 1) {
+        await later(14_900);
+        expect(f.sent).not.toContainEqual({ t: 'resume' });
+        f.emit(focus);
+      }
       await later();
       expect(f.sent.at(-1)).toEqual({ t: 'resume' });
       expect(bridge.getState().typingUnsure).toBe(false);
@@ -492,19 +496,17 @@ describe('createCuBridge', () => {
     it('does not wait for ever, and says that some of it may be lost', async () => {
       for (const pictures of [false, true]) {
         const { f, bridge } = await typed();
+        f.emit(picture('still'));
         void bridge.resume();
-        if (pictures) {
-          for (let i = 0; i < 29; i += 1) {
-            await later(1000);
-            f.emit(picture());
-          }
-        } else await later(2000);
+        // The engine repeats a picture that stays the same.
+        for (let i = 0; i < 14; i += 1) {
+          await later(1000);
+          if (pictures) f.emit(picture('still'));
+        }
         await later(900);
         expect(f.sent).toEqual([up]);
-        expect(bridge.getState().typingUnsure).toBe(false);
         await later(100);
         expect(f.sent).toEqual([up, { t: 'resume' }]);
-        expect(bridge.getState().typingUnsure).toBe(true);
         f.emit(status('agent', 'share'));
         expect(vi.getTimerCount()).toBe(0);
         expect(bridge.getState().typingUnsure).toBe(true);
@@ -528,11 +530,78 @@ describe('createCuBridge', () => {
       for (const next of [(b: CuBridge) => b.takeOver(), (b: CuBridge) => b.sendGoal('x')]) {
         const { f, bridge } = await typed();
         void bridge.resume();
-        await later(3000);
+        await later(15_000);
         f.emit(status('agent', 'share'));
+        expect(bridge.getState().typingUnsure).toBe(true);
         await next(bridge);
         expect(bridge.getState().typingUnsure).toBe(false);
       }
+    });
+  });
+
+  describe('giving back a long text', () => {
+    const working = { ...status('agent', 'share'), watching: true } as CuEvent;
+    const held = { ...working, paused: true, takeover: true } as CuEvent;
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+    const later = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+
+    async function givingBack() {
+      const f = fake();
+      const bridge = createCuBridge(f.transport);
+      await bridge.start();
+      await bridge.watch(true);
+      f.emit(held);
+      await bridge.input({ t: 'text', text: 'a'.repeat(2000) });
+      f.sent.length = 0;
+      void bridge.resume('give back');
+      await later();
+      return { f, bridge, said: () => f.sent.filter((m) => m.t !== 'mouse') };
+    }
+
+    it('says after a moment that it is still being typed, until that is done', async () => {
+      const { f, bridge, said } = await givingBack();
+      await later(1400);
+      expect(bridge.getState().stillTyping).toBe(false);
+      await later(200);
+      expect(bridge.getState().stillTyping).toBe(true);
+      f.emit({ t: 'focus', kind: 'text' }, { t: 'focus', kind: 'text' });
+      await later();
+      expect(bridge.getState()).toMatchObject({ stillTyping: false, resuming: 'give back' });
+      expect(said()).toEqual([{ t: 'resume' }]);
+    });
+
+    it('gives back at once when the person says so, and only once', async () => {
+      const { f, bridge, said } = await givingBack();
+      await later(2000);
+      bridge.giveBackNow();
+      bridge.giveBackNow();
+      await later();
+      expect(said()).toEqual([{ t: 'resume' }]);
+      expect(bridge.getState()).toMatchObject({ stillTyping: false, resuming: 'give back' });
+      f.emit(working);
+      bridge.giveBackNow();
+      expect(said()).toEqual([{ t: 'resume' }]);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('goes on watching for that when the picture has left the screen, and stops then', async () => {
+      const { f, bridge, said } = await givingBack();
+      await bridge.watch(false);
+      f.emit(held);
+      expect(said()).toEqual([]);
+      bridge.giveBackNow();
+      await later();
+      expect(said()).toEqual([{ t: 'watch', on: false }, { t: 'resume' }]);
+    });
+
+    it('leaves the picture on when it has come back meanwhile', async () => {
+      const { bridge, said } = await givingBack();
+      await bridge.watch(false);
+      await bridge.watch(true);
+      bridge.giveBackNow();
+      await later();
+      expect(said()).toEqual([{ t: 'watch', on: true }, { t: 'resume' }]);
     });
   });
 
@@ -564,7 +633,7 @@ describe('createCuBridge', () => {
       void bridge.resume('give back');
       void bridge.resume();
       expect(bridge.getState().resuming).toBe('give back');
-      await vi.advanceTimersByTimeAsync(3000);
+      await vi.advanceTimersByTimeAsync(15_000);
       expect(f.sent.map((m) => m.t)).toEqual(['mouse', 'resume']);
       expect(bridge.getState()).toMatchObject({ resuming: 'give back', pausedByTakeover: false });
       f.emit(working);
@@ -587,7 +656,7 @@ describe('createCuBridge', () => {
       await vi.advanceTimersByTimeAsync(1000);
       happen(bridge, f);
       expect(bridge.getState().resuming).toBeNull();
-      await vi.advanceTimersByTimeAsync(5000);
+      await vi.advanceTimersByTimeAsync(20_000);
       expect(said(f)).toEqual(expected);
       expect(vi.getTimerCount()).toBe(0);
     });
@@ -601,7 +670,7 @@ describe('createCuBridge', () => {
       f.emit(status('agent', 'next'));
       await bridge.pause();
       f.emit({ ...status('agent', 'next'), paused: true } as CuEvent);
-      await vi.advanceTimersByTimeAsync(5000);
+      await vi.advanceTimersByTimeAsync(20_000);
       expect(said(f)).toEqual(['stop_agent', 'goal', 'pause']);
       expect(bridge.getState().pausedByTakeover).toBe(false);
     });
@@ -609,7 +678,7 @@ describe('createCuBridge', () => {
     it('pauses again for a takeover that comes when the resume is on its way', async () => {
       const { f, bridge } = await typed();
       void bridge.resume('give back');
-      await vi.advanceTimersByTimeAsync(3000);
+      await vi.advanceTimersByTimeAsync(15_000);
       await bridge.takeOver();
       expect(said(f)).toEqual(['resume', 'pause']);
       expect(bridge.getState()).toMatchObject({ resuming: null, pausedByTakeover: true });
@@ -618,7 +687,7 @@ describe('createCuBridge', () => {
     it('does not wait for a tap', async () => {
       const { f, bridge } = await typed();
       void bridge.resume('give back');
-      await vi.advanceTimersByTimeAsync(3000);
+      await vi.advanceTimersByTimeAsync(15_000);
       f.emit(working, held);
       await bridge.input({ t: 'mouse', action: 'down', x: 1, y: 1, button: 'left' });
       await bridge.input({ t: 'mouse', action: 'up', x: 1, y: 1, button: 'left' });
@@ -648,7 +717,7 @@ describe('createCuBridge', () => {
       const { f, bridge } = await typed();
       f.transport.send = async () => Promise.reject(new Error('gone'));
       const refused = expect(bridge.resume('give back')).rejects.toThrow('gone');
-      await vi.advanceTimersByTimeAsync(3000);
+      await vi.advanceTimersByTimeAsync(15_000);
       await refused;
       expect(bridge.getState()).toMatchObject({ resuming: null, pausedByTakeover: true });
       f.emit(working);

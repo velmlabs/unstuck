@@ -589,6 +589,16 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
               : 'The agent pauses before its next step. Then you control this phone.'}
           </span>
         ) : null}
+        {state.stillTyping ? (
+          <div className="between">
+            <span>
+              <strong role="status">Your text is still being typed on the phone.</strong> If you give back now, the rest of it is lost.
+            </span>
+            <button type="button" className="btn btn-sm" onClick={bridge.giveBackNow}>
+              Give back now
+            </button>
+          </div>
+        ) : null}
         {state.files?.state === 'copying' ? (
           <div className="between">
             <span>
