@@ -30,6 +30,7 @@ const COMMANDS: &[&str] = &[
     "cu_devices",
     "cu_support",
     "cu_find_phones",
+    "cu_phone_answers",
     "cu_consent",
     "cu_give_consent",
     "cu_add_phone",

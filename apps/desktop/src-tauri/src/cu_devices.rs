@@ -550,6 +550,14 @@ fn found(data_dir: &Path, adb: Option<&Path>) -> Result<FoundPhones, String> {
     })
 }
 
+/// False only when adb says that the phone is not connected.
+fn answers(data_dir: &Path, id: &str, adb: Option<&Path>) -> Result<bool, String> {
+    let list = Phones::load(data_dir)?;
+    let phone = list.get(id).ok_or(NO_DEVICE)?;
+    let is_there = adb.and_then(|adb| adb::is_there(adb, &phone.serial, &|| true));
+    Ok(is_there.unwrap_or(true))
+}
+
 fn agree(data_dir: &Path) -> Result<(), String> {
     let list = Phones::load(data_dir)?;
     Phones {
@@ -976,6 +984,19 @@ pub async fn cu_find_phones<R: Runtime>(app: AppHandle<R>) -> Result<FoundPhones
     tauri::async_runtime::spawn_blocking(move || found(&data_dir(&app)?, adb::find().as_deref()))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// Not `alone` either.
+#[tauri::command]
+pub async fn cu_phone_answers<R: Runtime>(
+    app: AppHandle<R>,
+    device: String,
+) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        answers(&data_dir(&app)?, &device, adb::find().as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Whether the person has agreed to what is sent now to the model services from this computer, or from phones.
@@ -1730,6 +1751,34 @@ pub(crate) mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_phone_is_only_said_to_be_gone_when_adb_says_so() {
+        let folder = Folder::agreed("answers");
+        let id = folder.add("SERIAL1", "Phone").unwrap();
+        let adb = folder.0.join("adb");
+        let asked = |text: &str| {
+            crate::test_app::script(&adb, text);
+            answers(&folder.0, &id, Some(&adb))
+        };
+        assert_eq!(
+            asked("[ \"$*\" = '-s SERIAL1 get-state' ] && echo device"),
+            Ok(true)
+        );
+        assert_eq!(asked("echo offline"), Ok(false));
+        assert_eq!(
+            asked("echo 'error: device not found' >&2; exit 1"),
+            Ok(false)
+        );
+        // Nobody can tell.
+        assert_eq!(answers(&folder.0, &id, None), Ok(true));
+        for unknown in [HERE, "phone-0000000b"] {
+            assert_eq!(
+                answers(&folder.0, unknown, Some(&adb)),
+                Err(NO_DEVICE.into())
+            );
+        }
+    }
+
     #[test]
     fn found_phones_say_whether_they_were_added() {
         use std::os::unix::fs::PermissionsExt;
@@ -3041,6 +3090,7 @@ pub(crate) mod tests {
         let errors = [
             block_on(cu_devices(app.clone())).map(|_| ()),
             block_on(cu_find_phones(app.clone())).map(|_| ()),
+            block_on(cu_phone_answers(app.clone(), PHONE.into())).map(|_| ()),
             block_on(cu_consent(app.clone(), Kind::Phone)).map(|_| ()),
             block_on(cu_give_consent(app.clone(), Kind::Phone)),
             block_on(cu_remove_device(app.clone(), PHONE.into())),

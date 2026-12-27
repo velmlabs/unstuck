@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-phone-answers"
+description = "Enables the cu_phone_answers command without any pre-configured scope."
+commands.allow = ["cu_phone_answers"]
+
+[[permission]]
+identifier = "deny-cu-phone-answers"
+description = "Denies the cu_phone_answers command without any pre-configured scope."
+commands.deny = ["cu_phone_answers"]

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { Agree, WhatIsSent } from '../components/Consent';
 import { LivePicture, type LiveBadge } from '../components/LivePicture';
 import { Running, timeOf } from '../components/Running';
@@ -7,6 +7,7 @@ import { startedBy, type CuBridge, type CuState } from '../computer-use';
 import { changeDevice, deviceLabel, isNameTaken, NAME_TAKEN, phoneSettingsApi, type CuDevice, type CuDevicesApi } from '../cu-devices';
 import type { CuSettingsApi } from '../cu-settings';
 import { ANSWER_AFTER_MS, inOurWords } from '../cu-question';
+import { usePhoneLost } from '../phone-lost';
 import { isMac } from '../platform';
 import { mayMoveFocus, useWindowSeen } from '../window';
 import { CuSettings, CuSwitch, Logs, useCuSettings, type CuSettingsProps } from './CuSettings';
@@ -154,6 +155,10 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   useEffect(() => {
     if (isSeen && bridge.getState().permits) void bridge.askPermits().catch(() => undefined);
   }, [isSeen, bridge]);
+
+  const phoneAnswers = useCallback(() => devicesApi.phoneAnswers(device.id), [devicesApi, device.id]);
+  // A copy looks for the phone itself.
+  const isLost = usePhoneLost(bridge, isPhone && underWay && isLive && isSeen && !inSettings && state.files?.state !== 'copying', phoneAnswers);
 
   const isIn = isActive && wantsHands;
   /** The picture got the keyboard once. After that the person decides who has it. */
@@ -509,6 +514,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
             {error?.detail && !isNotAllowed(error) ? <code className="error-detail">{error.detail}</code> : null}
           </div>
         ) : null}
+        {isLost ? <strong role="status">The phone does not answer. Trying to connect again.</strong> : null}
         {!isLive && !underWay && !isUnplugged ? (
           <div className="between">
             <span className="muted">

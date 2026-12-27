@@ -103,6 +103,7 @@ pub fn run() {
             cu_devices::cu_devices,
             cu_devices::cu_support,
             cu_devices::cu_find_phones,
+            cu_devices::cu_phone_answers,
             cu_devices::cu_consent,
             cu_devices::cu_give_consent,
             cu_devices::cu_add_phone,
