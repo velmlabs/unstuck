@@ -35,6 +35,7 @@ hkdf = "0.12"
 sha2 = "0.10"
 aes-gcm = "0.10"
 base64 = "0.22"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
