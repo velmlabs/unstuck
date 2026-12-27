@@ -45,7 +45,7 @@ interface Action {
 
 /** The guides say it in the same words. When more is sent, `MEDIA_CONSENT_VERSION` has to be one more. */
 const MEDIA_TEXT =
-  'The agent may choose photos and videos from your media folders. When a goal needs one, small versions of the newest 100, with their names and dates, are sent to Cloudflare. So are larger versions of those that could fit, and of a video several moments. The name, the date and a description of what is chosen are sent to Cloudflare and TypeSafe. If there are no photos or videos, the path of the folder is sent to Cloudflare. Your files are only read. Cloudflare and TypeSafe are the model services by default; Settings shows yours.';
+  'The agent may choose photos and videos from your media folders. When a goal needs one, small versions of the newest 100, with their names and dates, are sent to Cloudflare. So are larger versions of those that could fit, and of a video several moments. The name, the date and a description of what is chosen are sent to Cloudflare and TypeSafe. Your files are only read. Cloudflare and TypeSafe are the model services by default; Settings shows yours.';
 
 /** The folders of a phone: one that is copied both ways, and those that the agent may choose photos and videos from. */
 export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop, onChanged }: CuStorageProps) {

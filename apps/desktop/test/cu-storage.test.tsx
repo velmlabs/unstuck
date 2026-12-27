@@ -184,12 +184,13 @@ const COPIES = 'Files are copied before and after each goal. Nothing is deleted.
 const READERS = 'Every app on the phone that may read its storage can read these files.';
 const MAY_RETURN = 'Files you deleted on one side may come back once.';
 const QUESTION =
-  'The agent may choose photos and videos from your media folders. When a goal needs one, small versions of the newest 100, with their names and dates, are sent to Cloudflare. So are larger versions of those that could fit, and of a video several moments. The name, the date and a description of what is chosen are sent to Cloudflare and TypeSafe. If there are no photos or videos, the path of the folder is sent to Cloudflare. Your files are only read. Cloudflare and TypeSafe are the model services by default; Settings shows yours.';
+  'The agent may choose photos and videos from your media folders. When a goal needs one, small versions of the newest 100, with their names and dates, are sent to Cloudflare. So are larger versions of those that could fit, and of a video several moments. The name, the date and a description of what is chosen are sent to Cloudflare and TypeSafe. Your files are only read. Cloudflare and TypeSafe are the model services by default; Settings shows yours.';
 
 describe('Storage of a phone', () => {
   it('says in the guide what is sent, in the same words', () => {
     const guide = readFileSync('../../docs/computer-use.md', 'utf8');
     expect(guide).toContain(QUESTION);
+    expect(guide).not.toMatch(/the path of the folder (is sent|goes) to Cloudflare/);
     expect(guide).toContain('the next copy goes on from there');
     expect(guide).not.toContain('may not have all of it');
     expect(guide).toContain('may come back once');
