@@ -17,6 +17,7 @@ use crate::cu_link;
 use crate::cu_permits;
 use crate::cu_storage::Checked;
 use crate::secrets::{is_model_key_name, SecretsState, MODEL_KEY_NAME_RULE};
+use crate::settings::write_atomic;
 use crate::sidecar::QUIT_TIMEOUT;
 
 const SETTINGS_FILE: &str = "computer-use.json";
@@ -224,10 +225,7 @@ pub(crate) fn agree(data_dir: &Path) -> Result<(), String> {
 }
 
 fn write(file: &Path, text: &str) -> Result<(), String> {
-    file.parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| std::fs::write(file, text))
-        .map_err(unsaved)
+    write_atomic(file, text).map_err(unsaved)
 }
 
 fn unsaved(e: std::io::Error) -> String {
@@ -415,7 +413,7 @@ pub(crate) fn or_put_back<T>(
     let before = std::fs::read(&file).ok();
     work().inspect_err(|_| {
         let _ = match before {
-            Some(before) => std::fs::write(&file, before),
+            Some(before) => write_atomic(&file, before),
             None => std::fs::remove_file(&file),
         };
     })
@@ -999,6 +997,46 @@ pub(crate) mod tests {
             plan6.arg("--config").arg(file).arg("unfinished");
             let read = plan6.output().unwrap();
             assert!(read.status.success(), "{name}: {read:?}");
+        }
+    }
+
+    /// A stop or a full disk must not leave half of one, which the engine would refuse.
+    #[test]
+    fn a_settings_file_is_replaced_and_never_written_over() {
+        let folder = Folder::new("replaced");
+        let shared = crate::cu_storage::Shared {
+            on: true,
+            parent: folder.0.join("files"),
+            on_phone: "Unstuck".into(),
+        };
+        let storage = Checked::from(crate::cu_storage::Storage {
+            shared: Some(shared),
+            ..Default::default()
+        });
+        let target = Target::Here;
+        let write_all = |settings: &CuSettings| {
+            save(settings, &folder.0).unwrap();
+            write_engine_settings(settings, &folder.0, &target, &storage).unwrap();
+            write_copy_settings(settings, &folder.0, &target, &storage).unwrap();
+        };
+        write_all(&on(&["Notes"]));
+        let files = [SETTINGS_FILE, ENGINE_FILE, "copy.toml"].map(|name| folder.0.join(name));
+        let before = files.each_ref().map(|file| {
+            let old = file.with_extension("old");
+            std::fs::hard_link(file, &old).unwrap();
+            (std::fs::read(&old).unwrap(), old)
+        });
+        write_all(&on(&["TextEdit"]));
+        let failed = or_put_back(&folder.0, || {
+            write_engine_settings(&on(&["Mail"]), &folder.0, &target, &storage)?;
+            Err::<(), _>("x".to_string())
+        });
+        assert!(failed.is_err());
+        for (file, (text, old)) in files.iter().zip(before) {
+            assert_eq!(std::fs::read(old).unwrap(), text, "{file:?}");
+            let now = std::fs::read_to_string(file).unwrap();
+            assert!(now.contains("TextEdit"), "{now}");
+            assert!(!file.with_extension("new").exists());
         }
     }
 

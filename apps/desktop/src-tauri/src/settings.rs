@@ -134,7 +134,7 @@ fn dedupe(keys: Vec<AllowedKey>) -> Vec<AllowedKey> {
 }
 
 /// Written to a new file that then takes the old one's place, so it is never half written.
-pub fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
+pub fn write_atomic(file: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
     use std::io::Write;
 
     let new = file.with_extension("new");
@@ -143,7 +143,7 @@ pub fn write_atomic(file: &Path, text: &str) -> std::io::Result<()> {
             std::fs::create_dir_all(dir)?;
         }
         let mut out = std::fs::File::create(&new)?;
-        out.write_all(text.as_bytes())?;
+        out.write_all(text.as_ref())?;
         out.sync_all()?;
         std::fs::rename(&new, file)
     };
