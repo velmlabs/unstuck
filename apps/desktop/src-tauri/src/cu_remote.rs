@@ -296,6 +296,8 @@ pub struct RemoteControl {
     on: bool,
     /// The engine runs and reaches the desktop.
     reachable: bool,
+    /// The person at this computer has taken over.
+    taken: bool,
     paused: bool,
     /// Whose pause it is. The engine keeps a pause over goals and over its own end, until it is told to go on.
     pub(crate) pause: Option<PausedBy>,
@@ -657,6 +659,7 @@ impl RemoteControl {
         match ev["t"].as_str() {
             Some("status") => {
                 self.reachable = ev["state"] != "offline";
+                self.taken = self.reachable && ev["takeover"] == true;
                 self.paused = ev["paused"] == true;
                 if let Some(running) = self.running.as_mut().filter(|r| r.sent) {
                     running.shown |= ev["goal"].is_string();
@@ -720,6 +723,8 @@ impl RemoteControl {
                 {
                     self.pause_failed()
                 }
+                // It is about what the person does there, such as letters that were lost. No agent hears of that.
+                Some("failed") if self.taken => vec![],
                 // With a goal under way its result says it.
                 Some("device" | "failed") if self.running.is_none() => self.refuse_apps("off"),
                 _ => vec![],
@@ -1097,6 +1102,7 @@ impl RemoteControl {
         }
         self.on = on;
         self.reachable = false;
+        self.taken = false;
         self.paused = false;
         let mut effects = self.end_goal(cancelled("Computer use was switched off."));
         self.pause = None;
@@ -2906,6 +2912,39 @@ pub(crate) mod tests {
         c.local_goal("typed here").unwrap();
         assert_eq!(c.engine_event(&error("busy")), refused("busy"));
         assert_eq!(c.incoming("a", &ask), refused("busy"));
+    }
+
+    #[test]
+    fn an_agent_hears_nothing_of_letters_that_were_lost_in_a_takeover() {
+        let lost =
+            json!({ "t": "error", "error": "failed", "detail": "up to 5 letters were not typed" });
+        let ask = message("apps", json!({}));
+        let apps = json!({ "t": "apps", "apps": [] });
+        let mut taken = engine_status("needs_you", Value::Null);
+        taken["takeover"] = json!(true);
+        let mut c = rig();
+        c.incoming("a", &ask);
+        c.engine_event(&taken);
+        assert_eq!(c.engine_event(&lost), vec![]);
+        assert_eq!(said(&c.engine_event(&apps), "a")[0]["t"], "apps");
+
+        // Once it is over, such an error is the answer again. A program that ended has no takeover either.
+        for over in [ready(), engine_status("offline", Value::Null)] {
+            c.engine_event(&taken);
+            c.engine_event(&over);
+            c.incoming("a", &ask);
+            let told = said(&c.engine_event(&lost), "a");
+            assert_eq!(told[0]["error"], "off");
+            assert!(!told[0].to_string().contains("letters"));
+        }
+
+        c.engine_event(&ready());
+        start(&mut c, "a", "goal-0001");
+        let mut held = engine_status("agent", json!("x"));
+        held["takeover"] = json!(true);
+        c.engine_event(&held);
+        assert_eq!(c.engine_event(&lost), vec![]);
+        assert!(c.running.is_some());
     }
 
     #[test]
