@@ -16,6 +16,7 @@ use super::super::tests::{save_phone, save_storage, PHONE};
 use super::*;
 use crate::computer_use::{lock, CU_EVENT_NAME};
 use crate::cu_storage::tests::Hanging;
+#[cfg(unix)]
 use crate::cu_storage::{IS_MEDIA, IS_SHARED};
 use crate::test_app::{until, TestApp};
 
