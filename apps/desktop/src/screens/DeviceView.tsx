@@ -60,6 +60,9 @@ interface HandsFor {
 /** After the step itself, which was done. */
 const NOT_KEPT = 'It was allowed once, but could not be kept for later. You will be asked again.';
 
+/** The engine begins its details with a small letter and ends them without a period. */
+const asSentence = (detail: string) => `${detail.charAt(0).toUpperCase()}${detail.slice(1).replace(/\.$/, '')}.`;
+
 const NO_HANDS: HandsFor = { goal: false, question: null };
 
 /** They only need an app to write in, or none. */
@@ -308,11 +311,15 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
           {state.notKept ? <code className="error-detail">{state.notKept}</code> : null}
         </Alert>
       )}
-      {state.typingUnsure ? (
+      {state.handsNotice !== null || state.typingUnsure ? (
         <Alert>
           <div className="between">
-            <span>Some of what you typed may not have arrived. Check the text on the phone.</span>
-            <button type="button" className="btn btn-sm" onClick={bridge.dismissTypingUnsure}>
+            <span>
+              {state.handsNotice === null
+                ? 'Some of what you typed may not have arrived. Check the text on the phone.'
+                : asSentence(state.handsNotice)}
+            </span>
+            <button type="button" className="btn btn-sm" onClick={bridge.dismissHandsNotice}>
               OK
             </button>
           </div>

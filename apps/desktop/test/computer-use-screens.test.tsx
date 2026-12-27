@@ -2168,6 +2168,24 @@ describe('Taking over a phone', () => {
     expect(button('Take over')!.disabled).toBe(false);
   });
 
+  it('shows what the phone did not take as a notice with OK, and the takeover goes on', async () => {
+    const lost: CuEvent = { t: 'error', error: 'failed', detail: 'up to 5 letters were not typed; look at the text box before you go on' };
+    const text = 'Up to 5 letters were not typed; look at the text box before you go on.';
+    for (const start of [takeOver, typeDuringGoal]) {
+      const { say } = await start();
+      await say(lost);
+      expect(alertText()).toContain(text);
+      expect(alertText()).not.toContain('Something went wrong');
+      expect(button('Give back')!.disabled).toBe(false);
+      expect(controls()).toBe(true);
+      await click('OK');
+      expect(alertText()).toBeNull();
+      expect(controls()).toBe(true);
+      act(() => root?.unmount());
+      root = null;
+    }
+  });
+
   it('stops at once while it gives back', async () => {
     const { app } = await typeDuringGoal();
     await click('Give back');

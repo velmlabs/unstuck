@@ -146,6 +146,22 @@ describe('reduceCuEvent', () => {
     expect(reduceCuEvent(broken, status('ready')).error).toBeNull();
   });
 
+  it('takes what fails during a takeover as a notice that ends nothing', () => {
+    const lost: Plan6ToApp = { t: 'error', error: 'failed', detail: 'up to 5 letters were not typed' };
+    const mine: Plan6ToApp = { t: 'needs_you', id: '3', kind: 'takeover', text: 'x', seconds: 600 };
+    const held = { ...status('agent', 'share'), paused: true, takeover: true };
+    for (const before of [play([held]), play([mine]), { ...play([held]), goalSent: true, appsAsked: true, takeoverAsked: true }]) {
+      expect(reduceCuEvent(before, lost)).toEqual({ ...before, handsNotice: lost.detail });
+    }
+    // The end of the goal is no reason to hide it.
+    expect(play([held, lost, result, status('ready')]).handsNotice).toBe(lost.detail);
+    // Everything else is as without a takeover.
+    expect(play([held, failure('device')])).toMatchObject({ handsNotice: null, error: { error: 'device' } });
+    for (const without of [[], [held, status('agent', 'share')], [held, { ...status('offline'), takeover: true }]]) {
+      expect(play([...without, lost])).toMatchObject({ handsNotice: null, error: { error: 'failed' } });
+    }
+  });
+
   it.each(['busy', 'bad_message', 'too_late', 'failed'] as const)('keeps a %s error until a result', (code) => {
     const broken = play([failure(code), status('ready')]);
     expect(broken.error?.error).toBe(code);
@@ -492,8 +508,19 @@ describe('createCuBridge', () => {
         f.emit(status('agent', 'share'));
         expect(vi.getTimerCount()).toBe(0);
         expect(bridge.getState().typingUnsure).toBe(true);
-        bridge.dismissTypingUnsure();
+        bridge.dismissHandsNotice();
         expect(bridge.getState().typingUnsure).toBe(false);
+      }
+    });
+
+    it('keeps a notice of the engine until it is read, or the next takeover or goal', async () => {
+      const lost: Plan6ToApp = { t: 'error', error: 'failed', detail: 'up to 5 letters were not typed' };
+      for (const next of [(b: CuBridge) => b.dismissHandsNotice(), (b: CuBridge) => b.takeOver(), (b: CuBridge) => b.sendGoal('x')]) {
+        const { f, bridge } = await typed();
+        f.emit(lost, status('agent', 'share'));
+        expect(bridge.getState().handsNotice).toBe(lost.detail);
+        await next(bridge);
+        expect(bridge.getState().handsNotice).toBeNull();
       }
     });
 

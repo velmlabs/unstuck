@@ -82,6 +82,8 @@ export interface CuState {
   pausedByTakeover: boolean;
   /** A pause ended before the device had said that all was done that was typed, and the engine drops the rest then. Until the person has read it. */
   typingUnsure: boolean;
+  /** What the engine could not do of what the person did during a takeover, such as letters that were lost. Until they have read it. */
+  handsNotice: string | null;
   /** The apps were asked for and have not come yet. The engine does nothing else in that time. */
   appsAsked: boolean;
   /** What is allowed for good, or why that can't be shown. Null as long as the engine has not said that it knows such a thing. */
@@ -113,6 +115,7 @@ export function createCuState(): CuState {
     resuming: null,
     pausedByTakeover: false,
     typingUnsure: false,
+    handsNotice: null,
     appsAsked: false,
     permits: null,
     notRemoved: null,
@@ -144,6 +147,8 @@ function whyOf(event: CuEvent): { why?: string[]; log?: string } {
   if (Array.isArray(why) && why.length > 0) return { why: why.map(String) };
   return typeof log === 'string' ? { log } : {};
 }
+
+const isTakenOver = ({ status, takeover }: CuState) => status?.state !== 'offline' && (takeover !== null || Boolean(status?.takeover));
 
 export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
   switch (event.t) {
@@ -210,6 +215,8 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
       if (event.about === 'remove') return { ...state, notRemoved: { id: event.id, detail: event.detail } };
       return { ...state, permits: { missing: event.about, detail: event.detail } };
     case 'error':
+      // It is about what the person does there, and ends nothing.
+      if (event.error === 'failed' && isTakenOver(state)) return { ...state, handsNotice: event.detail };
       return {
         ...state,
         error: { error: event.error, detail: event.detail, ...whyOf(event) },
@@ -341,7 +348,8 @@ export interface CuBridge {
   askPermits(): Promise<void>;
   removePermit(id: number): Promise<void>;
   dismissNotKept(): void;
-  dismissTypingUnsure(): void;
+  /** The person has read what was lost of their input, or may have been. */
+  dismissHandsNotice(): void;
   /** The person was led to the text about what is sent. */
   consentSeen(): void;
   /** They agreed, or computer use is off. */
@@ -545,12 +553,12 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     }
   }
 
-  function dismissTypingUnsure(): void {
-    if (state.typingUnsure) setState({ ...state, typingUnsure: false });
+  function dismissHandsNotice(): void {
+    if (state.typingUnsure || state.handsNotice !== null) setState({ ...state, typingUnsure: false, handsNotice: null });
   }
 
   async function takeOver(): Promise<void> {
-    dismissTypingUnsure();
+    dismissHandsNotice();
     if (!hasGoal()) return ask('takeoverAsked', 'takeover');
     pendingResume?.callOff();
     // A resume that was sent already ends this pause.
@@ -646,10 +654,10 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
       lookAgainWhileOffline();
     },
 
-    dismissTypingUnsure,
+    dismissHandsNotice,
 
     async sendGoal(goal: string): Promise<void> {
-      dismissTypingUnsure();
+      dismissHandsNotice();
       endPause();
       const wasSent = state.goalSent;
       const { startedBy: before } = state;
