@@ -3,6 +3,7 @@ pub mod auth;
 pub mod cloud;
 pub mod computer_use;
 pub mod crypto;
+pub mod cu_copy;
 pub mod cu_devices;
 pub mod cu_link;
 mod cu_permits;

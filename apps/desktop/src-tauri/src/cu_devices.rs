@@ -5,6 +5,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -12,14 +13,15 @@ use serde_json::Value;
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::adb::{self, PhoneState};
-use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
+use crate::computer_use::{tell, tell_again, ComputerUseManager, CuEngines, CuSpawn, Files, HERE};
 use crate::cu_link;
 use crate::cu_settings::{
     self, alone_in_background, change_in_app, data_dir, engine_dir, engine_media, find_file,
-    installed_program, keep_aside, no_goal, not_restarted, or_put_back, text, write_copy_settings,
-    write_engine_settings, CuSettings, Target, CONSENT_VERSION, NO_PROGRAM,
+    installed_program, keep_aside, no_goal, not_restarted, or_put_back, restart_in_background,
+    text, write_copy_settings, write_engine_settings, CuSettings, CuSwitch, Target,
+    CONSENT_VERSION, NO_PROGRAM,
 };
-use crate::cu_storage::{check_there, cloud_of, Checked, Places, Shared, Storage};
+use crate::cu_storage::{at_once, check_there, cloud_of, Checked, Places, Shared, Storage};
 use crate::devices::clean_name;
 use crate::secrets::SecretsState;
 use crate::settings::write_atomic;
@@ -37,6 +39,7 @@ const NO_ADB: &str =
     "Unstuck needs adb to reach a phone. Install the Android SDK Platform-Tools first.";
 const NO_CONSENT: &str = "Agree first to what is sent to the model services.";
 const NAME_TAKEN: &str = "Another device has this name. Choose another one.";
+const NOT_STARTED: &str = "The agent of this phone was not started again.";
 const NOT_READY: &str = "This phone is not connected, or it has not allowed this computer yet.";
 
 /// What the person can change about a device.
@@ -116,13 +119,11 @@ fn shared_of(folders: &Folders, id: &str, places: &Places) -> Result<Checked, St
     storage.check_shared(places, &others)
 }
 
-/// In the order of `folders`. A disk that does not answer can hold this up for long.
+/// In the order of `folders`. A disk that does not answer can hold this up for some seconds.
 fn look_at(folders: &Folders, places: &Places) -> Vec<StorageView> {
-    let views = folders.iter();
-    let views = views.map(|(id, storage)| {
+    at_once(folders, |(id, storage)| {
         StorageView::new(storage, places, || shared_of(folders, id, places).err())
-    });
-    views.collect()
+    })
 }
 
 impl StorageView {
@@ -140,15 +141,11 @@ impl StorageView {
                 cloud: cloud_of(&shared.here(), places),
                 problem: shared_problem(),
             }),
-            media: storage
-                .media
-                .iter()
-                .map(|folder| MediaView {
-                    folder: text(folder),
-                    cloud: cloud_of(folder, places),
-                    problem: check_there(folder, places).err(),
-                })
-                .collect(),
+            media: at_once(&storage.media, |folder| MediaView {
+                folder: text(folder),
+                cloud: cloud_of(folder, places),
+                problem: check_there(folder, places).err(),
+            }),
         }
     }
 }
@@ -308,11 +305,7 @@ pub(crate) fn places<R: Runtime>(app: &AppHandle<R>) -> Result<Places, String> {
 
 /// Whether other media folders can be used now than those the engine of a phone has read, such as after a drive was
 /// connected, or when one has become a link to keys. Then its engine has to be started again before a goal, with
-/// `prepare_again`. Not for the main thread: a disk that does not answer can hold this up.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nothing asks before a goal yet")
-)]
+/// `prepare_again`. Not for the main thread: a disk that does not answer can hold this up for some seconds.
 pub(crate) fn media_changed(places: &Places, id: &str) -> Result<bool, String> {
     if id == HERE {
         return Ok(false);
@@ -670,14 +663,15 @@ fn restart_phones(
     let wanted = |p: &Phone| p.settings.enabled && only.is_none_or(|id| id == p.settings.id);
     for phone in phones.filter(wanted) {
         let manager = engines.engine(&phone.settings.id);
-        let restarted = prepare(&phone).and_then(|spawn| {
+        let prepared = or_put_back(&engine_dir(data_dir, &phone.settings.id), || {
+            let spawn = prepare(&phone)?;
             // It may have got a goal while the others were started.
             no_goal(!manager.begin_restart())?;
-            start(&phone, spawn);
-            Ok(())
+            Ok(spawn)
         });
-        if let Err(e) = restarted {
-            say(&phone, &not_restarted(&manager, e));
+        match prepared {
+            Ok(spawn) => start(&phone, spawn),
+            Err(e) => say(&phone, &not_restarted(&manager, e)),
         }
     }
     Ok(())
@@ -758,17 +752,12 @@ pub(crate) fn start_phones<R: Runtime>(app: &AppHandle<R>, only: Option<&str>) {
 }
 
 /// `prepare_in_app` for a phone in the list, after `media_changed`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "nothing asks before a goal yet")
-)]
 pub(crate) fn prepare_again<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<CuSpawn, String> {
     let mut list = Phones::load(&data_dir(app)?)?;
     prepare_in_app(app, list.get_mut(id)?)
 }
 
 /// `copy_spawn` with what this computer has.
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing copies yet"))]
 pub(crate) fn prepare_copy<R: Runtime>(
     app: &AppHandle<R>,
     id: &str,
@@ -781,6 +770,80 @@ pub(crate) fn prepare_copy<R: Runtime>(
     }
     let path = std::env::var_os("PATH");
     copy_spawn(&list, id, &places, Tools::find(app)?, path)
+}
+
+/// Before a goal: starts the engine of a phone again when other media folders can be used now than those it has read.
+/// `start` says whether it did. Whether that happened. A goal must not go to an engine that can still use a folder that
+/// was refused meanwhile, so it is an error when it was not started.
+fn start_again(
+    places: &Places,
+    id: &str,
+    prepare: impl FnOnce() -> Result<CuSpawn, String>,
+    start: impl FnOnce(CuSpawn) -> bool,
+) -> Result<bool, String> {
+    if !media_changed(places, id)? {
+        return Ok(false);
+    }
+    or_put_back(&engine_dir(&places.app_data, id), || {
+        let started = start(prepare()?);
+        started.then_some(true).ok_or_else(|| NOT_STARTED.into())
+    })
+}
+
+/// The folders of a phone, for its engine.
+struct FilesOf<R: Runtime> {
+    app: AppHandle<R>,
+    id: String,
+    name: String,
+}
+
+pub(crate) fn files_of<R: Runtime>(app: &AppHandle<R>, id: &str, name: &str) -> Arc<dyn Files> {
+    Arc::new(FilesOf {
+        app: app.clone(),
+        id: id.into(),
+        name: name.into(),
+    })
+}
+
+impl<R: Runtime> Files for FilesOf<R> {
+    fn start_again(&self, wanted: &dyn Fn() -> bool) -> Result<bool, String> {
+        let Self { app, id, name } = self;
+        app.state::<CuSwitch>().alone(|| {
+            // It may have waited long for that.
+            if !wanted() {
+                return Ok(false);
+            }
+            let engines = app.state::<CuEngines>();
+            let start = |spawn| engines.start_wanted(app, id, name, spawn, wanted);
+            start_again(&places(app)?, id, || prepare_again(app, id), start)
+        })
+    }
+
+    fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
+        // Alone, so that nothing is written into the folder of a phone that is being removed.
+        self.app.state::<CuSwitch>().alone(|| {
+            if !wanted() {
+                return Ok(None);
+            }
+            prepare_copy(&self.app, &self.id)
+        })
+    }
+
+    fn tell(&self, ev: &Value) {
+        tell(&self.app, &self.id, &self.name, ev);
+    }
+
+    fn ended_early(&self) {
+        tell_again(&self.app, &self.id);
+        if self
+            .app
+            .state::<CuEngines>()
+            .engine(&self.id)
+            .take_restart()
+        {
+            restart_in_background(self.app.clone(), self.id.clone());
+        }
+    }
 }
 
 /// `look` works without the lock, since it can take long: a change of a device does not wait for it. What changed
@@ -934,6 +997,9 @@ pub(crate) mod tests {
     use std::time::Duration;
     use tauri::async_runtime::block_on;
 
+    #[cfg(target_os = "linux")]
+    use crate::cu_copy::{Copies, CopyError};
+    use crate::cu_storage::tests::Hanging;
     use crate::test_app::TestApp;
 
     const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-plan6.mjs");
@@ -1955,6 +2021,56 @@ pub(crate) mod tests {
         assert!(!read(&engine).status.success());
     }
 
+    /// Its `adb` works in a folder of this computer. The shell there has to be that of Linux.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_real_engine_copies_both_ways() {
+        let Some(program) = real_engine() else {
+            return;
+        };
+        let folder = Folder::agreed("real copy");
+        let (id, parent, _) = with_folders(&folder);
+        let (sdk, phone) = (folder.0.join("sdk"), folder.home("phone"));
+        std::fs::create_dir(&sdk).unwrap();
+        let shell = "cmd=$(printf %s \"$5\" | sed \"s#/sdcard#$phone#g\")
+            case \"$cmd\" in
+                *find*) sh -c \"$cmd\" | sed \"s#$phone#/sdcard#g\";;
+                *content*) echo listed;;
+                *) exec sh -c \"$cmd\";;
+            esac";
+        let adb = format!("phone='{}'\n{shell}", phone.display());
+        crate::test_app::script(&sdk.join("adb"), &adb);
+        let here = parent.join("DCIM/Camera");
+        let there = phone.join("DCIM/Camera");
+        for (folder, name) in [(&here, "from here.txt"), (&there, "from there.txt")] {
+            std::fs::create_dir_all(folder).unwrap();
+            std::fs::write(folder.join(name), name).unwrap();
+        }
+        std::fs::write(there.join("we:ird"), "x").unwrap();
+        let copy = || {
+            let tools = Tools {
+                program: program.clone(),
+                ..folder.tools()
+            };
+            let phones = Phones::load(&folder.0).unwrap();
+            let path = std::env::var_os("PATH");
+            let spawn = copy_spawn(&phones, &id, &folder.places(), tools, path).unwrap();
+            Arc::new(Copies::default()).run(&id, &spawn.unwrap())
+        };
+        let copied = copy().unwrap();
+        assert_eq!((copied.to_phone, copied.from_phone), (1, 1), "{copied:?}");
+        assert!(copied.skipped[0].contains("we:ird"), "{copied:?}");
+        assert!(here.join("from there.txt").exists() && there.join("from here.txt").exists());
+
+        // Unplugged.
+        crate::test_app::script(
+            &sdk.join("adb"),
+            "echo \"adb: device '$2' not found\" >&2; exit 1",
+        );
+        let unplugged = CopyError::Failed("plan6: adb: device '(hidden)' not found".into());
+        assert_eq!(copy(), Err(unplugged));
+    }
+
     #[test]
     fn nothing_is_written_with_a_folder_that_is_gone() {
         let folder = Folder::agreed("gone");
@@ -2077,6 +2193,93 @@ pub(crate) mod tests {
         assert_eq!(change(&manager, &goal), GOAL_UNDER_WAY);
         assert_eq!(std::fs::read(&file).unwrap(), before);
         assert!(media_changed(&folder.places(), &id).unwrap());
+    }
+
+    #[test]
+    fn the_engine_starts_again_for_a_goal_only_with_other_media_folders() {
+        let folder = Folder::agreed("again");
+        let (id, _, media) = with_folders(&folder);
+        let file = folder.of(&id).join("plan6.toml");
+        let read = || std::fs::read_to_string(&file).unwrap();
+        let before = read();
+        let prepare = || folder.prepare(&folder.phone(&id));
+        let places = folder.places();
+        // Refused, or it cannot be started: the file still says what the engine has read.
+        let refused = start_again(&places, &id, prepare, |_| {
+            assert_ne!(read(), before);
+            false
+        });
+        assert_eq!(refused, Err(NOT_STARTED.into()));
+        assert_eq!(read(), before);
+        let fails = || prepare().and(Err("why".to_string()));
+        let failed = start_again(&places, &id, fails, |_| panic!("started"));
+        assert_eq!(failed, Err("why".into()));
+        assert_eq!(read(), before);
+
+        assert_eq!(start_again(&places, &id, prepare, |_| true), Ok(true));
+        assert!(read().contains("it's"));
+        let nothing = || panic!("nothing has changed");
+        assert_eq!(start_again(&places, &id, nothing, |_| true), Ok(false));
+        // A disk that does not answer counts as gone.
+        let _hanging = Hanging::new(&media);
+        assert_eq!(start_again(&places, &id, prepare, |_| true), Ok(true));
+        assert!(!folder.toml(&id).contains_key("files"));
+        let shown = folder.list().unwrap()[1].storage.clone().unwrap();
+        let problem = shown.media[0].problem.clone().unwrap();
+        assert!(
+            problem.starts_with("This folder does not answer."),
+            "{problem}"
+        );
+        let unknown = start_again(&places, "phone-00000000", prepare, |_| true);
+        assert_eq!(unknown, Err(NO_DEVICE.into()));
+    }
+
+    #[test]
+    fn a_shared_restart_that_is_refused_leaves_the_file_as_the_engine_has_read_it() {
+        let folder = Folder::agreed("restart back");
+        let (id, ..) = with_folders(&folder);
+        let file = folder.of(&id).join("plan6.toml");
+        let before = std::fs::read(&file).unwrap();
+        let engines = CuEngines::default();
+        let said = RefCell::new(vec![]);
+        restart_phones(
+            &folder.0,
+            &engines,
+            None,
+            |phone| {
+                // While the keys are read.
+                let at_work = json!({ "t": "status", "state": "agent" });
+                engines.engine(&id).record(&at_work);
+                folder.prepare(phone)
+            },
+            |_, _| panic!("started"),
+            |_, why| said.borrow_mut().push(why.to_string()),
+        )
+        .unwrap();
+        assert_eq!(said.into_inner(), [STILL_OLD]);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(media_changed(&folder.places(), &id).unwrap());
+    }
+
+    #[test]
+    fn the_app_looks_at_the_folders_only_for_a_goal_that_is_still_wanted() {
+        let app = TestApp::new("files");
+        let files = files_of(&app, PHONE, "Phone");
+        let (wanted, not_wanted) = (|| true, || false);
+        // It is not even in the list.
+        assert_eq!(files.start_again(&not_wanted), Ok(false));
+        assert!(files.copy(&not_wanted).unwrap().is_none());
+        assert_eq!(files.start_again(&wanted), Err(NO_DEVICE.into()));
+        assert_eq!(files.copy(&wanted).err(), Some(NO_DEVICE.into()));
+        save_phone(&app.data_dir, PHONE, true);
+        assert!(files.copy(&wanted).unwrap().is_none(), "nothing is shared");
+        if block_on(cu_support(app.clone())).computer {
+            eprintln!("skipped: this computer has an engine");
+            return;
+        }
+        // Nobody knows what its engine has read.
+        assert_eq!(files.start_again(&wanted), Err(NO_PROGRAM.into()));
+        assert!(!engine_dir(&app.data_dir, PHONE).join("plan6.toml").exists());
     }
 
     #[test]

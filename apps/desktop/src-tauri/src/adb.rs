@@ -357,10 +357,8 @@ mod tests {
 
     #[cfg(unix)]
     fn script(folder: &Folder, text: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
         let file = folder.adb("bin");
-        std::fs::write(&file, format!("#!/bin/sh\n{text}\n")).unwrap();
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_app::script(&file, text);
         file
     }
 

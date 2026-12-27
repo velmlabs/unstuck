@@ -87,6 +87,17 @@ pub fn stand_in() -> CuSpawn {
     }
 }
 
+/// A program for a test. Another one writes it: while this one has it open for that, a program that another test starts
+/// just then gets it too, and it could not be run ("text file busy").
+#[cfg(unix)]
+pub fn script(file: &std::path::Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut write = std::process::Command::new("/bin/sh");
+    write.args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$0\""]);
+    assert!(write.arg(file).arg(text).status().unwrap().success());
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 pub fn until(what: &str, done: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(20);
     while !done() {

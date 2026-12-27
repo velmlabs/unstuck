@@ -638,7 +638,7 @@ fn delete_runs(
 pub struct CuSwitch(Mutex<()>);
 
 impl CuSwitch {
-    fn alone<T>(&self, work: impl FnOnce() -> T) -> T {
+    pub(crate) fn alone<T>(&self, work: impl FnOnce() -> T) -> T {
         let _alone = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         work()
     }

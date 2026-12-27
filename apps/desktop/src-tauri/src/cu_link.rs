@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::cloud::{cloud_origin, HttpClient};
-use crate::computer_use::{tell_here_again, ComputerUseManager, CuEngines, CU_EVENT_NAME, HERE};
+use crate::computer_use::{tell_again, ComputerUseManager, CuEngines, CU_EVENT_NAME, HERE};
 use crate::cu_remote::{Effect, Goal, Owner, RemoteControl};
 use crate::cu_settings::{self, GOAL_UNDER_WAY};
 use crate::devices::{DeviceKind, DevicesState, DEVICES_CHANGED};
@@ -486,7 +486,7 @@ pub fn run<R: Runtime>(app: AppHandle<R>) {
                 // Without that process there is no connection either.
                 Later::Line(line) => drop(app.state::<SidecarManager>().send(line)),
                 Later::Awake(on) => awake.set_active(on),
-                Later::TellAgain => tell_here_again(&app),
+                Later::TellAgain => tell_again(&app, HERE),
                 Later::Start(_) => {}
             },
             move |goal| start_goal(&starter, &goal),
@@ -520,7 +520,7 @@ fn serve(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::computer_use::{tell, CuSpawn};
+    use crate::computer_use::{tell, CuSpawn, Files};
     use crate::cu_devices::cu_devices;
     use crate::cu_devices::tests::{save_phone, save_storage};
     use crate::cu_remote::tests::{approval, goal, message, with_id, AGENT, PHONE};
@@ -1111,6 +1111,83 @@ pub(crate) mod tests {
         assert!(json!(devices).to_string().contains("secret-folder"));
     }
 
+    /// Has names of files in all that it says.
+    struct Secrets(AppHandle<tauri::test::MockRuntime>);
+
+    impl Files for Secrets {
+        fn start_again(&self, _: &dyn Fn() -> bool) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn copy(&self, _: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
+            let print = "console.log('not copied: secret-file: no')";
+            Ok(Some(CuSpawn {
+                args: ["-e", print].map(String::from).into(),
+                ..stand_in()
+            }))
+        }
+
+        fn tell(&self, ev: &Value) {
+            tell(&self.0, PHONE_HERE, "Phone", ev);
+        }
+
+        fn ended_early(&self) {}
+    }
+
+    const PHONE_HERE: &str = "phone-0000000a";
+
+    #[test]
+    fn no_name_of_a_file_leaves_this_computer() {
+        if !has_node() {
+            return;
+        }
+        let app = &TestApp::new("file-names");
+        let (heard, events) = channel();
+        app.listen_any(CU_EVENT_NAME, move |e| {
+            let _ = heard.send(serde_json::from_str::<Value>(e.payload()).unwrap());
+        });
+        let remote = app.state::<CuRemote>();
+        let waiting = remote.waiting.lock().unwrap().take().unwrap();
+        let engines = app.state::<CuEngines>();
+        switched(app, true);
+        engines.start(app, HERE, "This computer", stand_in());
+        engines.start(app, PHONE_HERE, "Phone", stand_in());
+        until("both are ready", || {
+            let said = engines.snapshot(&remote);
+            said.iter().filter(|ev| ev["state"] == "ready").count() == 2
+        });
+        engines.with_files(PHONE_HERE, Arc::new(Secrets((**app).clone())));
+        for (session, device, kind) in [("a", AGENT, "agent"), ("p", PHONE, "phone")] {
+            sidecar_said(
+                app,
+                &json!({ "t": "cu_open", "sessionId": session, "deviceId": device, "kind": kind, "name": "x" }),
+            );
+        }
+        let goal_of_agent = json!({ "t": "goal", "goal": "models", "from": AGENT });
+        engines.send(PHONE_HERE, goal_of_agent).unwrap();
+        let mut result = json!(null);
+        let mut names = false;
+        while result["t"] != "result" {
+            result = events.recv_timeout(PATIENCE).expect("a result");
+            names |= result.to_string().contains("secret-file");
+        }
+        assert!(names, "the person sees it");
+        // The last answer of this test.
+        let first = json!({ "t": "cu_in", "sessionId": "a", "m": message("apps", json!({})) });
+        sidecar_said(app, &first);
+        let mut lines = String::new();
+        while !lines.contains(r#""t":"apps""#) {
+            if let Later::Line(line) = waiting.recv_timeout(PATIENCE).expect("an answer") {
+                lines += &line.to_string();
+            }
+        }
+        assert!(lines.contains(r#""sessionId":"p""#));
+        assert!(
+            !lines.contains("secret") && !lines.contains(r#""files""#),
+            "{lines}"
+        );
+    }
+
     #[test]
     fn what_the_person_does_here_reaches_the_rules() {
         if !has_node() {
@@ -1427,7 +1504,7 @@ pub(crate) mod tests {
         assert_eq!(connected(app), BTreeSet::from([AGENT.to_string()]));
         let m = goal("goal-0001");
         sidecar_said(app, &json!({ "t": "cu_in", "sessionId": "a", "m": m }));
-        tell_here_again(app);
+        tell_again(app, HERE);
         let shown = next();
         assert_eq!(shown["goal"], "Share the note");
         assert_eq!(shown["owner"]["kind"], "device");

@@ -18,10 +18,11 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, EventTarget, Manager, Runtime, State};
 
 use crate::adb::without_console;
+use crate::cu_copy::{Copies, CopyError};
 use crate::cu_devices;
 use crate::cu_link::{self, CuRemote};
 use crate::cu_permits::{self, Ask, Said};
-use crate::cu_settings::{self, restart_in_background};
+use crate::cu_settings::{self, restart_in_background, GOAL_UNDER_WAY};
 use crate::devices::{now_ms, DevicesState};
 use crate::sidecar::{
     encode_json_line, exit_detail, remember_stderr, restart_backoff, JsonLineParser, QUIT_TIMEOUT,
@@ -30,9 +31,14 @@ use crate::windows::{
     AuxiliaryPromptState, CU_APPROVE_WINDOW_LABEL, CU_NEEDS_YOU_WINDOW_LABEL, MAIN_WINDOW_LABEL,
 };
 
+mod files;
+pub(crate) use files::Files;
+use files::{Folders, Preparing};
+
 /// The device id of this computer. Those of phones are made in `cu_devices.rs`.
 pub const HERE: &str = "here";
 const NOT_RUNNING: &str = "computer use is not running";
+const STARTING_AGAIN: &str = "computer use is starting again; try it once more";
 
 /// Every message from an engine goes to the windows under this name, see `receiver`.
 pub const CU_EVENT_NAME: &str = "plan6";
@@ -40,15 +46,15 @@ pub const CU_EVENT_NAME: &str = "plan6";
 /// The engine ends with this code when its settings are wrong. Starting it again does not help until they change.
 const WRONG_SETTINGS: i32 = 2;
 /// How often to look whether the program has ended, in case its output stays open.
-const POLL: Duration = Duration::from_millis(100);
+pub(crate) const POLL: Duration = Duration::from_millis(100);
 /// How long to read what is left in the pipes after the program has ended.
-const DRAIN: Duration = Duration::from_millis(500);
+pub(crate) const DRAIN: Duration = Duration::from_millis(500);
 /// How long to wait for a killed program to be gone.
-const KILL_WAIT: Duration = Duration::from_secs(1);
+pub(crate) const KILL_WAIT: Duration = Duration::from_secs(1);
 /// Commands waiting for the program to read them; more than this are refused.
 const MAX_WAITING_COMMANDS: usize = 256;
-/// Longest piece of standard error handled at once.
-const MAX_STDERR_LINE: u64 = 8 * 1024;
+/// Longest piece of a line handled at once.
+const MAX_LINE: u64 = 8 * 1024;
 
 /// How to start the engine. Not `Debug`: `env` holds model keys.
 #[derive(Clone)]
@@ -63,13 +69,13 @@ pub struct CuSpawn {
 }
 
 /// A panic elsewhere must not take the manager down with it.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// What a window that opens late needs to know.
 #[derive(Default)]
-pub struct CuReports(Mutex<Kept>);
+pub struct CuReports(Mutex<Kept>, Condvar);
 
 #[derive(Default)]
 struct Kept {
@@ -80,6 +86,14 @@ struct Kept {
     /// Why the program ended by itself or could not start, until it runs again.
     failure: Option<Value>,
     goal_under_way: bool,
+    /// Waits for its files. The engine does not have it yet.
+    preparing: Option<Arc<Preparing>>,
+    /// The last word about the copies of the shared folder.
+    files: Option<Value>,
+    /// A goal that the engine had is over, and the shared folder was not copied since.
+    copy_due: bool,
+    /// The program was started, and has not said yet whether it has reached its device.
+    connecting: bool,
     /// A goal was sent and the engine has not said anything about it yet.
     goal_sent: bool,
     /// What was asked for after that goal and can get a `busy` of its own.
@@ -102,9 +116,20 @@ struct Kept {
     confirmed: Vec<String>,
 }
 
+impl Kept {
+    fn engine_has_goal(&self) -> bool {
+        self.goal_under_way || self.goal_sent
+    }
+
+    fn has_goal(&self) -> bool {
+        self.engine_has_goal() || self.preparing.is_some()
+    }
+}
+
 impl CuReports {
     pub fn record(&self, ev: &Value) {
         let mut kept = lock(&self.0);
+        self.1.notify_all();
         match ev["t"].as_str() {
             Some("status") => {
                 match ev["state"].as_str() {
@@ -112,7 +137,10 @@ impl CuReports {
                     // Without a goal it is the person who asked for the device.
                     Some("needs_you") if !ev["goal"].is_null() => kept.goal_under_way = true,
                     // The device was reached, so an earlier error about it is out of date.
-                    Some("ready") => kept.device_error = None,
+                    Some("ready") => {
+                        kept.device_error = None;
+                        kept.connecting = false;
+                    }
                     _ => {}
                 }
                 kept.status = Some(ev.clone());
@@ -123,6 +151,7 @@ impl CuReports {
                 kept.question = None;
             }
             Some("result") => {
+                kept.copy_due |= kept.engine_has_goal();
                 kept.goal_under_way = false;
                 kept.goal_sent = false;
             }
@@ -139,7 +168,10 @@ impl CuReports {
                 Some("busy") if kept.asked_since > 0 => kept.asked_since -= 1,
                 // The only answers to a goal that no result follows.
                 Some("busy" | "bad_message") => kept.goal_sent = false,
-                Some("device") => kept.device_error = Some(ev.clone()),
+                Some("device") => {
+                    kept.device_error = Some(ev.clone());
+                    kept.connecting = false;
+                }
                 Some("settings") => {
                     kept.settings_error = Some(ev.clone());
                     kept.failure = None;
@@ -153,13 +185,18 @@ impl CuReports {
     /// In an order in which a window can handle them like new events.
     pub fn list(&self) -> Vec<Value> {
         let kept = lock(&self.0);
+        let status = kept
+            .status
+            .as_ref()
+            .map(|ev| kept.with_goal(ev).into_owned());
         [
-            &kept.status,
+            &status,
             &kept.question,
             &kept.device_error,
             &kept.settings_error,
             &kept.failure,
             &kept.permits,
+            &kept.files,
         ]
         .into_iter()
         .flatten()
@@ -168,14 +205,14 @@ impl CuReports {
     }
 
     pub fn goal_under_way(&self) -> bool {
-        let kept = lock(&self.0);
-        kept.goal_under_way || kept.goal_sent
+        lock(&self.0).has_goal()
     }
 
     /// The program is gone, and with it its goal and its question. Returns what the windows have to be told, in the
     /// program's own words, since it can no longer say it.
     fn program_ended(&self) -> Vec<Value> {
         let mut kept = lock(&self.0);
+        kept.copy_due |= kept.engine_has_goal();
         kept.goal_under_way = false;
         kept.goal_sent = false;
         let closed = kept
@@ -270,7 +307,10 @@ impl CuReports {
     fn goal_sent(&self) -> Result<(), String> {
         let mut kept = lock(&self.0);
         if kept.restarting {
-            return Err("computer use is starting again; try it once more".into());
+            return Err(STARTING_AGAIN.into());
+        }
+        if kept.preparing.is_some() {
+            return Err(GOAL_UNDER_WAY.into());
         }
         kept.goal_sent = true;
         kept.asked_since = 0;
@@ -288,14 +328,14 @@ impl CuReports {
 
     fn begin_restart(&self) -> bool {
         let mut kept = lock(&self.0);
-        kept.restarting = !(kept.goal_under_way || kept.goal_sent);
+        kept.restarting = !kept.has_goal();
         kept.restarting
     }
 
     /// `begin_restart`, or a restart after the goal that is under way. True when it is that.
     fn restart_later(&self) -> bool {
         let mut kept = lock(&self.0);
-        kept.restart_due = kept.goal_under_way || kept.goal_sent;
+        kept.restart_due = kept.has_goal();
         kept.restarting = !kept.restart_due;
         kept.restart_due
     }
@@ -303,16 +343,22 @@ impl CuReports {
     /// True once, when a restart waited for a goal that is over now.
     fn take_restart(&self) -> bool {
         let mut kept = lock(&self.0);
-        let over = !(kept.goal_under_way || kept.goal_sent);
-        over && std::mem::take(&mut kept.restart_due)
+        !kept.has_goal() && std::mem::take(&mut kept.restart_due)
     }
 
     fn go_on(&self) {
         lock(&self.0).restarting = false;
     }
 
+    /// For a new start of the program. A goal that waits for that goes on waiting.
     fn clear(&self) {
-        *lock(&self.0) = Kept::default();
+        let mut kept = lock(&self.0);
+        *kept = Kept {
+            preparing: kept.preparing.take(),
+            files: kept.files.take(),
+            connecting: true,
+            ..Kept::default()
+        };
     }
 }
 
@@ -389,6 +435,8 @@ pub struct ComputerUseManager {
     run: Mutex<Option<Arc<Run>>>,
     /// Held by `start` and `stop`, so that only one of them is at work.
     changing: Mutex<()>,
+    /// Those of a phone.
+    folders: Mutex<Option<Arc<Folders>>>,
 }
 
 impl ComputerUseManager {
@@ -406,36 +454,43 @@ impl ComputerUseManager {
         pause: impl Fn(u32) -> Duration + Send + 'static,
         emit: impl Fn(&Value) + Send + 'static,
     ) {
-        self.start_if(|| true, spawn, pause, emit);
+        let _ = self.start_if(|| true, spawn, pause, emit);
     }
 
-    /// `may_start` is asked once nothing else can start or stop the engine any more.
+    /// `may_start` is asked once nothing else can start or stop the engine any more. Returns what it said.
     fn start_if(
         &self,
         may_start: impl Fn() -> bool,
         spawn: CuSpawn,
         pause: impl Fn(u32) -> Duration + Send + 'static,
         emit: impl Fn(&Value) + Send + 'static,
-    ) {
+    ) -> bool {
         let _changing = lock(&self.changing);
         if !may_start() {
-            return;
+            return false;
         }
         self.stop_run(QUIT_TIMEOUT);
         self.reports.clear();
         let run = Arc::new(Run::default());
         *lock(&self.run) = Some(Arc::clone(&run));
         let reports = Arc::clone(&self.reports);
+        let emit = self.with_copies(Arc::clone(&run), emit);
         thread::spawn(move || {
             keep_running(&run, &reports, &spawn, pause, emit);
             run.change(|p| p.finished = true);
         });
+        true
     }
 
-    /// Asks the engine to quit, waits up to `timeout`, then kills it. It is not started again. Blocks.
+    /// Asks the engine to quit, waits up to `timeout`, then kills it. It is not started again, also not for a goal that
+    /// waits. A copy ends too. Blocks.
     pub fn stop(&self, timeout: Duration) {
+        self.stop_waiting();
         let _changing = lock(&self.changing);
         self.stop_run(timeout);
+        // One that came just before the engine was gone.
+        self.stop_waiting();
+        self.stop_copy();
     }
 
     fn stop_run(&self, timeout: Duration) {
@@ -534,6 +589,7 @@ impl ComputerUseManager {
 #[derive(Default)]
 pub struct CuEngines {
     engines: Mutex<BTreeMap<String, Arc<ComputerUseManager>>>,
+    copies: Arc<Copies>,
     /// The app is about to end: nothing is started any more.
     closing: AtomicBool,
 }
@@ -557,8 +613,24 @@ impl CuEngines {
 
     /// `name` is what the question windows call the device.
     pub fn start<R: Runtime>(&self, app: &AppHandle<R>, device: &str, name: &str, spawn: CuSpawn) {
+        self.start_wanted(app, device, name, spawn, || true);
+    }
+
+    /// `start`, unless `wanted` is false once nothing else can start or stop that engine any more. Whether it was
+    /// started.
+    pub(crate) fn start_wanted<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        device: &str,
+        name: &str,
+        spawn: CuSpawn,
+        wanted: impl Fn() -> bool,
+    ) -> bool {
+        if device != HERE {
+            self.with_files(device, cu_devices::files_of(app, device, name));
+        }
         let (app, device_id, name) = (app.clone(), device.to_string(), name.to_string());
-        self.start_with(device, spawn, restart_backoff, move |ev| {
+        self.start_if(wanted, device, spawn, restart_backoff, move |ev| {
             let engine = app.state::<CuEngines>().engine(&device_id);
             for from in cu_permits::agents(ev) {
                 app.state::<CuRemote>().know(&app, from);
@@ -582,9 +654,10 @@ impl CuEngines {
             if engine.take_restart() {
                 restart_in_background(app.clone(), device_id.clone());
             }
-        });
+        })
     }
 
+    #[cfg(test)]
     pub(crate) fn start_with(
         &self,
         device: &str,
@@ -592,8 +665,25 @@ impl CuEngines {
         pause: impl Fn(u32) -> Duration + Send + 'static,
         emit: impl Fn(&Value) + Send + 'static,
     ) {
-        let may_start = || !self.closing.load(SeqCst);
-        self.engine(device).start_if(may_start, spawn, pause, emit);
+        self.start_if(|| true, device, spawn, pause, emit);
+    }
+
+    fn start_if(
+        &self,
+        wanted: impl Fn() -> bool,
+        device: &str,
+        spawn: CuSpawn,
+        pause: impl Fn(u32) -> Duration + Send + 'static,
+        emit: impl Fn(&Value) + Send + 'static,
+    ) -> bool {
+        let may_start = || !self.closing.load(SeqCst) && wanted();
+        self.engine(device).start_if(may_start, spawn, pause, emit)
+    }
+
+    /// For a phone, before its engine is started: its goals wait for the copy of its shared folder.
+    pub(crate) fn with_files(&self, device: &str, files: Arc<dyn Files>) {
+        let folders = Folders::new(device, files, Arc::clone(&self.copies));
+        *lock(&self.engine(device).folders) = Some(Arc::new(folders));
     }
 
     /// Says why an engine could not even be started, when nobody waits for the answer.
@@ -609,8 +699,15 @@ impl CuEngines {
         tell(app, device, name, &error);
     }
 
+    /// Never blocks. A goal of a phone waits for its files, and counts as under way from now on.
     pub fn send(&self, device: &str, cmd: Value) -> Result<(), String> {
-        self.get(device).ok_or(NOT_RUNNING)?.send(cmd)
+        self.get(device).ok_or(NOT_RUNNING)?.send_with_files(cmd)
+    }
+
+    /// Copies the shared folder of a phone in the background. The windows are told how that goes.
+    pub fn copy_now(&self, device: &str) -> Result<(), CopyError> {
+        let none = || CopyError::Failed(NOT_RUNNING.into());
+        self.get(device).ok_or_else(none)?.copy_now()
     }
 
     /// What each engine said last, as its events were sent.
@@ -658,6 +755,7 @@ impl CuEngines {
     /// For the end of the app: stops all engines at the same time, and starts none until `reopen`. Blocks.
     pub fn stop_all(&self, timeout: Duration) {
         self.closing.store(true, SeqCst);
+        self.copies.close(true);
         let engines = self.all();
         thread::scope(|scope| {
             for (_, engine) in &engines {
@@ -667,6 +765,7 @@ impl CuEngines {
     }
 
     pub fn reopen(&self) {
+        self.copies.close(false);
         self.closing.store(false, SeqCst);
     }
 }
@@ -681,21 +780,21 @@ pub fn stop_all<R: Runtime>(app: &AppHandle<R>, timeout: Duration) {
 pub(crate) fn tell<R: Runtime>(app: &AppHandle<R>, device: &str, name: &str, ev: &Value) {
     let remote = app.state::<CuRemote>();
     let _telling = remote.telling();
-    let ev = for_windows(&remote, device, ev);
+    let engine = app.state::<CuEngines>().engine(device);
+    let ev = for_windows(&remote, device, &engine.with_goal(ev));
     if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
-        let for_goal = app.state::<CuEngines>().engine(device).goal_under_way();
-        keep_prompt(&prompts, name, &ev, for_goal);
+        keep_prompt(&prompts, name, &ev, engine.goal_under_way());
     }
     let _ = app.emit_to(receiver(&ev), CU_EVENT_NAME, ev);
 }
 
-/// Says the last status of this computer once more, since what `CuRemote::for_windows` adds to it has changed.
-pub fn tell_here_again<R: Runtime>(app: &AppHandle<R>) {
+/// Says the last status of a device once more, since what is added to it for the windows has changed.
+pub fn tell_again<R: Runtime>(app: &AppHandle<R>, device: &str) {
     let remote = app.state::<CuRemote>();
     let _telling = remote.telling();
-    let kept = app.state::<CuEngines>().engine(HERE).snapshot();
+    let kept = app.state::<CuEngines>().engine(device).snapshot();
     if let Some(status) = kept.iter().find(|ev| ev["t"] == "status") {
-        let _ = app.emit(CU_EVENT_NAME, for_windows(&remote, HERE, status));
+        let _ = app.emit(CU_EVENT_NAME, for_windows(&remote, device, status));
     }
 }
 
@@ -719,11 +818,11 @@ fn of_device(device: &str, ev: &Value) -> Value {
     ev
 }
 
-/// The live picture, and where its text boxes are, is for the main window only. This holds because each page listens
-/// under its own label (`listenAs` in window.ts): a listener without one gets everything.
+/// The live picture, where its text boxes are, and names of files are for the main window only. This holds because each
+/// page listens under its own label (`listenAs` in window.ts): a listener without one gets everything.
 fn receiver(ev: &Value) -> EventTarget {
     match ev["t"].as_str() {
-        Some("picture" | "fields" | "focus") => EventTarget::labeled(MAIN_WINDOW_LABEL),
+        Some("picture" | "fields" | "focus" | "files") => EventTarget::labeled(MAIN_WINDOW_LABEL),
         _ => EventTarget::any(),
     }
 }
@@ -967,7 +1066,7 @@ fn without_keys(detail: &str, env: &[(String, String)]) -> String {
         })
 }
 
-fn hide_serial(text: &str, spawn: &CuSpawn) -> String {
+pub(crate) fn hide_serial(text: &str, spawn: &CuSpawn) -> String {
     match &spawn.serial {
         Some(serial) => text.replace(serial, "(hidden)"),
         None => text.into(),
@@ -1044,16 +1143,17 @@ fn read_stdout(mut stdout: impl Read, output: &SyncSender<Output>) {
     }
 }
 
-/// Passes on whole lines, so that the last one is not cut where a read happened to end.
 fn read_stderr(stderr: impl Read, output: &SyncSender<Output>) {
-    let mut stderr = BufReader::new(stderr);
+    read_lines(stderr, |line| output.send(Output::Stderr(line)).is_ok());
+}
+
+/// Passes on whole lines, so that the last one is not cut where a read happened to end.
+pub(crate) fn read_lines(from: impl Read, pass_on: impl Fn(Vec<u8>) -> bool) {
+    let mut from = BufReader::new(from);
     loop {
         let mut line = Vec::new();
-        match (&mut stderr)
-            .take(MAX_STDERR_LINE)
-            .read_until(b'\n', &mut line)
-        {
-            Ok(1..) if output.send(Output::Stderr(line)).is_ok() => {}
+        match (&mut from).take(MAX_LINE).read_until(b'\n', &mut line) {
+            Ok(1..) if pass_on(line) => {}
             _ => break,
         }
     }
@@ -1112,12 +1212,12 @@ fn read_until_exit(
 }
 
 #[cfg(unix)]
-fn signal(exit: ExitStatus) -> Option<i32> {
+pub(crate) fn signal(exit: ExitStatus) -> Option<i32> {
     std::os::unix::process::ExitStatusExt::signal(&exit)
 }
 
 #[cfg(not(unix))]
-fn signal(_: ExitStatus) -> Option<i32> {
+pub(crate) fn signal(_: ExitStatus) -> Option<i32> {
     None
 }
 
@@ -1566,6 +1666,9 @@ mod tests {
         for live in live_events() {
             assert_eq!(receiver(&live), EventTarget::labeled("main"), "{live}");
         }
+        // Has names of files.
+        let files = json!({ "t": "files", "state": "done" });
+        assert_eq!(receiver(&files), EventTarget::labeled("main"));
         for ev in [status("ready"), question("1"), json!("no type")] {
             assert_eq!(receiver(&ev), EventTarget::any(), "{ev}");
         }

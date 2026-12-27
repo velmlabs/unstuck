@@ -2,11 +2,17 @@
 //! that may read its storage, so places where programs keep passwords and keys are refused, and so is what holds such
 //! places. Not noticed: a protected folder that the system shows in a second place (a bind mount).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::net::Ipv6Addr;
 use std::ops::Deref;
+use std::panic::resume_unwind;
 use std::path::{is_separator, Path, PathBuf};
+use std::sync::mpsc::sync_channel;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use icu_normalizer::ComposingNormalizerBorrowed;
 use serde::{Deserialize, Serialize};
@@ -15,6 +21,7 @@ const HOLDS_MORE: &str = "This folder cannot be shared: it holds more than you m
 const KEYS: &str = "This folder cannot be shared: programs keep passwords and keys there.";
 const NO_PATH: &str = "This is not the full path of a folder. Choose the folder again.";
 const NO_FOLDER: &str = "This folder cannot be opened. Choose another folder.";
+const NO_ANSWER: &str = "This folder does not answer. Is its drive or network connected?";
 const MOVED: &str = "The shared folder is a link to another place now. Choose the folder again.";
 const NETWORK: &str = "This network path leads to a whole drive or back to this computer. Choose the folder where it really is.";
 const TWICE: &str =
@@ -30,6 +37,8 @@ const LEVELS_TO_HOMES: usize = 3;
 const MOST_FOLDERS: usize = 2_000;
 /// With more than this in it, a folder that a hidden link leads to counts as one that may hold keys.
 const MOST_MEDIA: usize = 2_000;
+/// For the looks at one folder.
+const PATIENCE: Duration = Duration::from_secs(5);
 /// Where a Mac really keeps `/Users` and the rest; the same folders can be reached through both.
 const MAC_DATA: [&str; 4] = ["/", "system", "volumes", "data"];
 
@@ -79,12 +88,17 @@ impl Storage {
             return Ok(Checked::default());
         };
         check_phone_folder(&shared.on_phone)?;
-        shared.parent = check_there(&shared.parent, places)?;
-        // The engine is told the parent and the name, so what is in between may lead nowhere else.
-        let here = shared.here();
-        if parts_here(&check_folder(&here, places)?) != parts_here(&here) {
-            return Err(MOVED.into());
-        }
+        let places = places.clone();
+        let look = in_time(&shared.here(), PATIENCE, move || {
+            shared.parent = look_there(&shared.parent, &places)?;
+            // The engine is told the parent and the name, so what is in between may lead nowhere else.
+            let here = shared.here();
+            if parts_here(&check_folder(&here, &places)?) != parts_here(&here) {
+                return Err(MOVED.to_string());
+            }
+            Ok(shared)
+        });
+        let shared = look.ok_or(NO_ANSWER)??;
         check_not_shared_twice(&shared, others)?;
         Ok(Checked(Storage {
             shared: Some(shared),
@@ -95,10 +109,10 @@ impl Storage {
     /// The media folders that can be used now. The others are left out, so that one drive that is not connected does not
     /// stop the agent: `check_there` says what is wrong with them. Not for the main thread.
     pub fn usable_media(&self, places: &Places) -> Checked {
-        let media = self.media.iter();
+        let media = at_once(&self.media, |folder| check_there(folder, places));
         Checked(Storage {
             shared: None,
-            media: media.flat_map(|f| check_there(f, places)).collect(),
+            media: media.into_iter().flatten().collect(),
         })
     }
 }
@@ -115,8 +129,13 @@ pub fn make_default(shared: &Shared, places: &Places) -> Result<(), String> {
     fs::create_dir_all(&shared.parent).map_err(|_| "The shared folder could not be made.".into())
 }
 
-/// `check_folder` for one that has to be there.
+/// `check_folder` for one that has to be there, with a limit for a disk that does not answer.
 pub fn check_there(folder: &Path, places: &Places) -> Result<PathBuf, String> {
+    let (path, places) = (folder.to_path_buf(), places.clone());
+    in_time(folder, PATIENCE, move || look_there(&path, &places)).ok_or(NO_ANSWER)?
+}
+
+fn look_there(folder: &Path, places: &Places) -> Result<PathBuf, String> {
     match fs::metadata(folder) {
         Err(e) if e.kind() != ErrorKind::PermissionDenied => Err(format!(
             "The folder {} is not there. Is its drive connected?",
@@ -126,7 +145,69 @@ pub fn check_there(folder: &Path, places: &Places) -> Result<PathBuf, String> {
     }
 }
 
+/// The folders that are being looked at, and since when.
+static LOOKS: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+static LOOK_ENDED: Condvar = Condvar::new();
+
+fn looks() -> MutexGuard<'static, BTreeMap<PathBuf, Instant>> {
+    LOOKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Looks at a folder in a thread of its own, since nothing ends a look at a disk that does not answer. There is one such
+/// thread for each folder at most: others wait for it, but not once it has taken longer than `limit`. `None` when the
+/// folder does not answer.
+fn in_time<T: Send + 'static>(
+    folder: &Path,
+    limit: Duration,
+    look: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    struct Look(PathBuf);
+    impl Drop for Look {
+        fn drop(&mut self) {
+            looks().remove(&self.0);
+            LOOK_ENDED.notify_all();
+        }
+    }
+    let deadline = Instant::now() + limit;
+    let mut others = looks();
+    while let Some(since) = others.get(folder) {
+        let left = deadline
+            .min(*since + limit)
+            .saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        let waited = LOOK_ENDED.wait_timeout(others, left);
+        others = waited.unwrap_or_else(PoisonError::into_inner).0;
+    }
+    others.insert(folder.into(), Instant::now());
+    drop(others);
+    let this = Look(folder.into());
+    let (tx, seen) = sync_channel(1);
+    let thread = thread::Builder::new().spawn(move || {
+        let seen = look();
+        drop(this);
+        let _ = tx.send(seen);
+    });
+    thread.ok()?;
+    seen.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .ok()
+}
+
+/// So that several folders that do not answer take no longer than one.
+pub fn at_once<T: Sync, U: Send>(items: &[T], work: impl Fn(&T) -> U + Sync) -> Vec<U> {
+    let work = &work;
+    thread::scope(|scope| {
+        let all = items.iter().map(|item| scope.spawn(move || work(item)));
+        let all: Vec<_> = all.collect();
+        let done = all.into_iter().map(|thread| thread.join());
+        done.map(|done| done.unwrap_or_else(|panic| resume_unwind(panic)))
+            .collect()
+    })
+}
+
 /// Folders of this computer that the rules are about.
+#[derive(Clone)]
 pub struct Places {
     pub home: PathBuf,
     pub app_data: PathBuf,
@@ -406,10 +487,16 @@ fn is_in_cloud_drive(names: &[String], system: System) -> bool {
     system == System::Mac && names.len() > 3 && is_drive
 }
 
+/// As it is written when it cannot be opened now.
+fn real(path: &Path) -> PathBuf {
+    let folder = path.to_path_buf();
+    let look = in_time(path, PATIENCE, move || follow(&folder).ok());
+    look.flatten().map_or(path.into(), |(_, real)| real)
+}
+
 /// The name to show for a folder that a cloud service keeps in step with its servers. A guess: one with a name of its own
 /// is not noticed.
 pub fn cloud_of(folder: &Path, places: &Places) -> Option<String> {
-    let real = |path: &Path| follow(path).map_or(path.to_path_buf(), |(_, real)| real);
     let (folder, home) = (parts_here(&real(folder)), real(&places.home));
     cloud_name(&folder, &parts_here(&home), HERE)
         .or_else(|| cloud_by_attribute(&folder, &home, HERE, attribute))
@@ -654,11 +741,11 @@ pub fn check_not_shared_twice(mine: &Shared, others: &[Shared]) -> Result<(), St
         let same = |name: &String| nfc.normalize(&without_capitals(name)).into_owned();
         parts_here(path).iter().map(same).collect()
     };
-    let mine = names(&follow(&mine.here())?.1);
-    for other in others {
-        let other = other.here();
-        // One that cannot be opened now is compared as it is written.
-        let other = names(&follow(&other).map_or(other, |(_, real)| real));
+    let here = mine.here();
+    let look = in_time(&mine.here(), PATIENCE, move || follow(&here));
+    let mine = names(&look.ok_or(NO_ANSWER)??.1);
+    for other in at_once(others, |other| real(&other.here())) {
+        let other = names(&other);
         if mine.starts_with(&other) || other.starts_with(&mine) {
             return Err(TWICE.into());
         }
@@ -686,9 +773,108 @@ pub fn default_shared(home: &Path, device_name: &str) -> Shared {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
+    use std::sync::mpsc::channel;
+
+    /// A folder on a disk that does not answer, until this is dropped.
+    pub struct Hanging(PathBuf);
+
+    impl Hanging {
+        pub fn new(folder: &Path) -> Self {
+            let long_ago = Instant::now() - PATIENCE;
+            looks().insert(folder.into(), long_ago);
+            Self(folder.into())
+        }
+    }
+
+    impl Drop for Hanging {
+        fn drop(&mut self) {
+            looks().remove(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_folder_that_does_not_answer_is_asked_once_until_it_does() {
+        let (folder, other) = (Path::new("/dead/disk"), Path::new("/dead/other"));
+        let short = Duration::from_millis(50);
+        let (answer, wait) = channel::<()>();
+        let (tell, ended) = channel::<()>();
+        let hangs = move || {
+            let _ = wait.recv_timeout(Duration::from_secs(3));
+            // Dropped once the look is over.
+            tell
+        };
+        assert!(in_time(folder, short, hangs).is_none());
+        // No second thread for it, and no more waiting.
+        let again = || panic!("asked again");
+        assert_eq!(in_time(folder, short, again), None::<()>);
+        assert_eq!(in_time(other, PATIENCE, || 1), Some(1));
+        drop(answer);
+        assert!(ended.recv().is_err());
+        assert_eq!(in_time(folder, PATIENCE, || 2), Some(2));
+    }
+
+    #[test]
+    fn two_looks_at_a_folder_follow_each_other() {
+        let folder = Path::new("/busy/disk");
+        let (go_on, wait) = channel::<()>();
+        let (begun, has_begun) = channel();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                let look = move || {
+                    begun.send(()).unwrap();
+                    wait.recv_timeout(PATIENCE).is_ok()
+                };
+                in_time(folder, PATIENCE * 2, look)
+            });
+            has_begun.recv_timeout(PATIENCE).unwrap();
+            let second = scope.spawn(|| in_time(folder, PATIENCE * 2, || 2));
+            go_on.send(()).unwrap();
+            assert_eq!(first.join().unwrap(), Some(true));
+            assert_eq!(second.join().unwrap(), Some(2));
+        });
+        // One that panics leaves nothing behind.
+        assert_eq!(in_time(folder, PATIENCE, || panic!("made up")), None::<()>);
+        assert_eq!(in_time(folder, PATIENCE, || 3), Some(3));
+    }
+
+    #[test]
+    fn a_folder_that_does_not_answer_is_not_used() {
+        let computer = Computer::new("dead");
+        let make = |path: &str| {
+            let folder = computer.places.home.join(path);
+            fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+        let (good, dead) = (make("Pictures"), make("Dropbox/Photos"));
+        let share = |parent: &Path| Shared {
+            on: true,
+            parent: parent.into(),
+            on_phone: "Unstuck".into(),
+        };
+        let mine = Storage {
+            shared: Some(share(&good)),
+            media: vec![dead.clone(), good.clone()],
+        };
+        let other = share(&dead);
+        let _hanging = [&dead, &other.here()].map(|folder| Hanging::new(folder));
+        let places = &computer.places;
+        assert_eq!(check_there(&dead, places), Err(NO_ANSWER.into()));
+        assert_eq!(mine.usable_media(places).media, [good]);
+        // By its name, without a look.
+        assert_eq!(cloud_of(&dead, places).as_deref(), Some("Dropbox"));
+        // That of another phone does not matter for this one.
+        assert!(mine
+            .check_shared(places, std::slice::from_ref(&other))
+            .is_ok());
+        let theirs = Storage {
+            shared: Some(other),
+            media: vec![],
+        };
+        assert_eq!(theirs.check_shared(places, &[]), Err(NO_ANSWER.into()));
+    }
 
     /// A home folder, the app's data and a second drive, in a folder that goes away with the test.
     struct Computer {
