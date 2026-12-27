@@ -9,6 +9,7 @@ import { ANSWER_AFTER_MS, inOurWords } from '../cu-question';
 import { isMac } from '../platform';
 import { mayMoveFocus, useWindowSeen } from '../window';
 import { CuSettings, CuSwitch, Logs, useCuSettings, type CuSettingsProps } from './CuSettings';
+import { CuStorage } from './CuStorage';
 import { NO_PHONES } from './AddPhone';
 import { Permits } from './Permits';
 import { DeviceBadge } from './LiveDevices';
@@ -331,7 +332,11 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
             name={device.name}
             otherNames={otherNames}
             disabled={underWay || busy}
-            onSave={(name) => change(() => changeDevice(devicesApi, device.id, { name }))}
+            // The settings are newer than the device while the list of devices is read.
+            onSave={(name) => {
+              const { apps, max_steps, max_dollars } = settings;
+              return change(() => changeDevice(devicesApi, device, { name, enabled, apps, max_steps, max_dollars }));
+            }}
           />
         ) : null}
         <CuSettings
@@ -345,9 +350,22 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
           onChange={change}
           onSwitched={() => setFocus({ on: SWITCH })}
         />
+        {device.storage ? (
+          <CuStorage
+            id={device.id}
+            storage={device.storage}
+            api={devicesApi.storage}
+            files={state.files}
+            goalUnderWay={underWay}
+            busy={busy}
+            onStop={bridge.stop}
+            onChanged={onChanged}
+          />
+        ) : null}
         {isPhone ? (
           <RemovePhone
             name={device.name}
+            sharedFolder={device.storage?.shared?.here}
             busy={busy}
             onRemove={handleRemove}
           />
@@ -545,6 +563,16 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
               : 'The agent pauses before its next step. Then you control this phone.'}
           </span>
         ) : null}
+        {state.files?.state === 'copying' ? (
+          <div className="between">
+            <span role="status">Copying files…</span>
+            {underWay ? null : (
+              <button type="button" className="btn btn-sm" onClick={handleStop}>
+                Stop
+              </button>
+            )}
+          </div>
+        ) : null}
         {goal === '' && !underWay && isLive && settings?.apps.length ? (
           <div className="ready-goals" role="group" aria-label="Ready-made goals">
             {READY_MADE_GOALS.map((text) => (
@@ -605,9 +633,10 @@ function LeftPhone({ device, settingsApi, devicesApi, onRemoved }: Parameters<ty
   return (
     <>
       {error ? <Alert>{error}</Alert> : null}
-      <Logs api={api} permits={null} disabled={busy} onChange={change} />
+      <Logs phone api={api} permits={null} disabled={busy} onChange={change} />
       <RemovePhone
         name={device.name}
+        sharedFolder={device.storage?.shared?.here}
         busy={busy}
         onRemove={async () => {
           if (await change(() => devicesApi.remove(device.id), true)) onRemoved();
@@ -712,7 +741,14 @@ function PhoneName({ name: stored, otherNames, disabled, onSave }: PhoneNameProp
   );
 }
 
-function RemovePhone({ name, busy, onRemove }: { name: string; busy: boolean; onRemove: () => Promise<void> }) {
+interface RemovePhoneProps {
+  name: string;
+  sharedFolder: string | undefined;
+  busy: boolean;
+  onRemove: () => Promise<void>;
+}
+
+function RemovePhone({ name, sharedFolder, busy, onRemove }: RemovePhoneProps) {
   const [asking, setAsking] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const cancel = useRef<HTMLButtonElement>(null);
@@ -752,6 +788,11 @@ function RemovePhone({ name, busy, onRemove }: { name: string; busy: boolean; on
               Its activity, its pictures and what you always allowed there are deleted on this computer, and a task that is under
               way ends. Your apps and data on the phone stay.
             </p>
+            {sharedFolder ? (
+              <p className="muted cu-text" style={{ margin: 0 }}>
+                The shared folder on this computer stays too: {sharedFolder}
+              </p>
+            ) : null}
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button type="button" className="btn" autoFocus ref={cancel} onClick={keep}>
                 Cancel

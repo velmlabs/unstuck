@@ -17,14 +17,54 @@ export interface CuDevice {
   storage?: CuStorage;
 }
 
+/** The service that keeps a folder in step with its servers. */
+interface InCloud {
+  cloud: string | null;
+  /** It is only likely. */
+  cloud_maybe: boolean;
+}
+
+export interface SharedFolder extends InCloud {
+  on: boolean;
+  /** The full path of the folder that is the same as `on_phone`. */
+  here: string;
+  on_phone: string;
+  /** Why it is not copied now, such as when its drive is not connected. */
+  problem: string | null;
+}
+
+export interface MediaFolder extends InCloud {
+  folder: string;
+  /** Why the agent cannot choose from it now. */
+  problem: string | null;
+}
+
 export interface CuStorage {
-  /** `here` is the full path of the folder that is the same as `on_phone`. */
-  shared: { on: boolean; here: string; on_phone: string; cloud: string | null; problem: string | null } | null;
-  /**
-   * `cloud` is the name of the service that keeps the folder in step with its servers. `problem` says why the folder is
-   * not used now, such as when its drive is not connected.
-   */
-  media: { folder: string; cloud: string | null; problem: string | null }[];
+  /** Null until the person has turned it on or chosen a folder once. */
+  shared: SharedFolder | null;
+  media: MediaFolder[];
+}
+
+/**
+ * The folders of a phone. No path is ever sent: Rust opens the windows of the system for that. False means that nothing
+ * was saved, since the person closed such a window. An error is for the person and can hold a path: never log it.
+ */
+export interface CuStorageApi {
+  share(id: string, on: boolean): Promise<boolean>;
+  chooseShared(id: string): Promise<boolean>;
+  /** The name of the shared folder on the phone. */
+  setPhoneFolder(id: string, name: string): Promise<boolean>;
+  openShared(id: string): Promise<void>;
+  /** How it goes comes as `files` events. */
+  copyNow(id: string): Promise<void>;
+  /** Whether the person has agreed to what is sent of media folders. */
+  mediaConsent(): Promise<boolean>;
+  giveMediaConsent(): Promise<void>;
+  addMedia(id: string): Promise<boolean>;
+  /** `folder` is the one that the page shows at `index`, only to compare. */
+  removeMedia(id: string, index: number, folder: string): Promise<void>;
+  /** Looks at the media folders again. True when the engine starts again with others. */
+  checkAgain(id: string): Promise<boolean>;
 }
 
 /** The serial is only for `addPhone`: a phone that is added already comes without it. */
@@ -55,11 +95,12 @@ export interface CuDevicesApi {
   /** Returns the id of the new device, which is on and has no apps yet. */
   addPhone(serial: string, name: string): Promise<string>;
   /** Starts the engine of the device again when it is on. */
-  change(device: CuDevice): Promise<void>;
+  change(device: Omit<CuDevice, 'storage'>): Promise<void>;
   /** Deletes the logs and pictures of all goals on that device. */
   deleteRuns(id: string): Promise<void>;
   /** Also ends a goal there, and deletes its logs and pictures. Not for `here`. */
   remove(id: string): Promise<void>;
+  storage: CuStorageApi;
 }
 
 export function createCuDevicesApi(invoke: TauriIpcDeps['invoke']): CuDevicesApi {
@@ -73,12 +114,24 @@ export function createCuDevicesApi(invoke: TauriIpcDeps['invoke']): CuDevicesApi
     change: (device) => invoke<void>('cu_change_device', { device }),
     deleteRuns: (device) => invoke<void>('cu_delete_runs', { device }),
     remove: (id) => invoke<void>('cu_remove_device', { id }),
+    storage: {
+      share: (device, on) => invoke<boolean>('cu_storage_share', { device, on }),
+      chooseShared: (device) => invoke<boolean>('cu_storage_choose_shared', { device }),
+      setPhoneFolder: (device, name) => invoke<boolean>('cu_storage_phone_folder', { device, name }),
+      openShared: (device) => invoke<void>('cu_storage_open_shared', { device }),
+      copyNow: (device) => invoke<void>('cu_storage_copy_now', { device }),
+      mediaConsent: () => invoke<boolean>('cu_storage_media_consent'),
+      giveMediaConsent: () => invoke<void>('cu_storage_give_media_consent'),
+      addMedia: (device) => invoke<boolean>('cu_storage_add_media', { device }),
+      removeMedia: (device, index, folder) => invoke<void>('cu_storage_remove_media', { device, index, folder }),
+      checkAgain: (device) => invoke<boolean>('cu_storage_check_again', { device }),
+    },
   };
 }
 
-/** Changes some of what Rust keeps about a device now. */
-export async function changeDevice(devices: CuDevicesApi, id: string, next: Partial<CuDevice>): Promise<void> {
-  await devices.change({ ...(await findDevice(devices, id)), ...next });
+/** Changes some of a device. Its folders stay here: Rust takes none from a page. */
+export async function changeDevice(devices: CuDevicesApi, { storage: _, ...device }: CuDevice, next: Partial<Omit<CuDevice, 'storage'>>): Promise<void> {
+  await devices.change({ ...device, ...next });
 }
 
 async function findDevice(devices: CuDevicesApi, id: string): Promise<CuDevice> {
@@ -104,7 +157,7 @@ export function phoneSettingsApi(id: string, shared: CuSettingsApi, devices: CuD
         // The phones that are on start again with them.
         await shared.set({ ...(await shared.get()), planner, quick });
       } else {
-        await changeDevice(devices, id, { enabled, apps, max_steps, max_dollars });
+        await changeDevice(devices, await findDevice(devices, id), { enabled, apps, max_steps, max_dollars });
       }
     },
     deleteRuns: () => devices.deleteRuns(id),

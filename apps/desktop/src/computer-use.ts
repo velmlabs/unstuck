@@ -23,13 +23,31 @@ export interface CuConsentNeeded {
   name: string | null;
 }
 
+/** Made by the app itself: how the last copy of the shared folder of a phone went, or goes. For the main window only. */
+export interface FilesState {
+  t: 'files';
+  state: 'copying' | 'done' | 'failed';
+  at: number;
+  to_phone: number;
+  from_phone: number;
+  /** Files that had changed on both sides. */
+  kept_both: number;
+  /** Which files were left out, and why. After 100 of them the last one is "and N more". */
+  skipped: string[];
+  /** Why it failed. Can hold a path, so it is only for the person. */
+  detail: string;
+}
+
+/** `none` takes back the last one: it was about a folder that is not shared any more. */
+export type CuFilesEvent = FilesState | (Omit<FilesState, 'state'> & { state: 'none' });
+
 /** Something that is done without asking. Rust adds the name of its agent, null for the person's own goals. */
 export type CuPermit = Plan6Permit & { name?: string | null };
 
 /** Rust adds this to a status with a goal, to a question and to a result. A name is the one in the list of devices on this computer. */
 export type CuOwner = { kind: 'desktop' } | { kind: 'device'; name: string };
 
-export type CuEvent = (Exclude<Plan6ToApp, { t: 'permits' }> & { owner?: CuOwner }) | { t: 'permits'; permits: CuPermit[] } | CuSettingsError | CuPermitsError | CuConsentNeeded;
+export type CuEvent = (Exclude<Plan6ToApp, { t: 'permits' }> & { owner?: CuOwner }) | { t: 'permits'; permits: CuPermit[] } | CuSettingsError | CuPermitsError | CuConsentNeeded | CuFilesEvent;
 
 /** The name of the device that started the goal, null for the person at this computer, undefined when nothing says it. */
 export function startedBy(event: object): string | null | undefined {
@@ -69,6 +87,8 @@ export interface CuState {
   notKept: string | null;
   /** Whose goal did not start until the person agrees to what is sent. `seen`: they were led there already. */
   consentNeeded: { name: string | null; seen: boolean } | null;
+  /** The last copy of the shared folder. Null when there was none since the app started. */
+  files: FilesState | null;
 }
 
 export const MAX_CU_ACTIVITY = 200;
@@ -92,14 +112,22 @@ export function createCuState(): CuState {
     notRemoved: null,
     notKept: null,
     consentNeeded: null,
+    files: null,
   };
 }
+
+export const NOT_COPIED = 'Not all files were copied.';
 
 /** Errors that are about one goal or one request, so the end of a goal ends them too. */
 const ENDS_WITH_RESULT: readonly string[] = ['busy', 'bad_message', 'too_late', 'failed'];
 
 /** Nothing is left of what the goal before did. */
 const NEW_GOAL: Pick<CuState, 'result' | 'activity' | 'startedBy'> = { result: null, activity: [], startedBy: null };
+
+const withActivity = (state: CuState, at: number, text: string): CuState => ({
+  ...state,
+  activity: [...state.activity, { at, text }].slice(-MAX_CU_ACTIVITY),
+});
 
 export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
   switch (event.t) {
@@ -137,7 +165,13 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
       if (state.takeover === event.id) return { ...state, takeover: null };
       return state.question?.id === event.id ? { ...state, question: null } : state;
     case 'activity':
-      return { ...state, activity: [...state.activity, { at: event.at, text: event.text }].slice(-MAX_CU_ACTIVITY) };
+      return withActivity(state, event.at, event.text);
+    case 'files': {
+      if (event.state === 'none') return { ...state, files: null };
+      const next = { ...state, files: { ...event, state: event.state } };
+      // The goal goes on without them.
+      return event.state === 'failed' ? withActivity(next, event.at, `${NOT_COPIED} ${event.detail}`) : next;
+    }
     case 'result':
       return {
         ...state,
@@ -196,8 +230,20 @@ export interface CuHubTransport {
   snapshot?(): Promise<CuDeviceEvent[]>;
 }
 
+function isFilesEvent(v: unknown): v is CuFilesEvent {
+  const e = v as Partial<Record<keyof FilesState, unknown>> | null | undefined;
+  return (
+    e?.t === 'files' &&
+    ['copying', 'done', 'failed', 'none'].includes(e.state as string) &&
+    [e.at, e.to_phone, e.from_phone, e.kept_both].every((n) => typeof n === 'number') &&
+    Array.isArray(e.skipped) &&
+    e.skipped.every((name) => typeof name === 'string') &&
+    typeof e.detail === 'string'
+  );
+}
+
 function isCuEvent(v: unknown): v is CuEvent {
-  if (isPlan6Event(v)) return true;
+  if (isPlan6Event(v) || isFilesEvent(v)) return true;
   const asked = v as Partial<CuConsentNeeded> | null | undefined;
   if (asked?.t === 'consent_needed') return asked.name === null || typeof asked.name === 'string';
   const e = v as { t?: unknown; detail?: unknown; error?: unknown; about?: unknown; id?: unknown } | null | undefined;

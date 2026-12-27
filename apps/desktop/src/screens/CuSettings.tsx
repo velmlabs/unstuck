@@ -121,7 +121,7 @@ export function CuSettings({ phone, settings, api, state, goalUnderWay, busy, on
         onTick={(name, on) => void save({ apps: on ? [...settings.apps, name] : settings.apps.filter((app) => app !== name) })}
       />
       <Limits settings={settings} disabled={locked} onSave={save} />
-      <Logs api={api} permits={state.permits} disabled={locked} onChange={onChange} />
+      <Logs phone={phone} api={api} permits={state.permits} disabled={locked} onChange={onChange} />
     </>
   );
 }
@@ -328,13 +328,14 @@ function Limits({ settings, disabled, onSave }: LimitsProps) {
 }
 
 interface LogsProps {
+  phone: boolean;
   api: CuSettingsApi;
   permits: CuState['permits'];
   disabled: boolean;
   onChange: CuSettingsProps['onChange'];
 }
 
-export function Logs({ api, permits, disabled, onChange }: LogsProps) {
+export function Logs({ phone, api, permits, disabled, onChange }: LogsProps) {
   const [folder, setFolder] = useState('');
   const [confirming, setConfirming] = useState(false);
   const [deleted, setDeleted] = useState(false);
@@ -358,6 +359,7 @@ export function Logs({ api, permits, disabled, onChange }: LogsProps) {
       <p className="muted" style={{ margin: 0 }}>
         The logs of each goal and pictures of the screen stay in this folder until you delete them. What you always allowed
         stays until you remove it.
+        {phone ? ' The shared folder, the media folders and their files are not deleted.' : null}
       </p>
       <code className="cu-text">{folder}</code>
       <div className="row">

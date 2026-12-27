@@ -122,6 +122,8 @@ function fakeDevices(settings: ReturnType<typeof fakeSettings>['rust'], phones: 
       if (rust.inUse) throw 'Not everything could be deleted: in use';
       rust.phones = rust.phones.filter((p) => p.id !== id);
     }),
+    // These phones have no folders: see cu-storage.test.tsx.
+    storage: createCuDevicesApi(vi.fn()).storage,
   } satisfies CuDevicesApi;
   return { rust, api };
 }
@@ -2981,6 +2983,16 @@ describe('createCuDevicesApi', () => {
     await api.change(phone);
     await api.deleteRuns('phone-1');
     await api.remove('phone-1');
+    await api.storage.share('phone-1', true);
+    await api.storage.chooseShared('phone-1');
+    await api.storage.setPhoneFolder('phone-1', 'Unstuck');
+    await api.storage.openShared('phone-1');
+    await api.storage.copyNow('phone-1');
+    await api.storage.mediaConsent();
+    await api.storage.giveMediaConsent();
+    await api.storage.addMedia('phone-1');
+    await api.storage.removeMedia('phone-1', 0, '/photos');
+    await api.storage.checkAgain('phone-1');
     expect(invoke.mock.calls).toEqual([
       ['cu_devices'],
       ['cu_support'],
@@ -2991,6 +3003,16 @@ describe('createCuDevicesApi', () => {
       ['cu_change_device', { device: phone }],
       ['cu_delete_runs', { device: 'phone-1' }],
       ['cu_remove_device', { id: 'phone-1' }],
+      ['cu_storage_share', { device: 'phone-1', on: true }],
+      ['cu_storage_choose_shared', { device: 'phone-1' }],
+      ['cu_storage_phone_folder', { device: 'phone-1', name: 'Unstuck' }],
+      ['cu_storage_open_shared', { device: 'phone-1' }],
+      ['cu_storage_copy_now', { device: 'phone-1' }],
+      ['cu_storage_media_consent'],
+      ['cu_storage_give_media_consent'],
+      ['cu_storage_add_media', { device: 'phone-1' }],
+      ['cu_storage_remove_media', { device: 'phone-1', index: 0, folder: '/photos' }],
+      ['cu_storage_check_again', { device: 'phone-1' }],
     ]);
   });
 });
