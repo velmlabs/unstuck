@@ -504,6 +504,7 @@ fn spawn(
         path: Some(path),
         serial: Some(phone.serial.clone()),
         blocked: Vec::new,
+        log: None,
     })
 }
 

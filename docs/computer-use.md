@@ -11,6 +11,7 @@ It is all on one page: **Devices**. **This computer** is the first device; the o
 - **macOS** 14 or newer. macOS asks you to allow Unstuck twice, for **Accessibility** (to click and read) and **Screen & System Audio Recording** (to see). Switch both on in System Settings › Privacy & Security, then quit Unstuck and open it again. **You have to do this again after each update** for as long as Unstuck is not signed with an Apple Developer ID: macOS then takes every version for a different app. If a switch is on but nothing works, remove Unstuck from that list and allow it again. Phones need neither permission.
 - **Windows** 10 or 11: nothing to allow.
 - **Linux:** only with X11, not with Wayland. Unstuck says so when it finds no X11. There is no Linux installer; build it yourself.
+- **"The agent can't see or control this computer":** Unstuck says what is missing when it knows. Otherwise the reason is in the log, in the folder that Unstuck names there: `~/Library/Application Support/sh.unstuck.desktop/computer-use/runs` on macOS, `%APPDATA%\sh.unstuck.desktop\computer-use\runs` on Windows, `~/.local/share/sh.unstuck.desktop/computer-use/runs` on Linux. Open the newest file that has a number as its name, and look for `real_error`. The log also holds your goals and what was on the screen, so don't send all of it to anyone.
 
 ## Add a phone
 

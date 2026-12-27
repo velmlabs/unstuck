@@ -68,6 +68,8 @@ pub struct CuSpawn {
     pub serial: Option<String>,
     /// Why the device cannot be used, as far as the app can tell. Asked after the engine said that it cannot.
     pub blocked: fn() -> Vec<&'static str>,
+    /// The folder with the engine's log, for the person to look into when `blocked` knows nothing.
+    pub log: Option<PathBuf>,
 }
 
 /// A panic elsewhere must not take the manager down with it.
@@ -1116,12 +1118,14 @@ fn keep_running(
     }
 }
 
-/// The engine says of an error of the device only that there was one.
+/// The engine says of an error of the device only that there was one. This goes to the windows of this computer.
 fn with_reason(mut ev: Value, spawn: &CuSpawn) -> Value {
     if ev["t"] == "error" && ev["error"] == "device" {
         let why = (spawn.blocked)();
         if !why.is_empty() {
             ev["why"] = json!(why);
+        } else if let Some(log) = &spawn.log {
+            ev["log"] = log.to_string_lossy().into();
         }
     }
     ev
@@ -1417,19 +1421,32 @@ mod tests {
     }
 
     #[test]
-    fn the_app_adds_why_this_computer_cannot_be_used() {
-        let why = |ev: &Value, blocked: fn() -> Vec<&'static str>| {
+    fn the_app_adds_why_this_computer_cannot_be_used_or_where_the_log_is() {
+        let told = |ev: &Value, blocked: fn() -> Vec<&'static str>, log: Option<&str>| {
             let spawn = CuSpawn {
                 blocked,
+                log: log.map(PathBuf::from),
                 ..stand_in()
             };
-            with_reason(ev.clone(), &spawn)["why"].clone()
+            let ev = with_reason(ev.clone(), &spawn);
+            (ev["why"].clone(), ev["log"].clone())
         };
         let error = device_error("the device reported an error");
-        assert_eq!(why(&error, || vec!["wayland"]), json!(["wayland"]));
-        assert_eq!(why(&error, Vec::new), Value::Null);
+        let nothing = (Value::Null, Value::Null);
+        let known: fn() -> _ = || vec!["wayland"];
+        assert_eq!(
+            told(&error, known, Some("/x/runs")),
+            (json!(["wayland"]), Value::Null)
+        );
+        assert_eq!(
+            told(&error, Vec::new, Some("/x/runs")),
+            (Value::Null, json!("/x/runs"))
+        );
+        // A phone.
+        assert_eq!(told(&error, Vec::new, None), nothing);
         for other in [failed("x"), status("offline")] {
-            assert_eq!(why(&other, || vec!["wayland"]), Value::Null);
+            assert_eq!(told(&other, known, Some("/x/runs")), nothing);
+            assert_eq!(told(&other, Vec::new, Some("/x/runs")), nothing);
         }
     }
 
@@ -2007,6 +2024,7 @@ mod tests {
             path: None,
             serial: None,
             blocked: Vec::new,
+            log: None,
         }
     }
 
@@ -2436,6 +2454,7 @@ mod tests {
                 path: None,
                 serial: None,
                 blocked: Vec::new,
+                log: None,
             },
             move |attempt| {
                 let _ = pause_tx.send(attempt);
@@ -2498,6 +2517,7 @@ mod tests {
                 path: None,
                 serial: None,
                 blocked: Vec::new,
+                log: None,
             },
             move |attempt| {
                 let _ = tx.send(attempt);

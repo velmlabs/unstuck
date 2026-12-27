@@ -2680,22 +2680,25 @@ pub(crate) mod tests {
     /// Only the windows of this computer get to know why it cannot be used.
     #[test]
     fn an_agent_does_not_hear_what_is_wrong_with_the_computer() {
-        let mut c = rig();
-        let told = json!({ "t": "error", "error": "device", "detail": "secret 1", "why": ["secret 2"],
+        let told = json!({ "t": "error", "error": "device", "detail": "secret 1", "why": ["secret 2"], "log": "/secret/runs",
             "real_error": "secret 3" });
         let real = json!({ "t": "real_error", "real_error": "secret 4" });
-        let mut effects = vec![];
-        for ev in [&told, &real] {
-            effects.extend(c.engine_event(ev));
+        let secret = |m: &Value| m.to_string().contains("secret");
+        for (ev, ends) in [
+            (&told, true),
+            (&real, false),
+            (&line("real_error: secret 5"), false),
+        ] {
+            // While it has no goal, during one that goes on, and when the engine lets go of one.
+            let mut c = rig();
+            assert!(!said(&c.engine_event(ev), "a").iter().any(secret), "{ev}");
+            start(&mut c, "a", "goal-0001");
+            assert!(!said(&c.engine_event(ev), "a").iter().any(secret), "{ev}");
+            assert!(c.running.is_some(), "{ev}");
+            let over = said(&c.engine_let_go(ev), "a");
+            assert!(!over.iter().any(secret), "{ev}");
+            assert_eq!(over.iter().any(|m| m["t"] == "result"), ends, "{ev}");
         }
-        start(&mut c, "a", "goal-0001");
-        for ev in [&told, &real, &line("real_error: secret 5")] {
-            effects.extend(c.engine_event(ev));
-            effects.extend(c.engine_let_go(ev));
-        }
-        assert!(!said(&effects, "a")
-            .iter()
-            .any(|m| m.to_string().contains("secret")));
     }
 
     #[test]

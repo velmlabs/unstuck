@@ -123,9 +123,45 @@ mod tests {
         assert_eq!(missing(false, false), ["accessibility", "screen_recording"]);
     }
 
+    /// What this process gets to know depends on where it runs, so another one is asked, with a desktop that is known.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn it_can_be_asked_on_every_system() {
-        let known = ["wayland", "no_x11", "accessibility", "screen_recording"];
+    fn it_looks_at_the_desktop_that_the_app_runs_on() {
+        let said = |session: &str| {
+            let mut other = std::process::Command::new(std::env::current_exe().unwrap());
+            other.args([
+                "--exact",
+                "cu_blocked::tests::says_it",
+                "--ignored",
+                "--nocapture",
+            ]);
+            other.env_remove("DISPLAY").env_remove("WAYLAND_DISPLAY");
+            let out = other.env("XDG_SESSION_TYPE", session).output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert!(said("wayland").contains(r#"here: ["wayland"]"#));
+        assert!(said("tty").contains(r#"here: ["no_x11"]"#));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "the test before starts it"]
+    fn says_it() {
+        println!("here: {:?}", here());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn nothing_is_known_on_windows() {
+        assert_eq!(here(), [""; 0]);
+    }
+
+    /// Whether they are on depends on the computer. This is only about how the system is asked.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_answers() {
+        assert_eq!(here(), permissions());
+        let known = ["accessibility", "screen_recording"];
         assert!(here().iter().all(|why| known.contains(why)));
     }
 }

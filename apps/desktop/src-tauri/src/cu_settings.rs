@@ -562,6 +562,7 @@ fn change(
         path: None,
         serial: None,
         blocked: cu_blocked::here,
+        log: Some(runs_dir(&engine_dir(data_dir, HERE))),
     };
     // Reading the keys can take a while.
     no_goal(!manager.begin_restart())?;
@@ -1053,7 +1054,14 @@ pub(crate) mod tests {
         let manager = ComputerUseManager::new();
         let (result, started) = try_change(&load(&folder.0), &folder.0, Some("plan6"), &manager);
         assert_eq!(result, Ok(()));
-        assert_eq!(started.unwrap().args[1], file.to_str().unwrap());
+        let started = started.unwrap();
+        assert_eq!(started.args[1], file.to_str().unwrap());
+        // This computer can say itself what is wrong with it, and where to read the rest.
+        assert!(std::ptr::fn_addr_eq(
+            started.blocked,
+            cu_blocked::here as fn() -> Vec<&'static str>
+        ));
+        assert_eq!(started.log, Some(runs_dir(&engine_dir(&folder.0, HERE))));
         let mut read: toml::Table = std::fs::read_to_string(file).unwrap().parse().unwrap();
         nothing_is_kept(&mut read);
         assert_eq!(read["rules"]["notifications"].as_bool(), Some(false));

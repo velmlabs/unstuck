@@ -87,6 +87,7 @@ pub fn stand_in() -> CuSpawn {
         path: None,
         serial: None,
         blocked: Vec::new,
+        log: None,
     }
 }
 

@@ -84,6 +84,10 @@ fn does_not_fit(said: &str) -> Option<Trouble> {
     }
 }
 
+const GONE: &str = "it was deleted, moved or renamed during the copy";
+const LONG: &str = "its name is too long, together with its folders. Give it a shorter one";
+const LOST: &str = "the connection to the phone was lost. Check the cable and copy once more";
+
 pub(crate) fn trouble(said: &str) -> Option<Trouble> {
     if let Some(space) = does_not_fit(said) {
         return Some(space);
@@ -138,11 +142,10 @@ pub(crate) fn trouble(said: &str) -> Option<Trouble> {
 
 /// The file that was left out, and why, unless the program says that in plain words of its own.
 pub(crate) fn odd_reason(said: &str) -> Option<(&str, &str)> {
-    const PLAIN: [&str; 4] = [
+    const PLAIN: [&str; 3] = [
         "its name does not work on every system",
         // Also when it changed meanwhile.
         "it did not arrive whole",
-        "it is gone again",
         "larger than ",
     ];
     // No name that is copied has a colon in it.
@@ -153,6 +156,11 @@ pub(crate) fn odd_reason(said: &str) -> Option<(&str, &str)> {
 
 /// Why one file was left out, in plain words. `None` when nobody knows this reason.
 pub(crate) fn left_out_because(reason: &str) -> Option<String> {
+    left_out_on(reason, cfg!(windows))
+}
+
+/// The same for a system: the numbers of errors are its own.
+pub(crate) fn left_out_on(reason: &str, is_windows: bool) -> Option<String> {
     let twin = reason
         .strip_prefix("there is ")
         .and_then(|rest| rest.strip_suffix(" too, and the names differ only in capitals"));
@@ -181,8 +189,49 @@ pub(crate) fn left_out_because(reason: &str) -> Option<String> {
         // The same, when the phone says why. Only the first line of it comes here.
         ("mv: ", NOT_PLACED),
     ];
-    let (_, plain) = known.iter().find(|(start, _)| reason.starts_with(start))?;
-    Some((*plain).into())
+    if let Some((_, plain)) = known.iter().find(|(start, _)| reason.starts_with(start)) {
+        return Some((*plain).into());
+    }
+    // As in `trouble`: only the last part is the reason.
+    let last = reason.rsplit(": ").next().unwrap_or_default();
+    let number = last
+        .rsplit_once("(os error ")
+        .and_then(|(_, number)| number.strip_suffix(')'));
+    let plain = match number {
+        Some(number) => on_this_computer(number.parse().ok()?, is_windows)?,
+        None => on_the_phone(reason, last)?,
+    };
+    Some(plain.into())
+}
+
+/// The words before the number are in the language of the system.
+fn on_this_computer(number: u32, is_windows: bool) -> Option<&'static str> {
+    Some(match (is_windows, number) {
+        (false, 17 | 20) | (true, 183) => "there is a file on this computer where its folder has to be. Rename or move that file",
+        (false, 1 | 13 | 30) | (true, 5 | 19) => "this computer does not allow Unstuck to read or write it. Check who may use the file and its folder",
+        (false, 2) | (true, 2 | 3) => GONE,
+        // Linux and macOS.
+        (false, 36 | 63) | (true, 206) => LONG,
+        (false, 32) => LOST,
+        (true, 32 | 33) => "another program has it open. Close it there and copy once more",
+        _ => return None,
+    })
+}
+
+fn on_the_phone(reason: &str, last: &str) -> Option<&'static str> {
+    Some(match last {
+        "File exists" | "Not a directory" => {
+            "there is a file on the phone where its folder has to be. Rename or move that file"
+        }
+        "Permission denied" | "Operation not permitted" | "Read-only file system" => {
+            "the phone does not allow Unstuck to read or write it"
+        }
+        "No such file or directory" => GONE,
+        "File name too long" => LONG,
+        "Connection reset by peer" | "Broken pipe" => LOST,
+        "closed" if reason.contains("error: ") => LOST,
+        _ => return None,
+    })
 }
 
 /// When the phone goes away or a disk is full on the way, the program leaves out files and still ends well.

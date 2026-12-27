@@ -124,6 +124,7 @@ impl Rig {
             path: std::env::var_os("PATH"),
             serial: Some(self.serial.clone()),
             blocked: Vec::new,
+            log: None,
         };
         let sides = Both {
             adb: "adb".into(),

@@ -16,7 +16,7 @@ use crate::sidecar::{exit_detail, remember_stderr};
 pub mod record;
 pub mod sides;
 mod tree;
-mod trouble;
+pub(crate) mod trouble;
 
 use record::Record;
 use sides::{Look, Sides};
@@ -542,6 +542,7 @@ pub(crate) mod tests {
                 path: None,
                 serial: Some("SERIAL1".into()),
                 blocked: Vec::new,
+                log: None,
             }
         }
 

@@ -482,7 +482,10 @@ pub(crate) mod tests {
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::Weak;
 
-    use crate::cu_copy::tests::{job, Copier, Copying};
+    use crate::cu_copy::{
+        tests::{job, Copier, Copying},
+        trouble::left_out_on,
+    };
     use crate::cu_link::tests::has_node;
     use crate::test_app::{stand_in, until, TestApp};
     use tauri::Listener;
@@ -1357,7 +1360,7 @@ pub(crate) mod tests {
             ),
             (
                 "Unstuck/a.jpg: cat: '/sdcard/Unstuck/a.jpg': Permission denied",
-                "Unstuck/a.jpg: it could not be copied",
+                "Unstuck/a.jpg: the phone does not allow Unstuck to read or write it",
             ),
         ] {
             assert_eq!(why_left_out(said), plain);
@@ -1371,6 +1374,95 @@ pub(crate) mod tests {
             // It must be true, and helps nobody without a way out.
             assert!(!why.text().contains("The rest is copied"));
         }
+    }
+
+    #[test]
+    fn what_the_person_can_do_about_a_file_is_said() {
+        let folder = |side: &str| {
+            format!(
+                "there is a file on {side} where its folder has to be. Rename or move that file"
+            )
+        };
+        let (phone, here) = (folder("the phone"), folder("this computer"));
+        let denied = "the phone does not allow Unstuck to read or write it";
+        let denied_here = "this computer does not allow Unstuck to read or write it. Check who may use the file and its folder";
+        let gone = "it was deleted, moved or renamed during the copy";
+        let long = "its name is too long, together with its folders. Give it a shorter one";
+        let lost = "the connection to the phone was lost. Check the cable and copy once more";
+        let open = "another program has it open. Close it there and copy once more";
+        let odd = "it could not be copied";
+        for (reason, elsewhere, on_windows) in [
+            ("mkdir: '/sdcard/Unstuck/d': File exists", &*phone, &*phone),
+            (
+                "mkdir: '/sdcard/Unstuck/d/e': Not a directory",
+                &phone,
+                &phone,
+            ),
+            ("File exists (os error 17)", &here, odd),
+            ("Not a directory (os error 20)", &here, odd),
+            ("(os error 183)", odd, &here),
+            (
+                "dd: /sdcard/Unstuck/.plan6-part: Permission denied",
+                denied,
+                denied,
+            ),
+            (
+                "dd: /sdcard/Unstuck/.plan6-part: Operation not permitted",
+                denied,
+                denied,
+            ),
+            (
+                "mkdir: '/sdcard/Unstuck/d': Read-only file system",
+                denied,
+                denied,
+            ),
+            ("Permission denied (os error 13)", denied_here, odd),
+            ("Operation not permitted (os error 1)", denied_here, odd),
+            ("Zugriff verweigert (os error 5)", odd, denied_here),
+            (
+                "cat: /sdcard/Unstuck/a: No such file or directory",
+                gone,
+                gone,
+            ),
+            ("No such file or directory (os error 2)", gone, gone),
+            ("Pfad nicht gefunden. (os error 3)", odd, gone),
+            (
+                "dd: /sdcard/Unstuck/.plan6-part: File name too long",
+                long,
+                long,
+            ),
+            ("File name too long (os error 36)", long, odd),
+            ("File name too long (os error 63)", long, odd),
+            ("(os error 206)", odd, long),
+            ("error: closed", lost, lost),
+            ("adb: error: closed", lost, lost),
+            (
+                "error: protocol fault (couldn't read status): Connection reset by peer",
+                lost,
+                lost,
+            ),
+            ("cat: write error: Broken pipe", lost, lost),
+            // The same number is another thing on another system, and Windows says it in its own language.
+            ("Broken pipe (os error 32)", lost, open),
+            ("Datei wird verwendet. (os error 32)", lost, open),
+            ("(os error 33)", odd, open),
+            (
+                "dd: /sdcard/Unstuck/.plan6-part: Input/output error",
+                odd,
+                odd,
+            ),
+        ] {
+            for (is_windows, plain) in [(false, elsewhere), (true, on_windows)] {
+                let why = left_out_on(reason, is_windows).unwrap_or(odd.into());
+                assert_eq!(why, plain, "{reason}, Windows: {is_windows}");
+            }
+        }
+        assert_eq!(
+            why_left_out("Unstuck/a: error: closed"),
+            format!("Unstuck/a: {lost}")
+        );
+        // No program says this any more.
+        assert!(odd_reason("Unstuck/a: it is gone again").is_some());
     }
 
     #[test]

@@ -649,6 +649,7 @@ pub(crate) mod tests {
             path: None,
             serial: None,
             blocked: Vec::new,
+            log: None,
         }
     }
 

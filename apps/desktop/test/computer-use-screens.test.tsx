@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { act, type ReactElement } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -395,16 +396,6 @@ describe('This computer on the Devices page', () => {
     expect(shown()).toContain('you did not allow it');
   });
 
-  it('says from the start where macOS keeps both permissions', async () => {
-    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)');
-    const app = await openScreen();
-    await app.emit({ t: 'error', error: 'device', detail: 'Accessibility: switch it on' });
-    const text = container.querySelector('[role="alert"]')!.textContent;
-    expect(text).toContain('System Settings › Privacy & Security › Accessibility');
-    expect(text).toContain('System Settings › Privacy & Security › Screen Recording');
-    expect(text).toContain('Accessibility: switch it on');
-  });
-
   it('names only the permission that is missing on macOS', async () => {
     vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)');
     const app = await openScreen();
@@ -417,13 +408,33 @@ describe('This computer on the Devices page', () => {
     expect(one).not.toContain('› Accessibility');
     expect(one).not.toContain('the device reported an error');
     expect(await alert(['accessibility'])).not.toContain('› Screen Recording');
-    // Nobody knows which, so the person looks at both.
-    for (const why of [undefined, [], ['later'], 'accessibility']) {
-      const both = await alert(why);
-      expect(both).toContain('Check that both are on');
-      expect(both).toContain('› Accessibility');
-      expect(both).toContain('› Screen Recording');
-    }
+    const both = await alert(['accessibility', 'screen_recording']);
+    expect(both).toContain('› Accessibility');
+    expect(both).toContain('› Screen Recording');
+    // A permission is only blamed when it is known to be off.
+    for (const why of [undefined, [], ['later'], 'accessibility'])
+      expect(await alert(why)).toBe("The agent can't see or control this computer.the device reported an error");
+  });
+
+  it('says in the guide where the log is', () => {
+    const guide = readFileSync('../../docs/computer-use.md', 'utf8');
+    for (const words of ["The agent can't see or control this computer", 'sh.unstuck.desktop/computer-use/runs', String.raw`%APPDATA%\sh.unstuck.desktop\computer-use\runs`, 'look for `real_error`'])
+      expect(guide).toContain(words);
+  });
+
+  it.each([
+    ['macOS, with both permissions on', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)'],
+    ['Windows', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'],
+  ])('says where the log is when Unstuck does not know the reason: %s', async (_, userAgent) => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue(userAgent);
+    const app = await openScreen();
+    await app.emit({ t: 'error', error: 'device', detail: 'the device reported an error', log: '/data <b>/runs' } as CuEvent);
+    const alert = container.querySelector('[role="alert"]')!;
+    expect(alert.textContent).toBe(
+      "The agent can't see or control this computer. The reason is in the log: open the newest file that has a number as its name, and look for real_error. It is in this folder:/data <b>/runs",
+    );
+    await app.emit({ t: 'error', error: 'device', detail: 'the device did not answer in time', log: 7 } as unknown as CuEvent);
+    expect(container.querySelector('[role="alert"]')!.textContent).not.toContain('The reason is in the log');
   });
 
   it('says on Linux that the agent needs X11', async () => {

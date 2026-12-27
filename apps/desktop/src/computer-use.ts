@@ -70,8 +70,8 @@ export interface CuState {
   activity: { at: number; text: string }[];
   result: Extract<Plan6ToApp, { t: 'result' }> | null;
   apps: Plan6App[];
-  /** `why`: what Rust found out about an error of the device, such as `wayland`. */
-  error: { error: string; detail: string; why?: string[] } | null;
+  /** `why`: what Rust found out about an error of the device, such as `wayland`. `log`: the folder with the log, when it found nothing. */
+  error: { error: string; detail: string; why?: string[]; log?: string } | null;
   /** A goal was sent and its `result` has not come yet. */
   goalSent: boolean;
   /** The name of the device that started the goal under way, or the last one. Null for the person at this computer. */
@@ -139,9 +139,10 @@ const withActivity = (state: CuState, at: number, text: string): CuState => ({
 });
 
 /** The engine doesn't send it, so its messages don't name it. */
-function whyOf(event: CuEvent): { why?: string[] } {
-  const { why } = event as { why?: unknown };
-  return Array.isArray(why) && why.length > 0 ? { why: why.map(String) } : {};
+function whyOf(event: CuEvent): { why?: string[]; log?: string } {
+  const { why, log } = event as { why?: unknown; log?: unknown };
+  if (Array.isArray(why) && why.length > 0) return { why: why.map(String) };
+  return typeof log === 'string' ? { log } : {};
 }
 
 export function reduceCuEvent(state: CuState, event: CuEvent): CuState {

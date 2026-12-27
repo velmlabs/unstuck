@@ -882,20 +882,20 @@ function CuError({ error, phone, onOpenSettings }: CuErrorProps) {
   const why = error.why ?? [];
   const missing = why.flatMap((name) => MAC_PERMISSIONS[name] ?? []);
   const noX11 = why.map((name) => NO_X11[name]).find(Boolean);
-  // What Unstuck found out says more than the engine, which only says that there was an error.
-  const detail = missing.length > 0 || noX11 ? '' : error.detail;
+  // What Unstuck found out and the log say more than the engine, which only says that there was an error.
+  const detail = missing.length > 0 || noX11 ? '' : (error.log ?? error.detail);
   switch (error.error) {
     case 'device':
       if (phone) {
         message = <strong>The phone can&apos;t be reached.</strong>;
         break;
       }
-      message = isMac() ? (
+      message = missing.length > 0 ? (
         <>
           <strong>macOS must let Unstuck see and control this computer.</strong> Open System Settings yourself
-          {missing.length > 0 ? ' and allow Unstuck here' : '. Check that both are on for Unstuck'}, then quit Unstuck and open it again:
+          and allow Unstuck here, then quit Unstuck and open it again:
           <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
-            {(missing.length > 0 ? missing : Object.values(MAC_PERMISSIONS)).map((place) => (
+            {missing.map((place) => (
               <li key={place}>System Settings › Privacy &amp; Security › {place}</li>
             ))}
           </ul>
@@ -904,6 +904,7 @@ function CuError({ error, phone, onOpenSettings }: CuErrorProps) {
         <>
           <strong>The agent can&apos;t see or control this computer.</strong>
           {noX11 ? ` ${noX11}` : null}
+          {error.log ? ' The reason is in the log: open the newest file that has a number as its name, and look for real_error. It is in this folder:' : null}
         </>
       );
       break;
