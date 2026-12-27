@@ -2172,11 +2172,15 @@ pub(crate) mod tests {
             _ => "unknown-linux-gnu",
         };
         let target = folder.0.join("target");
+        // Each is a minute newer, however coarse the clock of the file system is.
+        let built = std::cell::Cell::new(std::time::SystemTime::UNIX_EPOCH);
         let build = |kind: &str| {
+            built.set(built.get() + std::time::Duration::from_secs(60));
             let program = target.join(kind).join(&name);
             std::fs::create_dir_all(program.parent().unwrap()).unwrap();
-            std::fs::write(&program, "").unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut file = std::fs::File::create(&program).unwrap();
+            std::io::Write::write_all(&mut file, kind.as_bytes()).unwrap();
+            file.set_modified(built.get()).unwrap();
             program
         };
         let missing = std::panic::catch_unwind(|| engine_in(&target, true));
