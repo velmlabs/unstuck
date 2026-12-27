@@ -13,6 +13,9 @@ export interface LiveDevicesProps {
   /** Shows the window of that question again. */
   onShowQuestion: (open: CuOpenQuestion) => void;
   onOpenLink: (url: string) => void;
+  /** A device to show, whatever is open. */
+  open?: string | null;
+  onOpened?: () => void;
   /** The goals that are being typed, by device. Only in memory. */
   drafts: Map<string, string>;
 }
@@ -21,12 +24,14 @@ export interface LiveDevicesProps {
 const LAST_DEVICE = 'cu-device';
 
 /** This computer and the phones that the agent can work on: a card for each, and the one that is chosen. */
-export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOpenLink, drafts }: LiveDevicesProps) {
+export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOpenLink, open = null, onOpened, drafts }: LiveDevicesProps) {
   const [devices, setDevices] = useState<CuDevice[] | null>(null);
   const [support, setSupport] = useState<CuSupport>({ computer: false, phones: false });
   const [error, setError] = useState<string | null>(null);
   const [chosen, setChosen] = useState<string>();
   const [adding, setAdding] = useState(false);
+  /** Its page starts anew each time that it is asked for. */
+  const [opens, setOpens] = useState(0);
   /** What is open now, for work that ends later. */
   const shown = useRef<string>(undefined);
   const pane = useRef<HTMLDivElement>(null);
@@ -52,6 +57,13 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
     setChosen(id);
     setAdding(false);
   }
+
+  useEffect(() => {
+    if (open === null) return;
+    choose(open);
+    setOpens((n) => n + 1);
+    onOpened?.();
+  }, [open, onOpened]);
 
   function focusPane() {
     if (mayMoveFocus(pane.current)) pane.current?.focus();
@@ -108,7 +120,7 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
               />
             ) : !isSupported(support, device) ? (
               <UnavailableDevice
-                key={device.id}
+                key={`${device.id} ${opens}`}
                 device={device}
                 settingsApi={settingsApi}
                 devicesApi={devicesApi}

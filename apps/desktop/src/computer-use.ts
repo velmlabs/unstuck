@@ -17,13 +17,20 @@ export interface CuPermitsError {
   detail: string;
 }
 
+/** Made by the app itself: a goal of another device did not start, since the person has not agreed yet to what is sent now. */
+export interface CuConsentNeeded {
+  t: 'consent_needed';
+  /** What the person calls that device. */
+  name: string | null;
+}
+
 /** Something that is done without asking. Rust adds the name of its agent, null for the person's own goals. */
 export type CuPermit = Plan6Permit & { name?: string | null };
 
 /** Rust adds this to a status with a goal, to a question and to a result. A name is the one in the list of devices on this computer. */
 export type CuOwner = { kind: 'desktop' } | { kind: 'device'; name: string };
 
-export type CuEvent = (Exclude<Plan6ToApp, { t: 'permits' }> & { owner?: CuOwner }) | { t: 'permits'; permits: CuPermit[] } | CuSettingsError | CuPermitsError;
+export type CuEvent = (Exclude<Plan6ToApp, { t: 'permits' }> & { owner?: CuOwner }) | { t: 'permits'; permits: CuPermit[] } | CuSettingsError | CuPermitsError | CuConsentNeeded;
 
 /** The name of the device that started the goal, null for the person at this computer, undefined when nothing says it. */
 export function startedBy(event: object): string | null | undefined {
@@ -59,6 +66,8 @@ export interface CuState {
   permits: { list: CuPermit[] } | { missing: 'list' | 'ended'; detail: string } | null;
   /** Why something was allowed only once and not for good. Until the person has read it. */
   notKept: string | null;
+  /** Whose goal did not start until the person agrees to what is sent. `seen`: they were led there already. */
+  consentNeeded: { name: string | null; seen: boolean } | null;
 }
 
 export const MAX_CU_ACTIVITY = 200;
@@ -80,6 +89,7 @@ export function createCuState(): CuState {
     appsAsked: false,
     permits: null,
     notKept: null,
+    consentNeeded: null,
   };
 }
 
@@ -137,6 +147,8 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
       return { ...state, apps: event.apps, appsAsked: false };
     case 'permits':
       return { ...state, permits: { list: event.permits } };
+    case 'consent_needed':
+      return state.consentNeeded ? state : { ...state, consentNeeded: { name: event.name, seen: false } };
     case 'permits_error':
       return event.about === 'keep'
         ? { ...state, notKept: event.detail }
@@ -180,6 +192,8 @@ export interface CuHubTransport {
 
 function isCuEvent(v: unknown): v is CuEvent {
   if (isPlan6Event(v)) return true;
+  const asked = v as Partial<CuConsentNeeded> | null | undefined;
+  if (asked?.t === 'consent_needed') return asked.name === null || typeof asked.name === 'string';
   const e = v as Partial<CuSettingsError | CuPermitsError> | null | undefined;
   if (typeof e?.detail !== 'string') return false;
   return e.t === 'permits_error' ? ['list', 'keep', 'ended'].includes(e.about!) : e.t === 'error' && e.error === 'settings';
@@ -253,6 +267,10 @@ export interface CuBridge {
   askPermits(): Promise<void>;
   removePermit(id: number): Promise<void>;
   dismissNotKept(): void;
+  /** The person was led to the text about what is sent. */
+  consentSeen(): void;
+  /** They agreed, or computer use is off. */
+  consentSettled(): void;
   answer(id: string, reply: { text: string } | { outcome: 'done' | 'cant_solve' }): Promise<void>;
 }
 
@@ -567,6 +585,8 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     askPermits: () => transport.send({ t: 'permits' }),
     removePermit: (id) => transport.send({ t: 'permit_remove', id }),
     dismissNotKept: () => setState({ ...state, notKept: null }),
+    consentSeen: () => state.consentNeeded && setState({ ...state, consentNeeded: { ...state.consentNeeded, seen: true } }),
+    consentSettled: () => state.consentNeeded && setState({ ...state, consentNeeded: null }),
 
     async answer(id, reply): Promise<void> {
       await waitFor(inputSent);

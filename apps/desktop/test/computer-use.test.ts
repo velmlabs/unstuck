@@ -1019,10 +1019,13 @@ describe('Permissions', () => {
     await transport.listen((e) => heard.push(e));
     raw({ payload: { t: 'permits', device: 'here', permits: [permit] } });
     raw({ payload: { t: 'permits_error', device: 'here', about: 'ended', detail: '' } });
+    raw({ payload: { t: 'consent_needed', device: 'here', name: 'Posting agent' } });
+    raw({ payload: { t: 'consent_needed', device: 'here', name: 4 } });
     for (const bad of [{ about: 'x', detail: '' }, { about: 'list' }]) raw({ payload: { t: 'permits_error', device: 'here', ...bad } });
     expect(heard).toEqual([
       { device: 'here', event: { t: 'permits', permits: [permit] } },
       { device: 'here', event: { t: 'permits_error', about: 'ended', detail: '' } },
+      { device: 'here', event: { t: 'consent_needed', name: 'Posting agent' } },
     ]);
   });
 });

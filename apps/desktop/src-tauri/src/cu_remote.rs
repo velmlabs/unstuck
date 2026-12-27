@@ -43,6 +43,13 @@ const COMPARED_CHARS: usize = 60;
 const CUT_CHARS: usize = 4;
 /// All that an agent gets to know when something was typed.
 const TEXT_BOX: &str = "type a text into a text box";
+/// What can stand around an action in the lines of the engine.
+const BEFORE_ACTIONS: [&str; 3] = [
+    "closed a pop-up: ",
+    "refused notifications: ",
+    "the text was gone, so again: ",
+];
+const AFTER_ACTIONS: [&str; 2] = [" (nothing visible changed)", " (this only selected it)"];
 const RESULT_HIDDEN: &str =
     "The computer shows how it ended: that repeats a question for a person.";
 const RESULT_ANSWERED: &str =
@@ -325,6 +332,13 @@ impl RemoteControl {
         let all: Vec<String> = self.sessions.keys().cloned().collect();
         all.iter().for_each(|session| self.closed(session));
         self.ended.clear();
+    }
+
+    /// The device whose goal is refused because computer use is off, if this is one.
+    pub fn off_for_goal(&self, session: &str, m: &Value) -> Option<&str> {
+        let from = self.sessions.get(session)?;
+        let is_refused = !self.on && m["t"] == "goal" && may_send(from.kind, "goal");
+        is_refused.then_some(&from.device)
     }
 
     pub fn incoming(&mut self, session: &str, m: &Value) -> Vec<Effect> {
@@ -1129,26 +1143,25 @@ impl Running {
             })
     }
 
-    /// Whether what is left of the line `text` has a text in it that was typed for this goal, or its beginning where the
-    /// engine or the app has cut it.
+    /// Whether a name in what is left of the line `text` has a text in it that was typed for this goal, or its beginning
+    /// where the engine or the app has cut it, or is itself a part of such a text.
     fn repeats_typed(&self, shown: &str, text: &str) -> bool {
-        // Lines without a name from the screen.
-        if !shown.starts_with("Did: ") || shown.ends_with(TEXT_BOX) {
-            return false;
-        }
-        let shown = plain(shown);
-        let mut cuts: Vec<&str> = shown
-            .match_indices('…')
-            .map(|(at, _)| &shown[..at])
-            .collect();
-        if text.chars().count() >= LINE_CHARS {
-            cuts.push(&shown);
-        }
-        self.typed.iter().any(|typed| {
-            holds(&shown, typed)
-                || cuts
-                    .iter()
-                    .any(|cut| ends_with_start_of(cut.trim_end(), typed))
+        let is_cut = text.chars().count() >= LINE_CHARS;
+        names_in(shown).iter().any(|name| {
+            let mut cuts: Vec<&str> = name.match_indices('…').map(|(at, _)| &name[..at]).collect();
+            if is_cut {
+                cuts.push(name);
+            }
+            let part = name.trim_end_matches('…').trim_end();
+            self.typed.iter().any(|typed| {
+                let start: String = typed.chars().take(COMPARED_CHARS).collect();
+                let start = start.trim_end();
+                holds(name, start)
+                    || (part.chars().count() >= CUT_CHARS && typed.contains(part))
+                    || cuts
+                        .iter()
+                        .any(|cut| ends_with_start_of(cut.trim_end(), start))
+            })
         })
     }
 
@@ -1198,7 +1211,35 @@ fn holds(shown: &str, typed: &str) -> bool {
     })
 }
 
-/// The beginnings of what this line of the engine, or its question, says was typed, shared or written.
+/// What a harmless line names, without our own words: what stands in quotes, an app or an address.
+fn names_in(shown: &str) -> Vec<String> {
+    let did = shown.strip_prefix("Did: ").unwrap_or_default();
+    let did = BEFORE_ACTIONS
+        .iter()
+        .find_map(|before| did.strip_prefix(before))
+        .unwrap_or(did);
+    let app = ["open ", "share a text to "]
+        .iter()
+        .find_map(|before| did.strip_prefix(before));
+    let mut names = vec![];
+    if let Some(app) = app {
+        names.push(app);
+    } else if let (Some(first), Some(last)) = (did.find('"'), did.rfind('"')) {
+        let inside = did.get(first + 1..last).unwrap_or_default();
+        let between = "\" to \"";
+        if did.starts_with("drag ") && inside.contains(between) {
+            // A name can have quotes in it as well, so any of these places can be the right one.
+            for (at, _) in inside.match_indices(between) {
+                names.extend([&inside[..at], &inside[at + between.len()..]]);
+            }
+        } else {
+            names.push(inside);
+        }
+    }
+    names.into_iter().map(plain).collect()
+}
+
+/// What this line of the engine, or its question, says was typed, shared or written.
 fn typed_in(line: &str) -> Vec<String> {
     let mut texts = vec![];
     for (before, after) in [("type \"", "\" into "), ("share \"", "\" to ")] {
@@ -1228,12 +1269,12 @@ fn typed_in(line: &str) -> Vec<String> {
                 .replace('\\', ""),
         );
     }
-    let start = |text: &String| -> String {
+    let whole = |text: &String| -> String {
         let text = plain(text.trim_end_matches('…'));
-        let start: String = text.chars().take(COMPARED_CHARS).collect();
-        start.trim_end().into()
+        let whole: String = text.chars().take(LINE_CHARS).collect();
+        whole.trim_end().into()
     };
-    texts.iter().map(start).collect()
+    texts.iter().map(whole).collect()
 }
 
 /// The part of the engine's line that tells what the agent did, in the forms that `words` in `host.rs` and `name` in
@@ -1257,18 +1298,14 @@ fn harmless(text: &str) -> Option<String> {
         Some((scroll, _)) if scroll.starts_with("scroll ") => scroll,
         _ => did,
     };
-    let (did, after) = [" (nothing visible changed)", " (this only selected it)"]
+    let (did, after) = AFTER_ACTIONS
         .iter()
         .find_map(|after| Some((did.strip_suffix(after)?, *after)))
         .unwrap_or((did, ""));
-    let (before, did) = [
-        "closed a pop-up: ",
-        "refused notifications: ",
-        "the text was gone, so again: ",
-    ]
-    .iter()
-    .find_map(|before| Some((*before, did.strip_prefix(before)?)))
-    .unwrap_or(("", did));
+    let (before, did) = BEFORE_ACTIONS
+        .iter()
+        .find_map(|before| Some((*before, did.strip_prefix(before)?)))
+        .unwrap_or(("", did));
     let shown = without_text(did).or_else(|| is_action(did).then(|| did.into()))?;
     Some(format!("Did: {before}{shown}{after}"))
 }
@@ -2981,6 +3018,66 @@ pub(crate) mod tests {
         c.engine_event(&result(true, "Done"));
         start(&mut c, "a", "goal-0002");
         assert_eq!(said(&c.engine_event(&tap), "a").len(), 1);
+    }
+
+    #[test]
+    fn a_typed_text_is_compared_with_names_only() {
+        let after = |typed: &str, text: &str| {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            c.engine_event(&line(&format!("Did: type \"{typed}\" into a text box")));
+            said(&c.engine_event(&line(text)), "a").len() == 1
+        };
+        // Our own words are not a repetition.
+        for (typed, text) in [
+            ("open", "Did: open Notes"),
+            ("tap", "Did: tap \"Save\""),
+            ("tap the", "Did: tap the point 10,20"),
+            ("a text", "Did: share \"other\" to Notes"),
+            ("did", "Did: press enter"),
+            ("up", "Did: scroll up"),
+            ("to", "Did: drag \"One\" to \"Two\""),
+            ("closed a pop-up", "Did: closed a pop-up: tap \"OK\""),
+            (
+                "nothing visible changed",
+                "Did: tap \"OK\" (nothing visible changed)",
+            ),
+        ] {
+            assert!(after(typed, text), "{typed} / {text}");
+        }
+        // The names are, also of an app and in an address.
+        for (typed, text) in [
+            ("open", "Did: tap \"Open\""),
+            ("two", "Did: drag \"One\" to \"Two\""),
+            ("one", "Did: drag \"One\" to \"Two\""),
+            ("notes", "Did: open Notes"),
+            ("notes", "Did: share \"other\" to Notes"),
+            ("code4471", "Did: open https://example.com/?q=code4471"),
+        ] {
+            assert!(!after(typed, text), "{typed} / {text}");
+        }
+        // A part of a longer text, such as its second line.
+        let letter = "Dear Rina,\nthe code of the door is 4471.\nSee you";
+        for name in [
+            "the code of the door is 4471.",
+            "The  code of the door",
+            "4471",
+            "the code of…",
+        ] {
+            assert!(!after(letter, &format!("Did: tap \"{name}\"")), "{name}");
+        }
+        // Too short to tell, or not in it.
+        for name in ["is", "you", "the door is open"] {
+            assert!(after(letter, &format!("Did: tap \"{name}\"")), "{name}");
+        }
+        // Also far behind in a long message, up to where the engine cuts its lines.
+        let mut c = rig();
+        start(&mut c, "a", "goal-0001");
+        let message = format!("{} the code is 4471", "x".repeat(300));
+        c.engine_event(&line(&format!(
+            "Did: wrote the message to Rina: \"{message}\"; it is in the message box, not sent yet"
+        )));
+        assert!(said(&c.engine_event(&line("Did: tap \"code is 4471\"")), "a").is_empty());
     }
 
     #[test]

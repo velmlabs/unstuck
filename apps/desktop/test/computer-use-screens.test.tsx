@@ -588,6 +588,74 @@ describe('A new text about what is sent', () => {
     await type('[aria-label="Goal"]', 'share');
     expect(button('Start')!.disabled).toBe(false);
     expect(alertText()).toContain('no file');
+    // It was that: now it can be found out, and the person can agree.
+    app.devices.rust.consent.here = false;
+    app.transport.send.mockRejectedValueOnce('Read what is sent to the model services and agree to it first.');
+    await click('Start');
+    expect(alertText()).toContain('agree to it first');
+    await tick('I agree');
+    expect(alertText()).toBeNull();
+    expect(goalBox().value).toBe('share');
+    expect(button('Start')!.disabled).toBe(false);
+  });
+
+  it('is asked for once when a goal of an agent was refused for it', async () => {
+    const app = await open('main', { phones: [phone('phone-1', { name: 'Brand A' })] });
+    const needed: CuEvent = { t: 'consent_needed', name: 'Posting <b>agent</b>' };
+    const notice = () => container.querySelector('[aria-label="Computer use needs your yes"]');
+    agreeBefore(app, 'here');
+    await app.emit(status('ready'));
+    expect(notice()).toBeNull();
+    await app.emit(needed, needed);
+    expect(notice()!.textContent).toContain('A goal of Posting <b>agent</b> did not start.');
+    expect(notice()!.textContent).toContain('more is sent to the model services than you agreed to');
+    expect(app.sendNotification.mock.calls).toEqual([
+      ['A goal did not start', 'Computer use needs your yes first. Open Unstuck to read what is sent.'],
+    ]);
+    // Straight to the page of this computer, whatever was open there.
+    await goTo('Devices');
+    await choose('This computer');
+    await click('Settings');
+    await choose('Brand A');
+    await app.emitFrom('phone-1', status('agent', { goal: 'x' }));
+    await act(async () => notice()!.querySelector('button')!.click());
+    expect(container.textContent).toContain(PRIVACY);
+    expect(notice()).toBeNull();
+    // Another try says nothing new until the person agreed.
+    await goTo('Overview');
+    await app.emit(needed);
+    expect(notice()).toBeNull();
+    await goTo('Devices');
+    await choose('This computer');
+    await tick('I agree');
+    await goTo('Overview');
+    // A later text can need it again.
+    await app.emit(needed);
+    expect(notice()).not.toBeNull();
+    expect(app.sendNotification).toHaveBeenCalledTimes(2);
+  });
+
+  it('is no longer asked for when the person agreed or switched it off in the meantime', async () => {
+    for (const settings of [undefined, { enabled: false, apps: ['Notes'] }]) {
+      const app = await open('main', { settings });
+      await app.emit({ t: 'consent_needed', name: null });
+      expect(container.textContent).toContain('A goal of another device did not start.');
+      await goTo('Devices');
+      expect(container.textContent).not.toContain('did not start');
+      act(() => root!.unmount());
+      root = null;
+    }
+  });
+
+  it('shows on an open page as soon as a goal was refused for it', async () => {
+    const app = await open('main');
+    app.devices.api.consent.mockRejectedValueOnce('no file');
+    await goTo('Devices');
+    await app.emit(status('ready'));
+    app.devices.rust.consent.here = false;
+    expect(box('I agree')).toBeUndefined();
+    await app.emit({ t: 'consent_needed', name: 'Posting agent' });
+    expect(box('I agree')).toBeDefined();
   });
 });
 

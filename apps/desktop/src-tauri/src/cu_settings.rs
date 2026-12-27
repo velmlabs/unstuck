@@ -200,6 +200,11 @@ pub(crate) fn has_agreed(data_dir: &Path) -> bool {
     consent_version(data_dir) >= CONSENT_VERSION
 }
 
+/// Whether computer use is off for others for no other reason than that.
+pub(crate) fn waits_for_consent(data_dir: &Path) -> bool {
+    load(data_dir).enabled && !has_agreed(data_dir)
+}
+
 pub(crate) fn agree(data_dir: &Path) -> Result<(), String> {
     save_agreed(&load(data_dir), CONSENT_VERSION, data_dir)
 }

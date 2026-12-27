@@ -125,7 +125,7 @@ try {
 
 All of them start with `unstuck desktop`.
 
-**What it can't do.** It can never approve anything or answer a question; only you can, on this computer. It gets the progress of its own goal, and that can contain text from the screen, such as the names of buttons. What the agent types is left out. It gets no questions and no answers: it is only told that a person has to answer. After you wrote an answer, it is only told whether the goal succeeded. After an approval or a takeover, the text of the result can still say what happened. It can't see or stop the goals of others, yours included.
+**What it can't do.** It can never approve anything or answer a question; only you can, on this computer. It gets the progress of its own goal, and that can contain text from the screen, such as the names of buttons. What the agent types is left out, unless an app shows it again in another form. It gets no questions and no answers: it is only told that a person has to answer. After you wrote an answer, it is only told whether the goal succeeded. After an approval or a takeover, the text of the result can still say what happened. It can't see or stop the goals of others, yours included.
 
 **One connection at a time.** For now, one agent at a time can be connected to this computer, for a browser or for computer use. So while `goal` runs in one shell, another shell can't connect to stop it. Press Ctrl+C in the first shell, or click **Stop** on the desktop; both always work. A stop ends the goal at once, also while the model is still thinking. Only something that is already under way, such as a click, typing a text or opening an app, is finished first. A connection without a goal under way ends after 10 minutes. When a shell has ended, it can take up to 30 seconds until the next one gets in; until then it is told `desktop_busy`. If the connection was lost, the goal goes on: connect again with `status` or `stop`. A result that came in the meantime is shown then, if the connection was closed. When the agent's machine only vanished, for example because it lost its network or power, the result can be lost.
 
@@ -143,7 +143,7 @@ Choose the phone, open **Settings** and click **Remove this phone**. A task that
 
 Text and pictures of the phone's screen, and sound it plays when the agent listens, are sent to the model services shown in Settings: Cloudflare and TypeSafe by default. When a goal needs it, so are notifications of the apps you ticked, the names of quick settings, copied text and the words of voice messages. For this computer it is text and pictures of the window in front, and copied text when a goal needs it, never sound.
 
-When a new version sends more than you agreed to, Unstuck asks you once more before the next goal. Until then no goal starts, and agents are told that computer use is off.
+When a new version sends more than you agreed to, Unstuck asks you once more before the next goal. Until then no goal starts, and agents are told that computer use is off. When an agent tried, Unstuck tells you.
 
 - **Cloudflare (Workers AI)** plans the steps. It gets your goal, your answers to the agent's questions, what was done so far, the text on the screen and pictures of it.
 - **TypeSafe (api.typesafe.ai)** makes the quick decisions. It gets your goal, the step, what was done so far with your answers to the agent's questions, what the agent wrote or read, and the text on the screen. To find a button by its looks or to check a result, it also gets a picture of the screen, and cut-outs of the buttons.

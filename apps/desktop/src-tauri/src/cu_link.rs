@@ -2,6 +2,7 @@
 //! devices. Nothing here may log a goal, a question or a message.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -12,13 +13,14 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use crate::cloud::{cloud_origin, HttpClient};
-use crate::computer_use::{tell_here_again, ComputerUseManager, CuEngines, HERE};
+use crate::computer_use::{tell_here_again, ComputerUseManager, CuEngines, CU_EVENT_NAME, HERE};
 use crate::cu_remote::{Effect, Goal, Owner, RemoteControl};
-use crate::cu_settings::GOAL_UNDER_WAY;
+use crate::cu_settings::{self, GOAL_UNDER_WAY};
 use crate::devices::{DeviceKind, DevicesState, DEVICES_CHANGED};
 use crate::runs::{self, CloudRuns, RunMeter, RunRefusal};
 use crate::secrets::SecretsState;
 use crate::sidecar::{KeepAwakeController, SidecarManager};
+use crate::windows::MAIN_WINDOW_LABEL;
 
 pub const TICK: Duration = Duration::from_secs(30);
 /// When the list of devices could not be read.
@@ -408,9 +410,30 @@ pub fn sidecar_said<R: Runtime>(app: &AppHandle<R>, ev: &Value) {
         remote.named(device, name);
     }
     remote.sidecar_said(&here(app), ev);
+    if let Ok(data_dir) = app.path().app_data_dir() {
+        tell_of_consent(app, &data_dir, ev);
+    }
     if matches!(ev["t"].as_str(), Some("cu_open" | "cu_close")) {
         let _ = app.emit(DEVICES_CHANGED, ());
     }
+}
+
+/// Tells the main window when a goal was refused only because the person has not agreed yet to what is sent now. Its
+/// device hears no more than that computer use is off.
+fn tell_of_consent<R: Runtime>(app: &AppHandle<R>, data_dir: &Path, ev: &Value) {
+    let (Some("cu_in"), Some(session)) = (ev["t"].as_str(), ev["sessionId"].as_str()) else {
+        return;
+    };
+    let remote = app.state::<CuRemote>();
+    let refused = {
+        let control = remote.lock(&here(app));
+        control.off_for_goal(session, &ev["m"]).map(String::from)
+    };
+    let Some(device) = refused.filter(|_| cu_settings::waits_for_consent(data_dir)) else {
+        return;
+    };
+    let ev = json!({ "device": HERE, "t": "consent_needed", "name": remote.name_of(&device) });
+    let _ = app.emit_to(MAIN_WINDOW_LABEL, CU_EVENT_NAME, ev);
 }
 
 /// The process that holds the connections has ended.
@@ -497,7 +520,7 @@ fn serve(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::computer_use::{tell, CuSpawn, CU_EVENT_NAME};
+    use crate::computer_use::{tell, CuSpawn};
     use crate::cu_remote::tests::{approval, goal, message, with_id, AGENT, PHONE};
     use crate::cu_remote::PausedBy;
     use crate::secrets::tests::with_own_relay;
@@ -1247,6 +1270,59 @@ pub(crate) mod tests {
         assert_eq!(live.remote.with_owner(&activity), activity);
         live.remote.switched(&live.engine(), false);
         assert_eq!(live.remote.with_owner(&result), result);
+    }
+
+    #[test]
+    fn a_goal_refused_because_the_person_did_not_agree_yet_is_told_to_the_main_window() {
+        let app = tauri::test::mock_app();
+        app.manage(CuRemote::default());
+        app.manage(CuEngines::default());
+        let app = app.handle();
+        let dir = std::env::temp_dir().join(format!("unstuck-consent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = |enabled: bool, version: u64| {
+            let mut raw = serde_json::to_value(crate::cu_settings::CuSettings {
+                enabled,
+                ..Default::default()
+            })
+            .unwrap();
+            raw["consent_version"] = version.into();
+            std::fs::write(dir.join("computer-use.json"), raw.to_string()).unwrap();
+        };
+        let (heard, events) = channel();
+        app.listen_any(CU_EVENT_NAME, {
+            move |e| drop(heard.send(serde_json::from_str::<Value>(e.payload()).unwrap()))
+        });
+        let remote = app.state::<CuRemote>();
+        remote.named(AGENT, Some("Posting agent".into()));
+        for (session, kind) in [("a", "agent"), ("b", "browser")] {
+            let open =
+                json!({ "t": "cu_open", "sessionId": session, "deviceId": AGENT, "kind": kind });
+            remote.sidecar_said(&here(app), &open);
+        }
+        let ask = |session: &str, m: Value| {
+            tell_of_consent(
+                app,
+                &dir,
+                &json!({ "t": "cu_in", "sessionId": session, "m": m }),
+            );
+            events.try_iter().collect::<Vec<_>>()
+        };
+        let needed = json!({ "device": "here", "t": "consent_needed", "name": "Posting agent" });
+        settings(true, 1);
+        assert_eq!(ask("a", goal("goal-0001")), [needed]);
+        // Only for a goal, and only of who may give one.
+        assert_eq!(ask("a", message("apps", json!({}))), [] as [Value; 0]);
+        assert_eq!(ask("b", goal("goal-0001")), [] as [Value; 0]);
+        // Switched off by the person, or agreed.
+        settings(false, 1);
+        assert_eq!(ask("a", goal("goal-0001")), [] as [Value; 0]);
+        settings(true, 99);
+        assert_eq!(ask("a", goal("goal-0001")), [] as [Value; 0]);
+        settings(true, 1);
+        remote.switched(&here(app), true);
+        assert_eq!(ask("a", goal("goal-0001")), [] as [Value; 0]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

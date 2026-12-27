@@ -9,9 +9,10 @@ import type {
   SidecarStatusState,
 } from './bridge';
 import { createCloudApi, type CloudApi, type CloudTransport } from './cloud-api';
-import type { CuHub, CuOpenQuestion } from './computer-use';
+import { HERE, type CuHub, type CuOpenQuestion } from './computer-use';
 import { EngineError } from './components/EngineError';
 import { AgentName } from './components/AgentName';
+import { ConsentNotice } from './components/ConsentNotice';
 import { KeyBadge } from './components/KeyBadge';
 import { Sidebar } from './components/Sidebar';
 import { UpdateBanner } from './components/UpdateBanner';
@@ -331,6 +332,10 @@ export function App({
     }
   }, [windowKind, cuWindows, cuQuestions]);
 
+  /** The device whose page is to open, until it did. */
+  const [deviceToShow, setDeviceToShow] = useState<string | null>(null);
+  const deviceShown = useCallback(() => setDeviceToShow(null), []);
+
   // The window with the question is closed by then, and nobody may be looking at this one.
   useEffect(() => {
     if (windowKind !== 'main' || !computerUse) return;
@@ -577,7 +582,20 @@ export function App({
       devicesApi={cuDevices}
       onShowQuestion={({ device, question }) => void cuWindows?.open(windowOfQuestion(question), device)}
       drafts={cuDrafts}
+      open={deviceToShow}
+      onOpened={deviceShown}
       onOpenLink={(url) => void openExternal?.(url)}
+    />
+  ) : null;
+
+  const consentNotice = computerUse ? (
+    <ConsentNotice
+      bridge={computerUse.device(HERE)}
+      onNotify={sendNotification}
+      onOpen={() => {
+        setDeviceToShow(HERE);
+        setActiveTab('devices');
+      }}
     />
   ) : null;
 
@@ -589,6 +607,13 @@ export function App({
       onOpen={(url) => void openExternal?.(url)}
     />
   ) : null;
+
+  const notices = (
+    <>
+      {updateBanner}
+      {consentNotice}
+    </>
+  );
 
   if (!authLoaded) {
     return (
@@ -712,7 +737,7 @@ export function App({
           </header>
           <main className="hub-main">
             <div className="hub-content">
-              {updateBanner}
+              {notices}
               {activeTab === 'browsers' || activeTab === 'settings' ? (
                 <div className="connect-banner">
                   <div>
@@ -802,7 +827,7 @@ export function App({
         error={sidecarState.lastError}
         notice={
           <>
-            {updateBanner}
+            {notices}
             <EngineError error={sidecarState.lastError} />
           </>
         }
@@ -862,7 +887,7 @@ export function App({
         </header>
         <main className="hub-main">
           <div className="hub-content">
-            {updateBanner}
+            {notices}
             <EngineError error={sidecarState.lastError} />
             {sidecarState.pendingApproval ? (
               <div className="connect-banner" role="status">

@@ -88,6 +88,8 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   const [hands, setHands] = useState(NO_HANDS);
   /** To what is sent now. `null` until Rust has said it, and it refuses a goal itself. */
   const [agreed, setAgreed] = useState<boolean | null>(null);
+  /** Counts what was refused while nobody knew whether the person had agreed. */
+  const [refused, setRefused] = useState(0);
   const [isAgreeing, setIsAgreeing] = useState(false);
   /** The picture takes the mouse and keyboard. */
   const [isActive, setIsActive] = useState(false);
@@ -118,6 +120,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
 
   // Switching on this computer is a yes too.
   const mustAgree = !isOff && agreed === false;
+  const isAsked = state.consentNeeded !== null;
   useEffect(() => {
     if (isOff) return;
     let left = false;
@@ -126,7 +129,11 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
       (err) => left || setSendError(String(err)),
     );
     return () => void (left = true);
-  }, [isOff, devicesApi, device.kind]);
+  }, [isOff, devicesApi, device.kind, refused, isAsked]);
+  const isSettled = isOff || agreed === true;
+  useEffect(() => {
+    if (isAsked && isSettled) bridge.consentSettled();
+  }, [isAsked, isSettled, bridge]);
 
   useEffect(() => {
     if (focus && mayMoveFocus(root.current)) root.current?.querySelector<HTMLElement>(focus.on)?.focus();
@@ -221,6 +228,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
     // Not on Stop: another press of the same key would end the goal.
     setFocus({ on: GOAL_BOX });
     if (await send(() => bridge.sendGoal(goal.trim()))) setGoal('');
+    else if (agreed === null) setRefused((n) => n + 1);
   }
 
   /** Takes over or gives back. `back` is what stays when that fails. */
