@@ -5,6 +5,7 @@
 //! no message that is made here.
 
 use std::collections::BTreeSet;
+use std::ops::Range;
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -24,7 +25,6 @@ const UNKNOWN: &str = "unknown or incomplete message";
 const NOT_KEPT: &str = "allowed this once, but not for good: ";
 /// The engine names its file in what goes wrong with it, whether it was reading or writing.
 const FILE: &str = "permits.json";
-const UNREADABLE: &str = "permits.json cannot be read";
 /// What was asked for is done, but the list does not fit into a message.
 const TOO_LONG: &str = "too many permissions";
 
@@ -39,9 +39,27 @@ const ALWAYS_ASKED: &str = "order,ordering,buy,buying,purchase,purchasing,pay,pa
     pesan meja,booking,reservasi,sewa,langganan,berlangganan,donasi,sumbang,transfer,kirim uang,tarik,isi saldo,\
     hapus,hapuskan,menghapus,buang,sampah,kosongkan,bersihkan,hancurkan,reset,atur ulang,setel ulang,format,\
     copot,instal,uninstal,pasang,blokir,laporkan,lapor,konfirmasi,terima,setuju,setujui,menyetujui,izinkan,\
-    masuk,keluar,nonaktifkan";
-/// "Order" on a button, but "message" next to other words.
+    masuk,keluar,nonaktifkan,\
+    don t save,without saving,overwrite,replace,jangan simpan,tanpa menyimpan,timpa,ganti,\
+    shut down,restart,power off,matikan,mulai ulang,\
+    free trial,renew,rent,register,daftar,pinjam,ajukan";
+/// Harmless, though there is one of those words in it.
+const NOT_ASKED: &str =
+    "terima kasih,kotak masuk,kotak keluar,surat masuk,surat keluar,address book";
+/// "Order" as the first word of a button, but "message" after others.
 const ORDER_OR_MESSAGE: &str = "pesan";
+/// A button with nothing else on it does not say what it does.
+const BARE_YES: [&str; 9] = [
+    "ok",
+    "okay",
+    "yes",
+    "ya",
+    "oke",
+    "continue",
+    "proceed",
+    "lanjut",
+    "lanjutkan",
+];
 
 /// A message about permissions. The engine answers them in the order in which they came.
 #[derive(Clone, Debug, PartialEq)]
@@ -95,15 +113,14 @@ pub fn said(ev: &Value, asked: Option<&Ask>) -> Said {
     }
 }
 
-/// `list`: it can't be read, so nothing in it counts. `show`: it counts, but can't be shown. `remove` and `forget`: that
+/// `list`: something is wrong with the file, so nothing in it counts. `show`: it counts, but can't be shown. `remove` and `forget`: that
 /// was not done, and all is as it was.
 fn failed(detail: &str, asked: &Ask) -> Option<Value> {
     if detail.contains(TOO_LONG) {
         return Some(error("show", detail));
     }
     detail.contains(FILE).then(|| match asked {
-        Ask::List if detail.contains(UNREADABLE) => error("list", detail),
-        Ask::List => error("show", detail),
+        Ask::List => error("list", detail),
         Ask::Remove(id) => {
             let mut error = error("remove", detail);
             error["id"] = id.clone();
@@ -189,13 +206,26 @@ fn is_always_asked(text: &str) -> bool {
         Some((key, _)) => (key, ""),
         None => (verb, rest.split_once('"').map_or(rest, |(name, _)| name)),
     };
-    let (verb, name) = (words(verb), words(name));
-    let has = |all: &[String], some: &str| {
-        let some: Vec<&str> = some.split(' ').collect();
-        all.windows(some.len()).any(|part| part == some.as_slice())
-    };
+    let (verb, mut name) = (words(verb), words(name));
+    if name.first().is_some_and(|first| first == ORDER_OR_MESSAGE) {
+        return true;
+    }
+    if !name.is_empty() && name.iter().all(|word| BARE_YES.contains(&word.as_str())) {
+        return true;
+    }
+    for harmless in NOT_ASKED.split(',') {
+        while let Some(at) = position(&name, harmless) {
+            name.drain(at);
+        }
+    }
     let mut asked = ALWAYS_ASKED.split(',');
-    name == [ORDER_OR_MESSAGE] || asked.any(|some| has(&verb, some) || has(&name, some))
+    asked.any(|some| position(&verb, some).is_some() || position(&name, some).is_some())
+}
+
+fn position(all: &[String], some: &str) -> Option<Range<usize>> {
+    let some: Vec<&str> = some.split(' ').collect();
+    let at = all.windows(some.len()).position(|part| part == some)?;
+    Some(at..at + some.len())
 }
 
 fn words(text: &str) -> Vec<String> {
@@ -294,6 +324,49 @@ mod tests {
             "Izinkan",
             "Masuk",
             "Keluar",
+            "Don't save",
+            "Don\u{2019}t Save",
+            "Close without saving",
+            "Overwrite",
+            "Replace",
+            "Jangan simpan",
+            "Tutup tanpa menyimpan",
+            "Timpa",
+            "Ganti",
+            "Shut down",
+            "Restart",
+            "Power off",
+            "Matikan",
+            "Mulai ulang",
+            "Start free trial",
+            "Free trial",
+            "Renew",
+            "Rent",
+            "Sign up",
+            "Register",
+            "Daftar",
+            "Pinjam",
+            "Ajukan",
+            "Sewa",
+            "Pesan makanan",
+            "Pesan 2 kamar",
+            "Don't allow",
+            "Don\u{2019}t allow",
+            // A bare yes does not say to what.
+            "OK",
+            "Okay",
+            "Yes",
+            "Ya",
+            "Oke",
+            "Continue",
+            "Proceed",
+            "Lanjut",
+            "Lanjutkan",
+            "Ya, lanjutkan",
+            // A harmless name does not cover what else is there.
+            "Hapus kotak masuk",
+            "Terima kasih, setuju",
+            "Book from address book",
         ] {
             let mut question = on(button, "Notes");
             assert!(!is_offered(&question), "{button}");
@@ -330,6 +403,14 @@ mod tests {
             "Display",
             "Facebook",
             "Notebook",
+            "Terima kasih",
+            "Kotak masuk",
+            "Kotak masuk (3)",
+            "Kotak keluar",
+            "Surat masuk",
+            "Surat keluar",
+            "Address book",
+            "Continue reading",
         ] {
             let question = on(button, "Notes");
             assert!(is_offered(&question), "{button}");

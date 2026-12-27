@@ -229,21 +229,22 @@ impl CuReports {
         }
     }
 
-    /// Before a message about permissions is sent. False when this program does not know such messages.
-    fn permits_asked(&self, ask: Ask) -> bool {
+    /// Notes a message about permissions and sends it with `send`, while no other one can come between: the answers come
+    /// in the order in which the program got them. Sends nothing when this program does not know such messages.
+    fn ask_about_permits(
+        &self,
+        ask: Ask,
+        send: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         let mut kept = lock(&self.0);
-        let may_know = kept.knows_permits != Some(false);
-        if may_know {
-            kept.permits_asked.push_back(ask);
-            kept.permits_looked = true;
+        if kept.knows_permits == Some(false) {
+            return Ok(());
         }
-        may_know
-    }
-
-    fn permits_not_asked(&self) {
-        let mut kept = lock(&self.0);
-        kept.permits_asked.pop_back();
-        kept.permits_looked = false;
+        send().inspect_err(|_| kept.permits_looked = false)?;
+        // Its answer waits for this lock.
+        kept.permits_asked.push_back(ask);
+        kept.permits_looked = true;
+        Ok(())
     }
 
     /// Those of `gone` that this program was not told to forget yet. Once is enough: it could refuse.
@@ -462,11 +463,7 @@ impl ComputerUseManager {
                 let Some(ask) = Ask::of(&cmd) else {
                     return run.send(&cmd);
                 };
-                if !self.reports.permits_asked(ask) {
-                    return Ok(());
-                }
-                run.send(&cmd)
-                    .inspect_err(|_| self.reports.permits_not_asked())
+                self.reports.ask_about_permits(ask, || run.send(&cmd))
             }
         }
     }
@@ -2003,6 +2000,48 @@ mod tests {
         assert!(confirmed.try_recv().is_err());
     }
 
+    /// Refuses to remove anything, and names what it was.
+    const REFUSES: &str = r#"
+        const say = (m) => console.log(JSON.stringify(m));
+        say({ t: 'status', protocol: 1, state: 'ready', device: 'linux', goal: null, paused: false, watching: false, takeover: false });
+        require('readline').createInterface({ input: process.stdin }).on('line', (l) => {
+            const { t, id } = JSON.parse(l);
+            if (t === 'quit') process.exit(0);
+            say({ t: 'error', error: 'failed', detail: `permits.json: ${id}` });
+        }).on('close', () => process.exit(0));"#;
+
+    #[test]
+    fn each_answer_is_for_its_own_request_when_several_come_at_once() {
+        if !has_node() {
+            return;
+        }
+        let engines = Arc::new(CuEngines::default());
+        let (tx, events) = channel();
+        let say = move |ev: &Value| {
+            let _ = tx.send(of_device(HERE, ev));
+        };
+        engines.start_with(HERE, spawn(&["-e", REFUSES]), |_| Duration::ZERO, say);
+        wait_for(&events, HERE, "status");
+        for _ in 0..20 {
+            thread::scope(|scope| {
+                for one in 0..4 {
+                    let engines = &engines;
+                    scope.spawn(move || {
+                        for id in (one * 10)..(one * 10 + 10) {
+                            let remove = json!({ "t": "permit_remove", "id": id });
+                            engines.send(HERE, remove).unwrap();
+                        }
+                    });
+                }
+            });
+            for _ in 0..40 {
+                let error = wait_for(&events, HERE, "permits_error");
+                assert_eq!(error["detail"], format!("permits.json: {}", error["id"]));
+            }
+        }
+        engines.stop_all(PATIENCE);
+    }
+
     /// Knows nothing of permissions.
     const OLD: &str = r#"
         const say = (m) => console.log(JSON.stringify(m));
@@ -2052,7 +2091,10 @@ mod tests {
         let unwritable = "/data/runs/permits.json: Permission denied (os error 13)";
         let long = "there are too many permissions to show";
         let reports = CuReports::default();
-        let ask = |cmd: Value| assert!(reports.permits_asked(Ask::of(&cmd).unwrap()));
+        let ask = |cmd: Value| {
+            let ask = Ask::of(&cmd).unwrap();
+            reports.ask_about_permits(ask, || Ok(())).unwrap();
+        };
         // Nobody asked for them.
         let other = error("failed", unreadable);
         assert_eq!(reports.sort_out(other.clone()), Some(other));
@@ -2092,7 +2134,8 @@ mod tests {
             reports.list().contains(&failed),
             "neither is about the list"
         );
-        assert_eq!(sort(unwritable), about("show", unwritable));
+        // Whatever is wrong with the file, the engine finds nothing in it, so it asks each time.
+        assert_eq!(sort(unwritable), about("list", unwritable));
         // It was removed, and what is left can't be shown.
         assert_eq!(sort(long), about("show", long));
         assert_eq!(sort(long), about("show", long));

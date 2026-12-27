@@ -179,7 +179,7 @@ const kept = (device: string, question: Plan6ToApp) => ({
 });
 
 /** The app in one of its windows, with the engine and Rust's kept question played by the test. */
-async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?: boolean; settings?: Partial<CuSettings>; phones?: CuDevice[]; support?: { computer: boolean; phones: boolean }; windowSeen?: WindowSeen; prepare?: (settings: ReturnType<typeof fakeSettings>) => void } = {}) {
+async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?: boolean; firstRun?: boolean; settings?: Partial<CuSettings>; phones?: CuDevice[]; support?: { computer: boolean; phones: boolean }; windowSeen?: WindowSeen; prepare?: (settings: ReturnType<typeof fakeSettings>) => void } = {}) {
   const sent: AppToPlan6[] = [];
   /** The device of each command in `sent`. */
   const sentTo: string[] = [];
@@ -213,7 +213,8 @@ async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?
     auth.status.mockResolvedValue({ mode: 'self-hosted', relayUrl: 'https://relay.example' } as StoredAuthSession);
   }
   const store = createBrowserSettingsStore({ getItem: () => null, setItem: () => undefined } as unknown as Storage);
-  store.load = () => ({ ...DEFAULT_LOCAL_SETTINGS, firstRunDone: true });
+  store.load = () => ({ ...DEFAULT_LOCAL_SETTINGS, firstRunDone: !opts.firstRun });
+  const save = vi.spyOn(store, 'save');
   const app = (
     <App
       bridge={createSidecarBridge(silentSidecar)}
@@ -248,6 +249,7 @@ async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?
     devices,
     openExternal,
     sendNotification,
+    save,
     hub,
     /** Like Rust: the kept question changes before the windows hear of it. */
     emit: (...events: CuEvent[]) => emitFrom('here', ...events),
@@ -659,6 +661,23 @@ describe('A new text about what is sent', () => {
     await read();
     expect(container.textContent).toContain(PRIVACY);
     expect(box('I agree')).toBeTruthy();
+  });
+
+  it('ends the setup guide only when that was open', async () => {
+    const app = await open('main', { firstRun: true, signedOut: true });
+    const read = () => act(async () => container.querySelector<HTMLElement>('[aria-label="Computer use needs your yes"] button')!.click());
+    const needed: CuEvent = { t: 'consent_needed', name: 'Posting agent' };
+    await app.emit(status('ready'), needed);
+    await read();
+    expect(container.querySelector('.device-pane')).not.toBeNull();
+    expect(app.save).not.toHaveBeenCalled();
+
+    act(() => root!.unmount());
+    const signedIn = await open('main', { firstRun: true });
+    await signedIn.emit(status('ready'), needed);
+    await read();
+    expect(container.querySelector('.device-pane')).not.toBeNull();
+    expect(signedIn.save).toHaveBeenCalledWith(expect.objectContaining({ firstRunDone: true }));
   });
 
   it('is no longer asked for when the person agreed or switched it off in the meantime', async () => {

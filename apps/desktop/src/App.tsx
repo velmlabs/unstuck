@@ -588,11 +588,11 @@ export function App({
     />
   ) : null;
 
-  /** Also for good, when it was the first one. */
+  /** Also for good, when it was the first one. Signed out, it has not been shown yet. */
   const leaveGuide = (tab: HubTab) => {
     setShowGuide(false);
     setActiveTab(tab);
-    if (settings.firstRunDone) return;
+    if (settings.firstRunDone || !session) return;
     const next = { ...settings, firstRunDone: true };
     setSettings(next);
     settingsStore.save(next);

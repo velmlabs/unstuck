@@ -57,6 +57,8 @@ const BEFORE_ACTIONS: [&str; 3] = [
 const AFTER_ACTIONS: [&str; 2] = [" (nothing visible changed)", " (this only selected it)"];
 const RESULT_HIDDEN: &str =
     "The computer shows how it ended: that repeats a question for a person.";
+/// Says nothing of a question, since there was none.
+const RESULT_PERMITTED: &str = "The computer shows how it ended.";
 const RESULT_ANSWERED: &str =
     "The computer shows how it ended: there was a question for a person on the way.";
 /// The engine says `failed` for other things as well.
@@ -839,12 +841,12 @@ impl RemoteControl {
         m["device"] = THIS_COMPUTER.into();
         m["goal"] = running.goal.id.clone().into();
         let mut for_agent = m.clone();
+        let text = m["text"].as_str();
         if running.answered {
             for_agent["text"] = RESULT_ANSWERED.into();
-        } else if m["text"]
-            .as_str()
-            .is_some_and(|text| running.hides(text) || running.tells_of_permission(text))
-        {
+        } else if text.is_some_and(|text| running.tells_of_permission(text)) {
+            for_agent["text"] = RESULT_PERMITTED.into();
+        } else if text.is_some_and(|text| running.hides(text)) {
             for_agent["text"] = RESULT_HIDDEN.into();
         }
         effects.extend(self.each(|s| match s.kind {
@@ -2032,7 +2034,11 @@ pub(crate) mod tests {
             "Tersimpan dengan izin pemilik.",
             "Tersimpan, sudah disetujui.",
         ] {
-            assert_eq!(end(true, text), RESULT_HIDDEN, "{text}");
+            assert_eq!(
+                end(true, text),
+                "The computer shows how it ended.",
+                "{text}"
+            );
             assert_eq!(end(false, text), text);
         }
         assert_eq!(end(true, "The note was saved."), "The note was saved.");
