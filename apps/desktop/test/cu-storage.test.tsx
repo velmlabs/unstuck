@@ -337,6 +337,15 @@ describe('Storage of a phone', () => {
       await app.emit(files('done', { at, to_phone, from_phone }));
       expect(said()).toBe(`Last copied ${time(at)}: ${expected}`);
     }
+    // Something was new then.
+    await app.emit(files('done', { at, skipped: ['Unstuck/a: it did not arrive whole'] }));
+    expect(said()).toBe(`Last copied ${time(at)}: no file was copied`);
+    await app.emit(files('done', { at, to_phone: 2, skipped: ['Unstuck/a: it did not arrive whole'] }));
+    expect(said()).toBe(`Last copied ${time(at)}: 2 files to the phone`);
+    for (const skipped of [[], ['Unstuck/a: it did not arrive whole']]) {
+      await app.emit(files('done', { at, kept_both: 1, skipped }));
+      expect(said()).toBe(`Last copied ${time(at)}`);
+    }
     await app.emit(files('done', { at, kept_both: 1 }));
     expect(sharedPart().textContent).toContain('1 file was different on each side. Both versions were kept.');
     expect(container.textContent).not.toContain(MAY_RETURN);
@@ -378,7 +387,7 @@ describe('Storage of a phone', () => {
     await click('Copy now');
     expect(app.asked()).toEqual([['cu_storage_copy_now', { device: 'phone-a' }]]);
     await app.emit(files('copying'));
-    expect(said()).toBe('Copying files…');
+    expect(said()).toMatch(/^Copying files since .+…$/);
     expect(named('Copy now')).toEqual([]);
     // It has the place of the button that was pressed, and so the focus.
     expect(document.activeElement).toBe(named('Stop', section())[0]);
@@ -398,6 +407,26 @@ describe('Storage of a phone', () => {
     await click('Copy now');
     expect(alertIn(sharedPart())).toBe('Switch this phone on first.');
     expect(isFree('Copy now')).toBe(true);
+  });
+
+  it('says since when it copies, and that it still does', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const app = await open({ shared: shared(), media: [] });
+    const at = Date.now();
+    const later = (minutes: number) => act(async () => void vi.advanceTimersByTime(minutes * 60_000));
+    await app.emit(files('copying', { at }));
+    expect(said()).toBe(`Copying files since ${time(at)}…`);
+    expect(sharedPart().textContent).not.toContain('Still running');
+    await later(1);
+    expect(sharedPart().textContent).toContain('Still running after 1 minute.');
+    await later(2);
+    expect(sharedPart().textContent).toContain('Still running after 3 minutes.');
+    // The next one starts anew.
+    await app.emit(files('done'), files('copying'));
+    expect(sharedPart().textContent).not.toContain('Still running');
+    await app.emit(files('done'));
+    await later(2);
+    expect(sharedPart().textContent).not.toContain('Still running');
   });
 
   it('does not copy again when Stop is clicked twice, or just as the copy ends', async () => {
@@ -784,13 +813,13 @@ describe('A goal of a phone with folders', () => {
       const badges = [...container.querySelectorAll('.device-card[aria-current] .badge, .device-view .badge')].map((badge) => badge.textContent);
       expect(badges).toEqual(Array(2).fill(step.t === 'status' && step.state === 'offline' ? 'Getting ready' : 'Working'));
     }
-    expect(container.querySelector('.device-view-work')!.textContent).toContain('Copying files…');
+    expect(container.querySelector('.device-view-work')!.textContent).toContain('Copying files since ');
     await click('Stop');
     expect(app.asked()).toContainEqual(['cu_send', { device: 'phone-a', cmd: { t: 'stop_agent' } }]);
     const stopped = { t: 'result', ok: false, confirmed: false, cancelled: true, text: 'Stopped before it began.', seconds: 0, dollars: 0 };
     await app.emit(stopped, status('ready'), files('failed', { detail: 'Copying was stopped.' }));
     expect(container.querySelector('.device-result')!.textContent).toContain('Stopped.');
-    expect(container.textContent).not.toContain('Copying files…');
+    expect(container.textContent).not.toContain('Copying files');
     expect(named('Stop')).toEqual([]);
     expect(goalBox().readOnly).toBe(false);
   });

@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
 import { notCopied, type FilesState } from '../computer-use';
 import type { CuStorage as Storage, CuStorageApi, MediaFolder, SharedFolder } from '../cu-devices';
+import { Running, timeOf } from '../components/Running';
 import { ANSWER_AFTER_MS } from '../cu-question';
 import { isMac } from '../platform';
 import { storageStore, type StoragePart } from '../storage-work';
@@ -336,6 +337,7 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
                 <span className="cu-text" role="status">
                   {isAsked ? 'Looking at the folders…' : files ? copyText(files, shared) : ''}
                 </span>
+                {isCopying ? <Running since={files.at} /> : null}
                 {files?.kept_both ? <span>{count(files.kept_both)} {files.kept_both === 1 ? 'was' : 'were'} different on each side. Both versions were kept.</span> : null}
                 {files?.may_return ? <span>Files you deleted on one side may come back once.</span> : null}
               </div>
@@ -481,19 +483,21 @@ const count = (n: number) => `${n} ${n === 1 ? 'file' : 'files'}`;
 /** With the day when it was not today. */
 function when(at: number): string {
   const date = new Date(at);
-  const time = date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const time = timeOf(at);
   if (date.toDateString() === new Date().toDateString()) return time;
   return `${date.toLocaleDateString([], { day: 'numeric', month: 'short' })}, ${time}`;
 }
 
-function copyText({ state, at, to_phone: to, from_phone: from, detail }: FilesState, { problem }: SharedFolder): string {
-  if (state === 'copying') return 'Copying files…';
+function copyText({ state, at, to_phone: to, from_phone: from, kept_both: both, skipped, detail }: FilesState, { problem }: SharedFolder): string {
+  if (state === 'copying') return `Copying files since ${timeOf(at)}…`;
   // The problem is shown beside the folder already.
   if (state === 'failed') return notCopied(detail === problem ? '' : detail);
-  let what = 'nothing was new';
+  let what = skipped.length > 0 ? 'no file was copied' : 'nothing was new';
   if (to && from) what = `${count(to)} to the phone, ${from} from it`;
   else if (to) what = `${count(to)} to the phone`;
   else if (from) what = `${count(from)} from the phone`;
+  // It has a line of its own.
+  else if (both) return `Last copied ${when(at)}`;
   return `Last copied ${when(at)}: ${what}`;
 }
 

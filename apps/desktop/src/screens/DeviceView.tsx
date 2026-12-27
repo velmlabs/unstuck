@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
 import { Agree, WhatIsSent } from '../components/Consent';
 import { LivePicture, type LiveBadge } from '../components/LivePicture';
+import { Running, timeOf } from '../components/Running';
 import { StartedBy } from '../components/StartedBy';
 import { startedBy, type CuBridge, type CuState } from '../computer-use';
 import { changeDevice, deviceLabel, isNameTaken, NAME_TAKEN, phoneSettingsApi, type CuDevice, type CuDevicesApi } from '../cu-devices';
@@ -577,7 +578,9 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
         ) : null}
         {state.files?.state === 'copying' ? (
           <div className="between">
-            <span role="status">Copying files…</span>
+            <span>
+              <span role="status">Copying files since {timeOf(state.files.at)}…</span> <Running since={state.files.at} />
+            </span>
             {underWay ? null : (
               <button type="button" className="btn btn-sm" onClick={() => void send(bridge.stopCopy)}>
                 Stop
