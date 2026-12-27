@@ -13,7 +13,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use unstuck_desktop_lib::computer_use::CuSpawn;
-use unstuck_desktop_lib::cu_copy::{Copied, Copies};
+use unstuck_desktop_lib::cu_copy::record::Record;
+use unstuck_desktop_lib::cu_copy::sides::Both;
+use unstuck_desktop_lib::cu_copy::{Copied, Copies, CopyError, Job};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -107,6 +109,10 @@ impl Rig {
     }
 
     fn copy(&self) -> Copied {
+        self.try_copy().unwrap()
+    }
+
+    fn try_copy(&self) -> Result<Copied, CopyError> {
         let spawn = CuSpawn {
             program: self.program.clone(),
             args: vec![
@@ -118,7 +124,19 @@ impl Rig {
             path: std::env::var_os("PATH"),
             serial: Some(self.serial.clone()),
         };
-        Arc::new(Copies::default()).run("phone", &spawn).unwrap()
+        let sides = Both {
+            adb: "adb".into(),
+            here: self.here(""),
+            serial: self.serial.clone(),
+            on_phone: self.shared.clone(),
+            most: 5_000_000,
+        };
+        let job = Job {
+            spawn,
+            sides: Arc::new(sides),
+            record: Record::begin(&self.dir.join("copy"), true).unwrap(),
+        };
+        Arc::new(Copies::default()).run("phone", job)
     }
 
     fn here(&self, name: &str) -> PathBuf {

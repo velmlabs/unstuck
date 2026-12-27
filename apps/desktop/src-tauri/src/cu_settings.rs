@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
-use crate::cu_copy::record;
+use crate::cu_copy::record::{self, Record};
 use crate::cu_devices;
 use crate::cu_link;
 use crate::cu_permits;
@@ -35,7 +35,7 @@ const QUIET: u32 = 5;
 /// So many of the newest photos and videos in the media folders are looked through.
 const NEWEST: u32 = 100;
 /// Larger files are not copied.
-const MOST_MB: u32 = 500;
+pub(crate) const MOST_MB: u32 = 500;
 /// This app, as a person or the system may call it (its program is `unstuck-desktop`). In here the agent could answer
 /// its own questions.
 const OWN_NAMES: [&str; 3] = ["Unstuck", "Unstuck Desktop", "unstuck-desktop"];
@@ -337,14 +337,14 @@ pub(crate) enum Target<'a> {
     },
 }
 
-/// Writes `copy.toml`, for the program that copies the shared folder, and returns where it is. `None` when nothing is
-/// shared.
+/// Writes `copy.toml`, for the program that copies the shared folder, and returns where it is, with what is remembered of
+/// that folder. `None` when nothing is shared.
 pub(crate) fn write_copy_settings(
     settings: &CuSettings,
     engine_dir: &Path,
     target: &Target,
     storage: &Checked,
-) -> Result<Option<PathBuf>, String> {
+) -> Result<Option<(PathBuf, Record)>, String> {
     let Some(shared) = storage.shared.as_ref().filter(|shared| shared.on) else {
         return Ok(None);
     };
@@ -357,11 +357,10 @@ pub(crate) fn write_copy_settings(
     let file = engine_dir.join("copy.toml");
     let text = engine_settings(settings, &copy_runs(engine_dir), target, Some(files))?;
     // Also when the settings were changed in another way than by the page.
-    if !is_same_copy(&file, &text) {
-        forget_copied(engine_dir).map_err(|_| NOT_FORGOTTEN)?;
-    }
+    let is_same = is_same_copy(&file, &text);
+    let record = Record::begin(&copy_runs(engine_dir), is_same).map_err(|_| NOT_FORGOTTEN)?;
     write(&file, &text)?;
-    Ok(Some(file))
+    Ok(Some((file, record)))
 }
 
 /// The engine holds a lock in its own `runs` for as long as it runs. What was copied is noted in here, so it also stays

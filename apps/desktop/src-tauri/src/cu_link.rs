@@ -1119,12 +1119,13 @@ pub(crate) mod tests {
             Ok(false)
         }
 
-        fn copy(&self, _: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
+        fn copy(&self, _: &dyn Fn() -> bool) -> Result<Option<crate::cu_copy::Job>, String> {
             let print = "console.log('not copied: secret-file: no')";
-            Ok(Some(CuSpawn {
+            let spawn = CuSpawn {
                 args: ["-e", print].map(String::from).into(),
                 ..stand_in()
-            }))
+            };
+            Ok(Some(crate::cu_copy::tests::job(spawn, Default::default())))
         }
 
         fn is_shared(&self) -> bool {

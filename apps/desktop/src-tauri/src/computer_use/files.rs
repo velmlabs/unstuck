@@ -2,23 +2,24 @@
 //! used now, and the shared folder is copied; after it, it is copied once more. This computer has no such folders.
 
 use super::*;
-use crate::cu_copy::{Copied, Current, Turn, TOO_LONG};
+use crate::cu_copy::{odd_reason, trouble, Copied, Current, Job, Trouble, Turn};
 
 /// How long an engine may take until it has reached its phone.
 const READY: Duration = Duration::from_secs(30);
 const STOPPED: &str = "Stopped before it began.";
 const NOT_READY: &str =
     "The agent of this phone did not get ready, so the task did not begin. Try it once more.";
+const WRONG_SETTINGS: &str =
+    "This phone cannot start, because something in its settings is wrong. Correct it in Settings and try once more.";
 const NOT_PREPARED: &str = "Something went wrong before the task began. Try it once more.";
 const NOT_SENT: &str =
     "The agent of this phone is not running, so the task did not begin. Try it once more.";
 const COPY_STOPPED: &str = "Copying was stopped.";
-const NOT_CONNECTED: &str = "The phone is not connected. Connect it and try once more.";
-const NOT_ALLOWED: &str =
-    "The phone does not allow this computer yet. Unlock the phone and tap Allow.";
-const NOT_WRITTEN: &str = "The folder on the phone cannot be written. Choose another one.";
-const NO_SPACE: &str = "There is not enough space on the phone or on this computer.";
 const NOT_COPIED: &str = "The files could not be copied. Try it once more.";
+/// So many files that were left out are named; the others are counted.
+const MOST_SKIPPED: usize = 100;
+/// Letters of one of those.
+const MOST_LETTERS: usize = 300;
 
 /// What the app knows about the folders of one phone. All of it can block, except `tell` and `ended_early`.
 pub(crate) trait Files: Send + Sync {
@@ -26,7 +27,7 @@ pub(crate) trait Files: Send + Sync {
     /// is false. Whether it was started. The error is for the person.
     fn start_again(&self, wanted: &dyn Fn() -> bool) -> Result<bool, String>;
     /// How to copy the shared folder. `None` when none is shared, or `wanted` is false.
-    fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String>;
+    fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<Job>, String>;
     /// Whether a folder is shared now.
     fn is_shared(&self) -> bool;
     /// Tells the windows, and nobody else.
@@ -189,83 +190,9 @@ fn no_files() -> Value {
     ev
 }
 
-/// Why the phone or a disk did not go along, in the words of adb, of the phone's shell or of this computer's system.
-enum Trouble {
-    NotConnected,
-    NotAllowed,
-    NoSpace,
-    NotWritten,
-}
-
-fn trouble(said: &str) -> Option<Trouble> {
-    let has = |any: &[&str]| any.iter().any(|part| said.contains(part));
-    // Only the last part is the reason: the names of files before it can be anything.
-    let reason = said.rsplit(": ").next().unwrap_or_default();
-    let is = |any: &[&str]| any.iter().any(|start| reason.starts_with(start));
-    if is(&[
-        "No space left on device",
-        "Disk quota exceeded",
-        "Quota exceeded",
-    ]) || has(&["(os error 28)", "(os error 112)", "(os error 122)"])
-    {
-        return Some(Trouble::NoSpace);
-    }
-    // The last line of what adb says about a phone that asks.
-    if said.contains("check for a confirmation dialog on your device") {
-        return Some(Trouble::NotAllowed);
-    }
-    let adb = ["adb: ", "error: "]
-        .iter()
-        .find_map(|by| said.strip_prefix(by));
-    if let Some(adb) = adb {
-        let is_gone = adb.starts_with("device '") && adb.ends_with("' not found");
-        return match adb {
-            "device offline" | "device still connecting" => Some(Trouble::NotConnected),
-            _ if is_gone || adb.starts_with("no devices") => Some(Trouble::NotConnected),
-            _ if adb.starts_with("device unauthorized") => Some(Trouble::NotAllowed),
-            "device still authorizing" => Some(Trouble::NotAllowed),
-            _ => None,
-        };
-    }
-    // `find` only reads. What this computer's own system says has a number at its end.
-    let could_not_write = [
-        "Permission denied",
-        "Operation not permitted",
-        "Read-only file system",
-        "File exists",
-        "Not a directory",
-    ];
-    let is_on_phone = !said.starts_with("find: ") && !reason.contains("(os error ");
-    (is_on_phone && is(&could_not_write)).then_some(Trouble::NotWritten)
-}
-
 /// Why a copy failed. What the program said names the program and folders, so it goes nowhere.
 fn in_plain_words(said: &str) -> &'static str {
-    if said == TOO_LONG {
-        return TOO_LONG;
-    }
-    match trouble(said.strip_prefix("plan6: ").unwrap_or(said)) {
-        Some(Trouble::NotConnected) => NOT_CONNECTED,
-        Some(Trouble::NotAllowed) => NOT_ALLOWED,
-        Some(Trouble::NoSpace) => NO_SPACE,
-        Some(Trouble::NotWritten) => NOT_WRITTEN,
-        None => NOT_COPIED,
-    }
-}
-
-/// The file that was left out, and why, unless the program says that in plain words of its own.
-fn odd_reason(said: &str) -> Option<(&str, &str)> {
-    const PLAIN: [&str; 5] = [
-        "its name does not work on every system",
-        "there is a link or folder in its place here",
-        "it did not arrive whole, or changed meanwhile",
-        "it is gone again",
-        "larger than ",
-    ];
-    // No name that is copied has a colon in it.
-    let (file, reason) = said.split_once(": ")?;
-    let is_plain = said.starts_with('"') || PLAIN.iter().any(|plain| reason.starts_with(plain));
-    (!is_plain).then_some((file, reason))
+    trouble(said.strip_prefix("plan6: ").unwrap_or(said)).map_or(NOT_COPIED, Trouble::text)
 }
 
 /// A file that was left out, and why.
@@ -278,21 +205,19 @@ fn why_left_out(said: &str) -> String {
         Some(Trouble::NotAllowed) => "the phone did not allow this computer",
         Some(Trouble::NoSpace) => "there was not enough space",
         // It can as well have been read there.
-        Some(Trouble::NotWritten) | None => "it could not be copied",
+        _ => "it could not be copied",
     };
     format!("{file}: {reason}")
 }
 
-/// When the phone goes away on the way, the program leaves out all the files after that and still ends well.
-fn went_away(copied: &Copied) -> Option<&'static str> {
-    copied.skipped.iter().find_map(|said| {
-        let (_, reason) = odd_reason(said)?;
-        match trouble(reason)? {
-            Trouble::NotConnected => Some(NOT_CONNECTED),
-            Trouble::NotAllowed => Some(NOT_ALLOWED),
-            Trouble::NoSpace | Trouble::NotWritten => None,
-        }
-    })
+/// For the page, which knows the last line. `said` can be very long.
+fn left_out(said: &[String]) -> Vec<String> {
+    let short = |said: &String| why_left_out(said).chars().take(MOST_LETTERS).collect();
+    let mut named: Vec<String> = said.iter().take(MOST_SKIPPED).map(short).collect();
+    if said.len() > MOST_SKIPPED {
+        named.push(format!("and {} more", said.len() - MOST_SKIPPED));
+    }
+    named
 }
 
 /// What the log says of a copy that went wrong in a way that is not known here. Never the words of the program: they
@@ -321,24 +246,18 @@ impl Folders {
             Ok(None) if turn.is_cancelled() && self.files.is_shared() => Err(stopped()),
             Ok(None) => return,
             Err(why) => Err(why),
-            Ok(Some(spawn)) => {
+            Ok(Some(job)) => {
                 say(None);
-                let copied = turn.run(&spawn);
+                let copied = turn.run(job);
                 if let Some(what) = unknown(&copied) {
                     eprintln!("unstuck-desktop: {what}");
                 }
                 match copied {
-                    Ok(copied) => match went_away(&copied) {
-                        Some(why) => Err(why.into()),
-                        None => Ok(Copied {
-                            skipped: copied
-                                .skipped
-                                .iter()
-                                .map(|said| why_left_out(said))
-                                .collect(),
-                            ..copied
-                        }),
-                    },
+                    Ok(copied) => Ok(Copied {
+                        skipped: left_out(&copied.skipped),
+                        ..copied
+                    }),
+                    Err(CopyError::Because(why)) => Err(why.text().into()),
                     Err(CopyError::Failed(why)) => Err(in_plain_words(&why).into()),
                     Err(CopyError::Cancelled | CopyError::Busy) => Err(stopped()),
                 }
@@ -434,7 +353,8 @@ impl ComputerUseManager {
         folders.files.start_again(&wanted)?;
         let within = folders.files.ready_within();
         if !self.reports.wait_connected(goal, within) {
-            return Err(NOT_READY.into());
+            let is_wrong = lock(&self.reports.0).settings_error.is_some();
+            return Err(if is_wrong { WRONG_SETTINGS } else { NOT_READY }.into());
         }
         if let Some(turn) = folders.copies.wait(&folders.device, wanted) {
             goal.owns(&turn.current);
@@ -556,12 +476,17 @@ pub(crate) mod tests {
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::Weak;
 
-    use crate::cu_copy::tests::{Copier, Copying};
+    use crate::cu_copy::tests::{job, Copier, Copying};
     use crate::cu_link::tests::has_node;
     use crate::test_app::{stand_in, until, TestApp};
     use tauri::Listener;
 
     const PATIENCE: Duration = Duration::from_secs(20);
+    const NOT_CONNECTED: &str = "The phone is not connected. Connect it and try once more.";
+    const NOT_ALLOWED: &str =
+        "The phone does not allow this computer yet. Unlock the phone and tap Allow.";
+    const NOT_WRITTEN: &str = "The folder on the phone cannot be written. Choose another one.";
+    const NO_SPACE: &str = "There is not enough space on the phone or on this computer.";
     const PHONE: &str = "phone-0000000a";
 
     /// Stands in for what the app knows about the folders.
@@ -595,13 +520,13 @@ pub(crate) mod tests {
             Ok(engines.start_if(wanted, self.device, again?, |_| Duration::ZERO, say))
         }
 
-        fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
+        fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<Job>, String> {
             check(&self.slow_copy);
-            if wanted() {
-                lock(&self.copy).clone()
-            } else {
-                Ok(None)
+            if !wanted() {
+                return Ok(None);
             }
+            let spawn = lock(&self.copy).clone()?;
+            Ok(spawn.map(|spawn| job(spawn, Default::default())))
         }
 
         fn is_shared(&self) -> bool {
@@ -900,16 +825,14 @@ pub(crate) mod tests {
             ),
             (failed("exit code 3"), Some("copy failed: unknown")),
             (failed("plan6: adb: device offline"), None),
-            (failed(TOO_LONG), None),
+            (Err(CopyError::Because(Trouble::StoodStill)), None),
             (Err(CopyError::Cancelled), None),
             (left_out(&[]), None),
             (
                 left_out(&[
                     "Unstuck/a: larger than 500 MB",
                     "\"a: b\": its name does not work on every system",
-                    "the phone could not list the new files yet; apps may show them only later",
                     "Unstuck/b: cat: b: Permission denied",
-                    "and 12 more",
                 ]),
                 None,
             ),
@@ -1318,7 +1241,6 @@ pub(crate) mod tests {
             ("plan6: bad settings", NOT_COPIED),
             ("exit code 3", NOT_COPIED),
             ("", NOT_COPIED),
-            (TOO_LONG, TOO_LONG),
         ] {
             assert_eq!(in_plain_words(said), plain, "{said}");
         }
@@ -1335,11 +1257,6 @@ pub(crate) mod tests {
                 "\"Unstuck/adb: a\": its name does not work on every system",
                 "\"Unstuck/adb: a\": its name does not work on every system",
             ),
-            ("and 12 more", "and 12 more"),
-            (
-                "the phone could not list the new files yet; apps may show them only later",
-                "the phone could not list the new files yet; apps may show them only later",
-            ),
             (
                 "Unstuck/a.jpg: adb: device '(hidden)' not found",
                 "Unstuck/a.jpg: the phone was not connected",
@@ -1355,6 +1272,29 @@ pub(crate) mod tests {
         ] {
             assert_eq!(why_left_out(said), plain);
         }
+        for why in [
+            Trouble::PhoneFull,
+            Trouble::ComputerFull,
+            Trouble::StoodStill,
+            Trouble::Cut,
+        ] {
+            // It must be true, and helps nobody without a way out.
+            assert!(!why.text().contains("The rest is copied"));
+        }
+    }
+
+    #[test]
+    fn a_hundred_files_that_were_left_out_are_named_and_the_others_counted() {
+        let said = vec!["Unstuck/a: larger than 500 MB".to_string(); 107];
+        let named = left_out(&said);
+        assert_eq!((named.len(), &*named[99]), (101, &*said[0]));
+        assert_eq!(named[100], "and 7 more");
+        assert_eq!(left_out(&said[..100]), said[..100]);
+        let long = left_out(&[format!("Unstuck/{}: larger than 5 MB", "é".repeat(5000))]);
+        assert_eq!(long[0].chars().count(), 300);
+        // The reason is at the end.
+        let long = left_out(&[format!("Unstuck/{}: odd", "é".repeat(5000))]);
+        assert_eq!(long[0].chars().count(), 300);
     }
 
     #[test]
@@ -1470,7 +1410,8 @@ pub(crate) mod tests {
         *wrong.args.last_mut().unwrap() = "wrong".into();
         *lock(&rig.files.again) = Some(Ok(wrong));
         rig.goal("x");
-        assert_eq!(rig.wait("result"), not_begun(NOT_READY));
+        assert_eq!(rig.wait("result"), not_begun(WRONG_SETTINGS));
+        assert!(rig.copier.none_started());
     }
 
     #[test]
@@ -1561,7 +1502,7 @@ pub(crate) mod tests {
             Ok(false)
         }
 
-        fn copy(&self, _: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
+        fn copy(&self, _: &dyn Fn() -> bool) -> Result<Option<crate::cu_copy::Job>, String> {
             Ok(None)
         }
 

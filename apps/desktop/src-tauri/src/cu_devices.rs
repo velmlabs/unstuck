@@ -14,12 +14,13 @@ use tauri::{AppHandle, Manager, Runtime};
 
 use crate::adb::{self, PhoneState};
 use crate::computer_use::{tell, tell_again, ComputerUseManager, CuEngines, CuSpawn, Files, HERE};
+use crate::cu_copy::{sides::Both, Job};
 use crate::cu_link;
 use crate::cu_settings::{
     self, alone_in_background, change_in_app, data_dir, engine_dir, engine_media, find_file,
     installed_program, keep_aside, no_goal, not_restarted, or_put_back, restart_in_background,
     text, write_copy_settings, write_engine_settings, CuSettings, CuSwitch, Target,
-    CONSENT_VERSION, NO_PROGRAM,
+    CONSENT_VERSION, MOST_MB, NO_PROGRAM,
 };
 use crate::cu_storage::{at_once, check_there, cloud_of, Checked, Cloud, Places, Shared, Storage};
 use crate::devices::clean_name;
@@ -434,28 +435,42 @@ fn phone_spawn(
     spawn(phone, &file, "host", tools, path, keys())
 }
 
-/// Writes `copy.toml` and says how to start the program that copies the shared folder. `None` when nothing is shared.
-/// The error can hold a path, so it is for the person only.
-fn copy_spawn(
+/// Writes `copy.toml` and says how to copy the shared folder. `None` when nothing is shared. The error can hold a path, so
+/// it is for the person only.
+fn copy_job(
     phones: &Phones,
     id: &str,
     places: &Places,
     tools: Tools,
     path: Option<OsString>,
-) -> Result<Option<CuSpawn>, String> {
+) -> Result<Option<Job>, String> {
     let phone = phones.get(id).ok_or(NO_DEVICE)?;
-    let file = write_copy_settings(
+    let checked = shared_of(&phones.folders(), id, places)?;
+    let written = write_copy_settings(
         &with_models(&phone.settings, &places.app_data),
         &engine_dir(&places.app_data, id),
         &Target::Phone {
             serial: &phone.serial,
             driver: &tools.driver,
         },
-        &shared_of(&phones.folders(), id, places)?,
+        &checked,
     )?;
-    // It asks no model, so it gets no keys.
-    file.map(|file| spawn(phone, &file, "files", tools, path, vec![]))
-        .transpose()
+    let Some(((file, record), shared)) = written.zip(checked.shared.as_ref()) else {
+        return Ok(None);
+    };
+    let sides = Both {
+        adb: tools.adb.clone(),
+        here: shared.here(),
+        serial: phone.serial.clone(),
+        on_phone: shared.on_phone.clone(),
+        most: u64::from(MOST_MB) * 1_000_000,
+    };
+    Ok(Some(Job {
+        // It asks no model, so it gets no keys.
+        spawn: spawn(phone, &file, "files", tools, path, vec![])?,
+        sides: Arc::new(sides),
+        record,
+    }))
 }
 
 fn spawn(
@@ -791,11 +806,11 @@ pub(crate) fn prepare_again<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<
     prepare_in_app(app, list.get_mut(id)?)
 }
 
-/// `copy_spawn` with what this computer has.
+/// `copy_job` with what this computer has.
 pub(crate) fn prepare_copy<R: Runtime>(
     app: &AppHandle<R>,
     id: &str,
-) -> Result<Option<CuSpawn>, String> {
+) -> Result<Option<Job>, String> {
     let places = places(app)?;
     let list = Phones::load(&places.app_data)?;
     let shared = list.get(id).ok_or(NO_DEVICE)?.storage.shared.as_ref();
@@ -803,7 +818,7 @@ pub(crate) fn prepare_copy<R: Runtime>(
         return Ok(None);
     }
     let path = std::env::var_os("PATH");
-    copy_spawn(&list, id, &places, Tools::find(app)?, path)
+    copy_job(&list, id, &places, Tools::find(app)?, path)
 }
 
 /// Before a goal: starts the engine of a phone again when other media folders can be used now than those it has read.
@@ -859,7 +874,7 @@ impl<R: Runtime> Files for FilesOf<R> {
         })
     }
 
-    fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
+    fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<Job>, String> {
         if !wanted() {
             return Ok(None);
         }
@@ -1892,8 +1907,9 @@ pub(crate) mod tests {
         fn write_copy(&self, id: &str) -> Result<Option<PathBuf>, String> {
             let phones = Phones::load(&self.0).unwrap();
             let path = Some("/usr/bin".into());
-            let spawn = copy_spawn(&phones, id, &self.places(), self.tools(), path)?;
-            Ok(spawn.map(|spawn| {
+            let job = copy_job(&phones, id, &self.places(), self.tools(), path)?;
+            Ok(job.map(|job| {
+                let spawn = job.spawn;
                 let file = self.of(id).join("copy.toml");
                 assert_eq!(spawn.args, ["--config", file.to_str().unwrap(), "files"]);
                 // It asks no model.
@@ -2065,13 +2081,15 @@ pub(crate) mod tests {
         note();
         folder.write_copy(&id).unwrap();
         assert!(!notes.exists());
+        // That copy came to its end.
+        std::fs::remove_file(notes.with_file_name("unchecked")).unwrap();
         note();
         folder.write_copy(&id).unwrap();
         assert!(notes.exists(), "the same once more");
 
         let mut list = Phones::load(&folder.0).unwrap();
         list.get_mut(&id).unwrap().serial = "SERIAL2".into();
-        let write = |list: &Phones| copy_spawn(list, &id, &folder.places(), folder.tools(), None);
+        let write = |list: &Phones| copy_job(list, &id, &folder.places(), folder.tools(), None);
         write(&list).unwrap();
         assert!(!notes.exists(), "another phone");
 
@@ -2167,8 +2185,8 @@ pub(crate) mod tests {
             };
             let phones = Phones::load(&folder.0).unwrap();
             let path = std::env::var_os("PATH");
-            let spawn = copy_spawn(&phones, &id, &folder.places(), tools, path).unwrap();
-            Arc::new(Copies::default()).run(&id, &spawn.unwrap())
+            let job = copy_job(&phones, &id, &folder.places(), tools, path).unwrap();
+            Arc::new(Copies::default()).run(&id, job.unwrap())
         };
         let copied = copy().unwrap();
         assert_eq!((copied.to_phone, copied.from_phone), (1, 1), "{copied:?}");
@@ -2432,7 +2450,7 @@ pub(crate) mod tests {
             self.files.start_again(wanted)
         }
 
-        fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
+        fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<Job>, String> {
             self.files.copy(wanted)
         }
 

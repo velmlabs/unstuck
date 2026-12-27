@@ -358,7 +358,8 @@ fn what_was_copied_before_is_forgotten_with_the_folder() {
     let rig = Rig::new("forgotten");
     let (first, second) = (rig.home.make("first"), rig.home.make("second"));
     assert_eq!(rig.choose(&Person::picks(&first)), Ok(true));
-    let changes: [(&str, &dyn Fn() -> Result<bool, String>); 4] = [
+    type Change<'a> = &'a dyn Fn() -> Result<bool, String>;
+    let changes: [(&str, Change); 4] = [
         ("on", &|| rig.share(true, &nobody())),
         ("here", &|| rig.choose(&Person::picks(&second))),
         ("on the phone", &|| rig.on_phone("DCIM")),
@@ -419,9 +420,9 @@ impl RealRig {
     }
 
     fn copy(&self) -> crate::cu_copy::Copied {
-        let spawn = prepare_copy(&self.rig.app, PHONE).unwrap().unwrap();
+        let job = prepare_copy(&self.rig.app, PHONE).unwrap().unwrap();
         let engines = self.rig.app.state::<CuEngines>();
-        engines.copies().run(PHONE, &spawn).unwrap()
+        engines.copies().run(PHONE, job).unwrap()
     }
 }
 
@@ -1003,6 +1004,7 @@ fn the_last_copy_is_forgotten_with_the_folder() {
     }
     let (page, home) = page("forgets");
     let app = &page.app;
+    crate::test_app::script(&app.data_dir.join("adb"), &adb_of(&home.make("phone")));
     let id = || PHONE.to_string();
     let kept = || {
         let engine = app.state::<CuEngines>().engine(PHONE);

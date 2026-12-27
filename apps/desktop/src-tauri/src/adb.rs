@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -105,43 +105,74 @@ pub fn list(adb: &Path) -> Vec<Phone> {
 }
 
 fn list_within(adb: &Path, patience: Duration) -> Vec<Phone> {
-    parse(&output(adb, patience).unwrap_or_default())
+    let said = ask(adb, &["devices", "-l"], patience, &|| true);
+    parse(&said.unwrap_or_default().out)
 }
 
-fn output(adb: &Path, patience: Duration) -> Option<String> {
+/// What `adb` said, and whether it ended well.
+#[derive(Debug, Default)]
+pub(crate) struct Said {
+    pub ok: bool,
+    pub out: String,
+    pub err: String,
+}
+
+/// `None` when it does not end in time, or `wanted` is false by then. Blocks.
+pub(crate) fn ask(
+    adb: &Path,
+    args: &[&str],
+    patience: Duration,
+    wanted: &dyn Fn() -> bool,
+) -> Option<Said> {
     let mut command = Command::new(adb);
     command
-        .args(["devices", "-l"])
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     without_console(&mut command);
     let mut child = command.spawn().ok()?;
-    let mut stdout = child.stdout.take()?.take(MAX_OUTPUT);
+    let (out, err) = (child.stdout.take()?, child.stderr.take()?);
     let (tx, chunks) = channel();
-    thread::spawn(move || {
-        let mut chunk = [0; 4096];
-        while let Ok(n @ 1..) = stdout.read(&mut chunk) {
-            if tx.send(chunk[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
+    read(out, false, tx.clone());
+    read(err, true, tx);
     let deadline = Instant::now() + patience;
-    while !matches!(child.try_wait(), Ok(Some(_))) {
-        if Instant::now() >= deadline {
+    let ok = loop {
+        if let Ok(Some(exit)) = child.try_wait() {
+            break exit.success();
+        }
+        if Instant::now() >= deadline || !wanted() {
             let _ = child.kill();
             let _ = child.wait();
             return None;
         }
         thread::sleep(Duration::from_millis(10));
-    }
+    };
     let deadline = Instant::now() + DRAIN;
-    let mut said = Vec::new();
-    while let Ok(chunk) = chunks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-        said.extend(chunk);
+    let (mut out, mut err) = (vec![], vec![]);
+    while let Ok((is_err, chunk)) =
+        chunks.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        if is_err { &mut err } else { &mut out }.extend(chunk);
     }
-    Some(String::from_utf8_lossy(&said).into_owned())
+    let text = |said: Vec<u8>| String::from_utf8_lossy(&said).into_owned();
+    Some(Said {
+        ok,
+        out: text(out),
+        err: text(err),
+    })
+}
+
+fn read(from: impl Read + Send + 'static, is_err: bool, tx: Sender<(bool, Vec<u8>)>) {
+    let mut from = from.take(MAX_OUTPUT);
+    thread::spawn(move || {
+        let mut chunk = [0; 4096];
+        while let Ok(n @ 1..) = from.read(&mut chunk) {
+            if tx.send((is_err, chunk[..n].to_vec())).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// Keeps Windows from opening a console window for the program.

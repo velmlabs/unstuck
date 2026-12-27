@@ -225,7 +225,7 @@ fn looks() -> MutexGuard<'static, Looks> {
 /// Looks at a folder in a thread of its own, since nothing ends a look at a disk that does not answer. There is one such
 /// thread for each folder at most. Who asks for the same `what` meanwhile gets the same answer; others look after it.
 /// `None` when a look takes longer than `limit`: then the folder does not answer.
-fn in_time<T: Clone + Send + 'static>(
+pub(crate) fn in_time<T: Clone + Send + 'static>(
     folder: &Path,
     what: &str,
     limit: Duration,
