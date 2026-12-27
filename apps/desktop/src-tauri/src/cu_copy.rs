@@ -305,8 +305,16 @@ impl Turn {
         if let Some(why) = trouble::went_away(&copied) {
             return Err(CopyError::Because(why));
         }
-        if trouble::may_be_lost(&copied) && !sides.is_there() {
-            return Err(CopyError::Because(Trouble::ConnectionLost));
+        if trouble::may_be_lost(&copied) {
+            let is_there = sides.is_there(&wanted);
+            if self.is_cancelled() {
+                return Err(CopyError::Cancelled);
+            }
+            match is_there {
+                Some(true) => {}
+                Some(false) => return Err(CopyError::Because(Trouble::ConnectionLost)),
+                None => return Err(CopyError::Because(Trouble::NoAnswer)),
+            }
         }
         record.told();
         Ok(copied)
@@ -453,6 +461,7 @@ pub(crate) mod tests {
     pub struct Copying(TcpStream);
 
     type Looks = Box<dyn Fn() -> Look + Send + Sync>;
+    type There = Box<dyn Fn(&dyn Fn() -> bool) -> Option<bool> + Send + Sync>;
 
     /// Both sides of a copy, as a test wants them. All is well with them.
     pub struct Fake {
@@ -460,7 +469,7 @@ pub(crate) mod tests {
         folder: Own,
         before: Result<(), Trouble>,
         look: Looks,
-        is_there: bool,
+        is_there: There,
     }
 
     impl Default for Fake {
@@ -475,7 +484,7 @@ pub(crate) mod tests {
                 folder: Own(std::env::temp_dir().join(name)),
                 before: Ok(()),
                 look: Box::new(Look::default),
-                is_there: true,
+                is_there: Box::new(|_| Some(true)),
             }
         }
     }
@@ -506,8 +515,8 @@ pub(crate) mod tests {
             (self.look)()
         }
 
-        fn is_there(&self) -> bool {
-            self.is_there
+        fn is_there(&self, wanted: &dyn Fn() -> bool) -> Option<bool> {
+            (self.is_there)(wanted)
         }
     }
 
@@ -1148,15 +1157,18 @@ pub(crate) mod tests {
             return;
         }
         let copier = Copier::new();
-        for (reason, is_there, fails) in [
-            ("it did not arrive whole, or changed meanwhile", false, true),
-            ("error: closed", false, true),
-            ("it did not arrive whole, or changed meanwhile", true, false),
+        let cut = "it did not arrive whole, or changed meanwhile";
+        for (reason, is_there, trouble) in [
+            (cut, Some(false), Some(Trouble::ConnectionLost)),
+            ("error: closed", Some(false), Some(Trouble::ConnectionLost)),
+            // Nobody knows whether it is gone.
+            (cut, None, Some(Trouble::NoAnswer)),
+            (cut, Some(true), None),
             // Pulled after a copy that went well.
-            ("larger than 500 MB", false, false),
+            ("larger than 500 MB", Some(false), None),
         ] {
             let sides = Fake {
-                is_there,
+                is_there: Box::new(move |_| is_there),
                 ..Fake::default()
             };
             let said = format!("sent Unstuck/a\nnot copied: Unstuck/b: {reason}\n");
@@ -1165,12 +1177,46 @@ pub(crate) mod tests {
                 copier.started().end(&said, "", 0);
                 copy.join().unwrap()
             });
-            let expected = if fails {
-                Err(CopyError::Because(Trouble::ConnectionLost))
-            } else {
-                Ok(parse(&said))
+            let expected = trouble.map_or(Ok(parse(&said)), |why| Err(CopyError::Because(why)));
+            assert_eq!(copied, expected, "{reason}, there: {is_there:?}");
+        }
+        assert_eq!(
+            Trouble::NoAnswer.text(),
+            "The phone did not answer. The next copy goes on with the rest."
+        );
+    }
+
+    #[test]
+    fn stop_works_while_the_phone_is_looked_for_after_the_last_file() {
+        if !has_node() {
+            return;
+        }
+        for answer in [None, Some(false), Some(true)] {
+            let (copies, copier) = (Arc::new(Copies::default()), Copier::new());
+            let (tx, asked) = channel();
+            let tx = Mutex::new(tx);
+            let is_there = move |wanted: &dyn Fn() -> bool| {
+                let _ = lock(&tx).send(());
+                let since = Instant::now();
+                while wanted() && since.elapsed() < PATIENCE {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                answer
             };
-            assert_eq!(copied, expected, "{reason}, there: {is_there}");
+            let sides = Fake {
+                is_there: Box::new(is_there),
+                ..Fake::default()
+            };
+            thread::scope(|scope| {
+                let copy = scope.spawn(|| copies.run("phone-1", job(copier.spawn(), sides)));
+                let said = "not copied: Unstuck/b: it did not arrive whole\n";
+                copier.started().end(said, "", 0);
+                asked.recv_timeout(PATIENCE).expect("it asks");
+                let since = Instant::now();
+                copies.stop("phone-1");
+                assert_eq!(copy.join().unwrap(), Err(CopyError::Cancelled));
+                assert!(since.elapsed() < PATIENCE / 4);
+            });
         }
     }
 

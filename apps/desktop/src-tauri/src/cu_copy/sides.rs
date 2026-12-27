@@ -20,8 +20,8 @@ pub trait Sides: Send + Sync {
     fn before(&self, wanted: &dyn Fn() -> bool) -> Result<(), Trouble>;
     /// While files are copied.
     fn look(&self) -> Look;
-    /// Whether the phone answers.
-    fn is_there(&self) -> bool;
+    /// Whether the phone is connected. `None` when adb did not say so in time, or `wanted` is false by then.
+    fn is_there(&self, wanted: &dyn Fn() -> bool) -> Option<bool>;
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -173,15 +173,14 @@ impl Sides for Both {
         Look {
             part: size_here.max(size_there.unwrap_or(0)),
             check: checks.join("\n"),
-            is_unsure: sign.is_none() && self.is_there(),
+            is_unsure: sign.is_none() && self.is_there(&|| true) == Some(true),
             signs: [Some(format!("{part:?}")), sign],
             trouble: enough(free_here(&self.here), free_in(df)).err(),
         }
     }
 
-    fn is_there(&self) -> bool {
-        let said = self.ask(&["get-state"], &|| true);
-        said.is_some_and(|said| said.ok && said.out.trim() == "device")
+    fn is_there(&self, wanted: &dyn Fn() -> bool) -> Option<bool> {
+        adb::is_there(&self.adb, &self.serial, wanted)
     }
 }
 
@@ -359,6 +358,15 @@ cat '{}/there'",
         // It is there, so perhaps it is only slow.
         assert!(gone.is_unsure && !look.is_unsure);
         assert!(!rig.phone("exit 1", "exit 1", "").look().is_unsure);
+        for (state, answer) in [
+            (CONNECTED, Some(true)),
+            ("echo offline", Some(false)),
+            ("exit 1", Some(false)),
+        ] {
+            assert_eq!(rig.phone(state, "", "").is_there(&always), answer);
+        }
+        // Stopped before adb could say anything.
+        assert_eq!(rig.phone("sleep 30", "", "").is_there(&|| false), None);
         let full = rig.phone(CONNECTED, LITTLE, "").look();
         assert_eq!(full.trouble, Some(Trouble::PhoneFull));
     }

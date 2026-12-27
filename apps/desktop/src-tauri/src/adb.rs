@@ -156,6 +156,12 @@ pub(crate) fn ask(
     })
 }
 
+/// Whether that phone is connected and lets this computer in. `None` as with `ask`. Blocks.
+pub(crate) fn is_there(adb: &Path, serial: &str, wanted: &dyn Fn() -> bool) -> Option<bool> {
+    let said = ask(adb, &["-s", serial, "get-state"], PATIENCE, wanted)?;
+    Some(said.ok && said.out.trim() == "device")
+}
+
 fn read(from: impl Read + Send + 'static, tx: Sender<Vec<u8>>) {
     let mut from = from.take(MAX_OUTPUT);
     thread::spawn(move || {

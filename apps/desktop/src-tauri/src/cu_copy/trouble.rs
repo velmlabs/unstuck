@@ -4,6 +4,7 @@ use super::Copied;
 
 const NOT_CONNECTED: &str = "The phone is not connected. Connect it and try once more.";
 const CONNECTION_LOST: &str = "The connection to the phone was lost. Files that have arrived whole stay. Connect the phone again: the next copy goes on with the rest.";
+const NO_ANSWER: &str = "The phone did not answer. The next copy goes on with the rest.";
 const STILL_COPYING: &str =
     "An earlier copy with this phone is still finishing. Wait a moment and try once more.";
 const NOT_ALLOWED: &str =
@@ -32,6 +33,8 @@ pub enum Trouble {
     NotConnected,
     /// It was there when the copy began.
     ConnectionLost,
+    /// Nobody knows whether it still is.
+    NoAnswer,
     /// An engine that outlived the app has not finished its copy.
     StillCopying,
     NotAllowed,
@@ -58,6 +61,7 @@ impl Trouble {
         let text = match self {
             Self::NotConnected => NOT_CONNECTED,
             Self::ConnectionLost => CONNECTION_LOST,
+            Self::NoAnswer => NO_ANSWER,
             Self::StillCopying => STILL_COPYING,
             Self::NotAllowed => NOT_ALLOWED,
             Self::NoSpace => NO_SPACE,
