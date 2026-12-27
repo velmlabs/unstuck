@@ -20,6 +20,8 @@ pub trait Sides: Send + Sync {
     fn before(&self, wanted: &dyn Fn() -> bool) -> Result<(), Trouble>;
     /// While files are copied.
     fn look(&self) -> Look;
+    /// Whether the phone answers.
+    fn is_there(&self) -> bool;
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -125,11 +127,6 @@ impl Both {
         let said = self.ask(&["shell", "-T", &self.df()], wanted)?;
         free_in(&said.out).filter(|_| said.ok)
     }
-
-    fn is_there(&self) -> bool {
-        let said = self.ask(&["get-state"], &|| true);
-        said.is_some_and(|said| said.ok && said.out.trim() == "device")
-    }
 }
 
 impl Sides for Both {
@@ -180,6 +177,11 @@ impl Sides for Both {
             signs: [Some(format!("{part:?}")), sign],
             trouble: enough(free_here(&self.here), free_in(df)).err(),
         }
+    }
+
+    fn is_there(&self) -> bool {
+        let said = self.ask(&["get-state"], &|| true);
+        said.is_some_and(|said| said.ok && said.out.trim() == "device")
     }
 }
 

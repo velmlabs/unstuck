@@ -3,6 +3,9 @@
 use super::Copied;
 
 const NOT_CONNECTED: &str = "The phone is not connected. Connect it and try once more.";
+const CONNECTION_LOST: &str = "The connection to the phone was lost. Files that have arrived whole stay. Connect the phone again: the next copy goes on with the rest.";
+const STILL_COPYING: &str =
+    "An earlier copy with this phone is still finishing. Wait a moment and try once more.";
 const NOT_ALLOWED: &str =
     "The phone does not allow this computer yet. Unlock the phone and tap Allow.";
 const NOT_WRITTEN: &str = "The folder on the phone cannot be written. Choose another one.";
@@ -27,6 +30,10 @@ pub struct Space {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Trouble {
     NotConnected,
+    /// It was there when the copy began.
+    ConnectionLost,
+    /// An engine that outlived the app has not finished its copy.
+    StillCopying,
     NotAllowed,
     /// On one of the two.
     NoSpace,
@@ -50,6 +57,8 @@ impl Trouble {
         };
         let text = match self {
             Self::NotConnected => NOT_CONNECTED,
+            Self::ConnectionLost => CONNECTION_LOST,
+            Self::StillCopying => STILL_COPYING,
             Self::NotAllowed => NOT_ALLOWED,
             Self::NoSpace => NO_SPACE,
             Self::NotWritten => NOT_WRITTEN,
@@ -84,6 +93,8 @@ fn does_not_fit(said: &str) -> Option<Trouble> {
     }
 }
 
+/// In the words of the program, which are plain.
+const NOT_WHOLE: &str = "it did not arrive whole";
 const GONE: &str = "it was deleted, moved or renamed during the copy";
 const LONG: &str = "its name is too long, together with its folders. Give it a shorter one";
 const LOST: &str = "the connection to the phone was lost. Check the cable and copy once more";
@@ -110,6 +121,9 @@ pub(crate) fn trouble(said: &str) -> Option<Trouble> {
         || has(&["(os error 28)", "(os error 112)", "(os error 122)"])
     {
         return Some(Trouble::NoSpace);
+    }
+    if said == "another agent is already using this device" {
+        return Some(Trouble::StillCopying);
     }
     // The last line of what adb says about a phone that asks.
     if said.contains("check for a confirmation dialog on your device") {
@@ -145,7 +159,7 @@ pub(crate) fn odd_reason(said: &str) -> Option<(&str, &str)> {
     const PLAIN: [&str; 3] = [
         "its name does not work on every system",
         // Also when it changed meanwhile.
-        "it did not arrive whole",
+        NOT_WHOLE,
         "larger than ",
     ];
     // No name that is copied has a colon in it.
@@ -238,7 +252,19 @@ fn on_the_phone(reason: &str, last: &str) -> Option<&'static str> {
 pub(super) fn went_away(copied: &Copied) -> Option<Trouble> {
     copied.skipped.iter().find_map(|said| {
         let found = trouble(odd_reason(said)?.1)?;
-        (found != Trouble::NotWritten).then_some(found)
+        match found {
+            Trouble::NotWritten => None,
+            Trouble::NotConnected => Some(Trouble::ConnectionLost),
+            found => Some(found),
+        }
+    })
+}
+
+/// Whether a file was left out for what can be a lost connection. The program does not look for the phone after the last one.
+pub(super) fn may_be_lost(copied: &Copied) -> bool {
+    copied.skipped.iter().any(|said| {
+        let reason = said.split_once(": ").map_or("", |(_, reason)| reason);
+        reason.starts_with(NOT_WHOLE) || left_out_because(reason).is_some_and(|why| why == LOST)
     })
 }
 

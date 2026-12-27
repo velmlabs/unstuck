@@ -305,6 +305,9 @@ impl Turn {
         if let Some(why) = trouble::went_away(&copied) {
             return Err(CopyError::Because(why));
         }
+        if trouble::may_be_lost(&copied) && !sides.is_there() {
+            return Err(CopyError::Because(Trouble::ConnectionLost));
+        }
         record.told();
         Ok(copied)
     }
@@ -457,6 +460,7 @@ pub(crate) mod tests {
         folder: Own,
         before: Result<(), Trouble>,
         look: Looks,
+        is_there: bool,
     }
 
     impl Default for Fake {
@@ -471,6 +475,7 @@ pub(crate) mod tests {
                 folder: Own(std::env::temp_dir().join(name)),
                 before: Ok(()),
                 look: Box::new(Look::default),
+                is_there: true,
             }
         }
     }
@@ -499,6 +504,10 @@ pub(crate) mod tests {
 
         fn look(&self) -> Look {
             (self.look)()
+        }
+
+        fn is_there(&self) -> bool {
+            self.is_there
         }
     }
 
@@ -1129,7 +1138,40 @@ pub(crate) mod tests {
         assert_eq!(trouble::went_away(&copied), None);
         copied.skipped.push("Unstuck/b: adb: device offline".into());
         let gone = trouble::went_away(&copied);
-        assert_eq!(gone, Some(Trouble::NotConnected));
+        assert_eq!(gone, Some(Trouble::ConnectionLost));
+    }
+
+    /// Of a phone that is pulled during its last file the engine says only that this did not arrive whole.
+    #[test]
+    fn a_file_that_was_cut_by_a_lost_connection_is_no_copy_that_went_well() {
+        if !has_node() {
+            return;
+        }
+        let copier = Copier::new();
+        for (reason, is_there, fails) in [
+            ("it did not arrive whole, or changed meanwhile", false, true),
+            ("error: closed", false, true),
+            ("it did not arrive whole, or changed meanwhile", true, false),
+            // Pulled after a copy that went well.
+            ("larger than 500 MB", false, false),
+        ] {
+            let sides = Fake {
+                is_there,
+                ..Fake::default()
+            };
+            let said = format!("sent Unstuck/a\nnot copied: Unstuck/b: {reason}\n");
+            let copied = thread::scope(|scope| {
+                let copy = scope.spawn(|| run(&copier, sides));
+                copier.started().end(&said, "", 0);
+                copy.join().unwrap()
+            });
+            let expected = if fails {
+                Err(CopyError::Because(Trouble::ConnectionLost))
+            } else {
+                Ok(parse(&said))
+            };
+            assert_eq!(copied, expected, "{reason}, there: {is_there}");
+        }
     }
 
     #[test]

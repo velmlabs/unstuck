@@ -491,6 +491,7 @@ pub(crate) mod tests {
     use tauri::Listener;
 
     const PATIENCE: Duration = Duration::from_secs(20);
+    const CONNECTION_LOST: &str = "The connection to the phone was lost. Files that have arrived whole stay. Connect the phone again: the next copy goes on with the rest.";
     const NOT_CONNECTED: &str = "The phone is not connected. Connect it and try once more.";
     const A_LINK: &str = "The shared folder, or a folder that it is in, is a link on the phone or on this computer. Nothing is copied through a link, so choose another folder.";
     const NOT_ALLOWED: &str =
@@ -800,8 +801,8 @@ pub(crate) mod tests {
         }
         let rig = Rig::new();
         for (adb, plain) in [
-            ("adb: device 'SERIAL1' not found", NOT_CONNECTED),
-            ("adb: device offline", NOT_CONNECTED),
+            ("adb: device 'SERIAL1' not found", CONNECTION_LOST),
+            ("adb: device offline", CONNECTION_LOST),
             ("adb: device unauthorized.", NOT_ALLOWED),
         ] {
             rig.engine().copy_now().unwrap();
@@ -1463,6 +1464,16 @@ pub(crate) mod tests {
         );
         // No program says this any more.
         assert!(odd_reason("Unstuck/a: it is gone again").is_some());
+    }
+
+    /// An engine that outlived the app holds the lock.
+    #[test]
+    fn a_copy_that_still_finishes_is_named() {
+        assert_eq!(
+            in_plain_words("plan6: another agent is already using this device"),
+            "An earlier copy with this phone is still finishing. Wait a moment and try once more."
+        );
+        assert!(trouble("Unstuck/another agent is already using this device: odd").is_none());
     }
 
     #[test]
