@@ -1,7 +1,10 @@
 //! What the engine remembers of a shared folder, in the folder that `copy.toml` names as its `runs`: how each file looked
 //! when it was last the same on both sides. With that, a file that changed on one side takes the place of the other one.
-//! Without it, two different files are both kept, and a file that was deleted on one side comes back. The engine writes it
-//! after each file, once that is stored whole on both sides.
+//! Without it, two different files are both kept, and a file that was deleted on one side comes back.
+//!
+//! The engine writes all of it, `files-….json`, once in a copy, as `.new` that is then renamed. After each file, once that
+//! is stored whole on both sides, it adds a line to `files-….lines`. That one counts only together with the `.json` and for
+//! the same folder, and the engine stops reading it at a damaged line, so a stop costs at most the file on its way.
 
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -49,7 +52,7 @@ fn is_read(file: &Path) -> bool {
     serde_json::from_slice::<Value>(&raw).is_ok_and(|noted| noted["known"].is_object())
 }
 
-/// All of it. `folder` may be missing.
+/// All of it: the `.json`, its `.lines` and a `.new` that was not finished. `folder` may be missing.
 pub(crate) fn forget(folder: &Path) -> io::Result<()> {
     let files = files(folder)?;
     if files.iter().any(|file| is_finished(file)) {
@@ -62,7 +65,8 @@ pub(crate) fn forget(folder: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// The engine writes a new file next to it and then renames that.
+/// Whether it is the record itself. Neither the lines that were added to it nor a new one that was not finished say
+/// anything without it.
 fn is_finished(file: &Path) -> bool {
     file.extension()
         .is_some_and(|extension| extension == "json")

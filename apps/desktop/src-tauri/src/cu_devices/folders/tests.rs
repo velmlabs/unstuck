@@ -540,6 +540,78 @@ fn another_folder_gets_all_files_and_loses_none_of_its_own() {
     assert_eq!(read(first.join("Unstuck/notes (phone 2).txt")), "newest");
 }
 
+/// In the engine's own words, so that a new one of it with others is noticed.
+#[cfg(target_os = "linux")]
+#[test]
+fn links_and_names_that_differ_only_in_capitals_are_told_in_plain_words() {
+    let Some(real) = RealRig::new("real twins") else {
+        return;
+    };
+    let RealRig { rig, phone } = &real;
+    let here = rig.home.make("first").join("Unstuck");
+    let there = phone.join("Unstuck");
+    assert_eq!(rig.choose(&Person::picks(here.parent().unwrap())), Ok(true));
+    assert_eq!(rig.share(true, &nobody()), Ok(true));
+    write(&here.join("A.txt"), "a", 1_000);
+    write(&there.join("a.txt"), "b", 1_000);
+    write(&here.join("d/x.txt"), "x", 1_000);
+    write(&here.join("y.txt"), "y", 1_000);
+    std::os::unix::fs::symlink("/nowhere", there.join("d")).unwrap();
+    std::fs::create_dir(there.join("y.txt")).unwrap();
+    let copied = real.copy();
+    let plain = |said: &String| {
+        let (_, why) = crate::cu_copy::odd_reason(said).unwrap();
+        crate::cu_copy::left_out_because(why).unwrap_or_else(|| panic!("{said}"))
+    };
+    let why: Vec<String> = copied.skipped.iter().map(plain).collect();
+    let has = |part: &str| why.iter().filter(|why| why.contains(part)).count();
+    assert_eq!(why.len(), 4, "{copied:?}");
+    assert_eq!(has("rename this file"), 2);
+    assert_eq!(has("through links"), 1);
+    assert_eq!(has("in its place"), 1);
+
+    // The lines that a stopped copy left count only together with the record. Alone they say nothing, so a file that was
+    // deleted here comes back, and nothing is lost.
+    write(&here.join("z.txt"), "z", 1_000);
+    real.copy();
+    let notes = engine_dir(&rig.app.data_dir, PHONE).join("copy");
+    let files = std::fs::read_dir(notes).unwrap().flatten();
+    let notes = files
+        .map(|file| file.path())
+        .find(|file| file.extension().is_some_and(|end| end == "json"))
+        .unwrap();
+    let noted: Value = serde_json::from_slice(&std::fs::read(&notes).unwrap()).unwrap();
+    let z = &noted["known"]["Unstuck"]["z.txt"];
+    assert!(z.is_object() || z.is_array(), "{noted}");
+    let lines = format!(
+        "{}\n{}\n",
+        noted["folder"],
+        json!(["Unstuck", "z.txt", z, false])
+    );
+    std::fs::write(notes.with_extension("lines"), lines).unwrap();
+    std::fs::remove_file(&notes).unwrap();
+    std::fs::remove_file(here.join("z.txt")).unwrap();
+    assert_eq!(real.copy().from_phone, 1);
+    assert_eq!(std::fs::read_to_string(here.join("z.txt")).unwrap(), "z");
+    // Whatever is in its lines now, it is read with the new record.
+    assert!(notes.exists());
+    assert_eq!((real.copy().from_phone, real.copy().to_phone), (0, 0));
+
+    // A shared folder that is a link itself.
+    std::fs::rename(&there, phone.join("other")).unwrap();
+    std::os::unix::fs::symlink(phone.join("other"), &there).unwrap();
+    let job = prepare_copy(&rig.app, PHONE).unwrap().unwrap();
+    let engines = rig.app.state::<CuEngines>();
+    let Err(crate::cu_copy::CopyError::Failed(said)) = engines.copies().run(PHONE, job) else {
+        panic!("it was copied");
+    };
+    let plain = crate::cu_copy::trouble(&said).map(|why| why.text());
+    assert!(
+        plain.is_some_and(|plain| plain.contains("is a link")),
+        "{said}"
+    );
+}
+
 #[test]
 fn a_cloud_folder_is_used_only_after_the_person_was_told() {
     let rig = Rig::new("cloud");

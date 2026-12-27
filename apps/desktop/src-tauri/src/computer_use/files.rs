@@ -2,7 +2,9 @@
 //! used now, and the shared folder is copied; after it, it is copied once more. This computer has no such folders.
 
 use super::*;
-use crate::cu_copy::{cannot_check, odd_reason, trouble, Copied, Current, Job, Trouble, Turn};
+use crate::cu_copy::{
+    cannot_check, left_out_because, odd_reason, trouble, Copied, Current, Job, Trouble, Turn,
+};
 
 /// How long an engine may take until it has reached its phone.
 const READY: Duration = Duration::from_secs(30);
@@ -207,7 +209,7 @@ fn why_left_out(said: &str) -> String {
         Some(Trouble::NoSpace) => "there was not enough space",
         _ if cannot_check(reason) => "this phone cannot check whether files arrive whole",
         // It can as well have been read there.
-        _ => "it could not be copied",
+        _ => &left_out_because(reason).unwrap_or("it could not be copied".into()),
     };
     format!("{file}: {reason}")
 }
@@ -225,7 +227,8 @@ fn left_out(said: &[String]) -> Vec<String> {
 /// What the log says of a copy that went wrong in a way that is not known here. Never the words of the program: they
 /// hold names of files and folders.
 fn unknown(copied: &Result<Copied, CopyError>) -> Option<&'static str> {
-    let is_known = |why: &str| trouble(why).is_some() || cannot_check(why);
+    let is_known =
+        |why: &str| trouble(why).is_some() || cannot_check(why) || left_out_because(why).is_some();
     let is_odd = |said: &String| odd_reason(said).is_some_and(|(_, why)| !is_known(why));
     match copied {
         Err(CopyError::Failed(why)) if in_plain_words(why) == NOT_COPIED => {
@@ -486,6 +489,7 @@ pub(crate) mod tests {
 
     const PATIENCE: Duration = Duration::from_secs(20);
     const NOT_CONNECTED: &str = "The phone is not connected. Connect it and try once more.";
+    const A_LINK: &str = "The shared folder, or a folder that it is in, is a link on the phone or on this computer. Nothing is copied through a link, so choose another folder.";
     const NOT_ALLOWED: &str =
         "The phone does not allow this computer yet. Unlock the phone and tap Allow.";
     const NOT_WRITTEN: &str = "The folder on the phone cannot be written. Choose another one.";
@@ -836,6 +840,8 @@ pub(crate) mod tests {
                 left_out(&[
                     "Unstuck/a: it did not arrive whole",
                     "Unstuck/b: sh: sha256sum: not found",
+                    "Unstuck/c: a folder on the way to it is a link",
+                    "Unstuck/D: there is Unstuck/d too, and the names differ only in capitals",
                 ]),
                 None,
             ),
@@ -1266,6 +1272,14 @@ pub(crate) mod tests {
                 NOT_COPIED,
             ),
             ("plan6: bad settings", NOT_COPIED),
+            (
+                "plan6: /sdcard/Unstuck is a link, and nothing is written through one",
+                A_LINK,
+            ),
+            (
+                "plan6: /home/me/a: b is a link, and nothing is written through one",
+                A_LINK,
+            ),
             ("exit code 3", NOT_COPIED),
             ("", NOT_COPIED),
         ] {
@@ -1303,6 +1317,39 @@ pub(crate) mod tests {
             (
                 "Unstuck/a.jpg: adb: device '(hidden)' not found",
                 "Unstuck/a.jpg: the phone was not connected",
+            ),
+            (
+                "Unstuck/a.jpg: it changed or came while files were being copied, so it is left for the next time",
+                "Unstuck/a.jpg: it changed during the copy. The next copy takes it along",
+            ),
+            (
+                "Unstuck/d/a.jpg: a folder on the way to it is a link",
+                "Unstuck/d/a.jpg: a folder that it is in is a link on one side, and nothing is copied through links",
+            ),
+            (
+                "Unstuck/a.jpg: there is a link or folder in its place",
+                "Unstuck/a.jpg: a link or a folder is in its place",
+            ),
+            (
+                "Unstuck/a.jpg: there is a link or folder in its place here",
+                "Unstuck/a.jpg: a link or a folder is in its place on this computer",
+            ),
+            (
+                "Unstuck/A.jpg: there is Unstuck/a.jpg too, and the names differ only in capitals",
+                "Unstuck/A.jpg: rename this file or the other one, because their names differ only in capital letters: Unstuck/a.jpg",
+            ),
+            (
+                "Unstuck/a.jpg: it could not get its place",
+                "Unstuck/a.jpg: it arrived on the phone but could not be put in its place",
+            ),
+            // The program says more in a second line, which nobody reads.
+            (
+                "Unstuck/a.jpg: mv: bad '/sdcard/Unstuck/a.jpg': Permission denied",
+                "Unstuck/a.jpg: it arrived on the phone but could not be put in its place",
+            ),
+            (
+                "Unstuck/a.jpg: mv: bad '/sdcard/Unstuck/a.jpg': No space left on device",
+                "Unstuck/a.jpg: there was not enough space",
             ),
             (
                 "Unstuck/a.jpg: cat: write error: No space left on device",

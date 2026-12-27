@@ -22,7 +22,7 @@ use record::Record;
 use sides::{Look, Sides};
 use tree::Tree;
 pub use trouble::Trouble;
-pub(crate) use trouble::{cannot_check, odd_reason, trouble};
+pub(crate) use trouble::{cannot_check, left_out_because, odd_reason, trouble};
 
 /// How often to look whether a copy goes on, and whether there is space. That is asked of the phone, too.
 const LOOK: Duration = Duration::from_secs(5);
@@ -541,6 +541,7 @@ pub(crate) mod tests {
                 env: vec![],
                 path: None,
                 serial: Some("SERIAL1".into()),
+                blocked: Vec::new,
             }
         }
 
@@ -1074,6 +1075,29 @@ pub(crate) mod tests {
             }
             assert!(!new.exists());
         }
+    }
+
+    /// The files that were copied since the record was written are in a second one, a line for each.
+    #[test]
+    fn what_was_noted_line_by_line_is_forgotten_too() {
+        let sides = Fake::default();
+        let notes = sides.folder.join(NOTES);
+        let [lines, new] = ["lines", "new"].map(|other| notes.with_extension(other));
+        let write = |file: &Path| std::fs::write(file, "\"/x\"\n").unwrap();
+        note(&sides.folder, &["a"]);
+        write(&lines);
+        write(&new);
+        assert!(!Record::begin(&sides.folder, true).unwrap().is_anew);
+        assert!(notes.exists() && lines.exists(), "the engine reads both");
+        let record = Record::begin(&sides.folder, false).unwrap();
+        assert!(record.is_anew);
+        assert!(!notes.exists() && !lines.exists() && !new.exists());
+        record.told();
+        // Alone it says nothing: the engine reads it only with the other one.
+        write(&lines);
+        assert!(!Record::begin(&sides.folder, true).unwrap().is_anew);
+        assert!(!Record::begin(&sides.folder, false).unwrap().is_anew);
+        assert!(!lines.exists());
     }
 
     #[test]

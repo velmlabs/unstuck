@@ -12,7 +12,10 @@ const PHONE_FULL: &str =
 const COMPUTER_FULL: &str =
     "This computer's disk is full: less than 100 MB is free. Make space on it and try once more.";
 const STOOD_STILL: &str = "Nothing moved for some minutes, so copying was ended. Files that have arrived whole stay. The one that was being copied starts over with the next copy.";
+const A_LINK: &str = "The shared folder, or a folder that it is in, is a link on the phone or on this computer. Nothing is copied through a link, so choose another folder.";
 const NO_SIGN: &str = "The phone did not say for 30 minutes whether the copy goes on, so it was ended. Files that have arrived whole stay. The one that was being copied starts over with the next copy.";
+
+const NOT_PLACED: &str = "it arrived on the phone but could not be put in its place";
 
 /// In MB, as the engine counts it: with what has to stay free.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -36,6 +39,8 @@ pub enum Trouble {
     StoodStill,
     /// Nor did the phone say whether it goes on.
     NoSign,
+    /// The shared folder or one above it, on one of the two.
+    ALink,
 }
 
 impl Trouble {
@@ -54,6 +59,7 @@ impl Trouble {
             Self::ComputerShort(space) => return short("This computer's disk", space),
             Self::StoodStill => STOOD_STILL,
             Self::NoSign => NO_SIGN,
+            Self::ALink => A_LINK,
         };
         text.into()
     }
@@ -81,6 +87,12 @@ fn does_not_fit(said: &str) -> Option<Trouble> {
 pub(crate) fn trouble(said: &str) -> Option<Trouble> {
     if let Some(space) = does_not_fit(said) {
         return Some(space);
+    }
+    if said
+        .trim_end()
+        .ends_with(" is a link, and nothing is written through one")
+    {
+        return Some(Trouble::ALink);
     }
     let has = |any: &[&str]| any.iter().any(|part| said.contains(part));
     // Only the last part is the reason: the names of files before it can be anything.
@@ -126,9 +138,8 @@ pub(crate) fn trouble(said: &str) -> Option<Trouble> {
 
 /// The file that was left out, and why, unless the program says that in plain words of its own.
 pub(crate) fn odd_reason(said: &str) -> Option<(&str, &str)> {
-    const PLAIN: [&str; 5] = [
+    const PLAIN: [&str; 4] = [
         "its name does not work on every system",
-        "there is a link or folder in its place here",
         // Also when it changed meanwhile.
         "it did not arrive whole",
         "it is gone again",
@@ -138,6 +149,40 @@ pub(crate) fn odd_reason(said: &str) -> Option<(&str, &str)> {
     let (file, reason) = said.split_once(": ")?;
     let is_plain = said.starts_with('"') || PLAIN.iter().any(|plain| reason.starts_with(plain));
     (!is_plain).then_some((file, reason))
+}
+
+/// Why one file was left out, in plain words. `None` when nobody knows this reason.
+pub(crate) fn left_out_because(reason: &str) -> Option<String> {
+    let twin = reason
+        .strip_prefix("there is ")
+        .and_then(|rest| rest.strip_suffix(" too, and the names differ only in capitals"));
+    if let Some(twin) = twin {
+        // What to do comes first, since a long text is cut.
+        return Some(format!("rename this file or the other one, because their names differ only in capital letters: {twin}"));
+    }
+    let known = [
+        (
+            "it changed or came while files were being copied",
+            "it changed during the copy. The next copy takes it along",
+        ),
+        (
+            "a folder on the way to it is a link",
+            "a folder that it is in is a link on one side, and nothing is copied through links",
+        ),
+        (
+            "there is a link or folder in its place here",
+            "a link or a folder is in its place on this computer",
+        ),
+        (
+            "there is a link or folder in its place",
+            "a link or a folder is in its place",
+        ),
+        ("it could not get its place", NOT_PLACED),
+        // The same, when the phone says why. Only the first line of it comes here.
+        ("mv: ", NOT_PLACED),
+    ];
+    let (_, plain) = known.iter().find(|(start, _)| reason.starts_with(start))?;
+    Some((*plain).into())
 }
 
 /// When the phone goes away or a disk is full on the way, the program leaves out files and still ends well.
