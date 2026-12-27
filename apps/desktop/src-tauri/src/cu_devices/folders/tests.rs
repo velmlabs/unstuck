@@ -701,6 +701,26 @@ fn the_shared_folder_is_opened_only_as_it_is_stored() {
 }
 
 #[test]
+fn a_mac_shows_the_folder_beside_others_and_never_opens_it() {
+    let here = Path::new("/photos/Unstuck/");
+    for (is_mac, expected) in [(true, "reveal"), (false, "open")] {
+        for works in [true, false] {
+            let used = std::cell::RefCell::new(vec![]);
+            let by = |way: &'static str| {
+                let used = &used;
+                move |folder: &Path| {
+                    used.borrow_mut().push((way, folder.to_path_buf()));
+                    works
+                }
+            };
+            let shown = show_folder(is_mac, here, by("open"), by("reveal"));
+            assert_eq!(shown, works);
+            assert_eq!(used.into_inner(), [(expected, here.to_path_buf())]);
+        }
+    }
+}
+
+#[test]
 fn copying_now_needs_a_phone_that_is_on_and_shares_something() {
     let rig = Rig::new("copy refused");
     let copy = || copy_now(&rig.app, PHONE);

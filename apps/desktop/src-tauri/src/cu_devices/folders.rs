@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::cu_copy::CopyError;
 use crate::cu_settings::MEDIA_CONSENT_VERSION;
-use crate::cu_storage::{cloud_sign, default_shared, identity, make_default, may_share, Cloud};
+use crate::cu_storage::{cloud_sign, default_shared, identity, make_default, may_share};
 use crate::windows::MAIN_WINDOW_LABEL;
 
 const BUSY: &str = "Wait until the agent is done.";
@@ -32,14 +32,6 @@ const CHOOSE_SHARED: &str = "Choose where the shared folder is kept";
 const CHOOSE_MEDIA: &str = "Choose a folder with photos and videos";
 const USE: &str = "Use this folder";
 const CANCEL: &str = "Cancel";
-
-/// A Mac starts a folder that is laid out like a program, which files from a phone could do. The Finder shows what is in
-/// it. `None` is what the system has for folders.
-const OPENS_FOLDERS: Option<&str> = if cfg!(target_os = "macos") {
-    Some("Finder")
-} else {
-    None
-};
 
 const MOST_MEDIA_FOLDERS: usize = 20;
 
@@ -437,6 +429,21 @@ fn open_shared<R: Runtime>(
     open(&here.join("")).then_some(()).ok_or(NOT_OPENED.into())
 }
 
+/// Both ways return whether it worked. A Mac could start a folder that is laid out like a program, which files from a
+/// phone could do, even when the Finder is asked to open it. So it only shows the folder, selected in the one around it.
+fn show_folder(
+    is_mac: bool,
+    folder: &Path,
+    open: impl FnOnce(&Path) -> bool,
+    reveal: impl FnOnce(&Path) -> bool,
+) -> bool {
+    if is_mac {
+        reveal(folder)
+    } else {
+        open(folder)
+    }
+}
+
 fn copy_now<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(), String> {
     let list = Phones::load(&data_dir(app)?)?;
     let phone = list.get(id).ok_or(NO_DEVICE)?;
@@ -553,8 +560,12 @@ pub async fn cu_storage_open_shared<R: Runtime>(
     device: String,
 ) -> Result<(), String> {
     let app = only_main(&window)?.clone();
-    let open = |folder: &Path| tauri_plugin_opener::open_path(folder, OPENS_FOLDERS).is_ok();
-    without_lock(move || open_shared(&app, &device, open)).await
+    let show = |folder: &Path| {
+        let open = |at: &Path| tauri_plugin_opener::open_path(at, None::<&str>).is_ok();
+        let reveal = |at: &Path| tauri_plugin_opener::reveal_item_in_dir(at).is_ok();
+        show_folder(cfg!(target_os = "macos"), folder, open, reveal)
+    };
+    without_lock(move || open_shared(&app, &device, show)).await
 }
 
 /// How it goes is told by `files` events.
