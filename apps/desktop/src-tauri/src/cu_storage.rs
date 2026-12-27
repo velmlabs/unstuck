@@ -26,6 +26,10 @@ const MOVED: &str = "The shared folder is a link to another place now. Choose th
 const NETWORK: &str = "This network path leads to a whole drive or back to this computer. Choose the folder where it really is.";
 const TWICE: &str =
     "Another phone already uses this folder, or one inside or around it. Choose another folder.";
+pub(crate) const IS_MEDIA: &str =
+    "This folder is a media folder, or is inside or around one. Choose another folder.";
+pub(crate) const IS_SHARED: &str =
+    "This folder is a shared folder, or is inside or around one. Choose another folder.";
 const PHONE_FOLDER: &str = "The folder on the phone can have plain letters, digits, spaces, - and _ in its name, and at most three levels, such as DCIM/Camera. It cannot be Android or a name that Windows keeps for itself.";
 /// In the home folder, with a folder for each phone.
 const OFFERED: &str = "Unstuck";
@@ -842,21 +846,40 @@ pub fn check_phone_folder(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Others count while they are off too: they may be turned on again. Capitals never make a difference here, since a
-/// disk may ignore them on every system. Nor does it make one whether `é` is written as one character or as two.
+/// Others count while they are off too: they may be turned on again.
 pub fn check_not_shared_twice(mine: &Shared, others: &[Shared]) -> Result<(), String> {
+    check_apart(&mine.here(), &paths(others), TWICE)
+}
+
+/// What comes from a phone is not meant for the AI model, and photos for a goal are not meant for the phone.
+pub fn check_not_media(mine: &Shared, media: &[PathBuf]) -> Result<(), String> {
+    check_apart(&mine.here(), media, IS_MEDIA)
+}
+
+/// The other way round.
+pub fn check_not_shared(media: &Path, shared: &[Shared]) -> Result<(), String> {
+    check_apart(media, &paths(shared), IS_SHARED)
+}
+
+fn paths(shared: &[Shared]) -> Vec<PathBuf> {
+    shared.iter().map(Shared::here).collect()
+}
+
+/// Capitals never make a difference here, since a disk may ignore them on every system. Nor does it make one whether `é` is
+/// written as one character or as two.
+fn check_apart(mine: &Path, others: &[PathBuf], why: &str) -> Result<(), String> {
     let names = |path: &Path| -> Vec<_> {
         let nfc = ComposingNormalizerBorrowed::new_nfc();
         let same = |name: &String| nfc.normalize(&without_capitals(name)).into_owned();
         parts_here(path).iter().map(same).collect()
     };
-    let here = mine.here();
-    let look = in_time(&mine.here(), "follow", PATIENCE, move || follow(&here));
+    let here = mine.to_path_buf();
+    let look = in_time(mine, "follow", PATIENCE, move || follow(&here));
     let mine = names(&look.ok_or(NO_ANSWER)??.1);
-    for other in at_once(others, |other| real(&other.here())) {
+    for other in at_once(others, |other| real(other)) {
         let other = names(&other);
         if mine.starts_with(&other) || other.starts_with(&mine) {
-            return Err(TWICE.into());
+            return Err(why.into());
         }
     }
     Ok(())

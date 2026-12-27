@@ -22,7 +22,9 @@ use crate::cu_settings::{
     text, write_copy_settings, write_engine_settings, CuSettings, CuSwitch, Target,
     CONSENT_VERSION, MOST_MB, NO_PROGRAM,
 };
-use crate::cu_storage::{at_once, check_there, cloud_of, Checked, Cloud, Places, Shared, Storage};
+use crate::cu_storage::{
+    at_once, check_not_media, check_there, cloud_of, Checked, Cloud, Places, Shared, Storage,
+};
 use crate::devices::clean_name;
 use crate::secrets::SecretsState;
 use crate::settings::write_atomic;
@@ -117,7 +119,16 @@ type Folders = Vec<(String, Storage)>;
 fn shared_of(folders: &Folders, id: &str, places: &Places) -> Result<Checked, String> {
     let mine = folders.iter().find(|(phone, _)| phone == id);
     let (_, storage) = mine.ok_or(NO_DEVICE)?;
-    storage.check_shared(places, &shared_of_others(folders, id))
+    let checked = storage.check_shared(places, &shared_of_others(folders, id))?;
+    if let Some(shared) = &checked.shared {
+        check_not_media(shared, &media_of_all(folders))?;
+    }
+    Ok(checked)
+}
+
+fn media_of_all(folders: &Folders) -> Vec<PathBuf> {
+    let media = folders.iter().flat_map(|(_, storage)| &storage.media);
+    media.cloned().collect()
 }
 
 fn shared_of_others(folders: &Folders, id: &str) -> Vec<Shared> {
@@ -2751,20 +2762,22 @@ pub(crate) mod tests {
             let folder = Folder::agreed("odd names");
             let id = folder.add("SERIAL1", "Phone").unwrap();
             let odd = folder.home(name);
+            // One folder cannot be both.
+            let media = folder.home(&format!("media {name}"));
             let storage = Storage {
                 shared: Some(Shared {
                     on: true,
                     parent: odd.clone(),
                     on_phone: "Unstuck".into(),
                 }),
-                media: vec![odd.clone()],
+                media: vec![media.clone()],
             };
             save_storage(&folder.0, &id, storage.clone());
             assert_eq!(folder.phone(&id).storage, storage);
             folder.prepare_again(&id);
             let copy = folder.write_copy(&id).unwrap().unwrap();
             let engine = folder.toml(&id);
-            assert_eq!(engine["files"]["from"][0].as_str(), odd.to_str());
+            assert_eq!(engine["files"]["from"][0].as_str(), media.to_str());
             assert_eq!(
                 engine["rules"]["apps"][0].as_str(),
                 Some("(no app ticked yet)")
@@ -2774,7 +2787,7 @@ pub(crate) mod tests {
             assert_eq!(read["files"]["folder"].as_str(), odd.to_str());
             assert!(!media_changed(&folder.places(), &id).unwrap());
             let shown = folder.list().unwrap()[1].storage.clone().unwrap();
-            assert_eq!(shown.media[0].folder, odd.to_str().unwrap());
+            assert_eq!(shown.media[0].folder, media.to_str().unwrap());
             assert_eq!(shown.media[0].problem, None);
             let Some(program) = real_engine() else {
                 continue;

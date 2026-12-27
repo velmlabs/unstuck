@@ -9,13 +9,14 @@ use tauri::async_runtime::block_on;
 use tauri::Listener;
 
 #[cfg(target_os = "linux")]
-use super::super::tests::{adb_of, real_engine};
+use super::super::tests::real_engine;
 #[cfg(unix)]
-use super::super::tests::{has_node, Page};
+use super::super::tests::{adb_of, has_node, Page};
 use super::super::tests::{save_phone, save_storage, PHONE};
 use super::*;
 use crate::computer_use::{lock, CU_EVENT_NAME};
 use crate::cu_storage::tests::Hanging;
+use crate::cu_storage::{IS_MEDIA, IS_SHARED};
 use crate::test_app::{until, TestApp};
 
 const OTHER: &str = "phone-0000000b";
@@ -491,10 +492,12 @@ fn a_cloud_folder_is_used_only_after_the_person_was_told() {
     assert_eq!(rig.file(), before);
 
     assert_eq!(rig.choose(&picks(true)), Ok(true));
-    assert_eq!(rig.add(&picks(true)), Ok(true));
+    let other = rig.home.make("Dropbox/Media");
+    let person = Person::picks(&other).says(true);
+    assert_eq!(rig.add(&person), Ok(true));
     let storage = rig.storage(PHONE);
     assert_eq!(storage.shared, Some(shared(&photos, false)));
-    assert_eq!(storage.media, std::slice::from_ref(&photos));
+    assert_eq!(storage.media, [other]);
     // Also when it is turned on: nobody knows whether it was in the cloud when it was chosen.
     let person = nobody().says(false);
     assert_eq!(rig.share(true, &person), Ok(false));
@@ -562,7 +565,7 @@ fn a_folder_that_is_another_one_by_now_is_not_used() {
         point(from);
         let change = Change::Folder(link.clone());
         let (_, seen) = change.look(&list, PHONE, &places, false).unwrap();
-        let media = look_at_media(&link, &places).unwrap();
+        let media = look_at_media(&list, &link, &places).unwrap();
         point(to);
         let saved = save_change(&rig.app, PHONE, &change, &seen);
         assert_eq!(saved, Err(CHANGED.into()), "{from} {to}");
@@ -572,7 +575,7 @@ fn a_folder_that_is_another_one_by_now_is_not_used() {
         // As it was, it is saved.
         point(from);
         assert_eq!(change.look(&list, PHONE, &places, false).unwrap().1, seen);
-        assert_eq!(look_at_media(&link, &places).unwrap(), media);
+        assert_eq!(look_at_media(&list, &link, &places).unwrap(), media);
     }
 }
 
@@ -679,6 +682,58 @@ fn the_first_media_folder_needs_an_agreement_of_its_own() {
     list.media_consent_version = MEDIA_CONSENT_VERSION - 1;
     list.save(&app.data_dir).unwrap();
     assert_eq!(add(nobody()), Err(NO_MEDIA_CONSENT.into()));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_is_never_both_shared_and_a_media_folder() {
+    let rig = Rig::new("both");
+    let phone = rig.home.make("Phone");
+    let photos = rig.home.make("Phone/Unstuck/Photos");
+    let other = rig.home.make("Other");
+    let link = rig.home.0.join("link");
+    std::os::unix::fs::symlink(&photos, &link).unwrap();
+    let is_media = Err(IS_MEDIA.to_string());
+    let is_shared = Err(IS_SHARED.to_string());
+
+    // The one that is there first counts, on or off, also for another phone, and links are followed.
+    for on in [true, false] {
+        for sharing in [PHONE, OTHER] {
+            let storage = Storage {
+                shared: Some(shared(&phone, on)),
+                media: vec![],
+            };
+            save_storage(&rig.app.data_dir, sharing, storage);
+            let before = rig.file();
+            for folder in [&photos, &link, &phone, &phone.join("Unstuck")] {
+                assert_eq!(rig.add(&Person::picks(folder)), is_shared, "{folder:?}");
+            }
+            assert_eq!(rig.file(), before);
+            save_storage(&rig.app.data_dir, sharing, Storage::default());
+        }
+    }
+    for with_media in [PHONE, OTHER] {
+        for media in [&photos, &phone] {
+            let storage = |shared| Storage {
+                shared,
+                media: vec![media.clone()],
+            };
+            save_storage(&rig.app.data_dir, with_media, storage(None));
+            let before = rig.file();
+            assert_eq!(rig.choose(&Person::picks(&phone)), is_media, "{media:?}");
+            assert_eq!(rig.file(), before);
+            // One beside them.
+            assert_eq!(rig.choose(&Person::picks(&other)), Ok(true));
+            save_storage(&rig.app.data_dir, with_media, Storage::default());
+            save_storage(&rig.app.data_dir, PHONE, Storage::default());
+        }
+    }
+    // Both from before this was checked: nothing is copied, and the page says why.
+    rig.set(Some(shared(&phone, true)), &[&photos]);
+    let list = Phones::load(&rig.app.data_dir).unwrap();
+    let places = places(&rig.app).unwrap();
+    let refused = shared_of(&list.folders(), PHONE, &places).err();
+    assert_eq!(refused, is_media.err());
 }
 
 #[test]

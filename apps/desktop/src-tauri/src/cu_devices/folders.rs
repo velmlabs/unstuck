@@ -13,7 +13,10 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::cu_copy::CopyError;
 use crate::cu_settings::{forget_copied, MEDIA_CONSENT_VERSION};
-use crate::cu_storage::{cloud_sign, default_shared, identity, make_default, may_share};
+use crate::cu_storage::{
+    check_not_media, check_not_shared, cloud_sign, default_shared, identity, make_default,
+    may_share,
+};
 use crate::windows::MAIN_WINDOW_LABEL;
 
 const BUSY: &str = "Wait until the agent is done.";
@@ -192,7 +195,9 @@ impl Change {
         if make && matches!(self, Self::TurnOn) {
             make_default(&shared, places)?;
         }
-        let shared = may_share(&shared, places, &shared_of_others(&list.folders(), id))?;
+        let folders = list.folders();
+        let shared = may_share(&shared, places, &shared_of_others(&folders, id))?;
+        check_not_media(&shared, &media_of_all(&folders))?;
         let here = shared.here();
         let mut cloud = cloud_sign(&here, places)?;
         if matches!(self, Self::OnPhone(_)) {
@@ -354,16 +359,18 @@ async fn add_media<R: Runtime>(
         return Ok(false);
     };
     let phone = id.clone();
-    alone_in_background(app.clone(), move |app| {
-        may_add_media(&may_change(app, &phone)?, &phone)
-    })
-    .await?;
+    let may_add = move |app: &AppHandle<R>| {
+        let list = may_change(app, &phone)?;
+        may_add_media(&list, &phone)?;
+        Ok(list)
+    };
+    let list = alone_in_background(app.clone(), may_add).await?;
     let picked = answer_of(|answer| dialogs.pick(CHOOSE_MEDIA, answer)).await;
     let Some(folder) = picked.flatten() else {
         return Ok(false);
     };
     let (places, picked) = (places(app)?, folder.clone());
-    let seen = without_lock(move || look_at_media(&picked, &places)).await?;
+    let seen = without_lock(move || look_at_media(&list, &picked, &places)).await?;
     if !wants(dialogs, seen.1, media_text).await {
         return Ok(false);
     }
@@ -373,8 +380,14 @@ async fn add_media<R: Runtime>(
 }
 
 /// The real path, and the service that keeps it.
-fn look_at_media(folder: &Path, places: &Places) -> Result<(PathBuf, Option<Cloud>), String> {
+fn look_at_media(
+    list: &Phones,
+    folder: &Path,
+    places: &Places,
+) -> Result<(PathBuf, Option<Cloud>), String> {
     let folder = check_there(folder, places)?;
+    // Those of all phones: no id is empty.
+    check_not_shared(&folder, &shared_of_others(&list.folders(), ""))?;
     let cloud = cloud_sign(&folder, places)?;
     Ok((folder, cloud))
 }
@@ -388,7 +401,7 @@ fn save_media<R: Runtime>(
 ) -> Result<(), String> {
     change_media(app, id, |list| {
         may_add_media(list, id)?;
-        let now = look_at_media(picked, &places(app)?)?;
+        let now = look_at_media(list, picked, &places(app)?)?;
         if now != *seen {
             return Err(CHANGED.into());
         }
