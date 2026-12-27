@@ -38,6 +38,18 @@ const QUESTION_WORDS: [&str; 2] = ["(approved by the owner", "the owner is neede
 const BY_PERMISSION: &str = " (approved by the owner in a standing permission)";
 /// Parts of words with which the result can tell that one was used.
 const PERMISSION_WORDS: [&str; 6] = ["permit", "permiss", "approv", "allow", "izin", "setuju"];
+/// How the engine begins the lines after an approval that was given. After a refused one there is no such line.
+const APPROVED_LINES: [&str; 2] = ["You allowed: ", "The approval no longer counts: "];
+/// With these the engine says that something was copied, by the person or by a step.
+const COPIED_WORDS: [&str; 5] = [
+    "had copied",
+    "owner copied",
+    "you copied",
+    "was copied",
+    "clipboard",
+];
+/// Parts of words with which the model can say that too, once it was told.
+const COPIED_PARTS: [&str; 6] = ["copi", "copy", "paste", "salin", "tempel", "papan klip"];
 /// The engine cuts its lines here, without a sign.
 const LINE_CHARS: usize = 400;
 /// It cuts written answers here, also without a sign.
@@ -57,7 +69,7 @@ const BEFORE_ACTIONS: [&str; 3] = [
 const AFTER_ACTIONS: [&str; 2] = [" (nothing visible changed)", " (this only selected it)"];
 const RESULT_HIDDEN: &str =
     "The computer shows how it ended: that repeats a question for a person.";
-/// Says nothing of a question, since there was none.
+/// Says nothing of a question, since there was none, and not what is kept from the agent.
 const RESULT_PERMITTED: &str = "The computer shows how it ended.";
 const RESULT_ANSWERED: &str =
     "The computer shows how it ended: there was a question for a person on the way.";
@@ -210,8 +222,14 @@ struct Running {
     typed: Vec<String>,
     /// A question of it was closed, maybe with an answer in words. What the engine says from then on can repeat that in other words.
     answered: bool,
+    /// An approval was closed, and the engine has not said that it was given.
+    undecided: bool,
+    /// An approval was refused, or nobody answered it. The result can tell what it was about in other words.
+    refused: bool,
     /// A permission was used for it.
     permitted: bool,
+    /// The engine has said something about what was copied.
+    copied: bool,
     /// The engine could not be told to stop, so it has to be told again.
     stop_again: bool,
     stop_asked: bool,
@@ -457,6 +475,9 @@ impl RemoteControl {
             typed: vec![],
             answered: false,
             permitted: false,
+            undecided: false,
+            refused: false,
+            copied: false,
             stop_again: false,
             stop_asked: false,
             shown: false,
@@ -746,12 +767,15 @@ impl RemoteControl {
         };
         // The engine may not have come to say that it was answered.
         let answered = question.answered || how != "timed_out";
-        if let Some(running) = self
-            .running
-            .as_mut()
-            .filter(|_| question.kind == "question")
-        {
-            running.answered |= answered;
+        if let Some(running) = &mut self.running {
+            match question.kind.as_str() {
+                "question" => running.answered |= answered,
+                // Without a word from the engine, the one before was refused as well.
+                "approval" if how != "cancelled" => {
+                    running.refused |= std::mem::replace(&mut running.undecided, true);
+                }
+                _ => {}
+            }
         }
         self.to_phones(
             &json!({ "t": "question_closed", "device": THIS_COMPUTER, "question": question.id, "how": how }),
@@ -786,6 +810,10 @@ impl RemoteControl {
         self.remember_typed(text);
         if let Some(running) = &mut self.running {
             running.permitted |= cu_permits::is_use(text);
+            running.copied |= has_any(text, &COPIED_WORDS);
+            if APPROVED_LINES.iter().any(|line| text.starts_with(line)) {
+                running.undecided = false;
+            }
         }
         let Some(running) = self.running.as_ref().filter(|r| r.sent) else {
             return vec![];
@@ -842,9 +870,13 @@ impl RemoteControl {
         m["goal"] = running.goal.id.clone().into();
         let mut for_agent = m.clone();
         let text = m["text"].as_str();
-        if running.answered {
+        if running.answered || running.refused || running.undecided {
             for_agent["text"] = RESULT_ANSWERED.into();
-        } else if text.is_some_and(|text| running.tells_of_permission(text)) {
+        } else if text.is_some_and(|text| {
+            running.tells_of_permission(text)
+                || running.tells_of_copied(text)
+                || tells_a_place(text)
+        }) {
             for_agent["text"] = RESULT_PERMITTED.into();
         } else if text.is_some_and(|text| running.hides(text)) {
             for_agent["text"] = RESULT_HIDDEN.into();
@@ -1187,6 +1219,12 @@ impl Running {
         self.permitted && PERMISSION_WORDS.iter().any(|part| result.contains(part))
     }
 
+    /// Nor that the person had copied something.
+    fn tells_of_copied(&self, result: &str) -> bool {
+        let result = result.to_lowercase();
+        has_any(&result, &COPIED_WORDS) || self.copied && has_any(&result, &COPIED_PARTS)
+    }
+
     /// What the agent of this goal gets to know of a line. `None` for all lines that are not known to be harmless. A step
     /// that a permission covers looks like any other.
     fn for_agent(&self, text: &str) -> Option<String> {
@@ -1196,7 +1234,8 @@ impl Running {
             Some(goal) => {
                 (!goal.is_empty() && self.goal.text.starts_with(goal)).then(|| text.to_string())?
             }
-            None => harmless(text).filter(|shown| !self.repeats_typed(shown, text))?,
+            None => harmless(text)
+                .filter(|shown| !self.repeats_typed(shown, text) && !tells_a_place(shown))?,
         };
         if !self.answered {
             return (!self.hides(text)).then_some(shown);
@@ -1209,6 +1248,30 @@ impl Running {
         };
         Some(neutral.into())
     }
+}
+
+fn has_any(text: &str, words: &[&str]) -> bool {
+    words.iter().any(|word| text.contains(word))
+}
+
+/// Whether there is the path of a file in it, or the serial of a phone as `adb` names it.
+fn tells_a_place(text: &str) -> bool {
+    let is_between = |c: char| c.is_whitespace() || "\"'`“”‘’()[]<>,;:=".contains(c);
+    has_any(text, &["file://", "content://", "\\\\", "emulator-"])
+        || text.split(is_between).any(|word| {
+            let folder = word.strip_prefix('/').and_then(|rest| rest.split_once('/'));
+            word == "adb"
+                || word.starts_with("~/")
+                || folder.is_some_and(|(folder, _)| !folder.is_empty())
+        })
+        // The letter of a drive.
+        || text.match_indices(':').any(|(at, _)| {
+            let mut before = text[..at].chars().rev();
+            let is_drive = before.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && !before.next().is_some_and(char::is_alphanumeric);
+            let after = &text[at + 1..];
+            is_drive && (after.starts_with('\\') || after.starts_with('/') && !after.starts_with("//"))
+        })
 }
 
 /// Whether `text` ends with the beginning of `hidden`.
@@ -2010,6 +2073,123 @@ pub(crate) mod tests {
         let over = c.engine_event(&result(false, why));
         assert_eq!(said(&over, "a")[0]["text"], RESULT_HIDDEN);
         assert_eq!(said(&over, "p")[0]["text"], why);
+    }
+
+    /// The result can tell in other words what was asked.
+    #[test]
+    fn after_a_refused_approval_an_agent_gets_no_result() {
+        let text = "Rina was not told about the 40 euros.";
+        let allowed = Some("You allowed: tap \"Send\"");
+        let void = Some("The approval no longer counts: the screen changed");
+        // How each approval was closed, and what the engine said next.
+        for (approvals, shown) in [
+            (vec![("answered", None)], RESULT_ANSWERED),
+            (vec![("resolved", None)], RESULT_ANSWERED),
+            (vec![("timed_out", None)], RESULT_ANSWERED),
+            (
+                vec![("answered", None), ("answered", allowed)],
+                RESULT_ANSWERED,
+            ),
+            (
+                vec![("answered", allowed), ("answered", None)],
+                RESULT_ANSWERED,
+            ),
+            (vec![("answered", allowed), ("answered", allowed)], text),
+            (vec![("answered", void)], text),
+            // The goal was stopped, so nobody refused it.
+            (vec![("cancelled", None)], text),
+        ] {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            for (how, next) in &approvals {
+                c.engine_event(&approval("q1"));
+                c.engine_event(&closed("q1", how));
+                if let Some(next) = next {
+                    c.engine_event(&line(next));
+                }
+            }
+            let over = c.engine_event(&result(false, text));
+            assert_eq!(said(&over, "a")[0]["text"], shown, "{approvals:?}");
+            assert_eq!(said(&over, "p")[0]["text"], text);
+            // Only for that goal.
+            start(&mut c, "a", "goal-0002");
+            let over = c.engine_event(&result(true, text));
+            assert_eq!(said(&over, "a")[0]["text"], text);
+        }
+    }
+
+    #[test]
+    fn an_agent_does_not_learn_that_the_person_had_copied_something() {
+        let end = |before: Option<&str>, text: &str| {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            for text in before {
+                let effects = c.engine_event(&line(text));
+                assert!(said(&effects, "a").is_empty(), "{text}");
+            }
+            let over = c.engine_event(&result(false, text));
+            assert_eq!(said(&over, "p")[0]["text"], text);
+            said(&over, "a")[0]["text"].as_str().unwrap().to_string()
+        };
+        // As `clip.rs` of the engine says it.
+        for text in [
+            "a step put in what the owner had copied themselves; it was taken back. This task may not use it, so it ended here",
+            "a step put in what the owner had copied themselves; it may still be there. This task may not use it, so it ended here",
+            "a step put in what the owner had copied themselves; it was taken back, and then something else was copied",
+            "Nothing was copied in this task. Use the button that copies it first. What the owner copied themselves is not available to this goal.",
+            "What was copied is marked as secret, so it is not used.",
+            "The clipboard holds no text that may be used.",
+        ] {
+            assert_eq!(end(None, text), RESULT_PERMITTED, "{text}");
+        }
+        // The model can say it in its own words after it was told.
+        let told = "Not done: What the owner copied themselves is not available to this goal.";
+        for text in [
+            "I could not paste the text that is there.",
+            "Teks yang disalin pemilik tidak tersedia.",
+        ] {
+            assert_eq!(end(Some(told), text), RESULT_PERMITTED, "{text}");
+            assert_eq!(end(None, text), text);
+        }
+        let other = "The note is open.";
+        assert_eq!(end(Some(told), other), other);
+    }
+
+    #[test]
+    fn an_agent_gets_no_path_and_no_serial() {
+        let told = |text: &str| {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            let did = said(&c.engine_event(&line(&format!("Did: tap \"{text}\""))), "a");
+            let over = c.engine_event(&result(true, text));
+            (
+                did.len(),
+                said(&over, "a")[0]["text"].as_str().unwrap().to_string(),
+            )
+        };
+        for text in [
+            "Saved as /home/rina/Notes/a.txt",
+            "Saved in (/Users/Rina Example/Notes).",
+            "It is in ~/Notes",
+            "file=/tmp/x",
+            "Saved as C:\\Users\\Rina\\a.txt",
+            "Saved as D:/Notes/a.txt",
+            "\\\\server\\share",
+            "open file:///home/rina/a.txt",
+            "content://media/1",
+            "adb: device 'R58N123' not found",
+            "emulator-5554 is offline",
+        ] {
+            assert_eq!(told(text), (0, RESULT_PERMITTED.into()), "{text}");
+        }
+        for text in [
+            "The page https://example.com/a/b is open",
+            "It costs 3/4 of that, and/or less, from 10/12/2026",
+            "At 10:20: done / closed",
+            "Read the badbooks",
+        ] {
+            assert_eq!(told(text), (1, text.into()), "{text}");
+        }
     }
 
     #[test]
@@ -2966,6 +3146,16 @@ pub(crate) mod tests {
             "Did: the phone's cameras see this now: a.jpg",
             "Did: switch Wi-Fi on (approved by the owner)",
             "Did: set \"Volume\" to 30",
+            "Did: took a picture of the screen and kept it as a.png",
+            "Did: recorded the screen for 5 s with sound, and kept it as a.mp4",
+            "Did: the screen is being recorded from here on, for 60 s at most",
+            "Did: read the notifications: Rina: Hello",
+            "Did: brought notes to the front, whose notification says \"Hello\"",
+            "Did: used what was copied: \"code 4471\"",
+            "Did: a step put in what the owner had copied themselves; it was taken back. The owner then allowed it",
+            "Did: made a.mp4 from what others posted (Rina)",
+            "a step put in what the owner had copied themselves; it was taken back",
+            "Stopped: a step put in what the owner had copied themselves; it was taken back",
             "Did: watched 3 posts",
             "Did: listened to \"Song\": it fits 80%, singing 10%",
             "Did: sent 1 of 2 watched posts to sheet, for \"offers\"",
@@ -3214,6 +3404,7 @@ pub(crate) mod tests {
         start(&mut c, "a", "goal-0002");
         c.engine_event(&approval("q2"));
         c.engine_event(&closed("q2", "answered"));
+        c.engine_event(&line("You allowed: tap \"Send\""));
         assert_eq!(
             said(&c.engine_event(&line("Did: open notes")), "a")[0]["text"],
             "Did: open notes"
