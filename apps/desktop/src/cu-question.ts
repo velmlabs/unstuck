@@ -1,6 +1,6 @@
 // The question that a window of its own asks for computer use: an approval, or something only the person can do.
 import { useEffect, useState } from 'react';
-import { startedBy, type CuHub, type CuState } from './computer-use';
+import { startedBy, type CuBridge, type CuHub, type CuState } from './computer-use';
 import { isPlan6Event, type Plan6Closed, type Plan6ToApp } from './plan6';
 
 /** The engine calls itself plan6, a name that the person has not seen anywhere else. */
@@ -125,8 +125,11 @@ export function useCuQuestion<L extends CuWindowLabel>(label: L, hub: CuHub, win
 /** The window can appear, or change its question, under a click meant for something else. Too soon to be an answer. */
 export const ANSWER_AFTER_MS = 800;
 
-/** Sends one answer at a time, not at once after the question appeared, and says why when it could not be sent. */
-export function useCuAnswer() {
+/** What the engine says when it does not take an answer. A question that is still open can then be answered again. */
+const REFUSALS = ['bad_message', 'too_late'];
+
+/** Sends one answer at a time, not at once after the question appeared, and says why when it did not count. */
+export function useCuAnswer(bridge: CuBridge, refused = 'Your answer did not count.') {
   const [ready, setReady] = useState(false);
   const [sent, setSent] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -136,6 +139,16 @@ export function useCuAnswer() {
     return () => clearTimeout(timer);
   }, []);
 
+  useEffect(
+    () =>
+      bridge.onEvent((event) => {
+        if (!sent || event.t !== 'error' || !REFUSALS.includes(event.error)) return;
+        setSent(false);
+        setError(refused);
+      }),
+    [bridge, sent, refused],
+  );
+
   async function answer(send: () => Promise<void>): Promise<void> {
     if (!ready || sent) return;
     setSent(true);
@@ -144,7 +157,7 @@ export function useCuAnswer() {
       await send();
     } catch (err) {
       setSent(false);
-      setError(err instanceof Error ? err.message : String(err));
+      setError(`Your answer could not be sent. ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 

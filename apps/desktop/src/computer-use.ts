@@ -1,7 +1,7 @@
 // UI bridge between the `plan6` event stream of the computer-use engine and Desktop app state.
 import type { TauriIpcDeps } from './bridge';
 import type { LiveInput } from './live-input';
-import { isPlan6Event, type AppToPlan6, type Plan6App, type Plan6ToApp } from './plan6';
+import { isPlan6Event, type AppToPlan6, type Plan6App, type Plan6Permit, type Plan6ToApp } from './plan6';
 
 /** Made by the app itself when the engine ends because its settings are wrong. */
 export interface CuSettingsError {
@@ -10,10 +10,20 @@ export interface CuSettingsError {
   detail: string;
 }
 
+/** Made by the app itself. `list`: the engine can't read it. `keep`: a step was allowed, but only once. `ended`: the engine does not run. */
+export interface CuPermitsError {
+  t: 'permits_error';
+  about: 'list' | 'keep' | 'ended';
+  detail: string;
+}
+
+/** Something that is done without asking. Rust adds the name of its agent, null for the person's own goals. */
+export type CuPermit = Plan6Permit & { name?: string | null };
+
 /** Rust adds this to a status with a goal, to a question and to a result. A name is the one in the list of devices on this computer. */
 export type CuOwner = { kind: 'desktop' } | { kind: 'device'; name: string };
 
-export type CuEvent = (Plan6ToApp & { owner?: CuOwner }) | CuSettingsError;
+export type CuEvent = (Exclude<Plan6ToApp, { t: 'permits' }> & { owner?: CuOwner }) | { t: 'permits'; permits: CuPermit[] } | CuSettingsError | CuPermitsError;
 
 /** The name of the device that started the goal, null for the person at this computer, undefined when nothing says it. */
 export function startedBy(event: object): string | null | undefined {
@@ -45,6 +55,10 @@ export interface CuState {
   pausedByTakeover: boolean;
   /** The apps were asked for and have not come yet. The engine does nothing else in that time. */
   appsAsked: boolean;
+  /** What is allowed for good, or why that can't be shown. Null as long as the engine has not said that it knows such a thing. */
+  permits: { list: CuPermit[] } | { missing: 'list' | 'ended'; detail: string } | null;
+  /** Why something was allowed only once and not for good. Until the person has read it. */
+  notKept: string | null;
 }
 
 export const MAX_CU_ACTIVITY = 200;
@@ -64,6 +78,8 @@ export function createCuState(): CuState {
     resuming: null,
     pausedByTakeover: false,
     appsAsked: false,
+    permits: null,
+    notKept: null,
   };
 }
 
@@ -119,6 +135,12 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
       };
     case 'apps':
       return { ...state, apps: event.apps, appsAsked: false };
+    case 'permits':
+      return { ...state, permits: { list: event.permits } };
+    case 'permits_error':
+      return event.about === 'keep'
+        ? { ...state, notKept: event.detail }
+        : { ...state, permits: { missing: event.about, detail: event.detail } };
     case 'error':
       return {
         ...state,
@@ -158,8 +180,9 @@ export interface CuHubTransport {
 
 function isCuEvent(v: unknown): v is CuEvent {
   if (isPlan6Event(v)) return true;
-  const e = v as Partial<CuSettingsError> | null | undefined;
-  return e?.t === 'error' && e.error === 'settings' && typeof e.detail === 'string';
+  const e = v as Partial<CuSettingsError | CuPermitsError> | null | undefined;
+  if (typeof e?.detail !== 'string') return false;
+  return e.t === 'permits_error' ? ['list', 'keep', 'ended'].includes(e.about!) : e.t === 'error' && e.error === 'settings';
 }
 
 /** Rust sends `{ device, …event }`, with the kind of device that a status names in `platform`. */
@@ -224,7 +247,12 @@ export interface CuBridge {
   drawn(n: number): Promise<void>;
   /** Each picture once. */
   onPicture(cb: (picture: CuPicture) => void): () => void;
-  approve(id: string, decision: 'once' | 'deny'): Promise<void>;
+  /** `most` is how often a day it may then be done without asking, for `always` only. */
+  approve(id: string, ...decision: ['once' | 'deny'] | ['always', number]): Promise<void>;
+  /** Asks for the list of what is allowed for good. */
+  askPermits(): Promise<void>;
+  removePermit(id: number): Promise<void>;
+  dismissNotKept(): void;
   answer(id: string, reply: { text: string } | { outcome: 'done' | 'cant_solve' }): Promise<void>;
 }
 
@@ -234,6 +262,10 @@ export interface CuBridgeOptions {
   /** Looks again for a device that is not connected, while somebody waits for its picture. */
   looksAgain?: boolean;
 }
+
+/** How often a day something that is allowed for good can be done at most. */
+export const MOST_A_DAY = 200;
+export const isMost = (n: number | undefined): n is number => Number.isInteger(n) && n! >= 1 && n! <= MOST_A_DAY;
 
 const LOOK_AGAIN_MS = 3000;
 
@@ -524,11 +556,17 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
         if (event.t === 'picture') cb(event);
       }),
 
-    async approve(id, decision): Promise<void> {
-      // There is no "always": every action is asked for on its own.
-      if (decision !== 'once' && decision !== 'deny') throw new Error("decision must be 'once' or 'deny'");
+    async approve(id, decision, most?: number): Promise<void> {
+      if (decision === 'always') {
+        if (!isMost(most)) throw new Error(`It must be a number from 1 to ${MOST_A_DAY}.`);
+        return transport.send({ t: 'approve', id, decision, most });
+      }
+      if (decision !== 'once' && decision !== 'deny') throw new Error("decision must be 'once', 'always' or 'deny'");
       await transport.send({ t: 'approve', id, decision });
     },
+    askPermits: () => transport.send({ t: 'permits' }),
+    removePermit: (id) => transport.send({ t: 'permit_remove', id }),
+    dismissNotKept: () => setState({ ...state, notKept: null }),
 
     async answer(id, reply): Promise<void> {
       await waitFor(inputSent);

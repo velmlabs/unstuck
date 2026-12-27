@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { StartedBy } from '../components/StartedBy';
-import type { CuBridge, CuHub } from '../computer-use';
+import { isMost, MOST_A_DAY, type CuBridge, type CuHub } from '../computer-use';
 import { inOurWords, useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
 
 export interface CuApproveProps {
@@ -14,6 +14,9 @@ export function CuApprove({ hub, windows }: CuApproveProps) {
   if (!shown) return <p className="muted">No open question.</p>;
   return <Question key={shown.serial} bridge={hub.device(shown.device)} {...shown} />;
 }
+
+/** What the engine takes when nobody says how often a day. */
+const DAILY = 20;
 
 /** A source for `<img>`, only for what is a JPEG or PNG in base64. */
 function pictureSource(picture: string | undefined): string | null {
@@ -33,19 +36,20 @@ function useSecondsLeft(askedAt: number, seconds: number): number {
   return Math.max(0, Math.ceil((end - now) / 1000));
 }
 
-function Question({ bridge, deviceName, startedBy, askedAt, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-approve'>, 'serial' | 'device'>) {
-  const heading = useRef<HTMLHeadingElement>(null);
+type Asked = Omit<ShownQuestion<'cu-approve'>, 'serial' | 'device'>;
+
+function Question(props: { bridge: CuBridge } & Asked) {
+  const { deviceName, startedBy, askedAt, question, ended } = props;
   const left = useSecondsLeft(askedAt, question.seconds);
-  const { ready, sent, error, answer } = useCuAnswer();
+  const [always, setAlways] = useState(false);
   const over = ended ?? (left <= 0 ? 'Time is up.' : null);
-  const [isTall, setIsTall] = useState(false);
-  const disabled = !ready || sent || over !== null;
-  const picture = pictureSource(question.picture);
-
-  // A key pressed for something else must not allow anything, so the focus starts away from the buttons.
-  useEffect(() => heading.current?.focus(), []);
-
-  const decide = (decision: 'once' | 'deny') => void answer(() => bridge.approve(question.id, decision));
+  const time = over ? (
+    <strong role="status">{over}</strong>
+  ) : (
+    <span className="muted tabular">
+      {Math.floor(left / 60)}:{String(Math.floor(left % 60)).padStart(2, '0')} left
+    </span>
+  );
 
   return (
     <div className="cu-question">
@@ -53,6 +57,48 @@ function Question({ bridge, deviceName, startedBy, askedAt, question, ended }: {
         <span className="muted cu-text">{deviceName}</span>
         <StartedBy name={startedBy} />
       </div>
+      {always && question.always ? (
+        <Always {...props} text={question.always.text} over={over !== null} time={time} onBack={() => setAlways(false)} />
+      ) : (
+        <Once {...props} over={over !== null} time={time} onAlways={() => setAlways(true)} />
+      )}
+    </div>
+  );
+}
+
+interface StepProps extends Asked {
+  bridge: CuBridge;
+  /** It can't be answered any more. */
+  over: boolean;
+  /** The time that is left, or how it ended. */
+  time: ReactNode;
+}
+
+/** A key pressed for something else must not allow anything, so the focus starts away from the buttons. */
+function useHeading() {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => heading.current?.focus(), []);
+  return heading;
+}
+
+function Failed({ error }: { error: string | null }) {
+  return error ? (
+    <div className="error-banner" role="alert">
+      {error}
+    </div>
+  ) : null;
+}
+
+function Once({ bridge, question, over, time, onAlways }: StepProps & { onAlways: () => void }) {
+  const heading = useHeading();
+  const { ready, sent, error, answer } = useCuAnswer(bridge);
+  const [isTall, setIsTall] = useState(false);
+  const disabled = !ready || sent || over;
+  const picture = pictureSource(question.picture);
+  const decide = (decision: 'once' | 'deny') => void answer(() => bridge.approve(question.id, decision));
+
+  return (
+    <>
       <h1 ref={heading} tabIndex={-1}>
         {inOurWords(question.text)}
       </h1>
@@ -68,28 +114,82 @@ function Question({ bridge, deviceName, startedBy, askedAt, question, ended }: {
         ) : null}
         <pre className="code-block">{question.details}</pre>
       </div>
-      {error ? (
-        <div className="error-banner" role="alert">
-          Your answer could not be sent. {error}
-        </div>
-      ) : null}
+      <Failed error={error} />
       <div className="between">
         <div className="row">
           <button type="button" className="btn btn-primary" disabled={disabled} onClick={() => decide('once')}>
             Allow once
           </button>
+          {question.always ? (
+            <button type="button" className="btn" disabled={disabled} onClick={onAlways}>
+              Always allow…
+            </button>
+          ) : null}
           <button type="button" className="btn" disabled={disabled} onClick={() => decide('deny')}>
             Don&apos;t allow
           </button>
         </div>
-        {over ? (
-          <strong role="status">{over}</strong>
-        ) : (
-          <span className="muted tabular">
-            {Math.floor(left / 60)}:{String(Math.floor(left % 60)).padStart(2, '0')} left
-          </span>
-        )}
+        {time}
       </div>
-    </div>
+    </>
+  );
+}
+
+/** The second step: what exactly is allowed for good, and how often. Nothing is stored before its button is pressed. */
+function Always({ bridge, startedBy, question, text, over, time, onBack }: StepProps & { text: string; onBack: () => void }) {
+  const heading = useHeading();
+  const { ready, sent, error, answer } = useCuAnswer(bridge, 'This could not be allowed for good. Try it again, or go back and allow it once.');
+  const [typed, setTyped] = useState(String(DAILY));
+  const most = /^\d+$/.test(typed.trim()) ? Number(typed) : undefined;
+  const isRight = isMost(most);
+
+  return (
+    <>
+      <h1 ref={heading} tabIndex={-1}>
+        {startedBy === null ? (
+          'Always allow in your own goals:'
+        ) : (
+          <>
+            Always allow <bdi>{startedBy}</bdi> to:
+          </>
+        )}
+      </h1>
+      <div className="cu-question-body stack">
+        {/* Names in it can come from the screen: the box shows where our own words end. */}
+        <pre className="code-block">{text}</pre>
+        <label className="row">
+          At most
+          <input
+            className="input times-a-day"
+            aria-label="Times a day"
+            aria-invalid={!isRight}
+            inputMode="numeric"
+            value={typed}
+            disabled={sent || over}
+            onChange={(e) => setTyped(e.target.value)}
+          />
+          times a day
+        </label>
+        {isRight ? null : <span role="alert">This has to be a number from 1 to {MOST_A_DAY}.</span>}
+        <span className="muted">It is then done on this device without asking you. You can take it back under Devices.</span>
+      </div>
+      <Failed error={error} />
+      <div className="between">
+        <div className="row">
+          <button
+            type="button"
+            className="btn btn-primary"
+            disabled={!ready || sent || over || !isRight}
+            onClick={() => void answer(() => bridge.approve(question.id, 'always', most!))}
+          >
+            Always allow
+          </button>
+          <button type="button" className="btn" disabled={!ready || sent || over} onClick={onBack}>
+            Back
+          </button>
+        </div>
+        {time}
+      </div>
+    </>
   );
 }

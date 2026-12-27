@@ -1351,6 +1351,7 @@ body {
   justify-content: flex-start;
 }
 
+.permits,
 .device-result,
 .found-phone {
   display: flex;
@@ -1359,6 +1360,49 @@ body {
   padding: 12px 14px;
   border: 1px solid var(--color-border);
   border-radius: var(--radius);
+}
+
+.permits {
+  outline: none;
+}
+
+/* Scrolls, so that a long list leaves room for the activity. */
+.permit-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.permit-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 14px;
+  padding: 10px 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.permit-list li:last-child {
+  padding-bottom: 0;
+}
+
+.permit-list li > :nth-child(even) {
+  justify-self: end;
+}
+
+.permit-list code {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--color-background);
+}
+
+.times-a-day {
+  width: 64px;
+  text-align: center;
 }
 
 @media (max-width: 959px) {

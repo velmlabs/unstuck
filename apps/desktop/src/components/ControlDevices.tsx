@@ -193,7 +193,8 @@ export function ControlDevices({ devices, onCopy, onRemoved }: ControlDevicesPro
               Remove {removing.name}?
             </h2>
             <p className="muted" style={{ margin: 0 }}>
-              It can no longer control this computer, and an open connection ends at once.
+              It can no longer control this computer, and an open connection ends at once. What you always allowed it is
+              forgotten.
             </p>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button type="button" className="btn" autoFocus onClick={keep}>

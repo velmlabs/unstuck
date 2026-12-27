@@ -413,6 +413,18 @@ impl<B: SecretBackend> DeviceStore<B> {
         })
     }
 
+    /// Whether this device was removed, or a list that nothing happened to does not have it. For what can't be brought
+    /// back: after a damaged file, or without one, nobody knows who was in it.
+    pub fn is_forgotten(&self, id: &str) -> bool {
+        let state = self.lock();
+        let whole = |path: &PathBuf| path.exists() && !path.with_extension("broken.json").exists();
+        let removed = state.removed.contains(id);
+        let is_whole = state.path.as_ref().is_some_and(whole);
+        drop(state);
+        // Reading it can be what shows that it is damaged, so that is looked for once more.
+        removed || (is_whole && self.is_gone(id) && self.lock().path.as_ref().is_some_and(whole))
+    }
+
     /// Whether this device is certainly not in the list. `false` when that cannot be told.
     pub fn is_gone(&self, id: &str) -> bool {
         self.read(false, |entries| entries.iter().all(|e| e.record.id != id))
@@ -920,6 +932,34 @@ mod tests {
         let told = store.for_engine();
         assert_eq!(told.len(), 2);
         assert_eq!(told[0]["id"], old.id);
+    }
+
+    #[test]
+    fn only_a_list_that_can_be_trusted_says_who_is_forgotten() {
+        let computer = Computer::new("forgotten");
+        let file = computer.dir.join(DEVICES_FILE);
+        // Without a file nobody knows who was in it.
+        assert!(!computer.start().is_forgotten("aaaaaaaa"));
+        let store = computer.start();
+        let id = store.add("Agent", DeviceKind::Agent, 1).unwrap().0.id;
+        assert!(!store.is_forgotten(&id));
+        assert!(store.is_forgotten("aaaaaaaa"));
+        assert!(store.is_forgotten("anything else"));
+        // Its key can't be read now. It is still in the list.
+        computer.backend.no_get.store(true, Ordering::SeqCst);
+        assert!(!computer.start().is_forgotten(&id));
+        computer.backend.no_get.store(false, Ordering::SeqCst);
+
+        std::fs::write(&file, "[{").unwrap();
+        let broken = computer.start();
+        assert!(!broken.is_forgotten(&id));
+        assert!(!broken.is_forgotten("aaaaaaaa"));
+        // Also after the next start, and with a new list.
+        broken.add("Another agent", DeviceKind::Agent, 1).unwrap();
+        assert!(!computer.start().is_forgotten(&id));
+        // The person removed this one.
+        broken.remove(&id, || {}).unwrap();
+        assert!(broken.is_forgotten(&id));
     }
 
     #[test]

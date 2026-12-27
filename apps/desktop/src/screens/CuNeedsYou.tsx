@@ -18,7 +18,7 @@ export function CuNeedsYou({ hub, windows }: CuNeedsYouProps) {
 function Question({ bridge, deviceName, startedBy, question, ended }: { bridge: CuBridge } & Omit<ShownQuestion<'cu-needs-you'>, 'serial' | 'device'>) {
   const heading = useRef<HTMLHeadingElement>(null);
   const [text, setText] = useState('');
-  const { ready, sent, error, answer } = useCuAnswer();
+  const { ready, sent, error, answer } = useCuAnswer(bridge);
   const disabled = sent || ended !== null;
 
   // Not on a button or the text box: the window can appear while the person types somewhere else.
@@ -47,7 +47,7 @@ function Question({ bridge, deviceName, startedBy, question, ended }: { bridge: 
       ) : null}
       {error ? (
         <div className="error-banner" role="alert">
-          Your answer could not be sent. {error}
+          {error}
         </div>
       ) : null}
       <div className="between">

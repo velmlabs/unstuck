@@ -331,6 +331,15 @@ export function App({
     }
   }, [windowKind, cuWindows, cuQuestions]);
 
+  // The window with the question is closed by then, and nobody may be looking at this one.
+  useEffect(() => {
+    if (windowKind !== 'main' || !computerUse) return;
+    return computerUse.onEvent(({ event }) => {
+      if (event.t !== 'permits_error' || event.about !== 'keep') return;
+      void sendNotification?.('Allowed only once', 'It could not be kept for later. You will be asked again.');
+    });
+  }, [windowKind, computerUse, sendNotification]);
+
   useEffect(() => {
     if (sidecarState.lastError?.error === 'auth_revoked' && session) {
       bridge.dismissError();

@@ -13,6 +13,7 @@ use tauri::{AppHandle, Manager};
 use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
 use crate::cu_devices;
 use crate::cu_link;
+use crate::cu_permits;
 use crate::secrets::{is_model_key_name, SecretsState, MODEL_KEY_NAME_RULE};
 use crate::sidecar::QUIT_TIMEOUT;
 
@@ -473,6 +474,35 @@ pub(crate) fn not_restarted(manager: &ComputerUseManager, error: String) -> Stri
     error
 }
 
+/// Deletes all in the folder `runs` except what the person allowed for good. Follows no link, and goes on after an error.
+fn delete_all_but_permits(runs: &Path) -> std::io::Result<()> {
+    if !std::fs::symlink_metadata(runs)?.is_dir() {
+        // For a link this deletes only the link.
+        return std::fs::remove_dir_all(runs);
+    }
+    let mut result = Ok(());
+    let mut keeps = false;
+    for entry in std::fs::read_dir(runs)? {
+        let deleted = entry.and_then(|entry| {
+            let kind = entry.file_type()?;
+            let is_kept = |name| entry.file_name() == name;
+            if kind.is_file() && cu_permits::FILES.into_iter().any(is_kept) {
+                keeps = true;
+                Ok(())
+            } else if kind.is_dir() {
+                std::fs::remove_dir_all(entry.path())
+            } else {
+                std::fs::remove_file(entry.path())
+            }
+        });
+        result = result.and(deleted);
+    }
+    if result.is_ok() && !keeps {
+        return std::fs::remove_dir(runs);
+    }
+    result
+}
+
 /// Deletes the engine's logs and pictures. Stops the engine, which has files open there. Blocks.
 fn delete_runs(
     engine_dir: &Path,
@@ -481,7 +511,7 @@ fn delete_runs(
 ) -> Result<(), String> {
     no_goal(!manager.begin_restart())?;
     manager.stop(QUIT_TIMEOUT);
-    let removed = std::fs::remove_dir_all(runs_dir(engine_dir));
+    let removed = delete_all_but_permits(&runs_dir(engine_dir));
     tried();
     match removed {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -1200,5 +1230,58 @@ pub(crate) mod tests {
         })
         .is_err());
         assert_eq!(tried.get(), 3);
+    }
+
+    #[test]
+    fn what_is_always_allowed_stays_when_the_logs_are_deleted() {
+        let folder = Folder::new("runs-permits");
+        let engine = folder.0.join("computer-use");
+        let runs = engine.join("runs");
+        let manager = ComputerUseManager::new();
+        std::fs::create_dir_all(runs.join("deeper")).unwrap();
+        for file in ["1.jsonl", "paused", "permits.edit", "deeper/permits.json"] {
+            std::fs::write(runs.join(file), "x").unwrap();
+        }
+        for file in ["permits.json", "permitted.jsonl"] {
+            std::fs::write(runs.join(file), file).unwrap();
+        }
+        assert_eq!(delete_runs(&engine, &manager, || {}), Ok(()));
+        let left = || -> std::collections::BTreeSet<String> {
+            let left = std::fs::read_dir(&runs).unwrap();
+            left.map(|f| f.unwrap().file_name().into_string().unwrap())
+                .collect()
+        };
+        assert_eq!(
+            left(),
+            ["permits.json", "permitted.jsonl"].map(String::from).into()
+        );
+        let kept = std::fs::read_to_string(runs.join("permits.json")).unwrap();
+        assert_eq!(kept, "permits.json");
+        // Again, with nothing new.
+        assert_eq!(delete_runs(&engine, &manager, || {}), Ok(()));
+        assert_eq!(left().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_the_logs_follows_no_link() {
+        use std::os::unix::fs::symlink;
+        let folder = Folder::new("runs-links");
+        let engine = folder.0.join("computer-use");
+        let runs = engine.join("runs");
+        let manager = ComputerUseManager::new();
+        let mine = folder.0.join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::write(mine.join("a"), "x").unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        symlink(&mine, runs.join("1")).unwrap();
+        symlink(mine.join("a"), runs.join("permits.json")).unwrap();
+        assert_eq!(delete_runs(&engine, &manager, || {}), Ok(()));
+        // What lies behind a link is not the engine's.
+        assert!(!runs.exists() && mine.join("a").exists());
+
+        symlink(&mine, &runs).unwrap();
+        assert_eq!(delete_runs(&engine, &manager, || {}), Ok(()));
+        assert!(!runs.exists() && mine.join("a").exists());
     }
 }

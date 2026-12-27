@@ -191,6 +191,19 @@ impl CuRemote {
         }
     }
 
+    /// Looks up what the person calls this agent, unless that is known already.
+    pub fn know<R: Runtime>(&self, app: &AppHandle<R>, device: &str) {
+        if !self.names().contains_key(device) {
+            let devices = app.try_state::<DevicesState>();
+            self.named(device, devices.and_then(|devices| devices.name(device)));
+        }
+    }
+
+    fn name_of(&self, device: &str) -> String {
+        let name = self.names().get(device).cloned();
+        name.unwrap_or(NO_NAME.into())
+    }
+
     fn names(&self) -> MutexGuard<'_, HashMap<String, String>> {
         self.names.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -200,8 +213,15 @@ impl CuRemote {
     }
 
     /// What the windows get for an event of this computer's engine: with who started the goal, which the engine does
-    /// not know, and with a goal that it does not show yet.
+    /// not know, and with a goal that it does not show yet. Permissions, of any engine, get the names of their agents.
     pub fn for_windows(&self, mut ev: Value) -> Value {
+        if ev["t"] == "permits" {
+            for permit in ev["permits"].as_array_mut().into_iter().flatten() {
+                let name = permit["from"].as_str().map(|from| self.name_of(from));
+                permit["name"] = name.into();
+            }
+            return ev;
+        }
         let is_status = ev["t"] == "status";
         if !is_status && ev["t"] != "approve_request" && ev["t"] != "needs_you" {
             return ev;
@@ -235,8 +255,7 @@ impl CuRemote {
         match &goal.owner {
             Owner::Desktop => json!({ "kind": "desktop" }),
             Owner::Device(id) => {
-                let name = self.names().get(id).cloned();
-                json!({ "kind": "device", "name": name.unwrap_or(NO_NAME.into()) })
+                json!({ "kind": "device", "name": self.name_of(id) })
             }
         }
     }
@@ -332,7 +351,13 @@ impl CuRemote {
             Err(refusal) => Err(refusal.error()),
             Ok(run) => {
                 *self.counted() = run.map(|run| (goal.clone(), run));
-                let sent = engine.send(json!({ "t": "goal", "goal": goal.text }));
+                let mut cmd = json!({ "t": "goal", "goal": goal.text });
+                // The id that this computer gave to the key of the device, so no message can choose it. A new key gets a
+                // new one.
+                if let Owner::Device(id) = &goal.owner {
+                    cmd["from"] = id.clone().into();
+                }
+                let sent = engine.send(cmd);
                 // One that runs is about to be started again, or does not read.
                 sent.map_err(|_| if engine.is_running() { "busy" } else { "off" })
             }
@@ -411,6 +436,7 @@ pub fn runs_deleted<R: Runtime>(app: &AppHandle<R>) {
 
 pub fn device_removed<R: Runtime>(app: &AppHandle<R>, device: &str) {
     app.state::<CuRemote>().device_removed(&here(app), device);
+    app.state::<CuEngines>().forget_agent(device);
 }
 
 /// The devices that are connected for computer use.
@@ -631,6 +657,87 @@ pub(crate) mod tests {
         let result = live.wait("a", json!({ "t": "result", "goal": "goal-0001" }));
         assert_eq!(result["ok"], true);
         live.wait("a", json!({ "state": "ready" }));
+    }
+
+    #[test]
+    fn a_permission_is_for_one_agent_and_no_other_device_hears_of_it() {
+        if !has_node() {
+            return;
+        }
+        const OTHER: &str = "bcdefghi";
+        let live = Live::new();
+        live.switch_on();
+        for (session, device, kind) in [
+            ("a", AGENT, "agent"),
+            ("b", OTHER, "agent"),
+            ("p", PHONE, "phone"),
+        ] {
+            live.open(session, device, kind);
+            live.wait(session, json!({ "state": "ready" }));
+        }
+        let run = |session: &str, id: &str| live.goal(session, id, "write a note and save it");
+        run("a", "goal-0001");
+        let question = live.wait("p", json!({ "t": "question" }));
+        assert!(question.get("always").is_none(), "{question}");
+        let id = &question["question"];
+        // Only the person at this computer can say it.
+        for decision in ["always", "once"] {
+            let m = message("approve", json!({ "question": id, "decision": decision }));
+            live.send("a", m);
+        }
+        live.send(
+            "p",
+            message("approve", json!({ "question": id, "decision": "always" })),
+        );
+        live.wait("p", json!({ "t": "refused", "error": "bad_message" }));
+        live.desktop(json!({ "t": "approve", "id": id, "decision": "always", "most": 20 }))
+            .unwrap();
+        live.wait("a", json!({ "t": "result", "ok": true }));
+        live.wait("p", json!({ "state": "ready" }));
+
+        // The same goal is not asked again, and its agent is not told why.
+        run("a", "goal-0002");
+        let mut said = vec![];
+        loop {
+            let m = live.wait("a", json!({}));
+            let over = m["t"] == "result";
+            said.push(m.to_string());
+            if over {
+                assert_eq!(m["ok"], true);
+                break;
+            }
+        }
+        let said = said.join("\n");
+        assert!(
+            !said.contains("permission") && !said.contains("waiting"),
+            "{said}"
+        );
+        // Another agent's is, and so is the person's own.
+        live.wait("b", json!({ "state": "ready" }));
+        run("b", "goal-0003");
+        live.wait("b", json!({ "state": "waiting" }));
+        live.desktop(json!({ "t": "stop_agent" })).unwrap();
+        live.wait("b", json!({ "t": "result" }));
+        live.desktop(json!({ "t": "goal", "goal": "save it" }))
+            .unwrap();
+        live.wait("p", json!({ "t": "question" }));
+        for t in ["permits", "permit_remove", "permits_forget"] {
+            live.send("a", message(t, json!({ "id": 1, "from": AGENT })));
+        }
+        live.desktop(json!({ "t": "stop_agent" })).unwrap();
+    }
+
+    #[test]
+    fn a_permission_shows_the_name_of_its_agent() {
+        let remote = CuRemote::default();
+        remote.named(AGENT, Some("Posting agent".into()));
+        let permit = |from: Value| json!({ "id": 1, "from": from, "text": "x" });
+        let shown = remote.for_windows(json!({ "t": "permits",
+            "permits": [permit(json!(AGENT)), permit(json!("zzzzzzzz")), permit(Value::Null)] }));
+        let names: Vec<_> = (0..3)
+            .map(|i| shown["permits"][i]["name"].clone())
+            .collect();
+        assert_eq!(names, [json!("Posting agent"), json!(NO_NAME), Value::Null]);
     }
 
     #[test]

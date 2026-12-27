@@ -346,7 +346,8 @@ export function Logs({ api, disabled, onChange }: { api: CuSettingsApi; disabled
     <section className="card stack">
       <h2 style={{ margin: 0, fontSize: 15 }}>Where logs are kept</h2>
       <p className="muted" style={{ margin: 0 }}>
-        The logs of each goal and pictures of the screen stay in this folder until you delete them.
+        The logs of each goal and pictures of the screen stay in this folder until you delete them. What you always allowed
+        stays: its own list has Remove.
       </p>
       <code className="cu-text">{folder}</code>
       <div className="row">
@@ -361,7 +362,8 @@ export function Logs({ api, disabled, onChange }: { api: CuSettingsApi; disabled
           <div className="card stack modal-card" role="dialog" aria-label="Confirm deleting logs and pictures">
             <h2 style={{ margin: 0 }}>Delete logs and pictures?</h2>
             <p className="muted" style={{ margin: 0 }}>
-              This deletes them for all goals. You can&apos;t get them back.
+              This deletes them for all goals. You can&apos;t get them back. What you always allowed stays, with the list of when it
+              was used.
             </p>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button type="button" className="btn" onClick={() => setConfirming(false)}>

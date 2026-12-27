@@ -7,9 +7,10 @@ import { changeDevice, deviceLabel, isNameTaken, NAME_TAKEN, phoneSettingsApi, t
 import type { CuSettingsApi } from '../cu-settings';
 import { ANSWER_AFTER_MS, inOurWords } from '../cu-question';
 import { isMac } from '../platform';
-import { mayMoveFocus } from '../window';
+import { mayMoveFocus, useWindowSeen } from '../window';
 import { CuSettings, CuSwitch, Logs, useCuSettings, type CuSettingsProps } from './CuSettings';
 import { NO_PHONES } from './AddPhone';
+import { Permits } from './Permits';
 import { DeviceBadge } from './LiveDevices';
 
 export interface DeviceViewProps {
@@ -53,6 +54,9 @@ interface HandsFor {
   /** A question of the agent, by its id. */
   question: string | null;
 }
+/** After the step itself, which was done. */
+const NOT_KEPT = 'It was allowed once, but could not be kept for later. You will be asked again.';
+
 const NO_HANDS: HandsFor = { goal: false, question: null };
 
 /** They only need an app to write in, or none. */
@@ -135,6 +139,13 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   useEffect(() => {
     if (isPaused) return () => setHands((old) => ({ ...old, goal: false }));
   }, [isPaused]);
+
+  // The last list can be from yesterday, and the uses count for each day.
+  const isSeen = useWindowSeen();
+  useEffect(() => {
+    const { permits } = bridge.getState();
+    if (isSeen && permits && 'list' in permits) void bridge.askPermits().catch(() => undefined);
+  }, [isSeen, bridge]);
 
   const isIn = isActive && wantsHands;
   /** The picture got the keyboard once. After that the person decides who has it. */
@@ -272,6 +283,17 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
       {sendError ? <Alert>{sendError}</Alert> : null}
       {settingsError ? <Alert>{settingsError}</Alert> : null}
       {error && !isUnplugged ? <CuError error={error} phone={isPhone} onOpenSettings={openSettings} /> : null}
+      {state.notKept === null ? null : (
+        <Alert>
+          <div className="between">
+            <span>{NOT_KEPT}</span>
+            <button type="button" className="btn btn-sm" onClick={bridge.dismissNotKept}>
+              OK
+            </button>
+          </div>
+          {state.notKept ? <code className="error-detail">{state.notKept}</code> : null}
+        </Alert>
+      )}
       {question ? (
         <div className="connect-banner" role="status">
           <span className="cu-text">
@@ -527,6 +549,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
         ) : null}
         {result ? <Result result={result} startedBy={resultStartedBy(state)} /> : null}
         <Activity lines={activity} />
+        {state.permits ? <Permits permits={state.permits} onRemove={(id) => void send(() => bridge.removePermit(id))} /> : null}
       </>
     );
   }
@@ -719,8 +742,8 @@ function RemovePhone({ name, busy, onRemove }: { name: string; busy: boolean; on
               Remove {name}?
             </h2>
             <p className="muted" style={{ margin: 0 }}>
-              Its activity and pictures on this computer are deleted, and a task that is under way ends. Your apps and data on the
-              phone stay.
+              Its activity, its pictures and what you always allowed there are deleted on this computer, and a task that is under
+              way ends. Your apps and data on the phone stay.
             </p>
             <div className="row" style={{ justifyContent: 'flex-end' }}>
               <button type="button" className="btn" autoFocus ref={cancel} onClick={keep}>

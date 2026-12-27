@@ -635,7 +635,7 @@ describe('createCuBridge', () => {
     expect(f.unlisten).toHaveBeenCalledTimes(1);
   });
 
-  it('sends each command, and never quit or always', async () => {
+  it('sends each command, and never quit', async () => {
     const f = fake();
     const bridge = createCuBridge(f.transport);
     await bridge.sendGoal('share the note');
@@ -647,7 +647,13 @@ describe('createCuBridge', () => {
     await bridge.approve('1', 'deny');
     await bridge.answer('2', { text: 'the first' });
     await bridge.answer('3', { outcome: 'cant_solve' });
-    await expect(bridge.approve('1', 'always' as never)).rejects.toThrow("'once' or 'deny'");
+    await bridge.approve('1', 'always', 5);
+    await bridge.askPermits();
+    await bridge.removePermit(3);
+    for (const most of [undefined, 0, 201, 1.5, Number.NaN]) {
+      await expect(bridge.approve('1', 'always', most as never)).rejects.toThrow('1 to 200');
+    }
+    await expect(bridge.approve('1', 'sometimes' as never)).rejects.toThrow('decision');
 
     expect(f.sent).toEqual([
       { t: 'goal', goal: 'share the note' },
@@ -659,6 +665,9 @@ describe('createCuBridge', () => {
       { t: 'approve', id: '1', decision: 'deny' },
       { t: 'needs_you_answer', id: '2', text: 'the first' },
       { t: 'needs_you_answer', id: '3', outcome: 'cant_solve' },
+      { t: 'approve', id: '1', decision: 'always', most: 5 },
+      { t: 'permits' },
+      { t: 'permit_remove', id: 3 },
     ]);
   });
 
@@ -966,5 +975,54 @@ describe('createCuBridge', () => {
     give([status('ready')]);
     await second;
     expect(two.getState().status).toBeNull();
+  });
+});
+
+describe('Permissions', () => {
+  const permit = { id: 1, from: 'abcdefgh', name: 'Posting agent', text: 'tap "Save" in Notes', most: 20, today: 3 };
+  const error = (about: 'list' | 'keep' | 'ended', detail = ''): CuEvent => ({ t: 'permits_error', about, detail });
+
+  it('keeps the newest list, or why there is none', () => {
+    expect(createCuState().permits).toBeNull();
+    const listed = play([{ t: 'permits', permits: [permit] }]);
+    expect(listed.permits).toEqual({ list: [permit] });
+    expect(play([error('list', 'permits.json cannot be read')], listed).permits).toEqual({ missing: 'list', detail: 'permits.json cannot be read' });
+    expect(play([error('ended'), { t: 'permits', permits: [] }], listed).permits).toEqual({ list: [] });
+    expect(play([error('ended')], listed).permits).toEqual({ missing: 'ended', detail: '' });
+  });
+
+  it('keeps that one could not be stored until the person has read it', async () => {
+    const f = fake();
+    const bridge = createCuBridge(f.transport);
+    await bridge.start();
+    f.emit({ t: 'permits', permits: [permit] });
+    f.emit(error('keep', 'disk full'));
+    f.emit(result);
+    f.emit(status('agent', 'the next goal'));
+    expect(bridge.getState().notKept).toBe('disk full');
+    expect(bridge.getState().permits).toEqual({ list: [permit] });
+    expect(bridge.getState().error).toBeNull();
+    bridge.dismissNotKept();
+    expect(bridge.getState().notKept).toBeNull();
+  });
+
+  it('come from Rust with the names of the agents', async () => {
+    let raw: (event: { payload: unknown }) => void = () => undefined;
+    const transport = createCuTransport({
+      invoke: (async () => undefined) as never,
+      listen: (async (_: string, handler: typeof raw) => {
+        raw = handler;
+        return () => undefined;
+      }) as never,
+    });
+    const heard: CuDeviceEvent[] = [];
+    await transport.listen((e) => heard.push(e));
+    raw({ payload: { t: 'permits', device: 'here', permits: [permit] } });
+    raw({ payload: { t: 'permits_error', device: 'here', about: 'ended', detail: '' } });
+    for (const bad of [{ about: 'x', detail: '' }, { about: 'list' }]) raw({ payload: { t: 'permits_error', device: 'here', ...bad } });
+    expect(heard).toEqual([
+      { device: 'here', event: { t: 'permits', permits: [permit] } },
+      { device: 'here', event: { t: 'permits_error', about: 'ended', detail: '' } },
+    ]);
   });
 });

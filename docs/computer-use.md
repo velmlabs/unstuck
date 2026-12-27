@@ -58,6 +58,22 @@ Click **Take over** to use the phone with your mouse and keyboard. If the agent 
 
 The agent can also ask you to do something on the phone yourself, such as a sign-in. Do it and click **Done**, or click **I can't**. That question ends after 10 minutes.
 
+## Allow something for good
+
+Some questions also offer **Always allow…**. Click it, read what exactly it covers, set how many times a day it may be done (20 unless you change it, 200 at most) and click **Always allow**. From then on it is done without asking you.
+
+**Not in a release yet.**
+
+- **It belongs to one agent and one device.** Another agent is still asked about, and so is the same agent on another device. The goals that you type yourself have their own list.
+- **The AI must be sure.** It has to be sure that the step is what you allowed. Otherwise you are asked, as before. You are also asked when the number for the day is used up.
+- **Sending and posting** is covered only with exactly the same words to exactly the same place. Saving is covered whatever text is there; the question says so.
+- **Always asked:** paying, buying, ordering, subscribing and moving money; deleting and resetting; passwords and logging out; permissions and installing; calls; blocking and reporting. So is anything on a screen that shows a warning or belongs to the system, in apps that run commands, with a link or an amount of money in the text, or with something the agent may have made up.
+- **See it and take it back** on the device's page under **Allowed without asking**: who may do what, and how often it was done today. **Remove** takes it back. The activity shows each time it was used.
+- **Removing an agent** also ends what you always allowed it. An agent that you add again starts with nothing. **Delete logs and pictures** keeps the list and the record of its uses, which can contain the texts that were sent.
+- **It costs nothing extra.** A goal of an agent costs what it always does.
+
+Only you can allow something for good, on this computer. An agent can't ask for it or see it. The AI can be wrong and take a step for one that you allowed, so start with something harmless, such as saving a note, and with a small number.
+
 ## Let your agent use this computer
 
 An agent that runs somewhere else can give this computer a goal, for example from a server. Unstuck Desktop does the work in the apps you ticked, and you approve what needs approval, the same as for a goal that you type yourself. It works for this computer only, not for your phones.
@@ -121,7 +137,7 @@ All of them start with `unstuck desktop`.
 
 ## Remove a phone
 
-Choose the phone, open **Settings** and click **Remove this phone**. A task that is under way ends, and the phone's activity and pictures on this computer are deleted. Your apps and data on the phone stay. Then turn off USB debugging on the phone.
+Choose the phone, open **Settings** and click **Remove this phone**. A task that is under way ends, and the phone's activity, its pictures and what you always allowed there are deleted on this computer. Your apps and data on the phone stay. Then turn off USB debugging on the phone.
 
 ## What leaves this computer
 
@@ -138,7 +154,7 @@ All of this can include names, messages and anything else that is on the screen.
 
 **Nothing of this goes to Unstuck:** no goal, text, picture or sound, and no question of the agent or your answer. When [an agent of yours](#let-your-agent-use-this-computer) starts a goal, the goal, its progress and its result travel between that agent and this computer, encrypted with the device key. Unstuck Cloud can't read them. It keeps a record of each goal (which computer, when it began and ended, and whether the free allowance or a credit paid for it) and of the connection (its API key, its times and how much data went through). Questions show on this computer only, not as an alert on your phone.
 
-These stay on this computer: the live picture, and the logs and pictures of questions, until you click **Delete logs and pictures** in the device's settings. The agent keeps no notes about you or your apps from one goal to the next.
+These stay on this computer: the live picture, and the logs and pictures of questions, until you click **Delete logs and pictures** in the device's settings. What you [always allowed](#allow-something-for-good) stays there too, until you remove it. The agent keeps no notes about you or your apps from one goal to the next.
 
 ## What it can't do
 

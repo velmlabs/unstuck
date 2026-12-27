@@ -207,6 +207,7 @@ async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?
   const devices = fakeDevices(settings.rust, opts.phones ?? []);
   if (opts.support) devices.rust.support = opts.support;
   const openExternal = vi.fn(async () => undefined);
+  const sendNotification = vi.fn(async (_title: string, _body: string) => undefined);
   const auth = createFakeAuth();
   if (!opts.signedOut) {
     auth.status.mockResolvedValue({ mode: 'self-hosted', relayUrl: 'https://relay.example' } as StoredAuthSession);
@@ -223,6 +224,7 @@ async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?
       cuSettings={settings.api}
       cuDevices={devices.api}
       openExternal={openExternal}
+      sendNotification={sendNotification}
       windowKind={windowKind}
     />
   );
@@ -245,6 +247,7 @@ async function open(windowKind: WindowKind, opts: { prompt?: unknown; signedOut?
     settings,
     devices,
     openExternal,
+    sendNotification,
     hub,
     /** Like Rust: the kept question changes before the windows hear of it. */
     emit: (...events: CuEvent[]) => emitFrom('here', ...events),
@@ -1005,7 +1008,9 @@ describe('Computer use settings', () => {
     const app = await openSettings();
     expect(container.textContent).toContain('Where logs are kept');
     expect(container.textContent).toContain('/data/sh.unstuck.desktop/computer-use/runs');
+    expect(container.textContent).toContain('What you always allowed stays: its own list has Remove.');
     await click('Delete logs and pictures');
+    expect(container.querySelector('[role="dialog"]')!.textContent).toContain('What you always allowed stays');
     await click('Cancel');
     expect(container.querySelector('[role="dialog"]')).toBeNull();
     expect(app.settings.api.deleteRuns).not.toHaveBeenCalled();
@@ -1356,7 +1361,7 @@ describe('Devices page', () => {
     const dialog = () => container.querySelector('[role="dialog"]');
     await click('Remove this phone');
     expect(dialog()!.textContent).toContain('Remove Brand A?');
-    expect(dialog()!.textContent).toContain('activity and pictures on this computer are deleted');
+    expect(dialog()!.textContent).toContain('activity, its pictures and what you always allowed there are deleted');
     expect(dialog()!.textContent).toContain('apps and data on the phone stay');
     expect(document.activeElement!.textContent).toBe('Cancel');
     await click('Cancel');
@@ -2551,6 +2556,193 @@ describe('Computer use approval window', () => {
     const unreadable = await open('cu-approve', { prompt: Promise.reject(new Error('no')) });
     expect(container.textContent).toContain('No open question.');
     expect(unreadable.windows.close).not.toHaveBeenCalled();
+  });
+});
+
+describe('Always allow', () => {
+  const SAVE = 'tap "Save" in Notes, with "<b>Rina</b>" at the top';
+  const offered = (id = 'a', more: Partial<Approval> = {}) => approval(id, { always: { text: SAVE }, ...more });
+  const agent = { owner: { kind: 'device' as const, name: 'Posting agent' } };
+  const labels = () => [...container.querySelectorAll('button')].map((b) => b.textContent);
+  const most = () => container.querySelector<HTMLInputElement>('[aria-label="Times a day"]')!;
+  const heading = () => container.querySelector('h1')!.textContent;
+
+  async function openSecond(prompt: unknown = kept('here', { ...offered(), ...agent } as Approval)) {
+    vi.useFakeTimers();
+    const app = await open('cu-approve', { prompt });
+    await readyToAnswer();
+    await click('Always allow…');
+    return app;
+  }
+
+  it('is offered only when the engine offers it', async () => {
+    await open('cu-approve', { prompt: kept('here', offered()) });
+    expect(labels()).toEqual(['Allow once', 'Always allow…', "Don't allow"]);
+    act(() => root!.unmount());
+    root = null;
+    await open('cu-approve', { prompt: kept('here', approval('b')) });
+    expect(labels()).toEqual(['Allow once', "Don't allow"]);
+  });
+
+  it('says who and what in a second step, as text, and stores nothing before that', async () => {
+    const app = await openSecond();
+    expect(app.sent).toEqual([]);
+    expect(heading()).toBe('Always allow Posting agent to:');
+    expect(container.querySelector('pre')!.textContent).toBe(SAVE);
+    expect(container.querySelector('b')).toBeNull();
+    expect(most().value).toBe('20');
+    expect(labels()).toEqual(['Always allow', 'Back']);
+    expect(container.textContent).toMatch(/\d:\d\d left/);
+    // No button has the focus, and a second click is too soon.
+    expect(document.activeElement).toBe(container.querySelector('h1'));
+    expect(button('Always allow')!.disabled).toBe(true);
+    await readyToAnswer();
+    await type('[aria-label="Times a day"]', '5');
+    await act(async () => void most().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })));
+    expect(app.sent).toEqual([]);
+    await click('Always allow');
+    expect(app.sent).toEqual([{ t: 'approve', id: 'a', decision: 'always', most: 5 }]);
+    expect(button('Always allow')!.disabled).toBe(true);
+    expect(button('Back')!.disabled).toBe(true);
+    await app.emit(closed('a'));
+    await wait(0);
+    expect(app.windows.close).toHaveBeenCalled();
+  });
+
+  it("says that it is for the person's own goals", async () => {
+    await openSecond(kept('phone-a', offered()));
+    expect(heading()).toBe('Always allow in your own goals:');
+  });
+
+  it('goes back without an answer', async () => {
+    const app = await openSecond();
+    // It is where the button of the first step was, so a double click must not come back at once.
+    expect(button('Back')!.disabled).toBe(true);
+    await readyToAnswer();
+    await click('Back');
+    expect(document.activeElement).toBe(container.querySelector('h1'));
+    expect(button('Allow once')!.disabled).toBe(true);
+    await readyToAnswer();
+    await click('Allow once');
+    expect(app.sent).toEqual([{ t: 'approve', id: 'a', decision: 'once' }]);
+  });
+
+  it.each(['', '0', '201', '1.5', '-3', 'many'])('takes only a number from 1 to 200: %j', async (value) => {
+    await openSecond();
+    await readyToAnswer();
+    await type('[aria-label="Times a day"]', value);
+    expect(button('Always allow')!.disabled).toBe(true);
+    expect(container.textContent).toContain('a number from 1 to 200');
+    await type('[aria-label="Times a day"]', ' 200 ');
+    expect(button('Always allow')!.disabled).toBe(false);
+  });
+
+  it('closes with its question, and when the time is up', async () => {
+    const app = await openSecond();
+    await app.emit(closed('a', 'cancelled'));
+    expect(container.textContent).toContain('The question was cancelled.');
+    expect(button('Always allow')!.disabled).toBe(true);
+    await wait(1500);
+    expect(app.windows.close).toHaveBeenCalled();
+    // The next one starts at its own first step.
+    await app.emit(offered('b', { seconds: 2 }));
+    expect(labels()).toContain('Allow once');
+    await readyToAnswer();
+    await click('Always allow…');
+    await wait(3000);
+    expect(container.textContent).toContain('Time is up.');
+    expect(button('Always allow')!.disabled).toBe(true);
+  });
+
+  it('can be answered again when the engine refuses it, or nothing was sent', async () => {
+    const app = await openSecond();
+    await readyToAnswer();
+    await click('Always allow');
+    await app.emitFrom('phone-a', { t: 'error', error: 'bad_message', detail: 'x' });
+    expect(alertText()).toBeNull();
+    await app.emit({ t: 'error', error: 'bad_message', detail: 'most must be a whole number' });
+    expect(alertText()).toContain('This could not be allowed for good.');
+    expect(button('Always allow')!.disabled).toBe(false);
+    app.transport.send.mockRejectedValueOnce('computer use does not respond');
+    await click('Always allow');
+    expect(alertText()).toContain('computer use does not respond');
+    await click('Back');
+    await readyToAnswer();
+    await click('Allow once');
+    await app.emit({ t: 'error', error: 'bad_message', detail: 'x' });
+    expect(alertText()).toContain('Your answer did not count.');
+    expect(button('Allow once')!.disabled).toBe(false);
+  });
+
+  it('says on the page and outside of it when it could not be kept', async () => {
+    const app = await openScreen();
+    await app.emit(status('ready'), { t: 'permits_error', about: 'keep', detail: 'disk full' });
+    expect(alertText()).toContain('It was allowed once, but could not be kept for later. You will be asked again.');
+    expect(alertText()).toContain('disk full');
+    expect(app.sendNotification.mock.calls).toEqual([['Allowed only once', 'It could not be kept for later. You will be asked again.']]);
+    await click('OK');
+    expect(alertText()).toBeNull();
+  });
+});
+
+describe('Allowed without asking', () => {
+  const section = () => container.querySelector<HTMLElement>('[aria-label="Allowed without asking"]');
+  const permits: CuEvent = {
+    t: 'permits',
+    permits: [
+      { id: 1, from: 'abcdefgh', name: 'Posting agent', text: `tap "Save" in ${HTML}`, most: 20, today: 3 },
+      { id: 4, from: null, name: null, text: 'press ctrl+s in Notes', most: 1, today: 1 },
+    ],
+  };
+  const rows = () => [...section()!.querySelectorAll('li')];
+
+  it('lists who, what and how often, as text, and takes one away', async () => {
+    const app = await openScreen();
+    await app.emit(status('ready'), permits);
+    expect(rows().map((r) => r.querySelector('strong')!.textContent)).toEqual(['Posting agent', 'Your own goals']);
+    expect(rows().map((r) => r.querySelector('code')!.textContent)).toEqual([`tap "Save" in ${HTML}`, 'press ctrl+s in Notes']);
+    expect(rows().map((r) => r.textContent!.match(/\d+ of \d+ today/)![0])).toEqual(['3 of 20 today', '1 of 1 today']);
+    expect(section()!.querySelector('b')).toBeNull();
+    app.sent.length = 0;
+    const remove = rows()[0]!.querySelector('button')!;
+    remove.focus();
+    await act(async () => remove.click());
+    expect(app.sent).toEqual([{ t: 'permit_remove', id: 1 }]);
+    await app.emit({ t: 'permits', permits: [] });
+    expect(section()!.textContent).toContain('Nothing yet.');
+    expect(document.activeElement).toBe(section());
+    app.transport.send.mockRejectedValueOnce('computer use does not respond');
+    await app.emit(permits);
+    await act(async () => rows()[1]!.querySelector('button')!.click());
+    expect(alertText()).toContain('computer use does not respond');
+  });
+
+  it('is there for a phone too, each with its own', async () => {
+    const app = await openScreen({ phones: [phone('phone-1', { name: 'Brand A' })] });
+    await app.emitFrom('phone-1', status('ready'), permits);
+    expect(section()).toBeNull();
+    await choose('Brand A');
+    expect(rows()).toHaveLength(2);
+    // What was used today can be from yesterday.
+    expect(app.sent.at(-1)).toEqual({ t: 'permits' });
+    expect(app.sentTo.at(-1)).toBe('phone-1');
+  });
+
+  it('says when it cannot be shown, and shows nothing without it or when off', async () => {
+    const app = await openScreen();
+    await app.emit(status('ready'));
+    expect(section()).toBeNull();
+    await app.emit(permits, status('offline'), { t: 'permits_error', about: 'ended', detail: '' });
+    expect(section()!.textContent).toContain("This list can't be shown while computer use is not running.");
+    expect(rows()).toHaveLength(0);
+    await app.emit(status('ready'), { t: 'permits_error', about: 'list', detail: 'permits.json cannot be read' });
+    expect(section()!.textContent).toContain("This list can't be read. Until that is fixed you are asked each time.");
+    expect(section()!.textContent).toContain('permits.json cannot be read');
+    act(() => root!.unmount());
+    root = null;
+    const off = await openScreen({ settings: { enabled: false, apps: ['Notes'] } });
+    await off.emit(permits);
+    expect(section()).toBeNull();
   });
 });
 

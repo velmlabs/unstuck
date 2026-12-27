@@ -3,7 +3,7 @@
 //! nothing has to be said to start it.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -20,8 +20,9 @@ use tauri::{AppHandle, Emitter, EventTarget, Manager, Runtime, State};
 use crate::adb::without_console;
 use crate::cu_devices;
 use crate::cu_link::{self, CuRemote};
+use crate::cu_permits::{self, Said};
 use crate::cu_settings::{self, restart_in_background};
-use crate::devices::now_ms;
+use crate::devices::{now_ms, DevicesState};
 use crate::sidecar::{
     encode_json_line, exit_detail, remember_stderr, restart_backoff, JsonLineParser, QUIT_TIMEOUT,
 };
@@ -87,6 +88,16 @@ struct Kept {
     restarting: bool,
     /// Models or a key changed during the goal: the engine is started again when it is over.
     restart_due: bool,
+    /// The list of permissions, or why there is none to show.
+    permits: Option<Value>,
+    /// Whether this program knows permissions, once it has said so.
+    knows_permits: Option<bool>,
+    /// The list was asked for since this program started.
+    permits_looked: bool,
+    /// Messages about permissions without an answer.
+    permits_asked: u32,
+    /// Agents that this program was told to forget because they are in no list.
+    forgotten: BTreeSet<String>,
 }
 
 impl CuReports {
@@ -113,6 +124,8 @@ impl CuReports {
                 kept.goal_under_way = false;
                 kept.goal_sent = false;
             }
+            Some("permits") => kept.permits = Some(ev.clone()),
+            Some("permits_error") if ev["about"] != "keep" => kept.permits = Some(ev.clone()),
             Some("error") => match ev["error"].as_str() {
                 // The engine does one thing at a time, so this is about the last thing it was asked for.
                 Some("busy") if kept.asked_since > 0 => kept.asked_since -= 1,
@@ -138,6 +151,7 @@ impl CuReports {
             &kept.device_error,
             &kept.settings_error,
             &kept.failure,
+            &kept.permits,
         ]
         .into_iter()
         .flatten()
@@ -167,7 +181,62 @@ impl CuReports {
                 status[flag] = json!(false);
             }
         }
-        closed.into_iter().chain(kept.status.clone()).collect()
+        let known = kept.knows_permits.take() == Some(true);
+        let no_list = known.then(|| cu_permits::error("ended", ""));
+        if no_list.is_some() {
+            kept.permits.clone_from(&no_list);
+        }
+        kept.permits_looked = false;
+        kept.permits_asked = 0;
+        kept.forgotten.clear();
+        let status = kept.status.clone();
+        closed.into_iter().chain(status).chain(no_list).collect()
+    }
+
+    /// Before anything else hears of it. What the engine says about permissions must not be taken for an answer about a
+    /// goal. `None` when it says no more than that it knows none.
+    fn sort_out(&self, ev: Value) -> Option<Value> {
+        let mut kept = lock(&self.0);
+        let mut said = cu_permits::said(&ev, kept.permits_asked > 0);
+        if said == Said::Unknown && kept.knows_permits == Some(true) {
+            said = Said::Other;
+        }
+        match said {
+            Said::Other => return Some(ev),
+            Said::Failed(error) if error["about"] == "keep" => return Some(error),
+            _ => {}
+        }
+        kept.permits_asked = kept.permits_asked.saturating_sub(1);
+        kept.knows_permits = Some(said != Said::Unknown);
+        match said {
+            Said::Failed(error) => Some(error),
+            Said::Unknown => None,
+            _ => Some(ev),
+        }
+    }
+
+    /// Before a message about permissions is sent. False when this program does not know such messages.
+    fn permits_asked(&self) -> bool {
+        let mut kept = lock(&self.0);
+        let may_know = kept.knows_permits != Some(false);
+        if may_know {
+            kept.permits_asked += 1;
+            kept.permits_looked = true;
+        }
+        may_know
+    }
+
+    fn permits_not_asked(&self) {
+        let mut kept = lock(&self.0);
+        kept.permits_asked = kept.permits_asked.saturating_sub(1);
+        kept.permits_looked = false;
+    }
+
+    /// Those of `gone` that this program was not told to forget yet. Once is enough: it could refuse.
+    fn not_forgotten(&self, gone: BTreeSet<String>) -> Vec<String> {
+        let mut kept = lock(&self.0);
+        let mut told = |from: &String| kept.forgotten.insert(from.clone());
+        gone.into_iter().filter(|from| told(from)).collect()
     }
 
     /// Unlike a `failed` from the program itself, which is about one goal, this is kept for windows that open late.
@@ -375,12 +444,32 @@ impl ComputerUseManager {
                 self.reports.asked();
                 run.send(&cmd)
             }
+            Some("permits" | "permit_remove" | "permits_forget") => {
+                if !self.reports.permits_asked() {
+                    return Ok(());
+                }
+                run.send(&cmd)
+                    .inspect_err(|_| self.reports.permits_not_asked())
+            }
             _ => run.send(&cmd),
         }
     }
 
     pub fn snapshot(&self) -> Vec<Value> {
         self.reports.list()
+    }
+
+    /// After everything the engine says: asks for the list of permissions when it starts and when one was given or used,
+    /// and has those forgotten that are for agents that `is_gone`.
+    pub(crate) fn follow_permits(&self, ev: &Value, is_gone: impl Fn(&str) -> bool) {
+        let first = ev["t"] == "status" && !lock(&self.reports.0).permits_looked;
+        if first || cu_permits::may_have_changed(ev) {
+            let _ = self.send(json!({ "t": "permits" }));
+        }
+        let gone = cu_permits::agents(ev).into_iter().filter(|f| is_gone(f));
+        for from in self.reports.not_forgotten(gone.map(String::from).collect()) {
+            let _ = self.send(json!({ "t": "permits_forget", "from": from }));
+        }
     }
 
     /// False while a goal is under way. Otherwise no goal is taken any more until the engine is started again, stopped,
@@ -447,6 +536,9 @@ impl CuEngines {
         let (app, device_id, name) = (app.clone(), device.to_string(), name.to_string());
         self.start_with(device, spawn, restart_backoff, move |ev| {
             let engine = app.state::<CuEngines>().engine(&device_id);
+            for from in cu_permits::agents(ev) {
+                app.state::<CuRemote>().know(&app, from);
+            }
             // Before the windows: they may answer a question as soon as they have it.
             if device_id == HERE {
                 let remote = app.state::<CuRemote>();
@@ -456,6 +548,8 @@ impl CuEngines {
             } else {
                 tell(&app, &device_id, &name, ev);
             }
+            let devices = app.state::<DevicesState>();
+            engine.follow_permits(ev, |from| devices.is_forgotten(from));
             if engine.take_restart() {
                 restart_in_background(app.clone(), device_id.clone());
             }
@@ -498,6 +592,14 @@ impl CuEngines {
     /// The open question of that device.
     fn question(&self, device: &str) -> Option<Value> {
         lock(&self.get(device)?.reports.0).question.clone()
+    }
+
+    /// The person removed this agent, and with it goes all that was allowed to it. An engine that does not run does that
+    /// when it starts.
+    pub fn forget_agent(&self, id: &str) {
+        for (_, engine) in self.all() {
+            let _ = engine.send(json!({ "t": "permits_forget", "from": id }));
+        }
     }
 
     pub fn goal_under_way(&self) -> bool {
@@ -564,7 +666,7 @@ pub fn tell_here_again<R: Runtime>(app: &AppHandle<R>) {
 
 fn for_windows(remote: &CuRemote, device: &str, ev: &Value) -> Value {
     let ev = of_device(device, ev);
-    if device == HERE {
+    if device == HERE || ev["t"] == "permits" {
         remote.for_windows(ev)
     } else {
         ev
@@ -620,6 +722,8 @@ pub fn cu_allowed_for_window(label: &str, t: &str) -> bool {
                 | "pause"
                 | "resume"
                 | "apps"
+                | "permits"
+                | "permit_remove"
                 | "watch"
                 | "drawn"
                 | "takeover"
@@ -652,9 +756,17 @@ fn check_command(label: &str, device: &str, cmd: &Value) -> Result<(), String> {
             return Err(format!("this '{t}' has a wrong form"));
         }
     }
-    // There is no "always": every action is asked for on its own.
-    if t == "approve" && !matches!(cmd["decision"].as_str(), Some("once" | "deny")) {
-        return Err("decision must be 'once' or 'deny'".to_string());
+    if t == "approve" && !cu_permits::is_decision(cmd) {
+        return Err(
+            "decision must be 'once', 'deny', or 'always' with a number of times a day".to_string(),
+        );
+    }
+    if t == "permit_remove" && !cmd["id"].is_u64() {
+        return Err("id must be a whole number".to_string());
+    }
+    // Only the app says whose goal it is, when it is an agent's.
+    if t == "goal" && cmd.get("from").is_some() {
+        return Err("this goal has a field that is not allowed".to_string());
     }
     if t == "watch" && !cmd["on"].is_boolean() {
         return Err("on must be true or false".to_string());
@@ -722,10 +834,12 @@ fn check_answer(
     } else {
         prompts.get(label).filter(|q| q["device"] == device)
     };
-    if shown.is_some_and(|q| q["id"] == cmd["id"]) {
-        Ok(())
-    } else {
-        Err("that question is no longer open".into())
+    match shown.filter(|q| q["id"] == cmd["id"]) {
+        None => Err("that question is no longer open".into()),
+        Some(q) if cmd["decision"] == "always" && !cu_permits::is_offered(&q) => {
+            Err("this can only be allowed once".into())
+        }
+        Some(_) => Ok(()),
     }
 }
 
@@ -763,7 +877,10 @@ fn keep_running(
     emit: impl Fn(&Value),
 ) {
     let report = |ev: &Value| {
-        let ev = without_serial(ev, spawn);
+        let ev = without_serial(ev, spawn).into_owned();
+        let Some(ev) = reports.sort_out(ev) else {
+            return;
+        };
         reports.record(&ev);
         emit(&ev);
     };
@@ -1184,6 +1301,8 @@ mod tests {
             ("apps", "main"),
             ("watch", "main"),
             ("drawn", "main"),
+            ("permits", "main"),
+            ("permit_remove", "main"),
             ("approve", "cu-approve"),
             ("takeover", "main"),
             ("mouse", "main"),
@@ -1206,7 +1325,7 @@ mod tests {
                 "{label}"
             );
         }
-        for t in ["quit", "from_a_later_version", ""] {
+        for t in ["quit", "permits_forget", "from_a_later_version", ""] {
             for label in WINDOWS {
                 assert!(!cu_allowed_for_window(label, t), "{t} from {label}");
             }
@@ -1224,6 +1343,33 @@ mod tests {
             let cmd = json!({ "t": "approve", "id": "1", "decision": decision });
             assert!(check_command("cu-approve", "here", &cmd).is_err(), "{cmd}");
         }
+        let always =
+            |most: Value| json!({ "t": "approve", "id": "1", "decision": "always", "most": most });
+        for most in [1, 20, 200] {
+            let cmd = always(json!(most));
+            assert_eq!(check_command("cu-approve", "here", &cmd), Ok(()));
+            assert!(check_command("main", "here", &cmd).is_err());
+        }
+        for most in [
+            json!(0),
+            json!(201),
+            json!(1.5),
+            json!("20"),
+            json!(-1),
+            Value::Null,
+        ] {
+            let cmd = always(most);
+            assert!(check_command("cu-approve", "here", &cmd).is_err(), "{cmd}");
+        }
+        for id in [json!("1"), json!(-1), json!(1.5), Value::Null] {
+            let cmd = json!({ "t": "permit_remove", "id": id });
+            assert!(check_command("main", "here", &cmd).is_err(), "{cmd}");
+        }
+        let remove = json!({ "t": "permit_remove", "id": 3 });
+        assert_eq!(check_command("main", "here", &remove), Ok(()));
+        // Whose goal it is, is not for a window to say.
+        let foreign = json!({ "t": "goal", "goal": "x", "from": "abcdefgh" });
+        assert!(check_command("main", "here", &foreign).is_err());
         assert!(
             check_command("cu-approve", "here", &json!({ "t": "approve", "id": "1" })).is_err()
         );
@@ -1472,6 +1618,22 @@ mod tests {
     }
 
     #[test]
+    fn always_is_an_answer_only_to_a_question_that_offered_it() {
+        let always = json!({ "t": "approve", "id": "1", "decision": "always", "most": 20 });
+        let check = |question: &Value| {
+            let prompts = AuxiliaryPromptState::default();
+            keep_prompt(&prompts, "x", &of_device("here", question), true);
+            check_answer(&prompts, "cu-approve", "here", &always, None)
+        };
+        assert!(check(&question("1")).is_err());
+        let mut offered = question("1");
+        offered["always"] = json!({ "text": "tap \"Save\" in Notes" });
+        assert_eq!(check(&offered), Ok(()));
+        offered["id"] = json!("2");
+        assert!(check(&offered).is_err());
+    }
+
+    #[test]
     fn an_event_says_which_device_it_is_from() {
         let mut expected = status("ready");
         expected["device"] = json!("phone-1");
@@ -1625,6 +1787,176 @@ mod tests {
         rig.wait_state("ready");
         assert!(!rig.manager.goal_under_way());
         assert_eq!(rig.manager.snapshot().len(), 1);
+    }
+
+    /// With what the app does about permissions after each event.
+    fn rig_with_permits(program: &[&str], is_gone: fn(&str) -> bool) -> (Arc<CuEngines>, Events) {
+        let engines = Arc::new(CuEngines::default());
+        let (tx, events) = channel();
+        let theirs = Arc::downgrade(&engines);
+        let say = move |ev: &Value| {
+            let _ = tx.send(of_device("here", ev));
+            if let Some(engines) = theirs.upgrade() {
+                engines.engine("here").follow_permits(ev, is_gone);
+            }
+        };
+        engines.start_with("here", spawn(program), |_| Duration::ZERO, say);
+        (engines, events)
+    }
+    type Events = Receiver<Value>;
+
+    fn save_for(engines: &CuEngines, from: Option<&str>) {
+        let mut goal = json!({ "t": "goal", "goal": "write a note and save it" });
+        if let Some(from) = from {
+            goal["from"] = from.into();
+        }
+        engines.send("here", goal).unwrap();
+    }
+
+    fn always(engines: &CuEngines, asked: &Value) {
+        let yes = json!({ "t": "approve", "id": asked["id"], "decision": "always", "most": 20 });
+        engines.send("here", yes).unwrap();
+    }
+
+    #[test]
+    fn the_list_of_permissions_follows_what_happens() {
+        if !has_node() {
+            return;
+        }
+        let (engines, events) = rig_with_permits(&[FAKE, "host"], |_| false);
+        assert_eq!(
+            wait_for(&events, "here", "permits")["permits"],
+            json!([]),
+            "asked for at the start"
+        );
+        save_for(&engines, Some("abcdefgh"));
+        always(&engines, &wait_for(&events, "here", "approve_request"));
+        let given = wait_for(&events, "here", "permits");
+        assert_eq!(given["permits"][0]["from"], "abcdefgh");
+        assert_eq!(given["permits"][0]["today"], 0);
+        wait_for(&events, "here", "result");
+        // Asks nobody, and counts.
+        save_for(&engines, Some("abcdefgh"));
+        assert_eq!(
+            wait_for(&events, "here", "permits")["permits"][0]["today"],
+            1
+        );
+        wait_for(&events, "here", "result");
+        let kept = engines.snapshot(&CuRemote::default());
+        assert!(kept.iter().any(|ev| ev["t"] == "permits"));
+        // Another agent, and the person, are asked.
+        for from in [Some("bcdefghi"), None] {
+            save_for(&engines, from);
+            wait_for(&events, "here", "approve_request");
+            engines.send("here", json!({ "t": "stop_agent" })).unwrap();
+            wait_for(&events, "here", "result");
+        }
+        engines.forget_agent("abcdefgh");
+        assert_eq!(wait_for(&events, "here", "permits")["permits"], json!([]));
+        engines.stop_all(PATIENCE);
+        assert_eq!(
+            wait_for(&events, "here", "permits_error"),
+            json!({ "t": "permits_error", "device": "here", "about": "ended", "detail": "" })
+        );
+        // Nobody is there to forget it. That is done at the next start.
+        engines.forget_agent("abcdefgh");
+    }
+
+    #[test]
+    fn what_belongs_to_nobody_is_forgotten() {
+        if !has_node() {
+            return;
+        }
+        let (engines, events) = rig_with_permits(&[FAKE, "host"], |from| from == "abcdefgh");
+        wait_for(&events, "here", "permits");
+        for from in [None, Some("bcdefghi"), Some("abcdefgh")] {
+            save_for(&engines, from);
+            always(&engines, &wait_for(&events, "here", "approve_request"));
+            if from != Some("abcdefgh") {
+                wait_for(&events, "here", "result");
+            }
+        }
+        let next = || wait_for(&events, "here", "permits")["permits"].clone();
+        let len = |list: &Value| list.as_array().unwrap().len();
+        while len(&next()) < 3 {}
+        let left = next();
+        assert_eq!(left.as_array().unwrap().len(), 2);
+        assert_eq!(left[0]["from"], Value::Null);
+        assert_eq!(left[1]["from"], "bcdefghi");
+        engines.stop_all(PATIENCE);
+    }
+
+    /// Knows nothing of permissions.
+    const OLD: &str = r#"
+        const say = (m) => console.log(JSON.stringify(m));
+        const status = (state) => say({ t: 'status', protocol: 1, state, device: 'linux', goal: null, paused: false, watching: false, takeover: false });
+        status('ready');
+        require('readline').createInterface({ input: process.stdin }).on('line', (l) => {
+            const { t } = JSON.parse(l);
+            if (t === 'quit') process.exit(0);
+            if (t === 'goal') return say({ t: 'result', ok: true, confirmed: true, cancelled: false, text: '', seconds: 0, dollars: 0 });
+            say({ t: 'error', error: 'bad_message', detail: 'unknown or incomplete message' });
+        }).on('close', () => process.exit(0));"#;
+
+    #[test]
+    fn an_engine_without_permissions_works_as_before() {
+        if !has_node() {
+            return;
+        }
+        let (engines, events) = rig_with_permits(&["-e", OLD], |_| false);
+        wait_for(&events, "here", "status");
+        engines.send("here", json!({ "t": "permits" })).unwrap();
+        engines.forget_agent("abcdefgh");
+        engines
+            .send("here", json!({ "t": "goal", "goal": "x" }))
+            .unwrap();
+        assert_eq!(wait_for(&events, "here", "result")["ok"], true);
+        engines
+            .send("here", json!({ "t": "permit_remove", "id": 1 }))
+            .unwrap();
+        // The first thing it says about anything is about this one.
+        engines.send("here", json!({ "t": "from_later" })).unwrap();
+        assert_eq!(
+            wait_for(&events, "here", "error")["detail"],
+            "unknown or incomplete message"
+        );
+        assert!(events.try_recv().is_err(), "one error for one message");
+        engines.stop_all(PATIENCE);
+        let rest: Vec<Value> = events.try_iter().collect();
+        assert!(rest.iter().all(|ev| ev["t"] == "status"), "{rest:?}");
+    }
+
+    #[test]
+    fn an_error_about_permissions_is_told_apart_from_others() {
+        let error =
+            |what: &str, detail: &str| json!({ "t": "error", "error": what, "detail": detail });
+        let list = "/data/runs/permits.json cannot be read: x. Repair or delete it";
+        let reports = CuReports::default();
+        // Nobody asked for them.
+        let other = error("failed", list);
+        assert_eq!(reports.sort_out(other.clone()), Some(other));
+        let kept = "allowed this once, but not for good: disk full";
+        assert_eq!(
+            reports.sort_out(error("failed", kept)),
+            Some(json!({ "t": "permits_error", "about": "keep", "detail": "disk full" }))
+        );
+        assert!(reports.permits_asked());
+        let pause = error("failed", "it could not be paused: x");
+        assert_eq!(reports.sort_out(pause.clone()), Some(pause));
+        let failed = json!({ "t": "permits_error", "about": "list", "detail": list });
+        assert_eq!(
+            reports.sort_out(error("failed", list)),
+            Some(failed.clone())
+        );
+        reports.record(&failed);
+        assert!(reports.list().contains(&failed));
+        // It knows them, so this is about something else.
+        assert!(reports.permits_asked());
+        let bad = error("bad_message", "unknown or incomplete message");
+        assert_eq!(reports.sort_out(bad.clone()), Some(bad));
+        // One that is not kept says nothing about the list.
+        reports.record(&json!({ "t": "permits_error", "about": "keep", "detail": "" }));
+        assert!(reports.list().contains(&failed));
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod computer_use;
 pub mod crypto;
 pub mod cu_devices;
 pub mod cu_link;
+mod cu_permits;
 pub mod cu_remote;
 pub mod cu_settings;
 pub mod devices;
