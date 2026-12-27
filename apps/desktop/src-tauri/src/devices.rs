@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 
 use crate::crypto::b64url;
 use crate::cu_link;
@@ -570,16 +570,16 @@ fn remove_device<B: SecretBackend>(
 }
 
 /// An engine that is not running gets the list when it starts.
-fn tell_engine(app: &AppHandle) {
+fn tell_engine<R: Runtime>(app: &AppHandle<R>) {
     let _ = app.state::<SidecarManager>().send_latest(|| {
         engine_commands(&app.state::<DevicesState>(), &app.state::<SettingsStore>())
     });
 }
 
 /// The secure store can wait for the person, so this works away from the main thread.
-async fn in_background<T: Send + 'static>(
-    app: AppHandle,
-    work: impl FnOnce(&AppHandle) -> Result<T, String> + Send + 'static,
+async fn in_background<R: Runtime, T: Send + 'static>(
+    app: AppHandle<R>,
+    work: impl FnOnce(&AppHandle<R>) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(move || work(&app))
         .await
@@ -587,7 +587,7 @@ async fn in_background<T: Send + 'static>(
 }
 
 #[tauri::command]
-pub async fn devices_list(app: AppHandle) -> Result<Vec<DeviceView>, String> {
+pub async fn devices_list<R: Runtime>(app: AppHandle<R>) -> Result<Vec<DeviceView>, String> {
     in_background(app, |app| {
         let list = list_devices(&app.state::<DevicesState>(), || tell_engine(app))?;
         let browser = app.state::<SidecarManager>().browser_device();
@@ -600,7 +600,10 @@ pub async fn devices_list(app: AppHandle) -> Result<Vec<DeviceView>, String> {
 }
 
 #[tauri::command]
-pub async fn devices_add_agent(app: AppHandle, name: String) -> Result<NewAgent, String> {
+pub async fn devices_add_agent<R: Runtime>(
+    app: AppHandle<R>,
+    name: String,
+) -> Result<NewAgent, String> {
     in_background(app, move |app| {
         let new = new_agent(&app.state::<DevicesState>(), &name, now_ms());
         // Also after an error: keys that were refused before may have been read on the way.
@@ -611,7 +614,7 @@ pub async fn devices_add_agent(app: AppHandle, name: String) -> Result<NewAgent,
 }
 
 #[tauri::command]
-pub async fn devices_remove(app: AppHandle, id: String) -> Result<(), String> {
+pub async fn devices_remove<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), String> {
     in_background(app, move |app| {
         let devices = app.state::<DevicesState>();
         let settings = app.state::<SettingsStore>();
@@ -625,7 +628,7 @@ pub async fn devices_remove(app: AppHandle, id: String) -> Result<(), String> {
 
 /// Nothing changes when it cannot be saved.
 #[tauri::command]
-pub async fn devices_set_only_keyed(app: AppHandle, on: bool) -> Result<(), String> {
+pub async fn devices_set_only_keyed<R: Runtime>(app: AppHandle<R>, on: bool) -> Result<(), String> {
     in_background(app, move |app| {
         app.state::<SettingsStore>().set_only_keyed(on)?;
         tell_engine(app);
@@ -643,7 +646,7 @@ pub struct OnlyKeyed {
 }
 
 #[tauri::command]
-pub async fn devices_only_keyed(app: AppHandle) -> Result<OnlyKeyed, String> {
+pub async fn devices_only_keyed<R: Runtime>(app: AppHandle<R>) -> Result<OnlyKeyed, String> {
     in_background(app, |app| {
         let settings = app.state::<SettingsStore>();
         Ok(OnlyKeyed {
@@ -660,10 +663,12 @@ mod tests {
     use crate::secrets::tests::InMemoryBackend;
     use crate::secrets::{KEY_DESKTOP_TOKEN, KEY_MODE, MODE_CLOUD, SERVICE_NAME};
     use crate::settings::AllowedKey;
+    use crate::test_app::TestApp;
     use serde_json::json;
     use std::cell::RefCell;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
+    use tauri::async_runtime::block_on;
 
     /// A secure store that several `SecretsStore`s share, as the app's do, and that can refuse.
     #[derive(Default)]
@@ -1485,5 +1490,42 @@ mod tests {
             std::fs::remove_file(computer.file()).unwrap();
             std::fs::create_dir_all(computer.file()).unwrap();
         }
+    }
+
+    #[test]
+    fn the_switch_for_device_keys_is_saved_and_says_when_damage_set_it() {
+        let app = TestApp::new("keyed");
+        let keyed = || {
+            let is = block_on(devices_only_keyed(app.clone())).unwrap();
+            (is.on, is.after_damage)
+        };
+        let settings = app.state::<SettingsStore>();
+        let file = app.data_dir.join(crate::settings::SETTINGS_FILE);
+        assert_eq!(keyed(), (false, false));
+        block_on(devices_set_only_keyed(app.clone(), true)).unwrap();
+        settings.load_from(file.clone());
+        assert_eq!(keyed(), (true, false));
+        std::fs::write(&file, "{").unwrap();
+        settings.load_from(file);
+        assert_eq!(keyed(), (true, true));
+        block_on(devices_set_only_keyed(app.clone(), false)).unwrap();
+        assert_eq!(keyed(), (false, false));
+    }
+
+    #[test]
+    fn the_app_says_when_the_list_cannot_be_read_and_adds_no_nameless_agent() {
+        let app = TestApp::new("list");
+        assert!(block_on(devices_list(app.clone())).unwrap().is_empty());
+        assert!(block_on(devices_add_agent(app.clone(), "  ".into())).is_err());
+        assert!(block_on(devices_list(app.clone())).unwrap().is_empty());
+        let file = app.data_dir.join(DEVICES_FILE);
+        std::fs::create_dir_all(file.join("x")).unwrap();
+        app.state::<DevicesState>().load_from(file.clone());
+        let error = block_on(devices_list(app.clone())).unwrap_err();
+        assert!(
+            error.starts_with("The list of devices could not be read"),
+            "{error}"
+        );
+        assert!(file.join("x").exists());
     }
 }

@@ -15,6 +15,8 @@ pub mod secrets;
 pub mod settings;
 pub mod sidecar;
 pub mod system;
+#[cfg(test)]
+mod test_app;
 pub mod tray;
 pub mod updates;
 pub mod windows;

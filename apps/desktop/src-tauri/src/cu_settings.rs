@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 
 use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
 use crate::cu_devices;
@@ -543,11 +543,14 @@ impl CuSwitch {
     }
 }
 
-pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn data_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     app.path().app_data_dir().map_err(|e| e.to_string())
 }
 
-pub(crate) fn change_in_app(app: &AppHandle, next: &CuSettings) -> Result<(), String> {
+pub(crate) fn change_in_app<R: Runtime>(
+    app: &AppHandle<R>,
+    next: &CuSettings,
+) -> Result<(), String> {
     let engines = app.state::<CuEngines>();
     let manager = engines.engine(HERE);
     let data_dir = data_dir(app)?;
@@ -577,7 +580,7 @@ pub(crate) fn change_in_app(app: &AppHandle, next: &CuSettings) -> Result<(), St
 }
 
 /// Starts the engine (again) if the person has switched it on and this build has it.
-fn start_if_on(app: &AppHandle) -> Result<(), String> {
+fn start_if_on<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let data_dir = data_dir(app)?;
     let settings = load(&data_dir);
     if !settings.enabled || installed_program().is_none() {
@@ -590,7 +593,7 @@ fn start_if_on(app: &AppHandle) -> Result<(), String> {
 }
 
 /// For when the app starts, or goes on after all. Returns at once.
-pub fn start_in_background(app: AppHandle) {
+pub fn start_in_background<R: Runtime>(app: AppHandle<R>) {
     std::thread::spawn(move || {
         app.state::<CuSwitch>().alone(|| {
             if let Err(e) = start_if_on(&app) {
@@ -605,7 +608,7 @@ pub fn start_in_background(app: AppHandle) {
 }
 
 /// For an engine whose restart waited for a goal that is over now.
-pub(crate) fn restart_in_background(app: AppHandle, device: String) {
+pub(crate) fn restart_in_background<R: Runtime>(app: AppHandle<R>, device: String) {
     std::thread::spawn(move || {
         app.state::<CuSwitch>().alone(|| {
             if device != HERE {
@@ -618,7 +621,7 @@ pub(crate) fn restart_in_background(app: AppHandle, device: String) {
 }
 
 /// Says on the page of this computer why its engine did not start again.
-fn say_here(app: &AppHandle, why: &str) {
+fn say_here<R: Runtime>(app: &AppHandle<R>, why: &str) {
     let engines = app.state::<CuEngines>();
     engines.not_started(app, HERE, cu_devices::HERE_NAME, why);
 }
@@ -635,9 +638,9 @@ fn key_is_stored(started: Result<(), String>, say: impl FnOnce(&str)) -> Result<
 }
 
 /// Runs work that can block for seconds away from the main thread, one at a time.
-pub(crate) async fn alone_in_background<T: Send + 'static>(
-    app: AppHandle,
-    work: impl FnOnce(&AppHandle) -> Result<T, String> + Send + 'static,
+pub(crate) async fn alone_in_background<R: Runtime, T: Send + 'static>(
+    app: AppHandle<R>,
+    work: impl FnOnce(&AppHandle<R>) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(move || app.state::<CuSwitch>().alone(|| work(&app)))
         .await
@@ -647,18 +650,25 @@ pub(crate) async fn alone_in_background<T: Send + 'static>(
 /// Waits for a change that is under way, so that no screen starts from settings that are about to be old.
 /// For the main window only, like the other commands here.
 #[tauri::command]
-pub async fn cu_get_settings(app: AppHandle) -> Result<CuSettings, String> {
+pub async fn cu_get_settings<R: Runtime>(app: AppHandle<R>) -> Result<CuSettings, String> {
     alone_in_background(app, |app| Ok(load(&data_dir(app)?))).await
 }
 
 #[tauri::command]
-pub async fn cu_set_settings(app: AppHandle, next: CuSettings) -> Result<(), String> {
+pub async fn cu_set_settings<R: Runtime>(
+    app: AppHandle<R>,
+    next: CuSettings,
+) -> Result<(), String> {
     alone_in_background(app, move |app| change_in_app(app, &next)).await
 }
 
 /// The engines get their keys when they start, so they are started again.
 #[tauri::command]
-pub async fn cu_set_model_key(app: AppHandle, name: String, value: String) -> Result<(), String> {
+pub async fn cu_set_model_key<R: Runtime>(
+    app: AppHandle<R>,
+    name: String,
+    value: String,
+) -> Result<(), String> {
     alone_in_background(app, move |app| {
         no_goal(app.state::<CuEngines>().goal_under_way())?;
         app.state::<SecretsState>().set_model_key(&name, &value)?;
@@ -670,7 +680,7 @@ pub async fn cu_set_model_key(app: AppHandle, name: String, value: String) -> Re
 
 /// Whether there is a key, never the key.
 #[tauri::command]
-pub async fn cu_has_model_key(app: AppHandle, name: String) -> Result<bool, String> {
+pub async fn cu_has_model_key<R: Runtime>(app: AppHandle<R>, name: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || app.state::<SecretsState>().has_model_key(&name))
         .await
         .map_err(|e| e.to_string())
@@ -678,7 +688,10 @@ pub async fn cu_has_model_key(app: AppHandle, name: String) -> Result<bool, Stri
 
 /// The engine makes its folder when it starts, so it is started again. Without a device it is this computer.
 #[tauri::command]
-pub async fn cu_delete_runs(app: AppHandle, device: Option<String>) -> Result<(), String> {
+pub async fn cu_delete_runs<R: Runtime>(
+    app: AppHandle<R>,
+    device: Option<String>,
+) -> Result<(), String> {
     alone_in_background(app, move |app| {
         let device = device.as_deref().unwrap_or(HERE);
         let data_dir = data_dir(app)?;
@@ -706,6 +719,10 @@ pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::{Cell, RefCell};
+    use tauri::async_runtime::block_on;
+
+    use crate::cu_link::tests::has_node;
+    use crate::test_app::{stand_in, until, TestApp};
 
     /// A folder of its own that goes away with the test.
     struct Folder(PathBuf);
@@ -1339,5 +1356,146 @@ pub(crate) mod tests {
         symlink(&mine, &runs).unwrap();
         assert_eq!(delete_runs(&engine, &manager, || {}), Ok(()));
         assert!(!runs.exists() && mine.join("a").exists());
+    }
+
+    /// The program of a build that has one would be started here.
+    fn has_no_program() -> bool {
+        let none = installed_program().is_none();
+        if !none {
+            eprintln!("skipped: this computer has an engine");
+        }
+        none
+    }
+
+    #[test]
+    fn the_settings_of_the_app_are_those_that_were_saved() {
+        let app = TestApp::new("settings");
+        let get = || block_on(cu_get_settings(app.clone()));
+        assert_eq!(get(), Ok(CuSettings::default()));
+        let off = CuSettings {
+            enabled: false,
+            ..on(&["Notes"])
+        };
+        block_on(cu_set_settings(app.clone(), off.clone())).unwrap();
+        assert_eq!(get(), Ok(off));
+        // A damaged file switches nothing on.
+        std::fs::write(app.data_dir.join(SETTINGS_FILE), "{\"enabled\": tru").unwrap();
+        assert_eq!(get(), Ok(CuSettings::default()));
+    }
+
+    #[test]
+    fn what_cannot_be_used_does_not_switch_the_computer_on() {
+        if !has_no_program() {
+            return;
+        }
+        let app = TestApp::new("no-program");
+        let set = |next: CuSettings| block_on(cu_set_settings(app.clone(), next));
+        assert_eq!(set(on(&["Notes"])), Err(NO_PROGRAM.into()));
+        assert!(!load(&app.data_dir).enabled);
+        // It was on, and what comes with "off" is wrong: off it is.
+        save(&on(&["Notes"]), &app.data_dir).unwrap();
+        let wrong = CuSettings {
+            enabled: false,
+            max_steps: 0,
+            ..on(&["Mail"])
+        };
+        assert!(set(wrong).is_err());
+        let stored = load(&app.data_dir);
+        assert!(!stored.enabled);
+        assert_eq!(stored.apps, ["Notes"]);
+    }
+
+    #[test]
+    fn a_key_that_cannot_be_stored_starts_nothing() {
+        let app = TestApp::new("key");
+        for (name, value) in [("not a name", "k"), ("OPENAI_API_KEY", "")] {
+            let set = cu_set_model_key(app.clone(), name.into(), value.into());
+            assert!(block_on(set).is_err(), "{name}");
+        }
+        assert!(app.state::<CuEngines>().snapshot(&app.state()).is_empty());
+    }
+
+    #[test]
+    fn deleting_the_logs_keeps_the_permissions_and_is_only_for_known_devices() {
+        let app = TestApp::new("delete");
+        let runs = runs_dir(&engine_dir(&app.data_dir, HERE));
+        std::fs::create_dir_all(runs.join("1")).unwrap();
+        std::fs::write(runs.join("1/log.jsonl"), "x").unwrap();
+        std::fs::write(runs.join("permits.json"), r#"{"permits":[{"id":1}]}"#).unwrap();
+        let delete =
+            |device: Option<&str>| block_on(cu_delete_runs(app.clone(), device.map(String::from)));
+        for wrong in ["phone-00000000", "../here", ""] {
+            assert!(delete(Some(wrong)).is_err(), "{wrong}");
+        }
+        assert!(runs.join("1/log.jsonl").exists());
+        delete(None).unwrap();
+        assert!(!runs.join("1").exists());
+        assert!(runs.join("permits.json").exists());
+        // With nothing there it is not an error.
+        std::fs::remove_dir_all(&runs).unwrap();
+        delete(Some(HERE)).unwrap();
+    }
+
+    #[test]
+    fn during_a_goal_no_key_changes_and_no_log_is_deleted() {
+        if !has_node() {
+            return;
+        }
+        let app = TestApp::new("goal");
+        let engines = app.state::<CuEngines>();
+        engines.start(&app, HERE, cu_devices::HERE_NAME, stand_in());
+        let engine = engines.engine(HERE);
+        let ready = || engine.snapshot().iter().any(|ev| ev["state"] == "ready");
+        until("the engine is ready", ready);
+        let log = runs_dir(&engine_dir(&app.data_dir, HERE)).join("log.jsonl");
+        write(&log, "x").unwrap();
+        engine.send(json!({ "t": "goal", "goal": "ask" })).unwrap();
+        let deleted = block_on(cu_delete_runs(app.clone(), None));
+        assert_eq!(deleted, Err(GOAL_UNDER_WAY.into()));
+        assert!(log.exists());
+        let set = cu_set_model_key(app.clone(), "OPENAI_API_KEY".into(), "k".into());
+        assert_eq!(block_on(set), Err(GOAL_UNDER_WAY.into()));
+        assert!(engine.is_running());
+    }
+
+    #[test]
+    fn the_start_of_the_app_tidies_up_and_says_why_a_phone_is_not_on() {
+        if !has_no_program() {
+            return;
+        }
+        let app = TestApp::new("start");
+        save(&on(&["Notes"]), &app.data_dir).unwrap();
+        let left = engine_dir(&app.data_dir, "phone-0000000b");
+        std::fs::create_dir_all(&left).unwrap();
+        cu_devices::tests::save_phone(&app.data_dir, "phone-0000000a", true);
+        let said = || app.state::<CuEngines>().snapshot(&app.state());
+        let why =
+            |ev: &serde_json::Value| ev["device"] == "phone-0000000a" && ev["detail"] == NO_PROGRAM;
+        start_in_background(app.clone());
+        until("the phone says why", || said().iter().any(why));
+        assert!(!left.exists());
+        // This computer waits for a build with the program, and stays on.
+        assert!(load(&app.data_dir).enabled);
+        assert!(!said().iter().any(|ev| ev["device"] == HERE));
+    }
+
+    #[test]
+    fn a_restart_after_a_goal_is_only_for_its_device() {
+        if !has_no_program() {
+            return;
+        }
+        let app = TestApp::new("restart");
+        for id in ["phone-0000000a", "phone-0000000b"] {
+            cu_devices::tests::save_phone(&app.data_dir, id, true);
+        }
+        let said = || app.state::<CuEngines>().snapshot(&app.state());
+        restart_in_background(app.clone(), "phone-0000000b".into());
+        until("the phone says why", || !said().is_empty());
+        // Takes its turn after that.
+        block_on(cu_get_settings(app.clone())).unwrap();
+        assert!(said().iter().all(|ev| ev["device"] == "phone-0000000b"));
+        say_here(&app, "why");
+        let here = |ev: &serde_json::Value| ev["device"] == HERE && ev["detail"] == "why";
+        assert!(said().iter().any(here));
     }
 }

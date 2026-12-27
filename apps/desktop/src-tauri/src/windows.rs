@@ -3,7 +3,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use serde_json::Value;
 use tauri::{
-    AppHandle, Emitter, Manager, State, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Emitter, Manager, Runtime, State, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 
 use crate::computer_use::CU_EVENT_NAME;
@@ -193,7 +193,7 @@ pub fn may_change_seen(label: &str, event: &WindowEvent) -> bool {
 
 /// Tells the main window's page whether it can be seen. `visible` is given where the window was just shown or hidden,
 /// which it may not say itself yet.
-pub fn tell_main_window_seen(app: &AppHandle, visible: Option<bool>) {
+pub fn tell_main_window_seen<R: Runtime>(app: &AppHandle<R>, visible: Option<bool>) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let visible = visible.unwrap_or_else(|| window.is_visible().unwrap_or(true));
         let seen = can_be_seen(visible, window.is_minimized().unwrap_or(false));
@@ -203,14 +203,14 @@ pub fn tell_main_window_seen(app: &AppHandle, visible: Option<bool>) {
 
 /// The present value, for a page that has just loaded.
 #[tauri::command]
-pub fn window_seen(window: tauri::Window) -> bool {
+pub fn window_seen<R: Runtime>(window: tauri::Window<R>) -> bool {
     can_be_seen(
         window.is_visible().unwrap_or(true),
         window.is_minimized().unwrap_or(false),
     )
 }
 
-pub fn show_main_window(app: &AppHandle) {
+pub fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = window.show();
         let _ = window.set_focus();
@@ -219,14 +219,17 @@ pub fn show_main_window(app: &AppHandle) {
 }
 
 /// Unstuck goes on in the tray.
-pub fn hide_main_window(app: &AppHandle) {
+pub fn hide_main_window<R: Runtime>(app: &AppHandle<R>) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = window.hide();
         tell_main_window_seen(app, Some(false));
     }
 }
 
-pub fn open_auxiliary_window(app: &AppHandle, spec: &AuxiliaryWindowSpec) -> Result<(), String> {
+pub fn open_auxiliary_window<R: Runtime>(
+    app: &AppHandle<R>,
+    spec: &AuxiliaryWindowSpec,
+) -> Result<(), String> {
     if let Some(existing) = app.get_webview_window(spec.label) {
         if app
             .state::<AuxiliaryPromptState>()
@@ -264,7 +267,7 @@ pub fn open_auxiliary_window(app: &AppHandle, spec: &AuxiliaryWindowSpec) -> Res
     Ok(())
 }
 
-pub fn close_auxiliary_window(app: &AppHandle, label: &str) {
+pub fn close_auxiliary_window<R: Runtime>(app: &AppHandle<R>, label: &str) {
     if label == MAIN_WINDOW_LABEL {
         return;
     }
@@ -276,14 +279,14 @@ pub fn close_auxiliary_window(app: &AppHandle, label: &str) {
     }
 }
 
-pub fn window_closing(app: &AppHandle, label: &str) {
+pub fn window_closing<R: Runtime>(app: &AppHandle<R>, label: &str) {
     if is_auxiliary(label) {
         app.state::<AuxiliaryPromptState>().closing(label);
     }
 }
 
 /// Opens the window again when something new to show arrived while it was closing.
-pub fn window_gone(app: &AppHandle, label: &str) {
+pub fn window_gone<R: Runtime>(app: &AppHandle<R>, label: &str) {
     let spec = match label {
         APPROVE_WINDOW_LABEL => approve_window_spec(),
         NEEDS_YOU_WINDOW_LABEL => needs_you_window_spec(),
@@ -306,29 +309,35 @@ pub fn window_gone(app: &AppHandle, label: &str) {
 /// Shows the approve window. Its content comes from the engine's `approve_request`
 /// event (stored by Rust), never from another window.
 #[tauri::command]
-pub fn window_open_approve(app: AppHandle) -> Result<(), String> {
+pub fn window_open_approve<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     open_auxiliary_window(&app, &approve_window_spec())
 }
 
 #[tauri::command]
-pub fn window_open_needs_you(app: AppHandle) -> Result<(), String> {
+pub fn window_open_needs_you<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     open_auxiliary_window(&app, &needs_you_window_spec())
 }
 
 /// Shows the question that computer use asks before it acts. Its content comes from its engine, as above.
 /// With a device, it shows the question of that one, before others that came first.
 #[tauri::command]
-pub fn window_open_cu_approve(app: AppHandle, device: Option<String>) -> Result<(), String> {
+pub fn window_open_cu_approve<R: Runtime>(
+    app: AppHandle<R>,
+    device: Option<String>,
+) -> Result<(), String> {
     open_question_window(&app, &cu_approve_window_spec(), device)
 }
 
 #[tauri::command]
-pub fn window_open_cu_needs_you(app: AppHandle, device: Option<String>) -> Result<(), String> {
+pub fn window_open_cu_needs_you<R: Runtime>(
+    app: AppHandle<R>,
+    device: Option<String>,
+) -> Result<(), String> {
     open_question_window(&app, &cu_needs_you_window_spec(), device)
 }
 
-fn open_question_window(
-    app: &AppHandle,
+fn open_question_window<R: Runtime>(
+    app: &AppHandle<R>,
     spec: &AuxiliaryWindowSpec,
     device: Option<String>,
 ) -> Result<(), String> {
@@ -357,8 +366,8 @@ pub fn prompt_label_allowed(caller: &str, label: &str) -> bool {
 }
 
 #[tauri::command]
-pub fn window_get_prompt(
-    window: tauri::Window,
+pub fn window_get_prompt<R: Runtime>(
+    window: tauri::Window<R>,
     state: State<'_, AuxiliaryPromptState>,
     label: String,
 ) -> Result<Option<Value>, String> {
@@ -394,7 +403,7 @@ pub fn validate_viewer_url(raw_url: &str) -> Result<Url, String> {
 }
 
 #[tauri::command]
-pub fn window_open_viewer(app: AppHandle, url: String) -> Result<(), String> {
+pub fn window_open_viewer<R: Runtime>(app: AppHandle<R>, url: String) -> Result<(), String> {
     let parsed = validate_viewer_url(&url)?;
     if let Some(existing) = app.get_webview_window(VIEWER_WINDOW_LABEL) {
         existing.navigate(parsed).map_err(|e| e.to_string())?;
@@ -413,8 +422,8 @@ pub fn window_open_viewer(app: AppHandle, url: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn window_close_auxiliary(
-    app: AppHandle,
+pub fn window_close_auxiliary<R: Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AuxiliaryPromptState>,
     label: String,
 ) -> Result<(), String> {
@@ -429,6 +438,8 @@ pub fn window_close_auxiliary(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_app::{until, TestApp};
+    use tauri::Listener;
 
     #[test]
     fn a_window_is_seen_when_it_is_shown_and_not_minimised() {
@@ -674,5 +685,121 @@ mod tests {
         assert!(state.open_after_closing("approve"));
         state.clear("approve");
         assert!(!state.closed("approve"));
+    }
+
+    fn prompt(id: &str, device: &str) -> Value {
+        serde_json::json!({ "id": id, "device": device })
+    }
+
+    #[test]
+    fn a_window_reads_only_its_own_question() {
+        let app = TestApp::new("prompt");
+        let prompts = || app.state::<AuxiliaryPromptState>();
+        prompts().set(APPROVE_WINDOW_LABEL, Some(prompt("1", "here")));
+        let read = |window: &tauri::Window<_>, label: &str| {
+            window_get_prompt(window.clone(), prompts(), label.into())
+        };
+        let (approve, main) = (app.window(APPROVE_WINDOW_LABEL), app.window("main"));
+        assert_eq!(
+            read(&approve, APPROVE_WINDOW_LABEL),
+            Ok(Some(prompt("1", "here")))
+        );
+        assert!(read(&approve, CU_APPROVE_WINDOW_LABEL).is_err());
+        assert!(read(&main, APPROVE_WINDOW_LABEL).is_err());
+        assert!(read(&main, "main").is_err());
+    }
+
+    #[test]
+    fn a_question_that_comes_while_its_window_closes_opens_it_again() {
+        let app = TestApp::new("again");
+        let prompts = app.state::<AuxiliaryPromptState>();
+        let label = CU_NEEDS_YOU_WINDOW_LABEL;
+        let there = || app.get_webview_window(label).is_some();
+        prompts.ask(label, prompt("1", "here"));
+        // It is closing, and gone before the next question is over.
+        window_closing(&app, label);
+        assert!(prompts.open_after_closing(label));
+        window_gone(&app, label);
+        until("the window is open", there);
+        // Nobody asked for this one, and one without a question stays away.
+        window_gone(&app, APPROVE_WINDOW_LABEL);
+        window_closing(&app, CU_APPROVE_WINDOW_LABEL);
+        prompts.open_after_closing(CU_APPROVE_WINDOW_LABEL);
+        window_gone(&app, CU_APPROVE_WINDOW_LABEL);
+        assert!(app.get_webview_window(APPROVE_WINDOW_LABEL).is_none());
+        assert!(app.get_webview_window(CU_APPROVE_WINDOW_LABEL).is_none());
+
+        window_close_auxiliary(app.clone(), app.state(), label.into()).unwrap();
+        // The window is there until it is gone, so opening it has to wait.
+        window_open_cu_needs_you(app.clone(), None).unwrap();
+        assert!(prompts.closed(label));
+        assert!(!prompts.closed(label));
+    }
+
+    #[test]
+    fn a_window_shows_the_question_of_the_device_that_the_person_chose() {
+        let app = TestApp::new("first");
+        let prompts = app.state::<AuxiliaryPromptState>();
+        prompts.ask(CU_APPROVE_WINDOW_LABEL, prompt("1", "here"));
+        prompts.ask(CU_APPROVE_WINDOW_LABEL, prompt("2", "phone"));
+        let first = || prompts.get(CU_APPROVE_WINDOW_LABEL).unwrap()["id"].clone();
+        window_open_cu_approve(app.clone(), None).unwrap();
+        assert_eq!(first(), "1");
+        window_open_cu_approve(app.clone(), Some("phone".into())).unwrap();
+        assert_eq!(first(), "2");
+        window_open_cu_approve(app.clone(), Some("another".into())).unwrap();
+        assert_eq!(first(), "2");
+    }
+
+    #[test]
+    fn only_question_windows_can_be_closed_by_a_page() {
+        let app = TestApp::new("close");
+        let prompts = app.state::<AuxiliaryPromptState>();
+        app.window(MAIN_WINDOW_LABEL);
+        window_open_approve(app.clone()).unwrap();
+        for label in [APPROVE_WINDOW_LABEL, NEEDS_YOU_WINDOW_LABEL] {
+            prompts.set(label, Some(prompt("1", "here")));
+        }
+        let close = |label: &str| window_close_auxiliary(app.clone(), app.state(), label.into());
+        for label in [MAIN_WINDOW_LABEL, VIEWER_WINDOW_LABEL, "x"] {
+            assert!(close(label).is_err(), "{label}");
+        }
+        close(APPROVE_WINDOW_LABEL).unwrap();
+        close(NEEDS_YOU_WINDOW_LABEL).unwrap();
+        // Its engine says when that one is over.
+        assert!(prompts.get(APPROVE_WINDOW_LABEL).is_some());
+        assert!(prompts.get(NEEDS_YOU_WINDOW_LABEL).is_none());
+        close_auxiliary_window(&app, MAIN_WINDOW_LABEL);
+        assert!(!prompts.open_after_closing(MAIN_WINDOW_LABEL));
+    }
+
+    #[test]
+    fn the_viewer_opens_only_its_own_address() {
+        let app = TestApp::new("viewer");
+        let open = |url: &str| window_open_viewer(app.clone(), url.into());
+        let there = || app.get_webview_window(VIEWER_WINDOW_LABEL);
+        assert!(open("https://example.com/").is_err());
+        assert!(open("file:///etc/passwd").is_err());
+        assert!(there().is_none());
+        open("https://view.unstuck.sh/a").unwrap();
+        open("https://view.unstuck.sh/b").unwrap();
+        assert!(open("https://example.com/").is_err());
+        assert_eq!(there().unwrap().url().unwrap().path(), "/b");
+    }
+
+    #[test]
+    fn the_page_hears_when_the_main_window_is_shown_or_hidden() {
+        let app = TestApp::new("seen");
+        // Without the window there is nobody to tell.
+        show_main_window(&app);
+        let main = app.window(MAIN_WINDOW_LABEL);
+        let (tell, told) = std::sync::mpsc::channel();
+        app.listen_any(SEEN_EVENT_NAME, move |ev| {
+            tell.send(ev.payload().to_string()).unwrap();
+        });
+        hide_main_window(&app);
+        show_main_window(&app);
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), ["false", "true"]);
+        assert!(window_seen(main));
     }
 }

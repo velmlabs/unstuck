@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 
 use crate::adb::{self, PhoneState};
 use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
@@ -209,7 +209,7 @@ struct Tools {
 }
 
 impl Tools {
-    fn find(app: &AppHandle) -> Result<Self, String> {
+    fn find<R: Runtime>(app: &AppHandle<R>) -> Result<Self, String> {
         Ok(Self {
             program: installed_program().ok_or(NO_PROGRAM)?,
             driver: installed_driver(app).ok_or(NO_DRIVER)?,
@@ -233,7 +233,7 @@ impl Support {
         }
     }
 
-    fn find(app: &AppHandle) -> Self {
+    fn find<R: Runtime>(app: &AppHandle<R>) -> Self {
         Self::new(installed_program(), installed_driver(app))
     }
 }
@@ -243,7 +243,7 @@ fn driver_folder<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, Strin
     app.path().resource_dir().map_err(|e| e.to_string())
 }
 
-fn installed_driver(app: &AppHandle) -> Option<PathBuf> {
+fn installed_driver<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     find_driver(&driver_folder(app).ok()?, std::env::var_os(DRIVER_VARIABLE))
 }
 
@@ -540,7 +540,11 @@ pub(crate) fn tidy(data_dir: &Path) {
 }
 
 /// `phone_spawn` with what this computer has.
-fn prepare_in_app(app: &AppHandle, data_dir: &Path, phone: &Phone) -> Result<CuSpawn, String> {
+fn prepare_in_app<R: Runtime>(
+    app: &AppHandle<R>,
+    data_dir: &Path,
+    phone: &Phone,
+) -> Result<CuSpawn, String> {
     phone_spawn(
         phone,
         data_dir,
@@ -550,13 +554,13 @@ fn prepare_in_app(app: &AppHandle, data_dir: &Path, phone: &Phone) -> Result<CuS
     )
 }
 
-fn start_in_app(app: &AppHandle, phone: &Phone, spawn: CuSpawn) {
+fn start_in_app<R: Runtime>(app: &AppHandle<R>, phone: &Phone, spawn: CuSpawn) {
     let DeviceSettings { id, name, .. } = &phone.settings;
     app.state::<CuEngines>().start(app, id, name, spawn);
 }
 
 /// Starts the engine of a phone (again) if it is switched on and this build has it.
-pub(crate) fn start_phone_if_on(app: &AppHandle, id: &str) -> Result<(), String> {
+pub(crate) fn start_phone_if_on<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(), String> {
     if !Support::find(app).phones {
         return Ok(());
     }
@@ -572,7 +576,7 @@ pub(crate) fn start_phone_if_on(app: &AppHandle, id: &str) -> Result<(), String>
 
 /// Starts the engines (again) of all phones that are switched on, or only that of `only`. One that cannot be started
 /// says why on its page.
-pub(crate) fn start_phones(app: &AppHandle, only: Option<&str>) {
+pub(crate) fn start_phones<R: Runtime>(app: &AppHandle<R>, only: Option<&str>) {
     let engines = app.state::<CuEngines>();
     let started = data_dir(app).and_then(|data_dir| {
         restart_phones(
@@ -595,18 +599,18 @@ pub(crate) fn start_phones(app: &AppHandle, only: Option<&str>) {
 // All commands here are for the main window only (capabilities/main.json).
 
 #[tauri::command]
-pub async fn cu_devices(app: AppHandle) -> Result<Vec<Device>, String> {
+pub async fn cu_devices<R: Runtime>(app: AppHandle<R>) -> Result<Vec<Device>, String> {
     alone_in_background(app, |app| list(&data_dir(app)?)).await
 }
 
 #[tauri::command]
-pub async fn cu_support(app: AppHandle) -> Support {
+pub async fn cu_support<R: Runtime>(app: AppHandle<R>) -> Support {
     Support::find(&app)
 }
 
 /// Not `alone`, since adb can take seconds: a change of a device does not wait for it.
 #[tauri::command]
-pub async fn cu_find_phones(app: AppHandle) -> Result<FoundPhones, String> {
+pub async fn cu_find_phones<R: Runtime>(app: AppHandle<R>) -> Result<FoundPhones, String> {
     tauri::async_runtime::spawn_blocking(move || found(&data_dir(&app)?, adb::find().as_deref()))
         .await
         .map_err(|e| e.to_string())?
@@ -614,13 +618,13 @@ pub async fn cu_find_phones(app: AppHandle) -> Result<FoundPhones, String> {
 
 /// Whether the person has agreed to what is sent now to the model services from this computer, or from phones.
 #[tauri::command]
-pub async fn cu_consent(app: AppHandle, kind: Kind) -> Result<bool, String> {
+pub async fn cu_consent<R: Runtime>(app: AppHandle<R>, kind: Kind) -> Result<bool, String> {
     alone_in_background(app, move |app| has_agreed(&data_dir(app)?, kind)).await
 }
 
 /// The person has read that and agreed. No phone can be added before, and no goal starts.
 #[tauri::command]
-pub async fn cu_give_consent(app: AppHandle, kind: Kind) -> Result<(), String> {
+pub async fn cu_give_consent<R: Runtime>(app: AppHandle<R>, kind: Kind) -> Result<(), String> {
     alone_in_background(app, move |app| {
         let data_dir = data_dir(app)?;
         if kind == Kind::Phone {
@@ -637,7 +641,11 @@ pub async fn cu_give_consent(app: AppHandle, kind: Kind) -> Result<(), String> {
 
 /// Returns the id of the new device. Its engine is started.
 #[tauri::command]
-pub async fn cu_add_phone(app: AppHandle, serial: String, name: String) -> Result<String, String> {
+pub async fn cu_add_phone<R: Runtime>(
+    app: AppHandle<R>,
+    serial: String,
+    name: String,
+) -> Result<String, String> {
     // Not `alone` either.
     let phones =
         tauri::async_runtime::spawn_blocking(|| Ok(adb::list(&adb::find().ok_or(NO_ADB)?)))
@@ -667,7 +675,10 @@ pub async fn cu_add_phone(app: AppHandle, serial: String, name: String) -> Resul
 
 /// Changes the apps, the limits, the name (of a phone) or whether it is on. Its engine is started again.
 #[tauri::command]
-pub async fn cu_change_device(app: AppHandle, device: DeviceSettings) -> Result<(), String> {
+pub async fn cu_change_device<R: Runtime>(
+    app: AppHandle<R>,
+    device: DeviceSettings,
+) -> Result<(), String> {
     alone_in_background(app, move |app| {
         let data_dir = data_dir(app)?;
         if device.id == HERE {
@@ -689,7 +700,7 @@ pub async fn cu_change_device(app: AppHandle, device: DeviceSettings) -> Result<
 
 /// Also ends a goal that is under way there, and deletes the logs and pictures of that phone.
 #[tauri::command]
-pub async fn cu_remove_device(app: AppHandle, id: String) -> Result<(), String> {
+pub async fn cu_remove_device<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), String> {
     alone_in_background(app, move |app| {
         remove(&data_dir(app)?, &id, || {
             app.state::<CuEngines>().remove(&id);
@@ -699,16 +710,38 @@ pub async fn cu_remove_device(app: AppHandle, id: String) -> Result<(), String> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::cu_settings::{GOAL_UNDER_WAY, STILL_OLD};
     use serde_json::json;
     use std::cell::{Cell, RefCell};
     use std::sync::mpsc::{channel, Receiver};
     use std::time::Duration;
+    use tauri::async_runtime::block_on;
+
+    use crate::test_app::TestApp;
 
     const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-plan6.mjs");
     const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// Puts a phone in the list, behind those that are there. The person has agreed.
+    pub fn save_phone(data_dir: &Path, id: &str, enabled: bool) {
+        let mut list = Phones::load(data_dir).unwrap();
+        list.phones.push(Phone {
+            settings: DeviceSettings {
+                id: id.into(),
+                name: format!("Phone {id}"),
+                apps: vec!["Notes".into()],
+                max_steps: 10,
+                max_dollars: 1.0,
+                enabled,
+            },
+            serial: format!("serial-{id}"),
+        });
+        list.consent = true;
+        list.consent_version = CONSENT_VERSION;
+        list.save(data_dir).unwrap();
+    }
 
     /// A folder of its own that goes away with the test.
     struct Folder(PathBuf);
@@ -1486,5 +1519,123 @@ mod tests {
                 assert_eq!(allowed, main, "{command} in {}", capability["identifier"]);
             }
         }
+    }
+
+    const PHONE: &str = "phone-0000000a";
+
+    #[test]
+    fn the_app_lists_changes_and_removes_a_phone() {
+        let app = TestApp::new("phones");
+        save_phone(&app.data_dir, PHONE, true);
+        let folder = engine_dir(&app.data_dir, PHONE);
+        std::fs::create_dir_all(folder.join("runs")).unwrap();
+        let all = || block_on(cu_devices(app.clone())).unwrap();
+        let ids: Vec<_> = all().into_iter().map(|d| d.settings.id).collect();
+        assert_eq!(ids, [HERE, PHONE]);
+
+        let off = DeviceSettings {
+            name: " Old phone ".into(),
+            enabled: false,
+            ..all()[1].settings.clone()
+        };
+        let change = |device: DeviceSettings| block_on(cu_change_device(app.clone(), device));
+        change(off.clone()).unwrap();
+        assert_eq!(all()[1].settings.name, "Old phone");
+        assert!(!all()[1].settings.enabled);
+        let unknown = DeviceSettings {
+            id: "phone-0000000b".into(),
+            ..off.clone()
+        };
+        assert_eq!(change(unknown), Err(NO_DEVICE.into()));
+
+        let remove = |id: &str| block_on(cu_remove_device(app.clone(), id.into()));
+        assert_eq!(remove("phone-0000000b"), Err(NO_DEVICE.into()));
+        assert_eq!(remove(HERE), Err(NO_DEVICE.into()));
+        assert!(folder.exists());
+        remove(PHONE).unwrap();
+        assert!(!folder.exists());
+        assert_eq!(all().len(), 1);
+    }
+
+    #[test]
+    fn a_change_of_this_computer_keeps_its_models_and_its_name() {
+        let app = TestApp::new("here");
+        let mut here = block_on(cu_devices(app.clone())).unwrap()[0]
+            .settings
+            .clone();
+        let before = cu_settings::load(&app.data_dir);
+        here.name = "Another name".into();
+        here.apps = vec!["Notes".into()];
+        block_on(cu_change_device(app.clone(), here)).unwrap();
+        let after = cu_settings::load(&app.data_dir);
+        assert_eq!(after.apps, ["Notes"]);
+        assert_eq!(after.planner, before.planner);
+        assert_eq!(
+            block_on(cu_devices(app.clone())).unwrap()[0].settings.name,
+            HERE_NAME
+        );
+    }
+
+    #[test]
+    fn a_phone_is_not_switched_on_without_a_program() {
+        let app = TestApp::new("phone-on");
+        let support = block_on(cu_support(app.clone()));
+        if support.computer {
+            eprintln!("skipped: this computer has an engine");
+            return;
+        }
+        assert!(!support.phones);
+        save_phone(&app.data_dir, PHONE, false);
+        let on = DeviceSettings {
+            enabled: true,
+            ..block_on(cu_devices(app.clone())).unwrap()[1]
+                .settings
+                .clone()
+        };
+        let changed = block_on(cu_change_device(app.clone(), on));
+        assert_eq!(changed, Err(NO_PROGRAM.into()));
+        assert!(
+            !block_on(cu_devices(app.clone())).unwrap()[1]
+                .settings
+                .enabled
+        );
+        assert_eq!(start_phone_if_on(&app, PHONE), Ok(()));
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_is_an_error_and_stays_as_it_is() {
+        let app = TestApp::new("unreadable");
+        let list = app.data_dir.join(PHONES_FILE);
+        std::fs::create_dir_all(list.join("x")).unwrap();
+        let errors = [
+            block_on(cu_devices(app.clone())).map(|_| ()),
+            block_on(cu_find_phones(app.clone())).map(|_| ()),
+            block_on(cu_consent(app.clone(), Kind::Phone)).map(|_| ()),
+            block_on(cu_give_consent(app.clone(), Kind::Phone)),
+            block_on(cu_remove_device(app.clone(), PHONE.into())),
+        ];
+        for error in errors {
+            let error = error.unwrap_err();
+            assert!(
+                error.starts_with("The list of phones could not be read"),
+                "{error}"
+            );
+        }
+        start_phones(&app, None);
+        assert!(list.join("x").exists());
+        assert!(app.state::<CuEngines>().snapshot(&app.state()).is_empty());
+    }
+
+    #[test]
+    fn agreeing_for_one_kind_of_device_is_not_agreeing_for_the_other() {
+        let app = TestApp::new("consent");
+        let agreed = |kind| block_on(cu_consent(app.clone(), kind)).unwrap();
+        assert!(!agreed(Kind::Here) && !agreed(Kind::Phone));
+        block_on(cu_give_consent(app.clone(), Kind::Phone)).unwrap();
+        assert!(!agreed(Kind::Here) && agreed(Kind::Phone));
+        block_on(cu_give_consent(app.clone(), Kind::Here)).unwrap();
+        assert!(agreed(Kind::Here));
+        // It switches nothing on.
+        assert!(!cu_settings::load(&app.data_dir).enabled);
     }
 }

@@ -3,7 +3,7 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_shell::process::{CommandChild, CommandEvent};
 use tauri_plugin_shell::ShellExt;
 
@@ -479,7 +479,7 @@ impl SidecarManager {
         self.inner.last.list()
     }
 
-    pub fn start_session(&self, app: &AppHandle) {
+    pub fn start_session<R: Runtime>(&self, app: &AppHandle<R>) {
         let _ = self.send_latest(|| boot_commands(app));
     }
 
@@ -503,7 +503,7 @@ impl SidecarManager {
     }
 
     /// Starts the engine again after `quit_and_wait`, when the app keeps running after all. Blocks briefly.
-    pub fn resume(&self, app: AppHandle) {
+    pub fn resume<R: Runtime>(&self, app: AppHandle<R>) {
         let deadline = Instant::now() + QUIT_TIMEOUT;
         while self.inner.looping.load(Ordering::SeqCst) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(50));
@@ -513,7 +513,7 @@ impl SidecarManager {
         self.spawn_loop(app);
     }
 
-    pub fn spawn_loop(&self, app: AppHandle) {
+    pub fn spawn_loop<R: Runtime>(&self, app: AppHandle<R>) {
         let inner = Arc::clone(&self.inner);
         inner.looping.store(true, Ordering::SeqCst);
 
@@ -619,7 +619,7 @@ impl SidecarManager {
 }
 
 /// Sends the windows an event about the engine process itself, and keeps it for windows that open later.
-fn report(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
+fn report<R: Runtime>(app: &AppHandle<R>, inner: &Inner, ev: &SidecarEvent) {
     record(app, inner, ev);
     if let Some(prompts) = app.try_state::<AuxiliaryPromptState>() {
         keep_prompt(&prompts, ev);
@@ -627,7 +627,7 @@ fn report(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
     let _ = app.emit(SIDECAR_EVENT_NAME, &ev.0);
 }
 
-fn record(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
+fn record<R: Runtime>(app: &AppHandle<R>, inner: &Inner, ev: &SidecarEvent) {
     let before = inner.last.browser_device();
     inner.last.record(ev);
     if inner.last.browser_device() != before {
@@ -649,7 +649,7 @@ fn keep_prompt(prompts: &AuxiliaryPromptState, ev: &SidecarEvent) {
 /// Side effects Rust applies itself before forwarding an event to the webview: sleep
 /// prevention, prompts for the approve / needs-you windows (so their content comes from
 /// the engine, not from another window) and always-allowed pairs.
-fn handle_event(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
+fn handle_event<R: Runtime>(app: &AppHandle<R>, inner: &Inner, ev: &SidecarEvent) {
     // These hold what other devices send. No window gets them.
     if ev.is_computer_use() {
         return cu_link::sidecar_said(app, &ev.0);
@@ -676,13 +676,13 @@ fn handle_event(app: &AppHandle, inner: &Inner, ev: &SidecarEvent) {
     let _ = app.emit(SIDECAR_EVENT_NAME, &ev.0);
 }
 
-fn is_for_a_removed_device(app: &AppHandle, pair: &AllowedKey) -> bool {
+fn is_for_a_removed_device<R: Runtime>(app: &AppHandle<R>, pair: &AllowedKey) -> bool {
     pair.device_id()
         .is_some_and(|id| app.state::<DevicesState>().is_gone(id))
 }
 
 /// `start` then `settings`, or nothing when not signed in.
-fn boot_commands(app: &AppHandle) -> Vec<serde_json::Value> {
+fn boot_commands<R: Runtime>(app: &AppHandle<R>) -> Vec<serde_json::Value> {
     let Some(secrets_state) = app.try_state::<SecretsState>() else {
         return vec![];
     };
@@ -717,9 +717,9 @@ fn boot_commands(app: &AppHandle) -> Vec<serde_json::Value> {
 
 /// Runs on the main thread, which is what keeps messages in order.
 #[tauri::command]
-pub fn sidecar_send(
-    app: AppHandle,
-    window: tauri::Window,
+pub fn sidecar_send<R: Runtime>(
+    app: AppHandle<R>,
+    window: tauri::Window<R>,
     state: State<'_, SidecarManager>,
     cmd: serde_json::Value,
 ) -> Result<(), String> {
@@ -741,7 +741,7 @@ pub fn sidecar_send(
 }
 
 /// An engine that is not running gets the settings when it starts.
-fn apply_window_settings(app: &AppHandle, mut next: HostSettings) {
+fn apply_window_settings<R: Runtime>(app: &AppHandle<R>, mut next: HostSettings) {
     // The window has its own copy, which can still hold pairs of a device that was removed.
     next.allowed_keys
         .retain(|pair| !is_for_a_removed_device(app, pair));
@@ -874,6 +874,8 @@ mod tests {
     }
 
     use super::*;
+    use crate::test_app::{until, TestApp};
+    use tauri::Listener;
 
     #[test]
     fn json_line_parser_splits_partial_reads_across_chunks() {
@@ -1240,5 +1242,122 @@ mod tests {
         assert!(!kept());
         say(serde_json::json!({ "t": "needs_you", "site": "x.com", "kind": "2fa" }));
         assert!(prompts.get(NEEDS_YOU_WINDOW_LABEL).is_some());
+    }
+
+    fn pair(device: &str) -> serde_json::Value {
+        serde_json::json!({ "keyId": device, "profileId": "p" })
+    }
+
+    #[test]
+    fn an_answer_for_a_removed_device_is_not_kept() {
+        let app = TestApp::new("allowed");
+        let inner = Inner::default();
+        let allowed = |key: &str| {
+            let mut ev = pair(key);
+            ev["t"] = "always_allowed".into();
+            handle_event(&app, &inner, &SidecarEvent(ev));
+        };
+        let kept = || app.state::<SettingsStore>().get().allowed_keys;
+        allowed("device:abcdefgh");
+        assert!(kept().is_empty());
+        allowed("key-1");
+        assert_eq!(kept().len(), 1);
+        // The window's own copy can still have the removed one.
+        let cmd = serde_json::json!({ "t": "settings", "allowPrivate": true, "askEveryConnect": false,
+            "allowedKeys": [pair("device:abcdefgh"), pair("key-2")] });
+        apply_window_settings(&app, HostSettings::from_command(&cmd).unwrap());
+        let ids: Vec<_> = kept().into_iter().map(|k| k.key_id).collect();
+        assert_eq!(ids, ["key-2"]);
+        assert!(app.state::<SettingsStore>().get().allow_private);
+    }
+
+    #[test]
+    fn a_question_is_kept_for_its_window_until_the_engine_is_gone() {
+        let app = TestApp::new("question");
+        let inner = Inner::default();
+        let (tell, told) = std::sync::mpsc::channel();
+        app.listen_any(SIDECAR_EVENT_NAME, move |ev| {
+            tell.send(ev.payload().to_string()).unwrap();
+        });
+        let ask = serde_json::json!({ "t": "approve_request", "id": "1" });
+        handle_event(&app, &inner, &SidecarEvent(ask.clone()));
+        let shown = || {
+            app.state::<AuxiliaryPromptState>()
+                .get(APPROVE_WINDOW_LABEL)
+        };
+        assert_eq!(shown(), Some(ask.clone()));
+        // What other devices send to computer use is for no window.
+        let secret = serde_json::json!({ "t": "cu_close", "sessionId": "s" });
+        handle_event(&app, &inner, &SidecarEvent(secret));
+        let offline = serde_json::json!({ "t": "status", "state": "offline" });
+        report(&app, &inner, &SidecarEvent(offline.clone()));
+        assert_eq!(shown(), None);
+        assert_eq!(
+            told.try_iter().collect::<Vec<_>>(),
+            [ask.to_string(), offline.to_string()]
+        );
+    }
+
+    #[test]
+    fn the_list_of_devices_is_told_when_the_browser_changes_hands() {
+        let app = TestApp::new("hands");
+        let inner = Inner::default();
+        let (tell, told) = std::sync::mpsc::channel();
+        app.listen_any(DEVICES_CHANGED, move |_| tell.send(()).unwrap());
+        let mut status = serde_json::json!({ "t": "status", "state": "agent", "agent": { "deviceId": "abcdefgh" } });
+        let mut told_after = |state: &str| {
+            status["state"] = state.into();
+            record(&app, &inner, &SidecarEvent(status.clone()));
+            told.try_iter().count()
+        };
+        assert_eq!(told_after("agent"), 1);
+        assert_eq!(told_after("needs_you"), 0);
+        assert_eq!(told_after("ready"), 1);
+    }
+
+    #[test]
+    fn a_window_sends_the_engine_only_what_it_may() {
+        let app = TestApp::new("sidecar");
+        let (main, viewer) = (app.window("main"), app.window("viewer"));
+        let send = |window: &tauri::Window<_>, cmd: serde_json::Value| {
+            sidecar_send(app.clone(), window.clone(), app.state(), cmd)
+        };
+        let stop = || serde_json::json!({ "t": "stop_agent" });
+        let error = send(&viewer, stop()).unwrap_err();
+        assert_eq!(
+            error,
+            "message 'stop_agent' is not allowed from this window"
+        );
+        assert!(send(&main, serde_json::json!({ "t": "start" })).is_err());
+        assert!(send(&main, serde_json::json!({})).is_err());
+        assert!(send(&main, serde_json::json!({ "t": "settings" })).is_err());
+        assert_eq!(
+            send(&main, stop()),
+            Err("sidecar process is not running".into())
+        );
+        // These are kept for the engine's start.
+        let settings = serde_json::json!({ "t": "settings", "allowPrivate": true,
+            "askEveryConnect": true, "allowedKeys": [] });
+        send(&main, settings).unwrap();
+        until("they are kept", || {
+            app.state::<SettingsStore>().get().allow_private
+        });
+        assert!(sidecar_snapshot(app.state()).is_empty());
+    }
+
+    #[test]
+    fn the_engine_gets_its_folders_and_the_switches_only_when_signed_in() {
+        assert!(boot_commands(&*TestApp::new("signed-out")).is_empty());
+        let app = TestApp::with_secrets("signed-in", crate::secrets::tests::signed_in());
+        app.state::<SettingsStore>().set_only_keyed(true).unwrap();
+        let commands = boot_commands(&app);
+        let types: Vec<_> = commands.iter().map(|c| c["t"].clone()).collect();
+        assert_eq!(types, ["start", "settings"]);
+        let start = &commands[0];
+        assert_eq!(start["relayUrl"], "wss://relay.example.com");
+        assert_eq!(start["onlyKeyed"], true);
+        let folder = |name: &str| app.data_dir.join(name).to_string_lossy().into_owned();
+        assert_eq!(start["profilesDir"], folder("profiles"));
+        assert_eq!(start["downloadsDir"], folder("downloads"));
     }
 }

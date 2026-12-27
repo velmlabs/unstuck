@@ -559,7 +559,7 @@ impl CuEngines {
     }
 
     /// `name` is what the question windows call the device.
-    pub fn start(&self, app: &AppHandle, device: &str, name: &str, spawn: CuSpawn) {
+    pub fn start<R: Runtime>(&self, app: &AppHandle<R>, device: &str, name: &str, spawn: CuSpawn) {
         let (app, device_id, name) = (app.clone(), device.to_string(), name.to_string());
         self.start_with(device, spawn, restart_backoff, move |ev| {
             let engine = app.state::<CuEngines>().engine(&device_id);
@@ -600,7 +600,13 @@ impl CuEngines {
     }
 
     /// Says why an engine could not even be started, when nobody waits for the answer.
-    pub fn not_started(&self, app: &AppHandle, device: &str, name: &str, detail: &str) {
+    pub fn not_started<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        device: &str,
+        name: &str,
+        detail: &str,
+    ) {
         let error = json!({ "t": "error", "error": "failed", "detail": detail });
         self.engine(device).reports.program_failed(&error);
         tell(app, device, name, &error);
@@ -669,7 +675,7 @@ impl CuEngines {
 }
 
 /// For the end of the app. Other devices are told first, and can start nothing more. Blocks.
-pub fn stop_all(app: &AppHandle, timeout: Duration) {
+pub fn stop_all<R: Runtime>(app: &AppHandle<R>, timeout: Duration) {
     cu_link::switched(app, false);
     app.state::<CuEngines>().stop_all(timeout);
 }
@@ -877,8 +883,8 @@ fn check_answer(
 
 /// For the main window and the two question windows; `cu_allowed_for_window` says what each may send.
 #[tauri::command]
-pub fn cu_send(
-    window: tauri::Window,
+pub fn cu_send<R: Runtime>(
+    window: tauri::Window<R>,
     engines: State<'_, CuEngines>,
     prompts: State<'_, AuxiliaryPromptState>,
     remote: State<'_, CuRemote>,
@@ -1123,6 +1129,9 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::mpsc::{channel, Receiver};
+
+    use crate::test_app::{stand_in, until, TestApp};
+    use tauri::Listener;
 
     const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-plan6.mjs");
     /// Longest wait for something that should happen soon; only a failing test takes this long.
@@ -2577,5 +2586,92 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         engines.stop_all(PATIENCE);
+    }
+
+    #[test]
+    fn a_window_sends_only_what_it_may_and_only_after_the_person_agreed() {
+        let app = TestApp::new("send");
+        let (main, viewer) = (app.window("main"), app.window("viewer"));
+        let send = |window: &tauri::Window<_>, device: &str, cmd: Value| {
+            let states = (app.state(), app.state(), app.state());
+            let (engines, prompts, remote) = states;
+            cu_send(window.clone(), engines, prompts, remote, device.into(), cmd)
+        };
+        let goal = || json!({ "t": "goal", "goal": "x" });
+        assert!(send(&viewer, HERE, goal()).is_err());
+        assert!(send(&main, HERE, json!({ "t": "quit" })).is_err());
+        let late = json!({ "t": "approve", "id": "q", "decision": "once" });
+        let approve = app.window(CU_APPROVE_WINDOW_LABEL);
+        let closed = Err("that question is no longer open".to_string());
+        assert_eq!(send(&approve, HERE, late), closed);
+
+        let no_consent = send(&main, HERE, goal());
+        assert_ne!(no_consent, Err(NOT_RUNNING.into()));
+        assert!(no_consent.is_err());
+        cu_settings::agree(&app.data_dir).unwrap();
+        assert_eq!(send(&main, HERE, goal()), Err(NOT_RUNNING.into()));
+        assert!(send(&main, "phone-0000000a", goal()).is_err());
+        let stop = json!({ "t": "stop_agent" });
+        assert_eq!(send(&main, "phone-0000000a", stop), Err(NOT_RUNNING.into()));
+    }
+
+    #[test]
+    fn an_engine_of_the_app_asks_the_window_and_forgets_a_removed_agent() {
+        if !has_node() {
+            return;
+        }
+        let app = TestApp::new("engine");
+        // An agent that was removed while no engine ran.
+        let removed = app.data_dir.join("devices-removed.json");
+        std::fs::write(&removed, r#"{"abcdefgh":[]}"#).unwrap();
+        let devices = app.state::<DevicesState>();
+        devices.load_from(app.data_dir.join(crate::devices::DEVICES_FILE));
+        assert!(devices.is_forgotten("abcdefgh"));
+        cu_settings::agree(&app.data_dir).unwrap();
+        let engines = app.state::<CuEngines>();
+        cu_link::switched(&app, true);
+        engines.start(&app, HERE, "This computer", stand_in());
+        until("the agent is forgotten", || {
+            !devices.is_forgotten("abcdefgh")
+        });
+
+        let (main, approve) = (app.window("main"), app.window(CU_APPROVE_WINDOW_LABEL));
+        let send = |window: &tauri::Window<_>, cmd: Value| {
+            let states = (app.state(), app.state(), app.state());
+            let (engines, prompts, remote) = states;
+            cu_send(window.clone(), engines, prompts, remote, HERE.into(), cmd)
+        };
+        send(&main, json!({ "t": "goal", "goal": "share" })).unwrap();
+        let prompts = app.state::<AuxiliaryPromptState>();
+        let shown = || prompts.get(CU_APPROVE_WINDOW_LABEL);
+        until("the window has the question", || shown().is_some());
+        let question = shown().unwrap();
+        assert_eq!(question["deviceName"], "This computer");
+        let answer =
+            |decision: &str| json!({ "t": "approve", "id": question["id"], "decision": decision });
+        // The engine did not offer it.
+        let always =
+            json!({ "t": "approve", "id": question["id"], "decision": "always", "most": 5 });
+        assert!(send(&approve, always).is_err());
+        assert!(shown().is_some());
+        let (tell, told) = channel();
+        app.listen_any(CU_EVENT_NAME, move |ev| {
+            let _ = tell.send(serde_json::from_str(ev.payload()).unwrap());
+        });
+        send(&approve, answer("once")).unwrap();
+        let mut said = std::iter::from_fn(|| told.recv_timeout(PATIENCE).ok());
+        let result: Value = said.find(|ev: &Value| ev["t"] == "result").unwrap();
+        assert_eq!(
+            (&result["device"], &result["ok"]),
+            (&json!(HERE), &json!(true))
+        );
+        assert!(shown().is_none());
+        assert!(send(&approve, answer("once")).is_err());
+
+        stop_all(&app, Duration::from_secs(5));
+        assert!(!engines.engine(HERE).is_running());
+        // The app is closing: nothing starts any more.
+        engines.start(&app, HERE, "This computer", stand_in());
+        assert!(!engines.engine(HERE).is_running());
     }
 }

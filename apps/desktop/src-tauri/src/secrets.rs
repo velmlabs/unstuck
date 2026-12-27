@@ -549,6 +549,19 @@ pub(crate) mod tests {
         store
     }
 
+    /// The same, with all that the engine needs to start.
+    pub fn signed_in() -> SecretsState {
+        let store = SecretsState::default();
+        let stored = HashMap::from([
+            (KEY_MODE.into(), MODE_SELF_HOSTED.into()),
+            (KEY_RELAY_URL.into(), "wss://relay.example.com".into()),
+            (KEY_DESKTOP_TOKEN.into(), "usdt_1".into()),
+            (KEY_PRIVATE_KEY_JWK.into(), r#"{"kty":"EC"}"#.into()),
+        ]);
+        *store.cache.lock().unwrap() = Some(Ok(stored));
+        store
+    }
+
     #[test]
     fn the_token_for_cloud_is_never_that_of_another_relay() {
         let store = SecretsStore::new(SERVICE_NAME, InMemoryBackend::default());

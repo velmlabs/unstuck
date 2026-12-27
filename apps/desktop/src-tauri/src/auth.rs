@@ -422,4 +422,16 @@ mod tests {
             assert!(relay_urls(bad).is_err(), "{bad}");
         }
     }
+
+    #[test]
+    fn an_error_is_what_the_server_said_or_else_its_number() {
+        let said = json!({ "error": "code expired" });
+        assert_eq!(error_from(&said, 400, "pairing failed"), "code expired");
+        for body in [json!({}), json!({ "error": 5 }), json!("x")] {
+            assert_eq!(
+                error_from(&body, 502, "pairing failed"),
+                "pairing failed (502)"
+            );
+        }
+    }
 }
