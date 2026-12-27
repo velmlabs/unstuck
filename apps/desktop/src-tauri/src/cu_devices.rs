@@ -2128,18 +2128,68 @@ pub(crate) mod tests {
         assert!(copy.contains("DCIM/Camera"), "nothing was written");
     }
 
+    /// Set where the engine was built before the tests: without it they would only seem to have run.
+    const ENGINE_NEEDED: &str = "UNSTUCK_TEST_ENGINE_NEEDED";
+
     /// The program from `computer-use`, if it was built there.
     pub fn real_engine() -> Option<PathBuf> {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../computer-use/target");
-        let name = if cfg!(windows) { "plan6.exe" } else { "plan6" };
-        let mut built = ["release", "debug"]
-            .map(|kind| target.join(kind).join(name))
-            .into_iter();
-        let found = built.find(|program| program.is_file());
+        let is_needed = std::env::var_os(ENGINE_NEEDED).is_some_and(|value| !value.is_empty());
+        engine_in(&target, is_needed)
+    }
+
+    /// Built for this computer, with or without its name in the path. The last one, as another can be of an older version.
+    fn engine_in(target: &Path, is_needed: bool) -> Option<PathBuf> {
+        use std::env::consts::{ARCH, EXE_SUFFIX, OS};
+        let system = if OS == "macos" { "darwin" } else { OS };
+        let entries = std::fs::read_dir(target).into_iter().flatten().flatten();
+        let own = entries.map(|entry| entry.path()).filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with(ARCH) && name.contains(system)
+        });
+        let folders = own.chain([target.to_path_buf()]);
+        let programs = folders.flat_map(|folder| {
+            ["release", "debug"].map(|kind| folder.join(kind).join(format!("plan6{EXE_SUFFIX}")))
+        });
+        let built = |program: &PathBuf| program.metadata().ok()?.modified().ok();
+        let found = programs
+            .filter(|program| built(program).is_some())
+            .max_by_key(built);
+        assert!(found.is_some() || !is_needed, "the engine is not built");
         if found.is_none() {
             eprintln!("skipped: the engine is not built in computer-use/target");
         }
         found
+    }
+
+    #[test]
+    fn the_engine_is_found_where_it_was_built_last() {
+        let folder = Folder::agreed("built");
+        let name = format!("plan6{}", std::env::consts::EXE_SUFFIX);
+        let system = match std::env::consts::OS {
+            "macos" => "apple-darwin",
+            "windows" => "pc-windows-msvc",
+            _ => "unknown-linux-gnu",
+        };
+        let target = folder.0.join("target");
+        let build = |kind: &str| {
+            let program = target.join(kind).join(&name);
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::write(&program, "").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            program
+        };
+        let missing = std::panic::catch_unwind(|| engine_in(&target, true));
+        assert!(missing.is_err(), "it is needed");
+        assert_eq!(engine_in(&target, false), None);
+        // This computer cannot start that one.
+        build("sparc64-unknown-netbsd/release");
+        assert_eq!(engine_in(&target, false), None);
+        let own = format!("{}-{system}/release", std::env::consts::ARCH);
+        for kind in ["debug", &own, "release", &own] {
+            let program = build(kind);
+            assert_eq!(engine_in(&target, true), Some(program), "{kind}");
+        }
     }
 
     #[test]

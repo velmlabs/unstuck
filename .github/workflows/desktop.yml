@@ -238,6 +238,9 @@ jobs:
       - name: Rust tests (macOS)
         if: matrix.triple == 'aarch64-apple-darwin'
         working-directory: apps/desktop/src-tauri
+        env:
+          # The engine was built above, so the tests that run it fail when they do not find it.
+          UNSTUCK_TEST_ENGINE_NEEDED: '1'
         run: cargo test --lib
       # Which folders may be shared, links to folders, and ending a copy with its adb work differently on Windows. A test program has no manifest of
       # its own, and without this one Windows cannot start it: Tauri needs the newer common controls.
@@ -248,6 +251,8 @@ jobs:
         timeout-minutes: 15
         shell: pwsh
         working-directory: apps/desktop/src-tauri
+        env:
+          UNSTUCK_TEST_ENGINE_NEEDED: '1'
         run: |
           $env:CARGO_ENCODED_RUSTFLAGS = @(
             "-Clink-arg=/MANIFEST:EMBED"
