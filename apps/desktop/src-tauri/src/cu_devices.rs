@@ -1779,6 +1779,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn found_phones_say_whether_they_were_added() {
         use std::os::unix::fs::PermissionsExt;
