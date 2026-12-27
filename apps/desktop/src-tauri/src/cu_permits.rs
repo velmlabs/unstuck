@@ -44,8 +44,16 @@ const ALWAYS_ASKED: &str = "order,ordering,buy,buying,purchase,purchasing,pay,pa
     shut down,restart,power off,matikan,mulai ulang,\
     free trial,renew,rent,register,daftar,pinjam,ajukan";
 /// Harmless, though there is one of those words in it.
-const NOT_ASKED: &str =
-    "terima kasih,kotak masuk,kotak keluar,surat masuk,surat keluar,address book";
+const NOT_ASKED: &str = "terima kasih,kotak masuk,surat masuk";
+/// Places that look like one of those words, as the engine has them. Only at the end of a name: "Address, book now" is no
+/// place.
+const PLACES: [&str; 5] = [
+    "kotak keluar",
+    "surat keluar",
+    "address book",
+    "phone book",
+    "contact book",
+];
 /// "Order" as the first word of a button, but "message" after others.
 const ORDER_OR_MESSAGE: &str = "pesan";
 /// How the engine begins the list of texts when the person had copied one of them. Such a yes is for that text only.
@@ -228,6 +236,18 @@ fn is_always_asked(text: &str) -> bool {
     if !name.is_empty() && name.iter().all(|word| BARE_YES.contains(&word.as_str())) {
         return true;
     }
+    // The number of messages can follow.
+    let is_count = |word: &String| word.chars().all(char::is_numeric);
+    let end = name.iter().rposition(|word| !is_count(word));
+    let end = end.map_or(0, |at| at + 1);
+    for place in PLACES {
+        let place: Vec<&str> = place.split(' ').collect();
+        let start = end.saturating_sub(place.len());
+        if name[start..end] == place[..] {
+            name.drain(start..end);
+            break;
+        }
+    }
     for harmless in NOT_ASKED.split(',') {
         while let Some(at) = position(&name, harmless) {
             name.drain(at);
@@ -394,6 +414,15 @@ mod tests {
             "Hapus kotak masuk",
             "Terima kasih, setuju",
             "Book from address book",
+            // As the engine has it: such a place counts only at the end.
+            "Keluar",
+            "Keluar dari akun",
+            "Kosongkan kotak keluar",
+            "Kotak keluar, keluar",
+            "Delete address book",
+            "Book now",
+            "Address, book now",
+            "Address book, buy",
         ] {
             let mut question = on(button, "Notes");
             assert!(!is_offered(&question), "{button}");
@@ -443,6 +472,11 @@ mod tests {
             "Surat masuk",
             "Surat keluar",
             "Address book",
+            "Kotak Keluar (3)",
+            "Open address book",
+            "Phone book",
+            "Contact book",
+            "btnAddressBook",
             "Continue reading",
         ] {
             let question = on(button, "Notes");
