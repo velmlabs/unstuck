@@ -40,10 +40,11 @@ const BY_PERMISSION: &str = " (approved by the owner in a standing permission)";
 const PERMISSION_WORDS: [&str; 6] = ["permit", "permiss", "approv", "allow", "izin", "setuju"];
 /// How the engine begins the lines after an approval that was given. After a refused one there is no such line.
 const APPROVED_LINES: [&str; 2] = ["You allowed: ", "The approval no longer counts: "];
-/// With these the engine says that the person, or something else than the agent, had copied something. The first one is what
-/// it calls each box that shows such a text, also in later goals.
-const COPIED_WORDS: [&str; 7] = [
-    "(hidden: ",
+/// What the engine calls each box that shows a text of the person's own, also in later goals. It ends with a bracket, or
+/// where the engine has cut it.
+const HIDDEN_MARK: &str = "(hidden";
+/// With these the engine says that the person, or something else than the agent, had copied something.
+const COPIED_WORDS: [&str; 6] = [
     "what the owner copied",
     "the owner had copied",
     "what you copied",
@@ -51,6 +52,9 @@ const COPIED_WORDS: [&str; 7] = [
     "something else was copied",
     "the very text that was copied before",
 ];
+/// How the engine ends a goal of an agent that touched what the person had copied. It does not say what that was.
+const NEEDS_OWNER: &str =
+    "This task needed something that only the owner may use, so it ended here.";
 /// In these words the model can say it without being told, since it sees such a box. They do not count as the engine's.
 const COPIED_SAID: [&str; 11] = [
     "owner copied",
@@ -889,12 +893,18 @@ impl RemoteControl {
         let text = m["text"].as_str();
         if running.answered || running.refused || running.undecided {
             for_agent["text"] = RESULT_ANSWERED.into();
-        } else if text.is_some_and(|text| {
-            running.tells_of_permission(text)
-                || running.tells_of_copied(text)
-                || tells_a_place(text)
-        }) {
+        } else if text.is_some_and(|text| running.tells_of_permission(text) || tells_a_place(text))
+        {
             for_agent["text"] = RESULT_PERMITTED.into();
+        } else if text.is_some_and(|text| running.tells_of_copied(text)) {
+            // As the engine says it. A goal that was reached did not end there, and must not be done again.
+            let has_ended = m["ok"] == false && m["cancelled"] == false;
+            let says = if has_ended {
+                NEEDS_OWNER
+            } else {
+                RESULT_PERMITTED
+            };
+            for_agent["text"] = says.into();
         } else if text.is_some_and(|text| running.hides(text)) {
             for_agent["text"] = RESULT_HIDDEN.into();
         }
@@ -1270,7 +1280,11 @@ impl Running {
 /// Whether it says that the person had copied something.
 fn tells_whose_copy(text: &str) -> bool {
     let text = plain(text);
-    has_any(&text, &COPIED_WORDS) || has_any(&text, &COPIED_SAID)
+    let is_cut = |(at, _)| ends_with_start_of(&text[..at], HIDDEN_MARK);
+    text.contains(HIDDEN_MARK)
+        || text.match_indices('…').any(is_cut)
+        || has_any(&text, &COPIED_WORDS)
+        || has_any(&text, &COPIED_SAID)
 }
 
 fn has_any(text: &str, words: &[&str]) -> bool {
@@ -2212,9 +2226,9 @@ pub(crate) mod tests {
             "a step put in what the owner had copied themselves; it was taken back, and then something else was copied",
             "Nothing was copied in this task. Use the button that copies it first. What the owner copied themselves is not available to this goal.",
             "That copied the very text that was copied before, so nobody can tell whose copy it is and it is not used.",
-            "I tapped \"(hidden: what the owner copied)\", then nothing happened.",
+            "I tapped \"(hidden)\", then nothing happened.",
         ] {
-            assert_eq!(end(None, text), RESULT_PERMITTED, "{text}");
+            assert_eq!(end(None, text), NEEDS_OWNER, "{text}");
         }
         // What the agent copied itself is no secret.
         let own = "Copied the link into Notes.";
@@ -2223,6 +2237,8 @@ pub(crate) mod tests {
             Some("Not done: Nothing was copied in this task. Use the button that copies it first."),
             Some("Not done: the clipboard is empty"),
             Some("Stopped: used what was copied: \"code 4471\""),
+            // This does not tell the model what is there.
+            Some("Did: tap \"(hidden)\""),
         ] {
             assert_eq!(end(before, own), own, "{before:?}");
         }
@@ -2232,7 +2248,7 @@ pub(crate) mod tests {
             "I could not paste the text that is there.",
             "Teks yang disalin tidak tersedia.",
         ] {
-            assert_eq!(end(Some(told), text), RESULT_PERMITTED, "{text}");
+            assert_eq!(end(Some(told), text), NEEDS_OWNER, "{text}");
             assert_eq!(end(None, text), text);
         }
         let other = "The note is open.";
@@ -2244,26 +2260,56 @@ pub(crate) mod tests {
     fn an_agent_does_not_hear_of_a_box_with_what_the_person_copied() {
         let mut c = rig();
         start(&mut c, "a", "goal-0001");
-        let over = "a step put in what the owner had copied themselves; it may still be there. This task may not use it, so it ended here";
-        let over = c.engine_event(&result(false, over));
-        assert_eq!(said(&over, "a")[0]["text"], RESULT_PERMITTED);
+        let over = c.engine_event(&result(false, NEEDS_OWNER));
+        assert_eq!(said(&over, "a")[0]["text"], NEEDS_OWNER);
         start(&mut c, "a", "goal-0002");
         for did in [
-            "tap \"(hidden: what the owner copied)\"",
-            "tap \"Message / (hidden: what the ow…\"",
-            "closed a pop-up: tap \"(hidden: what the owner copied)\"",
-            "drag \"a\" to \"(hidden: what the owner copied)\"",
-            "press and hold \"(hidden: what the owner copied)\" (nothing visible changed)",
+            "tap \"(hidden)\"",
+            "tap \"Message / (hidd…\"",
+            "closed a pop-up: tap \"(hidden)\"",
+            "drag \"a\" to \"(hidden)\"",
+            "press and hold \"(hidden)\" (nothing visible changed)",
         ] {
             let effects = c.engine_event(&line(&format!("Did: {did}")));
             assert_eq!(said(&effects, "a"), [] as [Value; 0], "{did}");
             assert_eq!(said(&effects, "p").len(), 1);
         }
-        let did = "Did: type \"x\" into \"(hidden: what the owner copied)\"";
+        let did = "Did: type \"x\" into \"(hidden)\"";
         let effects = c.engine_event(&line(did));
         assert_eq!(
             said(&effects, "a")[0]["text"],
             "Did: type a text into a text box"
+        );
+    }
+
+    /// The engine says one sentence, and what is kept back here looks the same.
+    #[test]
+    fn an_agent_cannot_tell_who_kept_the_reason_back() {
+        const ENGINE: &str = include_str!("../../../../computer-use/core/src/clip.rs");
+        assert!(ENGINE.contains(&format!("\"{NEEDS_OWNER}\"")));
+        let full = "a step put in what the owner had copied themselves; it was taken back. This task may not use it, so it ended here";
+        let end = |ok: bool, text: &str, refused: bool| {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            if refused {
+                c.engine_event(&approval("q1"));
+                c.engine_event(&closed("q1", "answered"));
+            }
+            let over = c.engine_event(&result(ok, text));
+            assert_eq!(said(&over, "p")[0]["text"], text);
+            said(&over, "a").remove(0)
+        };
+        assert_eq!(end(false, NEEDS_OWNER, false)["text"], NEEDS_OWNER);
+        assert_eq!(end(false, full, false), end(false, NEEDS_OWNER, false));
+        // After a refusal it hears of that alone.
+        for text in [NEEDS_OWNER, full] {
+            assert_eq!(end(false, text, true)["text"], RESULT_ANSWERED);
+        }
+        // It was reached, so it did not end there. The agent must not do it again.
+        let reached = end(true, "Done. The box holds text the owner copied.", false);
+        assert_eq!(
+            (&reached["ok"], &reached["text"]),
+            (&json!(true), &json!(RESULT_PERMITTED))
         );
     }
 
@@ -2629,6 +2675,27 @@ pub(crate) mod tests {
             assert_eq!(said(&c.engine_event(&old), "a"), [] as [Value; 0]);
         }
         assert!(c.running.is_some());
+    }
+
+    /// Only the windows of this computer get to know why it cannot be used.
+    #[test]
+    fn an_agent_does_not_hear_what_is_wrong_with_the_computer() {
+        let mut c = rig();
+        let told = json!({ "t": "error", "error": "device", "detail": "secret 1", "why": ["secret 2"],
+            "real_error": "secret 3" });
+        let real = json!({ "t": "real_error", "real_error": "secret 4" });
+        let mut effects = vec![];
+        for ev in [&told, &real] {
+            effects.extend(c.engine_event(ev));
+        }
+        start(&mut c, "a", "goal-0001");
+        for ev in [&told, &real, &line("real_error: secret 5")] {
+            effects.extend(c.engine_event(ev));
+            effects.extend(c.engine_let_go(ev));
+        }
+        assert!(!said(&effects, "a")
+            .iter()
+            .any(|m| m.to_string().contains("secret")));
     }
 
     #[test]
