@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { ScrollBox } from '../components/ScrollBox';
 import { StartedBy } from '../components/StartedBy';
 import { isMost, MOST_A_DAY, type CuBridge, type CuHub } from '../computer-use';
 import { inOurWords, useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
@@ -105,6 +106,16 @@ function Once({ bridge, question, over, time, onAlways }: StepProps & { onAlways
   const disabled = !ready || sent || over;
   const picture = pictureSource(question.picture);
   const [details, copied] = withoutCopied(question.details);
+  const image = picture ? (
+    <img
+      src={picture}
+      alt="The screen the agent sees"
+      // The button in question can be at the bottom of it.
+      className={isTall ? 'cu-question-tall' : ''}
+      onLoad={({ currentTarget: img }) => setIsTall(img.naturalHeight > img.naturalWidth)}
+    />
+  ) : null;
+  const why = <pre className="code-block">{details}</pre>;
   const decide = (decision: 'once' | 'deny') => void answer(() => bridge.approve(question.id, decision));
 
   return (
@@ -112,24 +123,25 @@ function Once({ bridge, question, over, time, onAlways }: StepProps & { onAlways
       <h1 ref={heading} tabIndex={-1}>
         {inOurWords(question.text)}
       </h1>
-      <div className="cu-question-body stack" tabIndex={0} role="group" aria-label="Details">
-        {picture ? (
-          <img
-            src={picture}
-            alt="The screen the agent sees"
-            // The button in question can be at the bottom of it.
-            className={isTall ? 'cu-question-tall' : ''}
-            onLoad={({ currentTarget: img }) => setIsTall(img.naturalHeight > img.naturalWidth)}
-          />
-        ) : null}
-        <pre className="code-block">{details}</pre>
-        {copied === null ? null : (
-          <section aria-label={COPIED} className="stack">
-            <h2>{COPIED}</h2>
-            <pre className="code-block">{copied}</pre>
-          </section>
+      <ScrollBox className="cu-question-body stack" tabIndex={0} role="group" aria-label="Details">
+        {copied === null ? (
+          <>
+            {image}
+            {why}
+          </>
+        ) : (
+          <>
+            <section aria-label={COPIED} className="stack">
+              <h2>{COPIED}</h2>
+              <ScrollBox className="cu-copied" tabIndex={0} role="group" aria-label="The text">
+                <pre className="code-block">{copied}</pre>
+              </ScrollBox>
+            </section>
+            {why}
+            {image}
+          </>
         )}
-      </div>
+      </ScrollBox>
       <Failed error={error} />
       <div className="between">
         <div className="row">

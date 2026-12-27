@@ -2484,9 +2484,49 @@ describe('Computer use approval window', () => {
     const part = container.querySelector('section[aria-label="What was copied, and other text"]')!;
     expect(part.querySelector('h2')!.textContent).toBe('What was copied, and other text');
     expect(part.querySelector('pre')!.textContent).toBe(copied.replace(/^ {2}/gm, ''));
-    expect(container.querySelector('pre')!.textContent).toBe(before);
+    expect([...container.querySelectorAll('pre')].at(-1)!.textContent).toBe(before);
     expect(container.querySelector('b')).toBeNull();
     expect(button('Always allow…')).toBeUndefined();
+  });
+
+  it('shows what would be pasted before all else, then why, and the picture last', async () => {
+    const details = 'The agent wants to tap "Paste"\nin notes\n\nWARNING:\n  careful\n\nWhat was copied, and other text:\n  PIN 4711\n';
+    const order = () => [...container.querySelectorAll('.cu-question-body > *')].map((el) => el.querySelector('pre')?.textContent ?? el.textContent ?? '');
+    await open('cu-approve', { prompt: kept('here', approval('a', { details, picture: '/9j/4AAQ' })) });
+    expect(order()).toEqual(['PIN 4711\n', 'The agent wants to tap "Paste"\nin notes\n\nWARNING:\n  careful\n', '']);
+    expect(container.querySelector('.cu-question-body > :last-child')!.tagName).toBe('IMG');
+  });
+
+  it('shows the picture first when nothing was copied', async () => {
+    await open('cu-approve', { prompt: kept('here', approval('a', { picture: '/9j/4AAQ' })) });
+    expect(container.querySelector('.cu-question-body > :first-child')!.tagName).toBe('IMG');
+  });
+
+  it('says that there is more below the edge, until it was scrolled to', async () => {
+    let height = 900;
+    let top = 0;
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => height);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(400);
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(() => top);
+    const app = await open('cu-approve', { prompt: kept('here', approval('a')) });
+    const more = () => container.querySelector('.cu-more')?.textContent;
+    const scrolled = (to: number) =>
+      act(async () => {
+        top = to;
+        container.querySelector('.cu-question-body')!.dispatchEvent(new Event('scroll'));
+      });
+    expect(more()).toBe('More below');
+    await scrolled(450);
+    expect(more()).toBe('More below');
+    await scrolled(499);
+    expect(more()).toBeUndefined();
+    await scrolled(0);
+    expect(more()).toBe('More below');
+    // The window was made larger.
+    height = 400;
+    await act(async () => void window.dispatchEvent(new Event('resize')));
+    expect(more()).toBeUndefined();
+    expect(app.sent).toEqual([]);
   });
 
   it.each([
