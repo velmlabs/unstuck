@@ -2010,6 +2010,9 @@ describe('Taking over a phone', () => {
     expect(app.sent.filter((m) => m.t === 'resume')).toHaveLength(1);
     expect(button('Giving back…')).toBeDefined();
     await say(working);
+    expect(container.textContent).toContain('Some of what you typed may not have arrived. Check the text on the phone.');
+    await click('OK');
+    expect(container.textContent).not.toContain('may not have arrived');
     expect(labels()).toEqual(['Settings', 'Take over', 'Pause', 'Stop']);
     expect(button('Take over')!.disabled).toBe(false);
   });

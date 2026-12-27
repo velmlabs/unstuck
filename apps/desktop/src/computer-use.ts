@@ -79,6 +79,8 @@ export interface CuState {
   resuming: 'resume' | 'give back' | null;
   /** The pause of the goal came from taking over, not from Pause. */
   pausedByTakeover: boolean;
+  /** A pause ended before the device had said that all was done that was typed, and the engine drops the rest then. Until the person has read it. */
+  typingUnsure: boolean;
   /** The apps were asked for and have not come yet. The engine does nothing else in that time. */
   appsAsked: boolean;
   /** What is allowed for good, or why that can't be shown. Null as long as the engine has not said that it knows such a thing. */
@@ -109,6 +111,7 @@ export function createCuState(): CuState {
     startedBy: null,
     resuming: null,
     pausedByTakeover: false,
+    typingUnsure: false,
     appsAsked: false,
     permits: null,
     notRemoved: null,
@@ -328,6 +331,7 @@ export interface CuBridge {
   askPermits(): Promise<void>;
   removePermit(id: number): Promise<void>;
   dismissNotKept(): void;
+  dismissTypingUnsure(): void;
   /** The person was led to the text about what is sent. */
   consentSeen(): void;
   /** They agreed, or computer use is off. */
@@ -350,6 +354,10 @@ const LOOK_AGAIN_MS = 3000;
 
 /** Longer than this, what ends the person's turn does not wait for their input. */
 const INPUT_WAIT_MS = 3000;
+/** The same while the device shows that it is still at it. */
+const INPUT_MOST_MS = 30_000;
+/** Letting go of no button does nothing on the device, but the engine tells the focus after it, once it has done all input. */
+const ASK_FOCUS = { t: 'mouse', action: 'up', x: 0, y: 0, button: 'left' } as const;
 /** Longer than this, a pause that was to end does not keep the buttons away. */
 const RESUME_TAKES_MS = 5000;
 
@@ -371,8 +379,8 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   let inputSent: Promise<void> = Promise.resolve();
   /** The device can still work on what was typed. */
   let isTyping = false;
-  /** Called when the engine tells the focus. */
-  let focusTold: (() => void) | null = null;
+  /** Somebody waits until the device has done all input. */
+  let waitingForInput: { heard(event: CuEvent): void; end(isDone: boolean): void } | null = null;
   /** A resume that waits for the input. */
   let pendingResume: { done: Promise<void>; callOff: () => void } | null = null;
   let resumeTakesLong: ReturnType<typeof setTimeout> | undefined;
@@ -390,6 +398,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   }
 
   const apply = (event: CuEvent): void => {
+    waitingForInput?.heard(event);
     if (event.t === 'status') {
       // All pictures from before have arrived now.
       if (!event.watching) last = 0;
@@ -400,7 +409,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
       // Everything arrives in order, so a lower number is not a late picture but a new count.
       if (event.n === last) return;
       last = event.n;
-    } else if (event.t === 'focus') focusTold?.();
+    }
     const wasPaused = state.status?.paused;
     setState(reduceCuEvent(state, event));
     if (event.t === 'status' && !event.paused) {
@@ -435,27 +444,59 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     clearTimeout(timer);
   }
 
-  /** Until the device has done all input. Letting go of no button does nothing there, but the engine tells the focus after it. Pictures come at any time. */
-  async function inputDone(): Promise<void> {
-    await inputSent;
-    const told = new Promise<void>((resolve) => void (focusTold = resolve));
-    await transport.send({ t: 'mouse', action: 'up', x: 0, y: 0, button: 'left' }).catch(() => undefined);
-    await told;
+  /**
+   * Until the device has done all input. False when it did not say so. Pictures come at any time, so they only show that
+   * it is still at it. The engine looks for the focus only when no input waits, and one look can have been under way
+   * when the input came: so the second answer is the one that counts.
+   */
+  function inputDone(): Promise<boolean> {
+    return new Promise((resolve) => {
+      let answers = 0;
+      let isAsked = false;
+      let quiet: ReturnType<typeof setTimeout> | undefined;
+      const most = setTimeout(() => mine.end(false), INPUT_MOST_MS);
+      const goOn = () => {
+        clearTimeout(quiet);
+        quiet = setTimeout(() => mine.end(false), INPUT_WAIT_MS);
+      };
+      const askFocus = () => void transport.send(ASK_FOCUS).catch(() => undefined);
+      const mine = {
+        heard(event: CuEvent) {
+          if (event.t !== 'focus' && event.t !== 'picture') return;
+          goOn();
+          if (event.t !== 'focus' || !isAsked) return;
+          answers += 1;
+          if (answers === 1) askFocus();
+          else mine.end(true);
+        },
+        end(isDone: boolean) {
+          clearTimeout(quiet);
+          clearTimeout(most);
+          waitingForInput = null;
+          resolve(isDone);
+        },
+      };
+      waitingForInput = mine;
+      goOn();
+      void inputSent.then(() => {
+        if (waitingForInput !== mine) return;
+        isAsked = true;
+        askFocus();
+      });
+    });
   }
 
   function resume(how: NonNullable<CuState['resuming']> = 'resume'): Promise<void> {
     if (pendingResume) return pendingResume.done;
     // At the end of a pause the engine drops the input that it has not come to. After an answer it does not.
     const isHeld = state.status?.takeover && state.status.state === 'agent';
-    const input = isHeld && isTyping ? inputDone() : inputSent;
     let stopWaiting = () => undefined as void;
     const calledOff = new Promise<void>((resolve) => void (stopWaiting = resolve));
+    const input = isHeld && isTyping ? inputDone() : waitFor(Promise.race([inputSent, calledOff])).then(() => true);
     const mine = {
-      done: waitFor(Promise.race([input, calledOff])).then(async () => {
+      done: input.then(async (isDone) => {
         if (pendingResume !== mine) return;
         pendingResume = null;
-        isTyping = false;
-        focusTold = null;
         const { pausedByTakeover } = state;
         setState({ ...state, pausedByTakeover: false });
         try {
@@ -465,12 +506,15 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
           setState({ ...state, pausedByTakeover });
           throw e;
         }
+        isTyping = false;
+        if (!isDone) setState({ ...state, typingUnsure: true });
         if (!state.status?.paused) setResuming(null);
         else if (state.resuming) resumeTakesLong = setTimeout(() => setResuming(null), RESUME_TAKES_MS);
       }),
       callOff() {
         pendingResume = null;
         stopWaiting();
+        waitingForInput?.end(false);
         setResuming(null);
       },
     };
@@ -491,7 +535,12 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     }
   }
 
+  function dismissTypingUnsure(): void {
+    if (state.typingUnsure) setState({ ...state, typingUnsure: false });
+  }
+
   async function takeOver(): Promise<void> {
+    dismissTypingUnsure();
     if (!hasGoal()) return ask('takeoverAsked', 'takeover');
     pendingResume?.callOff();
     // A resume that was sent already ends this pause.
@@ -587,7 +636,10 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
       lookAgainWhileOffline();
     },
 
+    dismissTypingUnsure,
+
     async sendGoal(goal: string): Promise<void> {
+      dismissTypingUnsure();
       endPause();
       const wasSent = state.goalSent;
       const { startedBy: before } = state;

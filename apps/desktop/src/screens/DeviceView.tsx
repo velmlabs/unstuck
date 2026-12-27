@@ -302,6 +302,16 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
           {state.notKept ? <code className="error-detail">{state.notKept}</code> : null}
         </Alert>
       )}
+      {state.typingUnsure ? (
+        <Alert>
+          <div className="between">
+            <span>Some of what you typed may not have arrived. Check the text on the phone.</span>
+            <button type="button" className="btn btn-sm" onClick={bridge.dismissTypingUnsure}>
+              OK
+            </button>
+          </div>
+        </Alert>
+      ) : null}
       {question ? (
         <div className="connect-banner" role="status">
           <span className="cu-text">

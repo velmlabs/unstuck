@@ -52,7 +52,7 @@ Click **Take over** to use the phone with your mouse and keyboard. If the agent 
 
 - Press **Escape** twice to leave the picture with your keyboard. Once is **Back** on the phone.
 - **Copy and paste:** Ctrl+C and Ctrl+X (Cmd on a Mac) copy and cut on the phone. Ctrl+V or Cmd+V pastes what you copied on this computer, not what you copied on the phone.
-- Click **Give back** when you are done. If the agent was at work, it goes on. Unstuck waits a moment, 3 seconds at most, so that what you just typed still arrives. After a long text, wait until you see it on the phone.
+- Click **Give back** when you are done. If the agent was at work, it goes on. Unstuck waits until what you just typed has arrived, 30 seconds at most. If the phone does not say so, the page tells you to check the text.
 - If you leave the page while you have the phone during a task, the agent stays paused until you come back and click **Resume**.
 - Without a task under way, a takeover ends by itself after 10 minutes. After you take over during a task, the agent waits until you give the phone back.
 
@@ -75,7 +75,7 @@ A folder on this computer and one on the phone get the same files. Tick **Shared
 - **Names that differ only in capital letters,** such as `Photo.jpg` and `photo.jpg`, are one file for the phone. Don't use both.
 - **Dates:** a file from the phone keeps its date here. A file from here gets the date of the copy on the phone.
 - **Each file is checked.** It counts as copied only once it is stored whole on the other side. If a file on one side has lost its end, it does not replace the whole one: both are kept.
-- **When a copy ends early:** a copy may take as long as it needs, but it ends when nothing has moved for 5 minutes, or up to 10 with a large file, when the phone is connected but does not say for 30 minutes whether anything moves, when the phone goes away, or when the next file does not fit: 100 MB have to stay free on the phone and on this computer. The page says why. What has arrived stays, and the next copy goes on from there. Only the file that was being copied starts over.
+- **When a copy ends early:** a copy may take as long as it needs, but it ends when nothing has moved for 5 minutes, or up to 10 with a large file, and up to 40 while a slow phone still checks one; when the phone is connected but does not say for 30 minutes whether anything moves, when the phone goes away, or when the next file does not fit: 100 MB have to stay free on the phone and on this computer. The page says why. What has arrived stays, and the next copy goes on from there. Only the file that was being copied starts over.
 - **It is not a backup.** Keep a copy of important files somewhere else. Leave the phone connected until the copy is over, and see that there is enough space on both sides.
 - **Who can read the files:** every app on the phone that may read its storage. Photos also show in the phone's gallery. Put only files there that these apps may see.
 
