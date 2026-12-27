@@ -2,7 +2,7 @@
 //! used now, and the shared folder is copied; after it, it is copied once more. This computer has no such folders.
 
 use super::*;
-use crate::cu_copy::{Copied, Current, Turn};
+use crate::cu_copy::{Copied, Current, Turn, TOO_LONG};
 
 /// How long an engine may take until it has reached its phone.
 const READY: Duration = Duration::from_secs(30);
@@ -13,6 +13,12 @@ const NOT_PREPARED: &str = "Something went wrong before the task began. Try it o
 const NOT_SENT: &str =
     "The agent of this phone is not running, so the task did not begin. Try it once more.";
 const COPY_STOPPED: &str = "Copying was stopped.";
+const NOT_CONNECTED: &str = "The phone is not connected. Connect it and try once more.";
+const NOT_ALLOWED: &str =
+    "The phone does not allow this computer yet. Unlock the phone and tap Allow.";
+const NOT_WRITTEN: &str = "The folder on the phone cannot be written. Choose another one.";
+const NO_SPACE: &str = "There is not enough space on the phone or on this computer.";
+const NOT_COPIED: &str = "The files could not be copied. Try it once more.";
 
 /// What the app knows about the folders of one phone. All of it can block, except `tell` and `ended_early`.
 pub(crate) trait Files: Send + Sync {
@@ -21,6 +27,8 @@ pub(crate) trait Files: Send + Sync {
     fn start_again(&self, wanted: &dyn Fn() -> bool) -> Result<bool, String>;
     /// How to copy the shared folder. `None` when none is shared, or `wanted` is false.
     fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String>;
+    /// Whether a folder is shared now.
+    fn is_shared(&self) -> bool;
     /// Tells the windows, and nobody else.
     fn tell(&self, ev: &Value);
     /// A goal ended, after `tell`, that the engine never got: it says nothing about it itself.
@@ -181,6 +189,96 @@ fn no_files() -> Value {
     ev
 }
 
+/// Why the phone or a disk did not go along, in the words of adb, of the phone's shell or of this computer's system.
+enum Trouble {
+    NotConnected,
+    NotAllowed,
+    NoSpace,
+    NotWritten,
+}
+
+fn trouble(said: &str) -> Option<Trouble> {
+    let has = |any: &[&str]| any.iter().any(|part| said.contains(part));
+    // Only the last part is the reason: the names of files before it can be anything.
+    let reason = said.rsplit(": ").next().unwrap_or_default();
+    let is = |any: &[&str]| any.iter().any(|start| reason.starts_with(start));
+    if is(&[
+        "No space left on device",
+        "Disk quota exceeded",
+        "Quota exceeded",
+    ]) || has(&["(os error 28)", "(os error 112)", "(os error 122)"])
+    {
+        return Some(Trouble::NoSpace);
+    }
+    // The last line of what adb says about a phone that asks.
+    if said.contains("check for a confirmation dialog on your device") {
+        return Some(Trouble::NotAllowed);
+    }
+    let adb = ["adb: ", "error: "]
+        .iter()
+        .find_map(|by| said.strip_prefix(by));
+    if let Some(adb) = adb {
+        let is_gone = adb.starts_with("device '") && adb.ends_with("' not found");
+        return match adb {
+            "device offline" | "device still connecting" => Some(Trouble::NotConnected),
+            _ if is_gone || adb.starts_with("no devices") => Some(Trouble::NotConnected),
+            _ if adb.starts_with("device unauthorized") => Some(Trouble::NotAllowed),
+            "device still authorizing" => Some(Trouble::NotAllowed),
+            _ => None,
+        };
+    }
+    // `find` only reads. What this computer's own system says has a number at its end.
+    let could_not_write = [
+        "Permission denied",
+        "Operation not permitted",
+        "Read-only file system",
+        "File exists",
+        "Not a directory",
+    ];
+    let is_on_phone = !said.starts_with("find: ") && !reason.contains("(os error ");
+    (is_on_phone && is(&could_not_write)).then_some(Trouble::NotWritten)
+}
+
+/// Why a copy failed. What the program said names the program and folders, so it goes nowhere.
+fn in_plain_words(said: &str) -> &'static str {
+    if said == TOO_LONG {
+        return TOO_LONG;
+    }
+    match trouble(said.strip_prefix("plan6: ").unwrap_or(said)) {
+        Some(Trouble::NotConnected) => NOT_CONNECTED,
+        Some(Trouble::NotAllowed) => NOT_ALLOWED,
+        Some(Trouble::NoSpace) => NO_SPACE,
+        Some(Trouble::NotWritten) => NOT_WRITTEN,
+        None => NOT_COPIED,
+    }
+}
+
+/// A file that was left out, and why. The program's own reasons are plain already.
+fn why_left_out(said: &str) -> String {
+    const PLAIN: [&str; 5] = [
+        "its name does not work on every system",
+        "there is a link or folder in its place here",
+        "it did not arrive whole, or changed meanwhile",
+        "it is gone again",
+        "larger than ",
+    ];
+    // No name that is copied has a colon in it.
+    let Some((file, reason)) = said.split_once(": ") else {
+        return said.into();
+    };
+    if said.starts_with('"') || PLAIN.iter().any(|plain| reason.starts_with(plain)) {
+        return said.into();
+    }
+    let reason = match trouble(reason) {
+        Some(Trouble::NotConnected) => "the phone was not connected",
+        Some(Trouble::NotAllowed) => "the phone did not allow this computer",
+        Some(Trouble::NoSpace) => "there was not enough space",
+        // It can as well have been read there.
+        Some(Trouble::NotWritten) | None => "it could not be copied",
+    };
+    format!("{file}: {reason}")
+}
+
 impl Folders {
     /// Copies the shared folder if there is one, and tells the windows. Nothing here goes into the log.
     fn copy(&self, reports: &CuReports, turn: &Turn) {
@@ -189,14 +287,24 @@ impl Folders {
             reports.say_files(&ev);
             self.files.tell(&ev);
         };
+        let stopped = || COPY_STOPPED.to_string();
         let copied = match self.files.copy(&|| !turn.is_cancelled()) {
+            Ok(None) if turn.is_cancelled() && self.files.is_shared() => Err(stopped()),
             Ok(None) => return,
             Err(why) => Err(why),
             Ok(Some(spawn)) => {
                 say(None);
-                turn.run(&spawn).map_err(|e| match e {
-                    CopyError::Failed(why) => why,
-                    CopyError::Cancelled | CopyError::Busy => COPY_STOPPED.into(),
+                let copied = turn.run(&spawn).map_err(|e| match e {
+                    CopyError::Failed(why) => in_plain_words(&why).into(),
+                    CopyError::Cancelled | CopyError::Busy => stopped(),
+                });
+                copied.map(|copied| Copied {
+                    skipped: copied
+                        .skipped
+                        .iter()
+                        .map(|said| why_left_out(said))
+                        .collect(),
+                    ..copied
                 })
             }
         };
@@ -243,15 +351,19 @@ impl ComputerUseManager {
         lock(&self.reports.0).with_goal(ev)
     }
 
-    /// `send` for a phone. While its goal waits, only that can be stopped, and without a goal only a copy: the engine
-    /// knows nothing of them.
+    /// `send` for a phone. The engine knows nothing of a goal that waits, nor of copies. Those end by a message of their
+    /// own: a stop that was meant for a goal can come when that is over already.
     pub(super) fn send_with_files(self: &Arc<Self>, cmd: Value) -> Result<(), String> {
         let Some(folders) = self.folders() else {
             return self.send(cmd);
         };
         match cmd["t"].as_str() {
             Some("goal") => self.prepare(folders, cmd),
-            Some("stop_agent") if self.stop_waiting() || self.cancel_copy(&folders) => Ok(()),
+            Some("stop_agent") if self.stop_waiting() => Ok(()),
+            Some("stop_copy") => {
+                self.cancel_copy(&folders);
+                Ok(())
+            }
             // The engine would do them, and then have no time for the goal.
             Some("apps" | "takeover") if self.reports.is_preparing() => Err(GOAL_UNDER_WAY.into()),
             _ => self.send(cmd),
@@ -341,13 +453,17 @@ impl ComputerUseManager {
         true
     }
 
-    /// Ends the copy that is under way without a goal. False when there is none. Never blocks.
-    fn cancel_copy(&self, folders: &Folders) -> bool {
-        let is_it = !self.goal_under_way() && folders.copies.is_running(&folders.device);
-        if is_it {
-            folders.copies.cancel(&folders.device);
+    /// Ends the copy that is under way without a goal, if there is one. Never blocks.
+    fn cancel_copy(&self, folders: &Folders) {
+        let current = {
+            // As in `copy_now`, so that no goal can come between and own it.
+            let kept = lock(&self.reports.0);
+            let is_free = !kept.has_goal();
+            is_free.then(|| folders.copies.current(&folders.device))
+        };
+        if let Some(current) = current.flatten() {
+            current.cancel();
         }
-        is_it
     }
 
     pub(super) fn stop_copy(&self) {
@@ -423,6 +539,9 @@ pub(crate) mod tests {
         again: Mutex<Option<Result<CuSpawn, String>>>,
         /// Each check of the folders tells this that it has begun, and waits for the answer.
         slow: Mutex<Option<Sender<Sender<()>>>>,
+        /// The same before a copy.
+        slow_copy: Mutex<Option<Sender<Sender<()>>>>,
+        shared: bool,
         ready_within: Duration,
         panics: bool,
     }
@@ -430,7 +549,7 @@ pub(crate) mod tests {
     impl Files for Fake {
         fn start_again(&self, wanted: &dyn Fn() -> bool) -> Result<bool, String> {
             assert!(!self.panics, "made up");
-            self.check();
+            check(&self.slow);
             let Some(again) = lock(&self.again).take().filter(|_| wanted()) else {
                 return Ok(false);
             };
@@ -441,11 +560,16 @@ pub(crate) mod tests {
         }
 
         fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
+            check(&self.slow_copy);
             if wanted() {
                 lock(&self.copy).clone()
             } else {
                 Ok(None)
             }
+        }
+
+        fn is_shared(&self) -> bool {
+            self.shared
         }
 
         fn tell(&self, ev: &Value) {
@@ -461,14 +585,12 @@ pub(crate) mod tests {
         }
     }
 
-    impl Fake {
-        fn check(&self) {
-            let slow = lock(&self.slow).clone();
-            if let Some(slow) = slow {
-                let (go_on, wait) = channel();
-                slow.send(go_on).unwrap();
-                let _ = wait.recv_timeout(PATIENCE);
-            }
+    fn check(slow: &Mutex<Option<Sender<Sender<()>>>>) {
+        let slow = lock(slow).clone();
+        if let Some(slow) = slow {
+            let (go_on, wait) = channel();
+            slow.send(go_on).unwrap();
+            let _ = wait.recv_timeout(PATIENCE);
         }
     }
 
@@ -504,6 +626,8 @@ pub(crate) mod tests {
                 copy: Mutex::new(Ok(Some(copier.spawn()))),
                 again: Mutex::default(),
                 slow: Mutex::default(),
+                slow_copy: Mutex::default(),
+                shared: true,
                 ready_within: PATIENCE,
                 panics: false,
             };
@@ -537,6 +661,10 @@ pub(crate) mod tests {
 
         fn stop(&self) {
             self.send(json!({ "t": "stop_agent" })).unwrap();
+        }
+
+        fn stop_copy(&self) {
+            self.send(json!({ "t": "stop_copy" })).unwrap();
         }
 
         fn next(&self) -> Value {
@@ -635,7 +763,7 @@ pub(crate) mod tests {
         assert_eq!(
             copied,
             json!({ "t": "files", "state": "done", "at": 0, "to_phone": 1, "from_phone": 0, "kept_both": 0,
-                "skipped": ["Unstuck/b: (hidden) is full"], "detail": "" })
+                "skipped": ["Unstuck/b: it could not be copied"], "detail": "" })
         );
         assert_eq!(rig.wait_state("agent")["goal"], "models");
         rig.wait("result");
@@ -686,7 +814,7 @@ pub(crate) mod tests {
             .end("", "plan6: adb: device 'SERIAL1' not found\n", 2);
         assert_eq!(rig.next()["state"], "copying");
         let failed = rig.next();
-        assert_eq!(failed["detail"], "plan6: adb: device '(hidden)' not found");
+        assert_eq!(failed["detail"], NOT_CONNECTED);
         assert_eq!(rig.order("result"), ["error", "result"]);
         // It is back for the next one.
         done(rig.copier.started());
@@ -962,28 +1090,170 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn stop_ends_a_copy_without_a_goal() {
+    fn a_copy_can_be_stopped_by_itself() {
         if !has_node() {
             return;
         }
         let rig = Rig::new();
         rig.engines.copy_now(PHONE).unwrap();
         let copying = rig.copier.started();
-        rig.stop();
+        rig.stop_copy();
         copying.wait_gone();
         assert_eq!(rig.order("files failed"), ["files copying", "files failed"]);
-        // Also the one after a goal.
+
+        // The one of a goal goes on: that ends with its goal.
         rig.goal("models");
-        done(rig.copier.started());
-        rig.wait("result");
         let copying = rig.copier.started();
-        rig.stop();
+        rig.stop_copy();
+        assert!(rig.engines.goal_under_way());
+        done(copying);
+        assert!(!rig.order("result").contains(&"files failed".to_string()));
+
+        // The one after it.
+        let copying = rig.copier.started();
+        rig.stop_copy();
         copying.wait_gone();
         assert_eq!(rig.wait("files")["state"], "copying");
         assert_eq!(rig.wait("files")["detail"], COPY_STOPPED);
-        // Without either, it is for the engine as before.
+
+        // Too late. The engine never hears of it.
+        rig.stop_copy();
+        rig.engine().send(json!({ "t": "permits" })).unwrap();
+        let said = rig.until(|ev| ev["t"] == "permits");
+        assert!(said.iter().all(|ev| ev["t"] != "error"), "{said:?}");
+    }
+
+    #[test]
+    fn a_late_stop_for_a_goal_leaves_the_copy_after_it_alone() {
+        if !has_node() {
+            return;
+        }
+        let rig = Rig::new();
+        rig.goal("models");
+        done(rig.copier.started());
+        rig.wait("result");
+        let after = rig.copier.started();
         rig.stop();
-        rig.engine_is_idle();
+        assert!(rig.engines.is_copying(PHONE));
+        done(after);
+        assert!(!rig
+            .order("files done")
+            .contains(&"files failed".to_string()));
+    }
+
+    #[test]
+    fn a_copy_that_is_stopped_while_the_folders_are_checked_says_so() {
+        if !has_node() {
+            return;
+        }
+        for shared in [true, false] {
+            let (tx, checks) = channel();
+            let rig = Rig::with(|files| {
+                files.slow_copy = Mutex::new(Some(tx));
+                files.shared = shared;
+            });
+            rig.engines.copy_now(PHONE).unwrap();
+            let go_on = checks.recv_timeout(PATIENCE).unwrap();
+            rig.stop_copy();
+            go_on.send(()).unwrap();
+            if shared {
+                let stopped = rig.next();
+                assert_eq!(
+                    (&stopped["state"], &stopped["detail"]),
+                    (&json!("failed"), &json!(COPY_STOPPED))
+                );
+            } else {
+                // Switched off meanwhile: no word about a folder that is not shared.
+                until("the copy ends", || !rig.engines.is_copying(PHONE));
+                assert!(rig.said.try_recv().is_err());
+            }
+            assert!(rig.copier.none_started());
+        }
+    }
+
+    #[test]
+    fn the_person_reads_plain_sentences() {
+        for (said, plain) in [
+            ("plan6: adb: device '(hidden)' not found", NOT_CONNECTED),
+            ("plan6: error: device '(hidden)' not found", NOT_CONNECTED),
+            ("plan6: adb: device offline", NOT_CONNECTED),
+            ("error: device offline", NOT_CONNECTED),
+            ("adb: no devices/emulators found", NOT_CONNECTED),
+            ("plan6: adb: device unauthorized.", NOT_ALLOWED),
+            // The last of several lines.
+            (
+                "Otherwise check for a confirmation dialog on your device.",
+                NOT_ALLOWED,
+            ),
+            ("plan6: adb: device still authorizing", NOT_ALLOWED),
+            (
+                "plan6: mkdir: '/sdcard/Unstuck': No space left on device",
+                NO_SPACE,
+            ),
+            (
+                "plan6: /home/me/Unstuck: Disk quota exceeded (os error 122)",
+                NO_SPACE,
+            ),
+            ("plan6: C:\\me: Kein Platz (os error 112)", NO_SPACE),
+            (
+                "plan6: mkdir: '/sdcard/Unstuck': Permission denied",
+                NOT_WRITTEN,
+            ),
+            (
+                "plan6: mkdir: '/sdcard/adb: device offline': Read-only file system",
+                NOT_WRITTEN,
+            ),
+            ("plan6: mkdir: '/sdcard/Unstuck': File exists", NOT_WRITTEN),
+            // Not on the phone.
+            (
+                "plan6: /home/me/Unstuck: Permission denied (os error 13)",
+                NOT_COPIED,
+            ),
+            // Reading, not writing.
+            (
+                "plan6: find: /sdcard/Unstuck/a: Permission denied",
+                NOT_COPIED,
+            ),
+            ("plan6: bad settings", NOT_COPIED),
+            ("exit code 3", NOT_COPIED),
+            ("", NOT_COPIED),
+            (TOO_LONG, TOO_LONG),
+        ] {
+            assert_eq!(in_plain_words(said), plain, "{said}");
+        }
+        for (said, plain) in [
+            (
+                "Unstuck/a.jpg: larger than 500 MB",
+                "Unstuck/a.jpg: larger than 500 MB",
+            ),
+            (
+                "Unstuck/a.jpg: it did not arrive whole, or changed meanwhile",
+                "Unstuck/a.jpg: it did not arrive whole, or changed meanwhile",
+            ),
+            (
+                "\"Unstuck/adb: a\": its name does not work on every system",
+                "\"Unstuck/adb: a\": its name does not work on every system",
+            ),
+            ("and 12 more", "and 12 more"),
+            (
+                "the phone could not list the new files yet; apps may show them only later",
+                "the phone could not list the new files yet; apps may show them only later",
+            ),
+            (
+                "Unstuck/a.jpg: adb: device '(hidden)' not found",
+                "Unstuck/a.jpg: the phone was not connected",
+            ),
+            (
+                "Unstuck/a.jpg: cat: write error: No space left on device",
+                "Unstuck/a.jpg: there was not enough space",
+            ),
+            (
+                "Unstuck/a.jpg: cat: '/sdcard/Unstuck/a.jpg': Permission denied",
+                "Unstuck/a.jpg: it could not be copied",
+            ),
+        ] {
+            assert_eq!(why_left_out(said), plain);
+        }
     }
 
     #[test]
@@ -1192,6 +1462,10 @@ pub(crate) mod tests {
 
         fn copy(&self, _: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
             Ok(None)
+        }
+
+        fn is_shared(&self) -> bool {
+            self.0.is_shared()
         }
 
         fn tell(&self, ev: &Value) {

@@ -116,7 +116,10 @@ export function createCuState(): CuState {
   };
 }
 
-export const NOT_COPIED = 'Not all files were copied.';
+const NOT_COPIED = 'Not all files were copied.';
+
+/** Why a copy failed, in the words of Rust. One of them says already that it did. */
+export const notCopied = (why: string) => (why.startsWith('The files could not be copied.') ? why : `${NOT_COPIED} ${why}`.trimEnd());
 
 /** Errors that are about one goal or one request, so the end of a goal ends them too. */
 const ENDS_WITH_RESULT: readonly string[] = ['busy', 'bad_message', 'too_late', 'failed'];
@@ -170,7 +173,7 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
       if (event.state === 'none') return { ...state, files: null };
       const next = { ...state, files: { ...event, state: event.state } };
       // The goal goes on without them.
-      return event.state === 'failed' ? withActivity(next, event.at, `${NOT_COPIED} ${event.detail}`) : next;
+      return event.state === 'failed' ? withActivity(next, event.at, notCopied(event.detail)) : next;
     }
     case 'result':
       return {
@@ -299,6 +302,8 @@ export interface CuBridge {
   sendGoal(goal: string): Promise<void>;
   /** Ends the goal. */
   stop(): Promise<void>;
+  /** Ends a copy of the shared folder that is under way without a goal, and nothing else. */
+  stopCopy(): Promise<void>;
   pause(): Promise<void>;
   /** Once the input has arrived. Whatever needs the pause again calls it off. */
   resume(how?: 'resume' | 'give back'): Promise<void>;
@@ -598,6 +603,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
       pendingResume?.callOff();
       await transport.send({ t: 'stop_agent' });
     },
+    stopCopy: () => transport.send({ t: 'stop_copy' }),
     pause: () => pause(false),
     resume,
 

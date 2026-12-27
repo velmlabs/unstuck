@@ -125,24 +125,29 @@ async function open(storage: CuStorage = { shared: null, media: [] }, { view = '
   await hub.start();
   const api = createCuSettingsApi(deps.invoke, async () => '/data/runs');
   sessionStorage.setItem('cu-device', 'phone-a');
-  await act(async () =>
-    root.render(
-      <LiveDevices
-        hub={hub}
-        settingsApi={api}
-        devicesApi={createCuDevicesApi(deps.invoke)}
-        onShowQuestion={() => undefined}
-        onOpenLink={() => undefined}
-        drafts={new Map()}
-      />,
-    ),
-  );
+  const devicesApi = createCuDevicesApi(deps.invoke);
+  const showDevices = () =>
+    act(async () =>
+      root.render(
+        <LiveDevices
+          hub={hub}
+          settingsApi={api}
+          devicesApi={devicesApi}
+          onShowQuestion={() => undefined}
+          onOpenLink={() => undefined}
+          drafts={new Map()}
+        />,
+      ),
+    );
+  /** To another page of the app. */
+  const leave = () => act(async () => root.render(null));
+  await showDevices();
   const emit = (...events: object[]) => act(async () => events.forEach((event) => hear({ payload: { ...event, device: 'phone-a' } })));
   if (view === 'settings') await click('Settings');
   calls.length = 0;
   /** What was asked of Rust, without what only reads. */
   const asked = (...cmds: string[]) => calls.filter(([cmd]) => (cmds.length ? cmds.includes(cmd) : /^cu_(storage_|change|send)/.test(cmd)));
-  return { rust, phone, calls, asked, emit };
+  return { rust, phone, calls, asked, emit, leave, showDevices };
 }
 
 const section = () => container.querySelector<HTMLElement>('section[aria-label="Storage"]')!;
@@ -161,6 +166,8 @@ async function click(label: string, within?: Element) {
   });
 }
 const alertIn = (el: Element) => el.querySelector('[role="alert"]')?.textContent;
+const isFree = (label: string) => named(label, section()).some((button) => !button.disabled);
+const copyNow = () => named('Copy now', section())[0]!;
 const said = () => sharedPart().querySelector('[role="status"]')!.textContent;
 const time = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 async function write(selector: string, value: string) {
@@ -359,17 +366,150 @@ describe('Storage of a phone', () => {
     await click('Stop', section());
     expect(app.asked('cu_send')).toEqual([]);
     vi.advanceTimersByTime(1000);
-    await click('Stop', section());
-    expect(app.asked('cu_send')).toEqual([['cu_send', { device: 'phone-a', cmd: { t: 'stop_agent' } }]]);
     app.rust.answers.cu_send = () => Promise.reject('computer use is not running');
     await click('Stop', section());
+    expect(app.asked('cu_send')).toEqual([['cu_send', { device: 'phone-a', cmd: { t: 'stop_copy' } }]]);
     expect(alertIn(sharedPart())).toBe('computer use is not running');
     await app.emit(files('failed', { detail: 'Copying was stopped.' }));
     expect(said()).toBe('Not all files were copied. Copying was stopped.');
-    expect(named('Copy now')).toHaveLength(1);
+    // It was about the copy that is over.
+    expect(alertIn(sharedPart())).toBeUndefined();
+    vi.advanceTimersByTime(1000);
     app.rust.answers.cu_storage_copy_now = () => Promise.reject('Switch this phone on first.');
     await click('Copy now');
     expect(alertIn(sharedPart())).toBe('Switch this phone on first.');
+    expect(isFree('Copy now')).toBe(true);
+  });
+
+  it('does not copy again when Stop is clicked twice, or just as the copy ends', async () => {
+    vi.useFakeTimers({ toFake: ['performance'] });
+    const app = await open({ shared: shared(), media: [] });
+    const copies = () => app.asked('cu_storage_copy_now').length;
+    await app.emit(files('copying'));
+    vi.advanceTimersByTime(5000);
+    await click('Stop', section());
+    vi.advanceTimersByTime(100);
+    await app.emit(files('failed', { detail: 'Copying was stopped.' }));
+    vi.advanceTimersByTime(100);
+    await click('Copy now');
+    expect(copies()).toBe(0);
+    // A click that was meant for the Stop of a copy that has just ended.
+    await app.emit(files('copying'));
+    vi.advanceTimersByTime(5000);
+    await app.emit(files('done'));
+    vi.advanceTimersByTime(700);
+    await click('Copy now');
+    expect(copies()).toBe(0);
+    vi.advanceTimersByTime(101);
+    await click('Copy now');
+    expect(copies()).toBe(1);
+  });
+
+  it('ends the goal and not the copy when the Stop is for a goal', async () => {
+    const app = await open({ shared: shared(), media: [] });
+    await app.emit(status('ready', 'post it'), files('copying'));
+    await click('Stop', section());
+    expect(app.asked('cu_send')).toEqual([['cu_send', { device: 'phone-a', cmd: { t: 'stop_agent' } }]]);
+  });
+
+  it('waits for the first word about a copy before the next one can be asked for', async () => {
+    vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+    const app = await open({ shared: shared(), media: [] });
+    await app.emit(files('done'));
+    vi.advanceTimersByTime(1000);
+    const pass = (ms: number) => act(async () => void vi.advanceTimersByTime(ms));
+    await click('Copy now');
+    // Rust looks at the folders first, which can take seconds.
+    expect(copyNow().disabled).toBe(true);
+    expect(toggle().disabled).toBe(true);
+    expect(said()).toBe('Looking at the folders…');
+    await pass(5000);
+    expect(copyNow().disabled).toBe(true);
+    await app.emit(files('copying'), files('done'));
+    expect(copyNow().disabled).toBe(false);
+    // The time of the first one is over by then, and does not count for the next.
+    await pass(1000);
+    await click('Copy now');
+    await pass(19_000);
+    expect(copyNow().disabled).toBe(true);
+    // No word at all.
+    await pass(1000);
+    expect(copyNow().disabled).toBe(false);
+    expect(said()).toContain('Last copied');
+  });
+
+  it.each(['Wait until the agent is done.', 'Wait until the files are copied.'])('forgets "%s" when that is over', async (why) => {
+    const app = await open({ shared: shared(), media: [] });
+    app.rust.answers.cu_storage_choose_shared = () => Promise.reject(why);
+    const refuse = async () => {
+      await click('Change the folder on this computer');
+      expect(alertIn(sharedPart())).toBe(why);
+    };
+    await refuse();
+    await app.emit(files('copying'), files('done'));
+    expect(alertIn(sharedPart())).toBeUndefined();
+    await refuse();
+    await app.emit(status('agent', 'post it'));
+    expect(alertIn(sharedPart())).toBe(why);
+    await app.emit({ t: 'result', ok: true, confirmed: true, cancelled: false, text: 'Done', seconds: 1, dollars: 0 }, status('ready'));
+    expect(alertIn(sharedPart())).toBeUndefined();
+    // Another reason still counts.
+    app.rust.answers.cu_storage_choose_shared = () => Promise.reject('Another phone uses this folder.');
+    await click('Change the folder on this computer');
+    await app.emit(files('copying'), files('done'));
+    expect(alertIn(sharedPart())).toBe('Another phone uses this folder.');
+  });
+
+  it.each(['the settings', 'the devices'])('remembers what is under way when the person leaves %s', async (page) => {
+    const app = await open({ shared: shared(), media: [] });
+    let refuse: (why: string) => void = () => undefined;
+    app.rust.answers.cu_storage_choose_shared = () => new Promise((_, reject) => (refuse = reject));
+    await click('Change the folder on this computer');
+    const away = page === 'the settings' ? () => click('Back') : app.leave;
+    const back = async () => {
+      if (page === 'the devices') await app.showDevices();
+      await click('Settings');
+    };
+    await away();
+    await back();
+    // The window of the system is still open.
+    expect(toggle().disabled).toBe(true);
+    await away();
+    await act(async () => refuse('Another phone uses this folder.'));
+    await back();
+    expect(alertIn(sharedPart())).toBe('Another phone uses this folder.');
+    expect(toggle().disabled).toBe(false);
+    // It has been read.
+    await away();
+    await back();
+    expect(alertIn(section())).toBeUndefined();
+  });
+
+  it('shows what was chosen after the person came back', async () => {
+    const app = await open({ shared: shared(), media: [] });
+    let choose: () => void = () => undefined;
+    app.rust.answers.cu_storage_choose_shared = () =>
+      new Promise((resolve) => {
+        choose = () => {
+          app.phone().storage!.shared = shared({ here: '/home/robin/Phone/Unstuck' });
+          resolve(true);
+        };
+      });
+    await click('Change the folder on this computer');
+    await click('Back');
+    await click('Settings');
+    await act(async () => choose());
+    expect(sharedPart().textContent).toContain('/home/robin/Phone/Unstuck');
+    expect(toggle().disabled).toBe(false);
+  });
+
+  it('lets long names wrap in what it says', async () => {
+    const long = `The folder /home/robin/${'x'.repeat(200)} is not there.`;
+    const app = await open({ shared: shared({ problem: long }), media: [media(PICTURES, { problem: long })] });
+    await app.emit(files('failed', { detail: `${long} Look.` }));
+    const holders = [...section().querySelectorAll('*')].filter((el) => [...el.childNodes].some((node) => node.nodeType === 3 && node.textContent!.includes(long)));
+    expect(holders).toHaveLength(3);
+    for (const el of holders) expect(el.closest('.cu-text'), el.outerHTML).not.toBeNull();
   });
 
   it('looks at the folders again after each copy, and says a problem once', async () => {
@@ -431,19 +571,28 @@ describe('Storage of a phone', () => {
   });
 
   it('removes the media folder that is shown there, and says when the list has changed', async () => {
-    const app = await open({ shared: null, media: [media('/home/robin/A'), media(PICTURES)] });
+    const app = await open({ shared: null, media: [media('/home/robin/A'), media(PICTURES), media('/home/robin/Z')] });
     app.rust.answers.cu_storage_remove_media = ({ index }) => void app.phone().storage!.media.splice(Number(index), 1);
     await click(`Remove ${PICTURES}`);
     expect(app.asked()).toEqual([['cu_storage_remove_media', { device: 'phone-a', index: 1, folder: PICTURES }]]);
-    expect(mediaPart().querySelectorAll('li')).toHaveLength(1);
-    expect(document.activeElement).toBe(named('Add folder')[0]);
+    expect(mediaPart().querySelectorAll('li')).toHaveLength(2);
+    // The focus stays near.
+    expect(document.activeElement).toBe(named('Remove /home/robin/Z')[0]);
+    await click('Remove /home/robin/Z');
+    expect(document.activeElement).toBe(named('Remove /home/robin/A')[0]);
+    app.rust.answers.cu_storage_remove_media = () => Promise.reject('The list of phones could not be written.');
+    await click('Remove /home/robin/A');
+    expect(alertIn(mediaPart().querySelector('li')!)).toBe('The list of phones could not be written.');
+    expect(document.activeElement).toBe(named('Remove /home/robin/A')[0]);
     app.rust.answers.cu_storage_remove_media = () => {
       app.phone().storage!.media = [];
       return Promise.reject('This folder is not in the list any more.');
     };
     await click('Remove /home/robin/A');
+    // It is not there any more, so there is no other place.
     expect(alertIn(mediaPart())).toBe('This folder is not in the list any more.');
     expect(mediaPart().querySelectorAll('li')).toHaveLength(0);
+    expect(document.activeElement).toBe(named('Add folder')[0]);
   });
 
   it('says beside a folder what is wrong with it, and looks again', async () => {
@@ -459,14 +608,26 @@ describe('Storage of a phone', () => {
     expect(app.asked()).toEqual([['cu_storage_check_again', { device: 'phone-a' }]]);
     expect(app.asked('cu_devices')).toHaveLength(1);
     // Nothing else would tell that anything happened.
-    expect(mediaPart().querySelector('[role="status"]')!.textContent).toBe('Checked again. The folder still cannot be used.');
+    const result = (li: Element) => li.querySelector('[role="status"]')!.textContent;
+    expect(result(fine!)).toBe('');
+    const check = `Check again: /media/robin/Card`;
+    expect(document.activeElement).toBe(named(check)[0]);
+    app.rust.answers.cu_storage_check_again = () => Promise.reject('Try it once more.');
+    await click(check);
+    expect(alertIn(missing!)).toBe('Try it once more.');
+    expect(alertIn(fine!)).toBeUndefined();
+    app.rust.answers.cu_storage_check_again = () => false;
+    await click(check);
+    expect(alertIn(missing!)).toBeUndefined();
+    expect(result(missing!)).toBe('Checked again. The folder still cannot be used.');
     app.rust.answers.cu_storage_check_again = () => {
       app.phone().storage!.media[1]!.problem = null;
       return true;
     };
     await click('Check again');
     expect(mediaPart().textContent).not.toContain(gone);
-    expect(mediaPart().querySelector('[role="status"]')!.textContent).toBe('The folder can be used now.');
+    expect(result(missing!)).toBe('The folder can be used now.');
+    expect(document.activeElement).toBe(named('Remove /media/robin/Card')[0]);
   });
 
   it('says for as long as a folder is used that a cloud service keeps it', async () => {
@@ -475,8 +636,8 @@ describe('Storage of a phone', () => {
       media: [media('/a', { cloud: 'OneDrive' }), media('/b', { cloud: 'iCloud Drive', cloud_maybe: true }), media('/c')],
     });
     expect(sharedPart().textContent).toContain('In Dropbox: what arrives here is uploaded there too.');
-    const notes = [...mediaPart().querySelectorAll('li')].map((li) => li.querySelector('.storage-note')?.textContent);
-    expect(notes).toEqual(['In OneDrive.', 'May be in iCloud Drive.', undefined]);
+    const notes = [...mediaPart().querySelectorAll('li')].map((li) => li.querySelector('.storage-note')!.textContent);
+    expect(notes).toEqual(['In OneDrive.', 'May be in iCloud Drive.', '']);
   });
 
   it('says so too when the shared folder is only likely in a cloud', async () => {
@@ -599,6 +760,9 @@ describe('A goal of a phone with folders', () => {
       expect(named('Stop')).toHaveLength(1);
       expect(named('Start')).toEqual([]);
       expect(container.textContent).not.toContain('It can take a moment to start.');
+      expect(container.querySelector('.device-view')!.textContent).not.toContain('Not connected');
+      const badges = [...container.querySelectorAll('.device-card[aria-current] .badge, .device-view .badge')].map((badge) => badge.textContent);
+      expect(badges).toEqual(Array(2).fill(step.t === 'status' && step.state === 'offline' ? 'Getting ready' : 'Working'));
     }
     expect(container.querySelector('.device-view-work')!.textContent).toContain('Copying files…');
     await click('Stop');
@@ -616,6 +780,10 @@ describe('A goal of a phone with folders', () => {
     await app.emit(status('ready', 'post it'), files('failed', { detail: 'The folder is not there.' }), status('agent', 'post it'));
     expect(container.querySelector('[aria-label="Activity"]')!.textContent).toContain('Not all files were copied. The folder is not there.');
     expect(named('Stop')).toHaveLength(1);
+    // It says already what happened.
+    await app.emit(files('failed', { detail: 'The files could not be copied. Try it once more.' }));
+    const lines = [...container.querySelectorAll('[aria-label="Activity"] li .cu-text')].map((line) => line.textContent);
+    expect(lines.at(-1)).toBe('The files could not be copied. Try it once more.');
   });
 
   it('can be written while the files of the last one are copied, and that can be stopped', async () => {
@@ -623,7 +791,7 @@ describe('A goal of a phone with folders', () => {
     await app.emit(status('ready'), files('copying'));
     expect(goalBox().disabled).toBe(false);
     await click('Stop');
-    expect(app.asked('cu_send').at(-1)).toEqual(['cu_send', { device: 'phone-a', cmd: { t: 'stop_agent' } }]);
+    expect(app.asked('cu_send').at(-1)).toEqual(['cu_send', { device: 'phone-a', cmd: { t: 'stop_copy' } }]);
     await app.emit(files('done'));
     expect(named('Stop')).toEqual([]);
   });

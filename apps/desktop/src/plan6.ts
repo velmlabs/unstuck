@@ -26,7 +26,7 @@ export type Plan6ToApp =
   | { t: 'focus'; kind: Plan6FieldKind | null; field?: Plan6Field }
   | { t: 'error'; error: Plan6ErrorCode; detail: string };
 
-/** Only Rust sends `quit`. */
+/** Only Rust sends `quit`. `stop_copy` is for Rust itself: the engine knows nothing of copies. */
 export type AppToPlan6 =
   | { t: 'goal'; goal: string; from?: string }
   | { t: 'approve'; id: string; decision: 'once' | 'deny' }
@@ -36,7 +36,7 @@ export type AppToPlan6 =
   | { t: 'permits_forget'; from: string }
   | { t: 'needs_you_answer'; id: string; text: string }
   | { t: 'needs_you_answer'; id: string; outcome: 'done' | 'cant_solve' }
-  | { t: 'stop_agent' | 'pause' | 'resume' | 'takeover' | 'apps' | 'quit' }
+  | { t: 'stop_agent' | 'stop_copy' | 'pause' | 'resume' | 'takeover' | 'apps' | 'quit' }
   | { t: 'watch'; on: boolean }
   | { t: 'drawn'; n: number }
   | { t: 'mouse'; action: 'down' | 'up' | 'move'; x: number; y: number; button: 'left' | 'right' | 'middle' | 'none' }

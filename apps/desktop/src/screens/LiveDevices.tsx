@@ -32,6 +32,8 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
   const [adding, setAdding] = useState(false);
   /** Its page starts anew each time that it is asked for. */
   const [opens, setOpens] = useState(0);
+  /** Counts the phones that were removed while their page was open. */
+  const [removed, setRemoved] = useState(0);
   /** What is open now, for work that ends later. */
   const shown = useRef<string>(undefined);
   const pane = useRef<HTMLDivElement>(null);
@@ -72,9 +74,14 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
   function handleRemoved(id: string) {
     drafts.delete(id);
     setDevices((before) => before && before.filter((d) => d.id !== id));
-    if (shown.current === id) focusPane();
+    if (shown.current === id) setRemoved((n) => n + 1);
     void refresh();
   }
+
+  // Only once the next page is there: around the settings of a phone the pane is no box that can have the focus.
+  useEffect(() => {
+    if (removed) focusPane();
+  }, [removed]);
 
   // The chosen one may have been removed.
   const device = devices?.find((d) => d.id === chosen) ?? devices?.[0];
@@ -155,6 +162,7 @@ const labelIn = (support: CuSupport, device: CuDevice, state: CuState): CuDevice
 const SYSTEMS = { android: 'Phone', linux: 'Linux', macos: 'macOS', windows: 'Windows' };
 const BADGES: Record<CuDeviceLabel, string> = {
   Ready: 'ready',
+  'Getting ready': 'agent',
   Working: 'agent',
   'Needs you': 'needs_you',
   Paused: 'offline',

@@ -15,7 +15,7 @@ use crate::sidecar::{exit_detail, remember_stderr};
 
 /// A copy that takes longer is ended.
 const MOST_TIME: Duration = Duration::from_secs(30 * 60);
-const TOO_LONG: &str =
+pub const TOO_LONG: &str =
     "Copying took longer than 30 minutes, so it was ended. The rest is copied next time.";
 /// So many files that were left out are named; the others are counted.
 const MOST_SKIPPED: usize = 100;
@@ -164,18 +164,11 @@ impl Copies {
         self.changed.notify_all();
     }
 
-    fn current(&self, device: &str) -> Option<Arc<Current>> {
+    pub(crate) fn current(&self, device: &str) -> Option<Arc<Current>> {
         lock(&self.state).turns.get(device).cloned()
     }
 
-    /// Ends the copy of that phone, without waiting for it.
-    pub fn cancel(&self, device: &str) {
-        if let Some(current) = self.current(device) {
-            current.cancel();
-        }
-    }
-
-    /// `cancel`, then waits a little until its program is gone.
+    /// Ends the copy of that phone, and waits a little until its program is gone.
     pub(crate) fn stop(&self, device: &str) {
         let Some(current) = self.current(device) else {
             return;
@@ -527,7 +520,7 @@ pub(crate) mod tests {
         });
         // One that was ended before its program started starts none.
         let turn = copies.begin("phone-1").unwrap();
-        copies.cancel("phone-1");
+        turn.current.cancel();
         assert!(turn.is_cancelled());
         assert_eq!(turn.run(&spawn), Err(CopyError::Cancelled));
         assert!(copier.none_started());

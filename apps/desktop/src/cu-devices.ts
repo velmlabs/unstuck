@@ -165,13 +165,14 @@ export function phoneSettingsApi(id: string, shared: CuSettingsApi, devices: CuD
   };
 }
 
-export type CuDeviceLabel = 'Ready' | 'Working' | 'Needs you' | 'Paused' | 'Taken over' | 'Off' | 'Not connected' | 'Not available';
+export type CuDeviceLabel = 'Ready' | 'Getting ready' | 'Working' | 'Needs you' | 'Paused' | 'Taken over' | 'Off' | 'Not connected' | 'Not available';
 
 /** The state of a device in words. */
 export function deviceLabel(enabled: boolean, { status, question, takeover, goalSent }: CuState): CuDeviceLabel {
   if (question) return 'Needs you';
   if (!enabled && !goalSent && !status?.goal) return 'Off';
-  if (!status || status.state === 'offline') return 'Not connected';
+  // The engine starts again before a goal when other media folders can be used.
+  if (!status || status.state === 'offline') return goalSent || status?.goal ? 'Getting ready' : 'Not connected';
   if (takeover) return 'Taken over';
   if (status.paused && (status.goal || goalSent)) return 'Paused';
   if (status.state === 'needs_you') return 'Needs you';
@@ -181,7 +182,7 @@ export function deviceLabel(enabled: boolean, { status, question, takeover, goal
 /** The device to show first: one that needs the person, else one with a goal, else the last one, else the first. */
 export function deviceToOpen(devices: CuDevice[], labelOf: (device: CuDevice) => CuDeviceLabel, last: string | null): string | undefined {
   const withLabel = (...labels: CuDeviceLabel[]) => devices.find((d) => labels.includes(labelOf(d)));
-  const device = withLabel('Needs you') ?? withLabel('Working', 'Paused', 'Taken over') ?? devices.find((d) => d.id === last) ?? devices[0];
+  const device = withLabel('Needs you') ?? withLabel('Working', 'Getting ready', 'Paused', 'Taken over') ?? devices.find((d) => d.id === last) ?? devices[0];
   return device?.id;
 }
 

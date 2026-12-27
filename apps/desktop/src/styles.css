@@ -1248,6 +1248,21 @@ body {
   align-self: start;
 }
 
+/* The folders of a phone are as wide as the page, below the list of devices, and so is what comes after them. */
+.device-pane:has(> .device-settings > .storage),
+.device-settings:has(> .storage) {
+  display: contents;
+}
+
+.device-settings:has(> .storage) > :first-child {
+  grid-column: -2 / -1;
+}
+
+.device-settings > .storage,
+.device-settings > .storage ~ * {
+  grid-column: 1 / -1;
+}
+
 .device-title {
   margin: 0;
   min-width: 0;

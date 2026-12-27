@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react';
-import { NOT_COPIED, type FilesState } from '../computer-use';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type FormEvent, type ReactNode } from 'react';
+import { notCopied, type FilesState } from '../computer-use';
 import type { CuStorage as Storage, CuStorageApi, MediaFolder, SharedFolder } from '../cu-devices';
 import { ANSWER_AFTER_MS } from '../cu-question';
 import { isMac } from '../platform';
+import { storageStore, type StoragePart } from '../storage-work';
 import { mayMoveFocus } from '../window';
 
 export interface CuStorageProps {
@@ -21,14 +22,21 @@ export interface CuStorageProps {
   onChanged: () => Promise<void>;
 }
 
-/** What can get the focus, by its `data-focus`. An error is shown beside the one that caused it. */
-type Control = 'share' | 'folder' | 'phone' | 'phone-name' | 'copy' | 'add' | 'question';
+/** Rust says these while something is under way. */
+const BUSY = 'Wait until the agent is done.';
+const COPYING = 'Wait until the files are copied.';
+
+/** Before a copy Rust looks at the folders, which can take this long when a disk does not answer. */
+const NO_WORD_MS = 20_000;
 
 interface Action {
-  on: Control;
+  /** An error is shown beside it. */
+  on: StoragePart;
   work: () => Promise<unknown>;
-  /** What gets the focus when it is done, if not the control itself. */
-  next?: Control;
+  /** What gets the focus afterwards, by its `data-focus`: the first of them that is there and can have it. */
+  focus: string[];
+  /** The same when it was refused. */
+  refusedFocus?: string[];
   /** Only when it was not refused, and together with what is stored then. */
   done?: () => void;
   /** Nothing is stored, so there is nothing to read again. */
@@ -38,76 +46,113 @@ interface Action {
 /** The folders of a phone: one that is copied both ways, and those that the agent may choose photos and videos from. */
 export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop, onChanged }: CuStorageProps) {
   const { shared, media } = storage;
-  const [working, setWorking] = useState(false);
-  const [error, setError] = useState<{ on: Control; text: string } | null>(null);
-  /** The folder that is offered first was refused, so there has to be a way to another one. */
-  const [refused, setRefused] = useState(false);
+  const store = storageStore(api, id);
+  const { working, error, refused, checked, asked } = useSyncExternalStore(store.subscribe, store.get);
   /** The new name of the folder on the phone, while it is typed. */
   const [typed, setTyped] = useState<string | null>(null);
   /** The question before the first media folder is open. */
   const [asking, setAsking] = useState(false);
-  /** The media folder that was looked at again. */
-  const [checked, setChecked] = useState<string | null>(null);
   const root = useRef<HTMLElement>(null);
-  const focus = useRef<Control | null>(null);
+  const focus = useRef<string[]>([]);
   const copiedAt = useRef(-Infinity);
+  /** When "Copy now" took the place of Stop, or Stop was pressed. */
+  const stoppedAt = useRef(-Infinity);
 
   const isCopying = files?.state === 'copying';
-  const isLocked = goalUnderWay || isCopying || busy || working;
+  const isAsked = asked !== null && asked.before === files;
+  const isLocked = goalUnderWay || isCopying || isAsked || busy || working;
 
   // A disabled control loses the focus, and some are gone afterwards.
   useEffect(() => {
-    if (working || !focus.current) return;
-    const find = (control: Control) => root.current?.querySelector<HTMLElement>(`[data-focus="${control}"]`);
-    if (mayMoveFocus(root.current)) (find(focus.current) ?? find('add'))?.focus();
-    focus.current = null;
+    if (working || !focus.current.length) return;
+    const all = [...root.current!.querySelectorAll<HTMLElement>('[data-focus]')];
+    const wanted = [...focus.current, 'add'].map((name) => all.find((el) => el.dataset.focus === name && !el.matches(':disabled')));
+    if (mayMoveFocus(root.current)) wanted.find(Boolean)?.focus();
+    focus.current = [];
   }, [working, typed, asking]);
 
   // A drive may be there again, or gone, since the folders were looked at.
   const endedAt = files && !isCopying ? files.at : null;
+  useEffect(() => {
+    store.refresh = onChanged;
+    return () => void (store.refresh = null);
+  }, [store, onChanged]);
   useEffect(() => void onChanged(), [endedAt, onChanged]);
 
-  async function run({ on, work, next = on, done, onlyLooks }: Action) {
-    setWorking(true);
-    setError(null);
-    setChecked(null);
-    focus.current = on;
+  // What had to be waited for is over.
+  const isFree = !goalUnderWay && !isCopying;
+  useEffect(() => {
+    const text = store.get().error?.text;
+    if (isFree && (text === BUSY || text === COPYING)) store.set({ error: null });
+  }, [store, isFree, endedAt]);
+
+  useLayoutEffect(() => {
+    if (!isCopying) return;
+    return () => {
+      stoppedAt.current = performance.now();
+      if (store.get().error?.on === 'copy') store.set({ error: null });
+    };
+  }, [store, isCopying]);
+
+  // An error that was read does not come back with the page.
+  useEffect(
+    () => () => {
+      if (!store.get().working) store.set({ error: null, checked: null });
+    },
+    [store],
+  );
+
+  useEffect(() => {
+    if (!isAsked) return;
+    const timer = setTimeout(() => store.set({ asked: null }), NO_WORD_MS);
+    return () => clearTimeout(timer);
+  }, [store, isAsked, asked]);
+
+  async function run({ on, work, focus: next, refusedFocus = next, done, onlyLooks }: Action) {
+    store.set({ working: true, error: null, checked: null });
+    let error: string | null = null;
     try {
       await work();
-      if (!onlyLooks) await onChanged();
-      focus.current = next;
-      done?.();
     } catch (err) {
-      if (!onlyLooks) await onChanged();
-      setError({ on, text: textOf(err) });
-      if (on === 'share') setRefused(true);
+      error = textOf(err);
     }
-    setWorking(false);
+    if (!onlyLooks) await store.refresh?.();
+    focus.current = error === null ? next : refusedFocus;
+    if (error === null) done?.();
+    else store.set({ error: { on, text: error }, ...(on === 'share' && { refused: true }) });
+    store.set({ working: false });
   }
 
   function copyNow() {
+    // The second click of a double click on Stop.
+    if (performance.now() - stoppedAt.current < ANSWER_AFTER_MS) return;
     copiedAt.current = performance.now();
-    void run({ on: 'copy', work: () => api.copyNow(id), onlyLooks: true });
+    store.set({ asked: { before: files } });
+    const work = () =>
+      api.copyNow(id).catch((err) => {
+        store.set({ asked: null });
+        throw err;
+      });
+    void run({ on: 'copy', work, focus: ['copy'], onlyLooks: true });
   }
 
   /** Stop takes the place of "Copy now", where a second click may still land. */
   async function stop() {
     if (performance.now() - copiedAt.current < ANSWER_AFTER_MS) return;
-    setError(null);
-    await onStop().catch((err) => setError({ on: 'copy', text: textOf(err) }));
+    stoppedAt.current = performance.now();
+    store.set({ error: null });
+    await onStop().catch((err) => store.set({ error: { on: 'copy', text: textOf(err) } }));
   }
 
-  const addMedia = () => run({ on: 'add', work: () => api.addMedia(id) });
+  const addMedia = () => run({ on: 'add', work: () => api.addMedia(id), focus: ['add'] });
 
   async function addOrAsk() {
     let agreed = false;
     await run({
       on: 'add',
       work: async () => void (agreed = await api.mediaConsent()),
-      done: () => {
-        setAsking(!agreed);
-        if (!agreed) focus.current = 'question';
-      },
+      focus: ['question'],
+      done: () => setAsking(!agreed),
       onlyLooks: true,
     });
     if (agreed) await addMedia();
@@ -121,30 +166,57 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
         await api.giveMediaConsent();
         await api.addMedia(id);
       },
+      focus: ['add'],
     });
   }
 
   function closeQuestion() {
-    focus.current = 'add';
+    focus.current = ['add'];
     setAsking(false);
   }
 
   function closeName() {
-    focus.current = 'phone';
+    focus.current = ['phone'];
     setTyped(null);
   }
 
   function saveName(e: FormEvent) {
     e.preventDefault();
-    void run({ on: 'phone-name', work: () => api.setPhoneFolder(id, typed!.trim()), next: 'phone', done: () => setTyped(null) });
+    void run({
+      on: 'phone-name',
+      work: () => api.setPhoneFolder(id, typed!.trim()),
+      focus: ['phone'],
+      refusedFocus: ['phone-name'],
+      done: () => setTyped(null),
+    });
   }
 
-  const errorOf = (...controls: Control[]) => (error && controls.includes(error.on) ? <Refusal>{error.text}</Refusal> : null);
-  const chooseShared = () => void run({ on: 'folder', work: () => api.chooseShared(id) });
+  const checkAgain = (folder: string) =>
+    run({
+      on: { media: folder },
+      work: () => api.checkAgain(id),
+      focus: [`check ${folder}`, `remove ${folder}`],
+      done: () => store.set({ checked: folder }),
+    });
+
+  function removeMedia(index: number) {
+    const near = [media[index], media[index + 1], media[index - 1]].flatMap((at) => (at ? [`remove ${at.folder}`] : []));
+    const { folder } = media[index]!;
+    void run({ on: { media: folder }, work: () => api.removeMedia(id, index, folder), focus: near });
+  }
+
+  /** A folder that is not in the list any more has no other place than that of the list. */
+  const isListed = (part: StoragePart) => typeof part === 'object' && media.some((at) => at.folder === part.media);
+  const errorOf = (part: string) => {
+    if (!error) return null;
+    const on = typeof error.on === 'string' ? error.on : isListed(error.on) ? `media ${error.on.media}` : 'add';
+    return on === part ? <Refusal>{error.text}</Refusal> : null;
+  };
+  const chooseShared = () => void run({ on: 'folder', work: () => api.chooseShared(id), focus: ['folder'] });
 
   let reason = '';
-  if (goalUnderWay) reason = 'Wait until the agent is done.';
-  else if (isCopying) reason = 'Wait until the files are copied.';
+  if (goalUnderWay) reason = BUSY;
+  else if (isCopying) reason = COPYING;
 
   return (
     <section className="card stack storage" aria-label="Storage" ref={root}>
@@ -165,7 +237,7 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
               disabled={isLocked}
               onChange={(e) => {
                 const on = e.target.checked;
-                void run({ on: 'share', work: () => api.share(id, on) });
+                void run({ on: 'share', work: () => api.share(id, on), focus: ['share'] });
               }}
             />
             <strong>Shared folder</strong>
@@ -191,13 +263,14 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
                   <button
                     type="button"
                     className="btn btn-sm"
+                    data-focus="open"
                     disabled={isLocked}
-                    onClick={() => void run({ on: 'folder', work: () => api.openShared(id), onlyLooks: true })}
+                    onClick={() => void run({ on: 'folder', work: () => api.openShared(id), focus: ['open'], onlyLooks: true })}
                   >
                     {isMac() ? 'Show in Finder' : 'Open'}
                   </button>
                 </div>
-                {shared.problem ? <p className="storage-problem">{shared.problem}</p> : null}
+                {shared.problem ? <p className="storage-problem cu-text">{shared.problem}</p> : null}
                 {errorOf('folder')}
               </div>
               {typed === null ? (
@@ -256,7 +329,9 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
           {shared?.on ? (
             <div className="storage-row">
               <div className="storage-what">
-                <span role="status">{files ? copyText(files, shared) : ''}</span>
+                <span className="cu-text" role="status">
+                  {isAsked ? 'Looking at the folders…' : files ? copyText(files, shared) : ''}
+                </span>
                 {files?.kept_both ? <span>{count(files.kept_both)} had changed on both sides. Both versions were kept.</span> : null}
               </div>
               <div className="row">
@@ -290,14 +365,19 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
                   <div className="storage-what">
                     <Path path={at.folder} />
                     <CloudNote folder={at} />
+                    <span className="storage-note" role="status">
+                      {checked === at.folder ? checkedText(at) : ''}
+                    </span>
                   </div>
                   <div className="row">
                     {at.problem ? (
                       <button
                         type="button"
                         className="btn btn-sm"
+                        data-focus={`check ${at.folder}`}
+                        aria-label={`Check again: ${at.folder}`}
                         disabled={isLocked}
-                        onClick={() => void run({ on: 'add', work: () => api.checkAgain(id), done: () => setChecked(at.folder) })}
+                        onClick={() => void checkAgain(at.folder)}
                       >
                         Check again
                       </button>
@@ -305,14 +385,16 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
                     <button
                       type="button"
                       className="btn btn-sm"
+                      data-focus={`remove ${at.folder}`}
                       aria-label={`Remove ${at.folder}`}
                       disabled={isLocked}
-                      onClick={() => void run({ on: 'add', work: () => api.removeMedia(id, index, at.folder) })}
+                      onClick={() => removeMedia(index)}
                     >
                       Remove
                     </button>
                   </div>
-                  {at.problem ? <p className="storage-problem">{at.problem}</p> : null}
+                  {at.problem ? <p className="storage-problem cu-text">{at.problem}</p> : null}
+                  {errorOf(`media ${at.folder}`)}
                 </li>
               ))}
             </ul>
@@ -340,13 +422,10 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
               </div>
             </div>
           ) : (
-            <div className="row">
+            <div>
               <button type="button" className="btn btn-sm" data-focus="add" disabled={isLocked} onClick={() => void addOrAsk()}>
                 Add folder
               </button>
-              <span className="muted" role="status">
-                {checkedText(checked, media)}
-              </span>
             </div>
           )}
           {errorOf('add')}
@@ -411,7 +490,7 @@ function when(at: number): string {
 function copyText({ state, at, to_phone: to, from_phone: from, detail }: FilesState, { problem }: SharedFolder): string {
   if (state === 'copying') return 'Copying files…';
   // The problem is shown beside the folder already.
-  if (state === 'failed') return detail === problem ? NOT_COPIED : `${NOT_COPIED} ${detail}`;
+  if (state === 'failed') return notCopied(detail === problem ? '' : detail);
   let what = 'nothing was new';
   if (to && from) what = `${count(to)} to the phone, ${from} from it`;
   else if (to) what = `${count(to)} to the phone`;
@@ -419,11 +498,8 @@ function copyText({ state, at, to_phone: to, from_phone: from, detail }: FilesSt
   return `Last copied ${when(at)}: ${what}`;
 }
 
-function checkedText(checked: string | null, media: MediaFolder[]): string {
-  const folder = media.find((at) => at.folder === checked);
-  if (!folder) return '';
-  return folder.problem ? 'Checked again. The folder still cannot be used.' : 'The folder can be used now.';
-}
+const checkedText = ({ problem }: MediaFolder) =>
+  problem ? 'Checked again. The folder still cannot be used.' : 'The folder can be used now.';
 
 function Skipped({ files }: { files: string[] }) {
   const [isOpen, setIsOpen] = useState(false);

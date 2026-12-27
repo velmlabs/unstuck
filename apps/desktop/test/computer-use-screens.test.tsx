@@ -1626,7 +1626,7 @@ describe('Devices page', () => {
     await app.emitFrom('phone-a', { ...working, state: 'offline' });
     expect(liveBadge()).toBeNull();
     expect(frame().className).toContain('live-picture-old');
-    expect(frame().textContent).toBe('Not connected');
+    expect(frame().textContent).toBe('Getting ready…');
   });
 
   it('keeps what is typed for each device until it is started or the device is removed', async () => {

@@ -877,6 +877,14 @@ impl<R: Runtime> Files for FilesOf<R> {
         })
     }
 
+    fn is_shared(&self) -> bool {
+        let phones = data_dir(&self.app).and_then(|dir| Phones::load(&dir));
+        phones.is_ok_and(|phones| {
+            let shared = phones.get(&self.id).and_then(|p| p.storage.shared.as_ref());
+            shared.is_some_and(|shared| shared.on)
+        })
+    }
+
     fn tell(&self, ev: &Value) {
         tell(&self.app, &self.id, &self.name, ev);
     }
@@ -2338,6 +2346,21 @@ pub(crate) mod tests {
         assert_eq!(files.copy(&wanted).err(), Some(NO_DEVICE.into()));
         save_phone(&app.data_dir, PHONE, true);
         assert!(files.copy(&wanted).unwrap().is_none(), "nothing is shared");
+        assert!(!files.is_shared());
+        let shared = Shared {
+            on: true,
+            parent: app.data_dir.clone(),
+            on_phone: "Unstuck".into(),
+        };
+        let mut storage = Storage {
+            shared: Some(shared),
+            ..Storage::default()
+        };
+        save_storage(&app.data_dir, PHONE, storage.clone());
+        assert!(files.is_shared());
+        storage.shared.as_mut().unwrap().on = false;
+        save_storage(&app.data_dir, PHONE, storage);
+        assert!(!files.is_shared());
         if block_on(cu_support(app.clone())).computer {
             eprintln!("skipped: this computer has an engine");
             return;
@@ -2371,6 +2394,10 @@ pub(crate) mod tests {
 
         fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
             self.files.copy(wanted)
+        }
+
+        fn is_shared(&self) -> bool {
+            self.files.is_shared()
         }
 
         fn tell(&self, ev: &Value) {

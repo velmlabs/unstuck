@@ -128,7 +128,7 @@ export function LivePicture({ source, live, working, viewOnly, phone, label, onB
   });
 
   let note: string | null = null;
-  if (!live) note = 'Not connected';
+  if (!live) note = working ? 'Getting ready…' : 'Not connected';
   else if (age === null || (age === 'old' && !working)) note = 'Waiting for the picture…';
 
   let badge: LiveBadge | null = null;

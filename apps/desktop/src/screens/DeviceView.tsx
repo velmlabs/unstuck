@@ -318,38 +318,40 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   if (inSettings) {
     return (
       <div className="stack device-settings" ref={(el) => void (root.current = el)}>
-        <div className="card stack">
-          <div className="between">
-            <h2 className="device-title">Settings of {device.name}</h2>
-            <button type="button" className="btn btn-sm" autoFocus onClick={leaveSettings}>
-              Back
-            </button>
+        <div className="stack">
+          <div className="card stack">
+            <div className="between">
+              <h2 className="device-title">Settings of {device.name}</h2>
+              <button type="button" className="btn btn-sm" autoFocus onClick={leaveSettings}>
+                Back
+              </button>
+            </div>
+            {notices}
           </div>
-          {notices}
-        </div>
-        {isPhone ? (
-          <PhoneName
-            name={device.name}
-            otherNames={otherNames}
-            disabled={underWay || busy}
-            // The settings are newer than the device while the list of devices is read.
-            onSave={(name) => {
-              const { apps, max_steps, max_dollars } = settings;
-              return change(() => changeDevice(devicesApi, device, { name, enabled, apps, max_steps, max_dollars }));
-            }}
+          {isPhone ? (
+            <PhoneName
+              name={device.name}
+              otherNames={otherNames}
+              disabled={underWay || busy}
+              // The settings are newer than the device while the list of devices is read.
+              onSave={(name) => {
+                const { apps, max_steps, max_dollars } = settings;
+                return change(() => changeDevice(devicesApi, device, { name, enabled, apps, max_steps, max_dollars }));
+              }}
+            />
+          ) : null}
+          <CuSettings
+            key={store.refused}
+            phone={isPhone}
+            settings={settings}
+            api={api}
+            state={state}
+            goalUnderWay={underWay}
+            busy={busy}
+            onChange={change}
+            onSwitched={() => setFocus({ on: SWITCH })}
           />
-        ) : null}
-        <CuSettings
-          key={store.refused}
-          phone={isPhone}
-          settings={settings}
-          api={api}
-          state={state}
-          goalUnderWay={underWay}
-          busy={busy}
-          onChange={change}
-          onSwitched={() => setFocus({ on: SWITCH })}
-        />
+        </div>
         {device.storage ? (
           <CuStorage
             id={device.id}
@@ -358,7 +360,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
             files={state.files}
             goalUnderWay={underWay}
             busy={busy}
-            onStop={bridge.stop}
+            onStop={underWay ? bridge.stop : bridge.stopCopy}
             onChanged={onChanged}
           />
         ) : null}
@@ -567,7 +569,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
           <div className="between">
             <span role="status">Copying files…</span>
             {underWay ? null : (
-              <button type="button" className="btn btn-sm" onClick={handleStop}>
+              <button type="button" className="btn btn-sm" onClick={() => void send(bridge.stopCopy)}>
                 Stop
               </button>
             )}

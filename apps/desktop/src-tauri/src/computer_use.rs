@@ -862,6 +862,7 @@ pub fn cu_allowed_for_window(label: &str, t: &str) -> bool {
             t,
             "goal"
                 | "stop_agent"
+                | "stop_copy"
                 | "pause"
                 | "resume"
                 | "apps"
@@ -1443,6 +1444,7 @@ mod tests {
         for (t, sender) in [
             ("goal", "main"),
             ("stop_agent", "main"),
+            ("stop_copy", "main"),
             ("pause", "main"),
             ("resume", "main"),
             ("apps", "main"),

@@ -1127,6 +1127,10 @@ pub(crate) mod tests {
             }))
         }
 
+        fn is_shared(&self) -> bool {
+            true
+        }
+
         fn tell(&self, ev: &Value) {
             tell(&self.0, PHONE_HERE, "Phone", ev);
         }

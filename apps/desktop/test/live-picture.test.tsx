@@ -196,7 +196,8 @@ describe('LivePicture', () => {
     expect([badge, isOld(), container.textContent]).toEqual(['Last picture', false, 'View only']);
     await show(f.source, false, true);
     expect([badge, isOld()]).toEqual([null, true]);
-    expect(container.textContent).toContain('Not connected');
+    // The engine starts again for the goal.
+    expect(container.textContent).toContain('Getting ready…');
     await show(f.source);
     expect([badge, isOld()]).toEqual([null, true]);
   });
