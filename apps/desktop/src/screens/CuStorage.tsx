@@ -409,8 +409,8 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
               onKeyDown={(e) => e.key === 'Escape' && closeQuestion()}
             >
               <p>
-                The agent may choose photos and videos from this folder. Small versions of the newest 100 go to your AI model. Your
-                files are only read.
+                The agent may choose photos and videos from this folder. Small versions of the newest 100, with
+                their names and dates, go to your AI model. Your files are only read.
               </p>
               <div className="row">
                 <button type="button" className="btn btn-sm" onClick={closeQuestion}>
@@ -431,8 +431,8 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
           {errorOf('add')}
           {asking ? null : (
             <p className="muted storage-about">
-              The agent may choose photos and videos from here. Small versions of the newest 100 go to your AI model. Your files are
-              only read.
+              The agent may choose photos and videos from here. Small versions of the newest 100, with their
+              names and dates, go to your AI model. Your files are only read.
             </p>
           )}
         </div>

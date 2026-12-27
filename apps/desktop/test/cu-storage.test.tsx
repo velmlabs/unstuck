@@ -181,7 +181,7 @@ const NAME = 'input[aria-label="Folder on the phone"]';
 const COPIES = 'Files are copied before and after each goal. Nothing is deleted. Up to 500 MB each.';
 const READERS = 'Every app on the phone that may read its storage can read these files.';
 const QUESTION =
-  'The agent may choose photos and videos from this folder. Small versions of the newest 100 go to your AI model. Your files are only read.';
+  'The agent may choose photos and videos from this folder. Small versions of the newest 100, with their names and dates, go to your AI model. Your files are only read.';
 
 describe('Storage of a phone', () => {
   it('is there for a phone, with both parts off, and not for this computer', async () => {
@@ -536,6 +536,7 @@ describe('Storage of a phone', () => {
     expect(app.asked('cu_storage_add_media', 'cu_storage_give_media_consent')).toEqual([]);
     await click('Cancel');
     expect(question()).toBeNull();
+    expect(mediaPart().textContent).toContain('with their names and dates, go to your AI model.');
     expect(document.activeElement).toBe(named('Add folder')[0]);
     await click('Add folder');
     await act(async () => void question()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true })));
