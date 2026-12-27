@@ -526,6 +526,48 @@ describe('createCuBridge', () => {
       }
     });
 
+    it('leaves it to the engine to say what was lost, whenever that comes', async () => {
+      const lost: Plan6ToApp = { t: 'error', error: 'failed', detail: 'up to 5 letters were not typed' };
+      for (const before of [true, false]) {
+        const { f, bridge } = await typed();
+        const seen: [boolean, string | null][] = [];
+        bridge.subscribe(({ typingUnsure, handsNotice }) => seen.push([typingUnsure, handsNotice]));
+        if (before) f.emit(lost);
+        void bridge.resume();
+        await later(15_000);
+        f.emit({ ...held, paused: false } as CuEvent);
+        // It finishes what it had begun first.
+        await later(4000);
+        if (!before) f.emit(lost);
+        f.emit(status('agent', 'share'));
+        expect(seen.at(-1)).toEqual([false, lost.detail]);
+        expect(seen.some(([unsure]) => unsure)).toBe(false);
+      }
+    });
+
+    it('hears the end of the takeover while the resume is on its way', async () => {
+      const { f, bridge } = await typed();
+      f.transport.send = async (m) => (m.t === 'resume' ? f.emit(status('agent', 'share')) : undefined);
+      void bridge.resume();
+      await later(15_000);
+      expect(bridge.getState().typingUnsure).toBe(true);
+    });
+
+    it('does not say so of a takeover that went on', async () => {
+      const { f, bridge } = await typed();
+      void bridge.resume();
+      await later(15_000);
+      await bridge.pause();
+      f.emit(held);
+      await bridge.input({ t: 'text', text: 'b' });
+      void bridge.resume();
+      await later();
+      f.emit(focus, focus);
+      await later();
+      f.emit(status('agent', 'share'));
+      expect(bridge.getState().typingUnsure).toBe(false);
+    });
+
     it('says so until the next takeover or goal', async () => {
       for (const next of [(b: CuBridge) => b.takeOver(), (b: CuBridge) => b.sendGoal('x')]) {
         const { f, bridge } = await typed();

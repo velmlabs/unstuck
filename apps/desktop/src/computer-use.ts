@@ -411,6 +411,8 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   let inputSent: Promise<void> = Promise.resolve();
   /** The device can still work on what was typed. */
   let isTyping = false;
+  /** A pause was ended without knowing that. An engine that knows what was lost says so before the takeover ends. */
+  let isUnsure = false;
   /** Somebody waits until the device has done all input. */
   let waitingForInput: { heard(event: CuEvent): void; end(isDone: boolean): void } | null = null;
   /** A resume that waits for the input. */
@@ -446,6 +448,10 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     }
     const wasPaused = state.status?.paused;
     setState(reduceCuEvent(state, event));
+    if (isUnsure && event.t === 'status' && !event.takeover) {
+      isUnsure = false;
+      if (state.handsNotice === null) setState({ ...state, typingUnsure: true });
+    }
     if (event.t === 'status' && !event.paused) {
       if (wasPaused) pendingResume?.callOff();
       if (!pendingResume) setResuming(null);
@@ -537,15 +543,17 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
         pendingResume = null;
         const { pausedByTakeover } = state;
         setState({ ...state, pausedByTakeover: false });
+        // The end of the takeover can be heard before this is through.
+        isUnsure = !isDone;
         try {
           await transport.send({ t: 'resume' });
         } catch (e) {
+          isUnsure = false;
           setResuming(null);
           setState({ ...state, pausedByTakeover });
           throw e;
         }
         isTyping = false;
-        if (!isDone) setState({ ...state, typingUnsure: true });
         if (!state.status?.paused) setResuming(null);
         else if (state.resuming) resumeTakesLong = setTimeout(() => setResuming(null), RESUME_TAKES_MS);
       }),
@@ -564,6 +572,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   async function pause(byTakeover: boolean): Promise<void> {
     pendingResume?.callOff();
     setResuming(null);
+    isUnsure = false;
     setState({ ...state, pausedByTakeover: byTakeover });
     try {
       await transport.send({ t: 'pause' });
