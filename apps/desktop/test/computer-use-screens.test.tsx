@@ -1454,6 +1454,26 @@ describe('Devices page', () => {
     expect(alertText()).toBe("The phone can't be reached.lost");
   });
 
+  it('says first that the phone has to allow this computer when that is the reason', async () => {
+    const detail = 'the phone has not allowed this computer yet; its owner has to accept that on the phone';
+    // The engine has no code for it.
+    expect(readFileSync('../../computer-use/core/src/told.rs', 'utf8')).toContain(`(&["unauthorized"], "${detail}")`);
+    const app = await openScreen({ phones: [A] });
+    await choose('Brand A');
+    const work = () => container.querySelector('.device-view-work')!.textContent;
+    const ALLOW = 'This phone has not allowed this computer yet. Unlock the phone and tap Allow on it.';
+    for (const said of [detail, `lost the connection: ${detail}`]) {
+      await app.emitFrom('phone-a', phoneStatus('offline'), { t: 'error', error: 'device', detail: said });
+      expect(work()).toContain(`${ALLOW} It comes back by itself.`);
+      expect(work()).not.toMatch(/cable|not connected|its owner/);
+    }
+    await app.emitFrom('phone-a', { t: 'error', error: 'device', detail: 'no answer' });
+    expect(work()).toContain('Check its cable');
+    // Also during a goal.
+    await app.emitFrom('phone-a', phoneStatus('agent', { goal: 'x' }), { t: 'error', error: 'device', detail });
+    expect(alertText()).toBe(ALLOW);
+  });
+
   it('switches a phone off and on, without a picture in between', async () => {
     const app = await openScreen({ phones: [A] });
     await choose('Brand A');

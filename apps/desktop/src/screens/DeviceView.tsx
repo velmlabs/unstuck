@@ -505,8 +505,8 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
       <>
         {isUnplugged ? (
           <div className="muted">
-            This phone is not connected. Check its cable and unlock it. It comes back by itself.
-            {error?.detail ? <code className="error-detail">{error.detail}</code> : null}
+            {isNotAllowed(error) ? NOT_ALLOWED : 'This phone is not connected. Check its cable and unlock it.'} It comes back by itself.
+            {error?.detail && !isNotAllowed(error) ? <code className="error-detail">{error.detail}</code> : null}
           </div>
         ) : null}
         {!isLive && !underWay && !isUnplugged ? (
@@ -873,6 +873,11 @@ interface CuErrorProps {
   onOpenSettings?: () => void;
 }
 
+/** The engine has no code for it, only this sentence (computer-use/core/src/told.rs). */
+const isNotAllowed = (error: CuState['error']) =>
+  error?.error === 'device' && error.detail.includes('the phone has not allowed this computer yet; its owner has to accept that on the phone');
+const NOT_ALLOWED = 'This phone has not allowed this computer yet. Unlock the phone and tap Allow on it.';
+
 const MAC_PERMISSIONS: Record<string, string> = { accessibility: 'Accessibility', screen_recording: 'Screen Recording' };
 const NO_X11: Record<string, string> = {
   wayland:
@@ -886,11 +891,11 @@ function CuError({ error, phone, onOpenSettings }: CuErrorProps) {
   const missing = why.flatMap((name) => MAC_PERMISSIONS[name] ?? []);
   const noX11 = why.map((name) => NO_X11[name]).find(Boolean);
   // What Unstuck found out and the log say more than the engine, which only says that there was an error.
-  const detail = missing.length > 0 || noX11 ? '' : (error.log ?? error.detail);
+  const detail = missing.length > 0 || noX11 || (phone && isNotAllowed(error)) ? '' : (error.log ?? error.detail);
   switch (error.error) {
     case 'device':
       if (phone) {
-        message = <strong>The phone can&apos;t be reached.</strong>;
+        message = <strong>{isNotAllowed(error) ? NOT_ALLOWED : "The phone can't be reached."}</strong>;
         break;
       }
       message = missing.length > 0 ? (
