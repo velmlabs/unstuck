@@ -58,6 +58,48 @@ Click **Take over** to use the phone with your mouse and keyboard. If the agent 
 
 The agent can also ask you to do something on the phone yourself, such as a sign-in. Do it and click **Done**, or click **I can't**. That question ends after 10 minutes.
 
+## Give the phone your files
+
+The phone can use files from this computer, and you get what is made on the phone. Open the phone's **Settings** in Unstuck and go to **Storage**. Everything there is off until you turn it on, for each phone. This computer needs no such folders.
+
+**Not in a release yet.**
+
+### Shared folder
+
+A folder on this computer and one on the phone get the same files. Tick **Shared folder**. Unstuck then uses `Unstuck/<name of the phone>/Unstuck` in your home folder and `Unstuck` in the phone's storage. **Change** takes other ones.
+
+- **When it copies:** before and after each goal that you start, and when you click **Copy now**. The goal waits until the copy is over. **Stop** ends the copy; a goal that was waiting for it does not begin. If a copy fails, the goal begins all the same.
+- **Both ways:** new and changed files go from here to the phone and back. A changed file replaces the older one on the other side. If it changed on both sides, both are kept: the one from the phone gets "(phone)" in its name.
+- **Copying never deletes a file, on either side.** What you delete here stays on the phone, and the other way round. To be rid of a file, delete it on both.
+- **Left out:** files over 500 MB, hidden files, links, and names that don't work on every system. The page says which files were left out, but not the hidden ones and the links.
+- **Names that differ only in capital letters,** such as `Photo.jpg` and `photo.jpg`, are one file for the phone. Don't use both.
+- **Dates:** a file from the phone keeps its date here. A file from here gets the date of the copy on the phone.
+- **It is not a backup.** Keep a copy of important files somewhere else. Leave the phone connected until the copy is over, and see that there is enough space on both sides.
+- **Who can read the files:** every app on the phone that may read its storage. Photos also show in the phone's gallery. Put only files there that these apps may see.
+
+### Media folders
+
+The agent may choose photos and videos from these folders, for a goal such as "post the photo of the clay cup". Click **Add folder**. Before the first one, Unstuck asks whether you agree to what is sent.
+
+- **Your files are only read.** Nothing is changed or added in these folders.
+- **What goes to your AI model:** small versions of the newest 100, with the names and dates of the files, and larger versions of those that could fit. Of a video, a few moments of it are sent as pictures. This happens when a goal needs a photo or a video. If the agent finds none, the path of the folder can be sent too.
+- **What goes to the phone:** only what the agent chose, in a folder of its own in **Pictures**. It stays there after the goal, and every app that may read the storage can read it.
+- **Videos and HEIC photos** need a program that doesn't come with Unstuck: `ffmpeg` for videos, `libheif` for HEIC photos. Without it the agent knows such a file only by its name and date.
+
+### Which folders you can choose
+
+You choose a folder in your system's own window. An agent of yours, a phone or Unstuck Cloud can't choose one, and none of them is told which folders and files you use or what was copied.
+
+- **Refused:** a whole drive, your home folder itself, folders of the system, and folders where programs are known to keep passwords and keys.
+- **Look before you share.** Unstuck knows such places by their names. It doesn't notice a key file that you saved in an ordinary folder, or a copy of such a place deep inside the folder you choose.
+- **Cloud folders** (iCloud Drive, Dropbox, OneDrive, Google Drive): Unstuck asks before it uses one. In a shared folder, files that come from the phone are uploaded there too and appear on your other devices. Files that are only in the cloud may be downloaded: before a copy, or when the agent looks through a media folder. Unstuck knows these folders by their usual names and places; another service, or a folder you moved, may not be noticed.
+
+### Turn it off and remove the copies
+
+Take the tick from **Shared folder**, or click **Remove** beside a media folder. Nothing is copied from then on, and nothing is deleted: **the copies stay on the phone**, and what came from the phone stays here. The same goes when you remove the phone from Unstuck.
+
+To remove the copies, first turn the shared folder off. Then delete the folder `Unstuck` in the phone's storage, or the one you chose, with the phone's own app for files. Chosen photos and videos are in **Pictures**. On this computer, delete the shared folder when you no longer need it.
+
 ## Allow something for good
 
 Some questions also offer **Always allow…**. Click it, read what exactly it covers, set how many times a day it may be done (20 unless you change it, 200 at most) and click **Always allow**. From then on it is done without asking you.
@@ -139,7 +181,7 @@ All of them start with `unstuck desktop`.
 
 ## Remove a phone
 
-Choose the phone, open **Settings** and click **Remove this phone**. A task that is under way ends, and the phone's activity, its pictures and what you always allowed there are deleted on this computer. Your apps and data on the phone stay. Then turn off USB debugging on the phone.
+Choose the phone, open **Settings** and click **Remove this phone**. A task that is under way ends, and the phone's activity, its pictures and what you always allowed there are deleted on this computer. Your apps and data on the phone stay, and so do [files that were copied](#turn-it-off-and-remove-the-copies), on both sides. Then turn off USB debugging on the phone.
 
 ## What leaves this computer
 
@@ -151,6 +193,7 @@ When a new version sends more than you agreed to, Unstuck asks you once more bef
 - **TypeSafe (api.typesafe.ai)** makes the quick decisions. It gets your goal, the step, what was done so far with your answers to the agent's questions, what the agent wrote or read, and the text on the screen. To find a button by its looks or to check a result, it also gets a picture of the screen, and cut-outs of the buttons.
 - **Sound of a phone** goes to Cloudflare. When the agent listens to a piece of music or watches a video, it records what the phone plays, never its microphone. The phone is silent meanwhile. The same goes for a voice message that your goal asks it to listen to. When your goal asks for a voice message to be sent, the words go to Cloudflare, and a computer's voice says them. TypeSafe gets the words of voice messages too.
 - **Notifications, quick settings and copied text.** When your goal needs it, the agent can read the notifications of the apps you ticked and the names of the quick settings on a phone. On a phone and on this computer it can copy a text and paste it: only what it copied itself during the same goal, never what you copied. Such text goes to the same two services.
+- **Photos and videos for a goal.** When you added [media folders](#media-folders) for a phone and a goal needs a photo or a video, Cloudflare gets small versions of the newest 100, with their names and dates, and larger ones of those that could fit. The name of the chosen one and what it shows can go to TypeSafe too, as part of what was done so far.
 
 All of this can include names, messages and anything else that is on the screen. While an app that you did not tick is in front, the agent sends only its name, except for the system's own permission windows. The terms of both services apply. **Settings** shows their addresses; the app has no choice of other services.
 
