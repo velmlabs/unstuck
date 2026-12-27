@@ -12,7 +12,7 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::cu_copy::CopyError;
-use crate::cu_settings::MEDIA_CONSENT_VERSION;
+use crate::cu_settings::{forget_copied, MEDIA_CONSENT_VERSION};
 use crate::cu_storage::{cloud_sign, default_shared, identity, make_default, may_share};
 use crate::windows::MAIN_WINDOW_LABEL;
 
@@ -23,6 +23,8 @@ const TOO_MANY: &str = "A phone can have at most 20 media folders. Remove one fi
 const NOT_LISTED: &str = "This folder is not in the list any more.";
 const CHANGED: &str = "This folder has changed meanwhile. Choose it again.";
 const NOT_MADE: &str = "The shared folder is not there yet. It is made when files are copied.";
+const NOT_FORGOTTEN: &str =
+    "The notes about the last copy could not be deleted, so nothing was saved. Try it once more.";
 const NOT_OPENED: &str = "The folder could not be opened.";
 const SWITCHED_OFF: &str = "Switch this phone on first.";
 const NOT_SHARED: &str = "Turn the shared folder on first.";
@@ -252,7 +254,12 @@ fn save_change<R: Runtime>(
     if now != *seen {
         return Err(CHANGED.into());
     }
-    list.get_mut(id)?.storage.shared = Some(shared);
+    let stored = &mut list.get_mut(id)?.storage.shared;
+    if stored.as_ref() != Some(&shared) {
+        // Before it is saved: with notes about another folder the next copy could replace newer files with older ones.
+        forget_copied(&engine_dir(&data_dir(app)?, id)).map_err(|_| NOT_FORGOTTEN)?;
+    }
+    *stored = Some(shared);
     save_shared(app, &list, id)
 }
 

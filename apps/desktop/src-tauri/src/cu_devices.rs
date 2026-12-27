@@ -2052,8 +2052,43 @@ pub(crate) mod tests {
         assert_eq!(folder.write_copy(&id), Ok(None));
     }
 
+    #[test]
+    fn what_was_copied_is_forgotten_with_another_phone_or_folder() {
+        let folder = Folder::agreed("other copy");
+        let (id, ..) = with_folders(&folder);
+        let notes = folder.of(&id).join("copy").join("files-phone-SERIAL1.json");
+        let note = || {
+            std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
+            std::fs::write(&notes, "{}").unwrap();
+        };
+        // Nobody knows what they are about.
+        note();
+        folder.write_copy(&id).unwrap();
+        assert!(!notes.exists());
+        note();
+        folder.write_copy(&id).unwrap();
+        assert!(notes.exists(), "the same once more");
+
+        let mut list = Phones::load(&folder.0).unwrap();
+        list.get_mut(&id).unwrap().serial = "SERIAL2".into();
+        let write = |list: &Phones| copy_spawn(list, &id, &folder.places(), folder.tools(), None);
+        write(&list).unwrap();
+        assert!(!notes.exists(), "another phone");
+
+        std::fs::create_dir(&notes).unwrap();
+        let shared = &mut list.get_mut(&id).unwrap().storage.shared;
+        shared.as_mut().unwrap().on_phone = "DCIM".into();
+        let refused = write(&list).err().unwrap();
+        assert!(
+            refused.ends_with("so nothing was copied. Try it once more."),
+            "{refused}"
+        );
+        let copy = std::fs::read_to_string(folder.of(&id).join("copy.toml")).unwrap();
+        assert!(copy.contains("DCIM/Camera"), "nothing was written");
+    }
+
     /// The program from `computer-use`, if it was built there.
-    fn real_engine() -> Option<PathBuf> {
+    pub fn real_engine() -> Option<PathBuf> {
         let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../computer-use/target");
         let name = if cfg!(windows) { "plan6.exe" } else { "plan6" };
         let mut built = ["release", "debug"]
@@ -2094,7 +2129,19 @@ pub(crate) mod tests {
         assert!(!read(&engine).status.success());
     }
 
-    /// Its `adb` works in a folder of this computer. The shell there has to be that of Linux.
+    /// An `adb` whose phone is a folder of this computer. The shell has to be that of Linux.
+    #[cfg(target_os = "linux")]
+    pub fn adb_of(phone: &Path) -> String {
+        let shell = "[ \"$3\" = get-state ] && { echo device; exit; }
+            cmd=$(printf %s \"$5\" | sed \"s#/sdcard#$phone#g\")
+            case \"$cmd\" in
+                *find*) sh -c \"$cmd\" | sed \"s#$phone#/sdcard#g\";;
+                *content*) echo listed;;
+                *) exec sh -c \"$cmd\";;
+            esac";
+        format!("phone='{}'\n{shell}", phone.display())
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn the_real_engine_copies_both_ways() {
@@ -2105,14 +2152,7 @@ pub(crate) mod tests {
         let (id, parent, _) = with_folders(&folder);
         let (sdk, phone) = (folder.0.join("sdk"), folder.home("phone"));
         std::fs::create_dir(&sdk).unwrap();
-        let shell = "cmd=$(printf %s \"$5\" | sed \"s#/sdcard#$phone#g\")
-            case \"$cmd\" in
-                *find*) sh -c \"$cmd\" | sed \"s#$phone#/sdcard#g\";;
-                *content*) echo listed;;
-                *) exec sh -c \"$cmd\";;
-            esac";
-        let adb = format!("phone='{}'\n{shell}", phone.display());
-        crate::test_app::script(&sdk.join("adb"), &adb);
+        crate::test_app::script(&sdk.join("adb"), &adb_of(&phone));
         let here = parent.join("DCIM/Camera");
         let there = phone.join("DCIM/Camera");
         for (folder, name) in [(&here, "from here.txt"), (&there, "from there.txt")] {

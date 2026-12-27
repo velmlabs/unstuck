@@ -13,6 +13,8 @@ use crate::adb::without_console;
 use crate::computer_use::{hide_serial, lock, read_lines, signal, CuSpawn, DRAIN, KILL_WAIT, POLL};
 use crate::sidecar::{exit_detail, remember_stderr};
 
+pub(crate) mod record;
+
 /// A copy that takes longer is ended.
 const MOST_TIME: Duration = Duration::from_secs(30 * 60);
 pub const TOO_LONG: &str =

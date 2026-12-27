@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
+use crate::cu_copy::record;
 use crate::cu_devices;
 use crate::cu_link;
 use crate::cu_permits;
@@ -45,6 +46,8 @@ const NO_APP_PLACEHOLDER: &str = "(no app ticked yet)";
 
 pub(crate) const GOAL_UNDER_WAY: &str = "Stop the current task first.";
 pub(crate) const STILL_OLD: &str = "A task is under way here, so this device goes on with the models and keys from before. It starts again with the new ones after the task.";
+const NOT_FORGOTTEN: &str =
+    "The notes about the last copy could not be deleted, so nothing was copied. Try it once more.";
 pub(crate) const NO_PROGRAM: &str = "Computer use is not part of this build yet.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,16 +355,37 @@ pub(crate) fn write_copy_settings(
         ..EngineFiles::default()
     };
     let file = engine_dir.join("copy.toml");
-    // The engine holds a lock in its own `runs` for as long as it runs. What was copied is noted in here, so it also
-    // stays when the logs are deleted.
-    write_settings(
-        &file,
-        settings,
-        &engine_dir.join("copy"),
-        target,
-        Some(files),
-    )?;
+    let text = engine_settings(settings, &copy_runs(engine_dir), target, Some(files))?;
+    // Also when the settings were changed in another way than by the page.
+    if !is_same_copy(&file, &text) {
+        forget_copied(engine_dir).map_err(|_| NOT_FORGOTTEN)?;
+    }
+    write(&file, &text)?;
     Ok(Some(file))
+}
+
+/// The engine holds a lock in its own `runs` for as long as it runs. What was copied is noted in here, so it also stays
+/// when the logs are deleted.
+fn copy_runs(engine_dir: &Path) -> PathBuf {
+    engine_dir.join("copy")
+}
+
+/// Before other folders are shared, or the same ones after a time without copies.
+pub(crate) fn forget_copied(engine_dir: &Path) -> std::io::Result<()> {
+    record::forget(&copy_runs(engine_dir))
+}
+
+/// Whether `file` was written for the same phone and the same folders as `text`.
+fn is_same_copy(file: &Path, text: &str) -> bool {
+    let read = |text: &str| text.parse::<toml::Table>().ok();
+    let before = std::fs::read_to_string(file).ok();
+    let (before, now) = (before.and_then(|text| read(&text)), read(text));
+    let is_same = |(before, now): (toml::Table, toml::Table)| {
+        ["phone", "files"]
+            .iter()
+            .all(|part| before.get(*part) == now.get(*part))
+    };
+    before.zip(now).is_some_and(is_same)
 }
 
 /// The media folders in the `plan6.toml` of a device. `None` when it cannot be read.
@@ -407,17 +431,17 @@ pub(crate) fn write_engine_settings(
         ..EngineFiles::default()
     });
     let file = engine_dir.join(ENGINE_FILE);
-    write_settings(&file, settings, &runs_dir(engine_dir), target, files)?;
+    let text = engine_settings(settings, &runs_dir(engine_dir), target, files)?;
+    write(&file, &text)?;
     Ok(file)
 }
 
-fn write_settings(
-    file: &Path,
+fn engine_settings(
     settings: &CuSettings,
     runs: &Path,
     target: &Target,
     files: Option<EngineFiles>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     settings.check()?;
     let none = [NO_APP_PLACEHOLDER.to_string()];
     let apps = if settings.apps.is_empty() {
@@ -443,7 +467,7 @@ fn write_settings(
             None,
         ),
     };
-    let toml = toml::to_string(&EngineSettings {
+    toml::to_string(&EngineSettings {
         runs: text(runs)?,
         driver,
         phone,
@@ -462,8 +486,7 @@ fn write_settings(
             max_dollars: settings.max_dollars,
         },
     })
-    .map_err(|e| e.to_string())?;
-    write(file, &toml)
+    .map_err(|e| e.to_string())
 }
 
 /// The engine: the program that `UNSTUCK_PLAN6_BIN` names, or else the one in `resource_dir`, the folder of the app's

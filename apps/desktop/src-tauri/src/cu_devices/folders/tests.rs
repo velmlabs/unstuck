@@ -8,6 +8,8 @@ use serde_json::json;
 use tauri::async_runtime::block_on;
 use tauri::Listener;
 
+#[cfg(target_os = "linux")]
+use super::super::tests::{adb_of, real_engine};
 #[cfg(unix)]
 use super::super::tests::{has_node, Page};
 use super::super::tests::{save_phone, save_storage, PHONE};
@@ -340,6 +342,136 @@ fn a_chosen_folder_stays_off_or_on_and_is_stored_with_links_followed() {
     assert_eq!(rig.storage(PHONE).shared, Some(shared(&videos, true)));
     assert_eq!(rig.add(&Person::picks(&picked)), Ok(true));
     assert_eq!(rig.storage(PHONE).media, [photos]);
+}
+
+/// Notes about what was copied before, as the engine keeps them.
+fn note_a_copy(rig: &Rig) -> PathBuf {
+    let copy = engine_dir(&rig.app.data_dir, PHONE).join("copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    let notes = copy.join("files-phone-serial.json");
+    std::fs::write(&notes, "{}").unwrap();
+    notes
+}
+
+#[test]
+fn what_was_copied_before_is_forgotten_with_the_folder() {
+    let rig = Rig::new("forgotten");
+    let (first, second) = (rig.home.make("first"), rig.home.make("second"));
+    assert_eq!(rig.choose(&Person::picks(&first)), Ok(true));
+    let changes: [(&str, &dyn Fn() -> Result<bool, String>); 4] = [
+        ("on", &|| rig.share(true, &nobody())),
+        ("here", &|| rig.choose(&Person::picks(&second))),
+        ("on the phone", &|| rig.on_phone("DCIM")),
+        ("on again", &|| {
+            rig.share(false, &nobody())?;
+            rig.share(true, &nobody())
+        }),
+    ];
+    for (what, change) in changes {
+        let notes = note_a_copy(&rig);
+        assert_eq!(change(), Ok(true), "{what}");
+        assert!(!notes.exists(), "{what}");
+    }
+    // Nothing is copied from now on, so they do no harm, and this has to work always.
+    let notes = note_a_copy(&rig);
+    assert_eq!(rig.share(false, &nobody()), Ok(true));
+    assert!(notes.exists());
+}
+
+#[test]
+fn a_folder_is_not_changed_when_the_last_copy_cannot_be_forgotten() {
+    let rig = Rig::new("not forgotten");
+    rig.set(Some(shared(&rig.home.make("first"), false)), &[]);
+    let notes = note_a_copy(&rig);
+    // Not even an administrator can delete this like a file.
+    std::fs::remove_file(&notes).unwrap();
+    std::fs::create_dir(&notes).unwrap();
+    let before = rig.file();
+    let refused = || Err(NOT_FORGOTTEN.to_string());
+    assert_eq!(rig.share(true, &nobody()), refused());
+    let second = rig.home.make("second");
+    assert_eq!(rig.choose(&Person::picks(&second)), refused());
+    assert_eq!(rig.on_phone("DCIM"), refused());
+    assert_eq!(rig.file(), before);
+}
+
+/// The app with the engine from `computer-use`, and a phone that is a folder of this computer.
+#[cfg(target_os = "linux")]
+struct RealRig {
+    rig: Rig,
+    phone: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl RealRig {
+    fn new(name: &str) -> Option<Self> {
+        let program = real_engine()?;
+        let rig = Rig::new(name);
+        let phone = rig.home.make("phone");
+        let adb = rig.app.data_dir.join("adb");
+        crate::test_app::script(&adb, &adb_of(&phone));
+        rig.app.manage(Tools {
+            program,
+            driver: rig.app.data_dir.join(DRIVER),
+            adb,
+        });
+        Some(Self { rig, phone })
+    }
+
+    fn copy(&self) -> crate::cu_copy::Copied {
+        let spawn = prepare_copy(&self.rig.app, PHONE).unwrap().unwrap();
+        let engines = self.rig.app.state::<CuEngines>();
+        engines.copies().run(PHONE, &spawn).unwrap()
+    }
+}
+
+/// With a time, so that no two of them look the same by chance.
+#[cfg(target_os = "linux")]
+fn write(file: &Path, text: &str, seconds: u64) {
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(file, text).unwrap();
+    let time = std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+    let file = std::fs::File::options().write(true).open(file).unwrap();
+    file.set_modified(time).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn another_folder_gets_all_files_and_loses_none_of_its_own() {
+    let Some(real) = RealRig::new("real change") else {
+        return;
+    };
+    let RealRig { rig, phone } = &real;
+    let (first, second) = (rig.home.make("first"), rig.home.make("second"));
+    assert_eq!(rig.choose(&Person::picks(&first)), Ok(true));
+    assert_eq!(rig.share(true, &nobody()), Ok(true));
+    let there = phone.join("Unstuck");
+    write(&there.join("photo.jpg"), "a photo", 1_000);
+    write(&first.join("Unstuck/notes.txt"), "new notes", 2_000);
+    real.copy();
+    write(&second.join("Unstuck/notes.txt"), "old", 500);
+    assert_eq!(rig.choose(&Person::picks(&second)), Ok(true));
+    let copied = real.copy();
+    let read = |file: PathBuf| std::fs::read_to_string(file).unwrap_or_default();
+    let here = second.join("Unstuck");
+    assert_eq!(read(here.join("photo.jpg")), "a photo", "{copied:?}");
+    for side in [&here, &there] {
+        assert_eq!(read(side.join("notes.txt")), "old");
+        assert_eq!(read(side.join("notes (phone).txt")), "new notes");
+    }
+    assert_eq!(read(first.join("Unstuck/notes.txt")), "new notes");
+
+    // The same when the settings were changed in another way: another phone, and folder, than in the last copy.
+    write(&second.join("Unstuck/notes.txt"), "newest", 3_000);
+    real.copy();
+    write(&first.join("Unstuck/notes.txt"), "older", 600);
+    let mut list = Phones::load(&rig.app.data_dir).unwrap();
+    list.get_mut(PHONE).unwrap().storage.shared = Some(shared(&first, true));
+    list.save(&rig.app.data_dir).unwrap();
+    real.copy();
+    assert_eq!(read(there.join("notes.txt")), "older");
+    assert_eq!(read(first.join("Unstuck/notes (phone).txt")), "new notes");
+    assert_eq!(read(first.join("Unstuck/notes (phone 2).txt")), "newest");
 }
 
 #[test]
