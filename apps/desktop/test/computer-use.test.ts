@@ -647,6 +647,110 @@ describe('createCuBridge', () => {
     });
   });
 
+  describe('ending a takeover that is a question after something was typed', () => {
+    const mine: CuEvent = { t: 'needs_you', id: 'q', kind: 'takeover', text: 'x', seconds: 600 };
+    const focus: CuEvent = { t: 'focus', kind: 'text' };
+    const answer: AppToPlan6 = { t: 'needs_you_answer', id: 'q', outcome: 'done' };
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+    const later = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+
+    async function typed(goal: string | null, more: Partial<Status> = {}) {
+      const f = fake();
+      const bridge = createCuBridge(f.transport);
+      await bridge.start();
+      if (goal) f.emit(status('agent', goal));
+      f.emit(mine, { ...status('needs_you', goal), takeover: true, ...more });
+      await bridge.input({ t: 'text', text: 'a' });
+      f.sent.length = 0;
+      return { f, bridge, said: () => f.sent.filter((m) => m.t !== 'mouse') };
+    }
+    const over = (goal: string | null) => [closed('q'), status(goal ? 'agent' : 'ready', goal)];
+
+    it.each([[null], ['share']])('says Done only when all has arrived, with the goal %s', async (goal) => {
+      const { f, bridge, said } = await typed(goal);
+      void bridge.answer('q', { outcome: 'done' });
+      void bridge.answer('q', { outcome: 'done' });
+      await later(2000);
+      expect(said()).toEqual([]);
+      expect(bridge.getState()).toMatchObject({ answering: 'q', stillTyping: true });
+      f.emit(focus, focus);
+      await later();
+      expect(said()).toEqual([answer]);
+      f.emit(...over(goal));
+      expect(bridge.getState()).toMatchObject({ answering: null, stillTyping: false, typingUnsure: false });
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      ['the person does not wait', (b: CuBridge) => void b.giveBackNow()],
+      ['nothing changes any more', () => later(15_000)],
+    ])('says once that some may be lost when %s', async (_what, end) => {
+      const lost: Plan6ToApp = { t: 'error', error: 'failed', detail: 'up to 5 letters were not typed' };
+      for (const told of [false, true]) {
+        const { f, bridge, said } = await typed('share');
+        void bridge.answer('q', { outcome: 'done' });
+        await later();
+        await end(bridge);
+        await later();
+        expect(said()).toEqual([answer]);
+        if (told) f.emit(lost);
+        f.emit(...over('share'));
+        expect(bridge.getState()).toMatchObject({ typingUnsure: !told, handsNotice: told ? lost.detail : null });
+      }
+    });
+
+    it.each<[string, (b: CuBridge, f: ReturnType<typeof fake>) => unknown, string[]]>([
+      ['the end of the question', (_, f) => f.emit(closed('q')), []],
+      ['the engine going away', (_, f) => f.emit(status('offline')), []],
+      ['Stop', (b) => b.stop(), ['stop_agent']],
+      ['the end of the bridge', (b) => b.dispose(), []],
+    ])('is called off by %s', async (_what, happen, expected) => {
+      const { f, bridge, said } = await typed('share');
+      void bridge.answer('q', { outcome: 'done' });
+      await later(1000);
+      happen(bridge, f);
+      await later(20_000);
+      expect(said().map((m) => m.t)).toEqual(expected);
+      expect(bridge.getState().answering).toBeNull();
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('waits also when a pause has to end before it', async () => {
+      const { f, bridge, said } = await typed('share', { paused: true });
+      await bridge.resume('give back');
+      void bridge.answer('q', { outcome: 'done' });
+      await later(1000);
+      expect(said()).toEqual([{ t: 'resume' }]);
+      f.emit(focus, focus);
+      await later();
+      expect(said()).toEqual([{ t: 'resume' }, answer]);
+    });
+
+    it('waits for nothing when the person could not do it, or typed nothing since', async () => {
+      const { f, bridge, said } = await typed('share');
+      await bridge.answer('q', { outcome: 'cant_solve' });
+      expect(said()).toHaveLength(1);
+      void bridge.answer('q', { outcome: 'done' });
+      await later();
+      f.emit(focus, focus);
+      await later();
+      f.emit(closed('q'), mine);
+      await bridge.answer('q', { outcome: 'done' });
+      expect(said()).toHaveLength(3);
+    });
+
+    it('can be said again when it is refused', async () => {
+      const { f, bridge } = await typed(null);
+      f.transport.send = async () => Promise.reject(new Error('gone'));
+      const refused = expect(bridge.answer('q', { outcome: 'done' })).rejects.toThrow('gone');
+      await later(15_000);
+      await refused;
+      f.emit(...over(null));
+      expect(bridge.getState()).toMatchObject({ answering: null, typingUnsure: false });
+    });
+  });
+
   describe('giving back while the device still works on the input', () => {
     const working = status('agent', 'share');
     const held = { ...working, paused: true, takeover: true } as CuEvent;

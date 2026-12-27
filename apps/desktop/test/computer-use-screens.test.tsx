@@ -2027,8 +2027,14 @@ describe('Taking over a phone', () => {
     app.sent.length = 0;
     await wait(800);
     await click('Give back');
-    await click('Give back');
-    expect(app.sent.filter((m) => m.t !== 'drawn')).toEqual([{ t: 'needs_you_answer', id: 'mine', outcome: 'done' }]);
+    expect(button('Giving back…')!.disabled).toBe(true);
+    expect(controls()).toBe(false);
+    const answers = () => app.sent.filter((m) => m.t === 'needs_you_answer');
+    await wait(2000);
+    expect(answers()).toEqual([]);
+    expect(container.textContent).toContain('Your text is still being typed on the phone. If you give back now, some of it may be lost.');
+    await say({ t: 'focus', kind: 'text' }, { t: 'focus', kind: 'text' });
+    expect(answers()).toEqual([{ t: 'needs_you_answer', id: 'mine', outcome: 'done' }]);
     await say(closed('mine', 'resolved'), ready());
     expect(controls()).toBe(false);
     expect(words()).toContain('Screen');
@@ -2216,6 +2222,28 @@ describe('Taking over a phone', () => {
     await say({ t: 'error', error: 'failed', detail: 'up to 1800 letters were not typed' }, working);
     expect(alertText()).toContain('Up to 1800 letters were not typed.');
     expect(container.textContent).not.toContain('may not have arrived');
+  });
+
+  it('says Done to the agent only when the text has arrived, unless the person wants it at once', async () => {
+    const { app, say, draw } = await openPhone();
+    const asked = phoneStatus('needs_you', { goal: 'share', watching: true, takeover: true });
+    await say(phoneStatus('agent', { goal: 'share', watching: true }), { ...HANDS, id: 'q' }, asked);
+    await click('Take over');
+    await draw(2);
+    await press('a');
+    await wait(800);
+    app.sent.length = 0;
+    await click('Done');
+    expect(labels()).toEqual(['Settings', 'Finishing…', 'Stop']);
+    expect(button('Finishing…')!.disabled).toBe(true);
+    await wait(2000);
+    expect(container.textContent).toContain('If you finish now, some of it may be lost.');
+    expect(app.sent.some((m) => m.t === 'needs_you_answer')).toBe(false);
+    await click('Done now');
+    expect(app.sent.filter((m) => m.t === 'needs_you_answer')).toEqual([{ t: 'needs_you_answer', id: 'q', outcome: 'done' }]);
+    await say(closed('q'), phoneStatus('agent', { goal: 'share', watching: true }));
+    expect(alertText()).toContain('may not have arrived');
+    expect(labels()).toEqual(['Settings', 'Take over', 'Pause', 'Stop']);
   });
 
   it('stops at once while it gives back', async () => {

@@ -78,7 +78,9 @@ export interface CuState {
   startedBy: string | null;
   /** A pause is about to end, by Resume or because the person gives the device back. */
   resuming: 'resume' | 'give back' | null;
-  /** That waits for what the person typed, and has for a moment. */
+  /** The id of the takeover that ends with Done once what the person typed has arrived. */
+  answering: string | null;
+  /** One of the two waits for what the person typed, and has for a moment. */
   stillTyping: boolean;
   /** The pause of the goal came from taking over, not from Pause. */
   pausedByTakeover: boolean;
@@ -115,6 +117,7 @@ export function createCuState(): CuState {
     goalSent: false,
     startedBy: null,
     resuming: null,
+    answering: null,
     stillTyping: false,
     pausedByTakeover: false,
     typingUnsure: false,
@@ -331,7 +334,7 @@ export interface CuBridge {
   pause(): Promise<void>;
   /** Once the input has arrived. Whatever needs the pause again calls it off. */
   resume(how?: 'resume' | 'give back'): Promise<void>;
-  /** Ends the wait of `resume` for what was typed. The rest of it is lost. */
+  /** Ends the wait of `resume` or `answer` for what was typed. After `resume` the rest of it is lost. */
   giveBackNow(): void;
   /** Gives the person the device: at once without a goal, else by pausing it. Not again while that is under way. */
   takeOver(): Promise<void>;
@@ -359,6 +362,7 @@ export interface CuBridge {
   consentSeen(): void;
   /** They agreed, or computer use is off. */
   consentSettled(): void;
+  /** Done waits until what was typed in that takeover has arrived. */
   answer(id: string, reply: { text: string } | { outcome: 'done' | 'cant_solve' }): Promise<void>;
 }
 
@@ -458,6 +462,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
       if (wasPaused && state.pausedByTakeover) setState({ ...state, pausedByTakeover: false });
     }
     if (event.t === 'result' || state.status?.state === 'offline' || !hasGoal()) endPause();
+    if (state.answering !== null && (state.status?.state === 'offline' || askedForHands() !== state.answering)) stopAnswering();
     if (event.t === 'status') lookAgainWhileOffline();
     if (event.t === 'status' || event.t === 'result') endOldPause();
     for (const listener of eventListeners) listener(event);
@@ -477,6 +482,16 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     if (state.pausedByTakeover) setState({ ...state, pausedByTakeover: false });
   }
 
+  /** The open takeover that is a question, by its id. */
+  const askedForHands = () =>
+    state.takeover ?? (state.question?.t === 'needs_you' && state.question.kind === 'takeover' ? state.question.id : null);
+
+  function stopAnswering(): void {
+    if (state.answering === null) return;
+    setState({ ...state, answering: null });
+    waitingForInput?.end(false);
+  }
+
   /** What the person typed just before still arrives. */
   async function waitFor(input: Promise<unknown>): Promise<void> {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -486,8 +501,8 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
 
   /**
    * Until the device has done all input, however long that takes. False when it did not say so. Pictures come at any
-   * time, so they only show that it is still at it. The engine looks for the focus only when no input waits, and one look can have been under way
-   * when the input came: so the second answer is the one that counts.
+   * time, so they only show that it is still at it. The engine looks for the focus only when no input waits, and one look
+   * can have been under way when the input came: so the second answer is the one that counts.
    */
   function inputDone(): Promise<boolean> {
     return new Promise((resolve) => {
@@ -553,7 +568,8 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
           setState({ ...state, pausedByTakeover });
           throw e;
         }
-        isTyping = false;
+        // In a question of the agent the device goes on with it.
+        if (askedForHands() === null) isTyping = false;
         if (!state.status?.paused) setResuming(null);
         else if (state.resuming) resumeTakesLong = setTimeout(() => setResuming(null), RESUME_TAKES_MS);
       }),
@@ -567,6 +583,23 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     pendingResume = mine;
     setResuming(how);
     return mine.done;
+  }
+
+  async function doneOnceTyped(id: string): Promise<void> {
+    if (state.answering !== null) return;
+    setState({ ...state, answering: id });
+    const isDone = await inputDone();
+    if (state.answering !== id) return;
+    // The end of the takeover can be heard before this is through.
+    isUnsure = !isDone;
+    try {
+      await transport.send({ t: 'needs_you_answer', id, outcome: 'done' });
+      isTyping = false;
+    } catch (e) {
+      isUnsure = false;
+      stopAnswering();
+      throw e;
+    }
   }
 
   async function pause(byTakeover: boolean): Promise<void> {
@@ -679,6 +712,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
       unlisten?.();
       unlisten = null;
       pendingResume?.callOff();
+      stopAnswering();
       setResuming(null);
       lookAgainWhileOffline();
     },
@@ -707,6 +741,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
 
     async stop(): Promise<void> {
       pendingResume?.callOff();
+      stopAnswering();
       await transport.send({ t: 'stop_agent' });
     },
     stopCopy: () => transport.send({ t: 'stop_copy' }),
@@ -762,6 +797,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     consentSettled: () => state.consentNeeded && setState({ ...state, consentNeeded: null }),
 
     async answer(id, reply): Promise<void> {
+      if ('outcome' in reply && reply.outcome === 'done' && isTyping && askedForHands() === id) return doneOnceTyped(id);
       await waitFor(inputSent);
       await transport.send(
         'text' in reply ? { t: 'needs_you_answer', id, text: reply.text } : { t: 'needs_you_answer', id, outcome: reply.outcome },

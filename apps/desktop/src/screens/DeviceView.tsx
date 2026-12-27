@@ -115,7 +115,8 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   const isPaused = Boolean(status?.paused);
   const isTaken = isLive && status.takeover;
   const handsQuestion = question?.t === 'needs_you' && question.kind === 'takeover' ? question.id : null;
-  const wantsHands = takeover !== null || (underWay && (handsQuestion ? hands.question === handsQuestion : hands.goal));
+  const { answering } = state;
+  const wantsHands = answering === null && (takeover !== null || (underWay && (handsQuestion ? hands.question === handsQuestion : hands.goal)));
   const canStart = canWrite && isReady && agreed !== false && takeover === null && !state.takeoverAsked && !state.appsAsked && goal.trim() !== '';
 
   // At each start of the engine as well. Not during a goal: the engine does one thing at a time.
@@ -466,7 +467,13 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   );
 
   let handsButtons: ReactNode = null;
-  if (isPhone && state.resuming === 'give back') {
+  if (isPhone && answering !== null && answering === handsQuestion) {
+    handsButtons = (
+      <button type="button" className="btn btn-primary" disabled>
+        Finishing…
+      </button>
+    );
+  } else if (isPhone && (answering !== null || state.resuming === 'give back')) {
     handsButtons = (
       <button type="button" className="btn btn-give-back" disabled>
         Giving back…
@@ -496,6 +503,10 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
       </button>
     );
   }
+
+  let stillTypingHint = 'If you give back now, the rest of it is lost.';
+  // The engine goes on with what it has, but nobody knows whether it has all.
+  if (answering !== null) stillTypingHint = `If you ${answering === handsQuestion ? 'finish' : 'give back'} now, some of it may be lost.`;
 
   let work: ReactNode;
   if (isOff) {
@@ -565,7 +576,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
               {handsButtons}
               {underWay ? (
                 <>
-                  {wantsHands || state.resuming === 'give back' ? null : isPaused ? (
+                  {wantsHands || answering !== null || state.resuming === 'give back' ? null : isPaused ? (
                     <button type="button" className="btn" disabled={state.resuming !== null} onClick={() => void send(() => bridge.resume())}>
                       Resume
                     </button>
@@ -596,10 +607,10 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
         {state.stillTyping ? (
           <div className="between">
             <span>
-              <strong role="status">Your text is still being typed on the phone.</strong> If you give back now, the rest of it is lost.
+              <strong role="status">Your text is still being typed on the phone.</strong> {stillTypingHint}
             </span>
             <button type="button" className="btn btn-sm" onClick={bridge.giveBackNow}>
-              Give back now
+              {answering !== null && answering === handsQuestion ? 'Done now' : 'Give back now'}
             </button>
           </div>
         ) : null}
