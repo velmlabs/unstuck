@@ -117,6 +117,17 @@ struct Kept {
 }
 
 impl Kept {
+    /// The last status, as it is once the program is gone.
+    fn go_offline(&mut self) {
+        if let Some(status) = &mut self.status {
+            status["state"] = json!("offline");
+            status["goal"] = Value::Null;
+            for flag in ["paused", "watching", "takeover"] {
+                status[flag] = json!(false);
+            }
+        }
+    }
+
     fn engine_has_goal(&self) -> bool {
         self.goal_under_way || self.goal_sent
     }
@@ -219,13 +230,7 @@ impl CuReports {
             .question
             .take()
             .map(|q| json!({ "t": "closed", "id": q["id"], "how": "cancelled" }));
-        if let Some(status) = &mut kept.status {
-            status["state"] = json!("offline");
-            status["goal"] = Value::Null;
-            for flag in ["paused", "watching", "takeover"] {
-                status[flag] = json!(false);
-            }
-        }
+        kept.go_offline();
         let known = kept.knows_permits.take() == Some(true);
         let no_list = known.then(|| cu_permits::error("ended", ""));
         if no_list.is_some() {
@@ -350,11 +355,15 @@ impl CuReports {
         lock(&self.0).restarting = false;
     }
 
-    /// For a new start of the program. A goal that waits for that goes on waiting.
+    /// For a new start of the program. A goal that waits for that goes on waiting. The windows have seen it in the last
+    /// status, so that is kept for them: the goal can end before the program says a new one.
     fn clear(&self) {
         let mut kept = lock(&self.0);
+        kept.go_offline();
+        let preparing = kept.preparing.take();
         *kept = Kept {
-            preparing: kept.preparing.take(),
+            status: kept.status.take().filter(|_| preparing.is_some()),
+            preparing,
             files: kept.files.take(),
             connecting: true,
             ..Kept::default()

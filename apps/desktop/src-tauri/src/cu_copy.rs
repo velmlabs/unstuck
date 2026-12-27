@@ -191,6 +191,10 @@ impl Copies {
         self.current(device).is_some()
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        lock(&self.state).closed
+    }
+
     /// With `true` nothing is copied any more, and what is under way ends.
     pub(crate) fn close(&self, closed: bool) {
         let mut state = lock(&self.state);

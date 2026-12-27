@@ -546,6 +546,7 @@ pub(crate) mod tests {
         let store = SecretsState::default();
         let stored = HashMap::from([(KEY_MODE.into(), MODE_SELF_HOSTED.into())]);
         *store.cache.lock().unwrap() = Some(Ok(stored));
+        *store.model_keys.lock().unwrap() = Some(Ok(HashMap::new()));
         store
     }
 

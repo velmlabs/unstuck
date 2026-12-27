@@ -2,6 +2,7 @@
 //! that may read its storage, so places where programs keep passwords and keys are refused, and so is what holds such
 //! places. Not noticed: a protected folder that the system shows in a second place (a bind mount).
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
@@ -9,8 +10,7 @@ use std::net::Ipv6Addr;
 use std::ops::Deref;
 use std::panic::resume_unwind;
 use std::path::{is_separator, Path, PathBuf};
-use std::sync::mpsc::sync_channel;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -89,15 +89,20 @@ impl Storage {
         };
         check_phone_folder(&shared.on_phone)?;
         let places = places.clone();
-        let look = in_time(&shared.here(), PATIENCE, move || {
-            shared.parent = look_there(&shared.parent, &places)?;
-            // The engine is told the parent and the name, so what is in between may lead nowhere else.
-            let here = shared.here();
-            if parts_here(&check_folder(&here, &places)?) != parts_here(&here) {
-                return Err(MOVED.to_string());
-            }
-            Ok(shared)
-        });
+        let look = in_time(
+            &shared.here(),
+            &format!("{shared:?}"),
+            PATIENCE,
+            move || {
+                shared.parent = look_there(&shared.parent, &places)?;
+                // The engine is told the parent and the name, so what is in between may lead nowhere else.
+                let here = shared.here();
+                if parts_here(&check_folder(&here, &places)?) != parts_here(&here) {
+                    return Err(MOVED.to_string());
+                }
+                Ok(shared)
+            },
+        );
         let shared = look.ok_or(NO_ANSWER)??;
         check_not_shared_twice(&shared, others)?;
         Ok(Checked(Storage {
@@ -132,7 +137,10 @@ pub fn make_default(shared: &Shared, places: &Places) -> Result<(), String> {
 /// `check_folder` for one that has to be there, with a limit for a disk that does not answer.
 pub fn check_there(folder: &Path, places: &Places) -> Result<PathBuf, String> {
     let (path, places) = (folder.to_path_buf(), places.clone());
-    in_time(folder, PATIENCE, move || look_there(&path, &places)).ok_or(NO_ANSWER)?
+    in_time(folder, "there", PATIENCE, move || {
+        look_there(&path, &places)
+    })
+    .ok_or(NO_ANSWER)?
 }
 
 fn look_there(folder: &Path, places: &Places) -> Result<PathBuf, String> {
@@ -145,53 +153,81 @@ fn look_there(folder: &Path, places: &Places) -> Result<PathBuf, String> {
     }
 }
 
-/// The folders that are being looked at, and since when.
-static LOOKS: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+/// A look at a folder that goes on.
+struct Look {
+    what: String,
+    since: Instant,
+    /// What it has seen, once it is over. Nothing after a panic.
+    seen: Mutex<Option<Box<dyn Any + Send>>>,
+}
+
+impl Look {
+    fn new(what: &str, since: Instant) -> Arc<Self> {
+        Arc::new(Self {
+            what: what.into(),
+            since,
+            seen: Mutex::default(),
+        })
+    }
+
+    fn seen(&self) -> MutexGuard<'_, Option<Box<dyn Any + Send>>> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+type Looks = BTreeMap<PathBuf, Arc<Look>>;
+
+static LOOKS: Mutex<Looks> = Mutex::new(BTreeMap::new());
 static LOOK_ENDED: Condvar = Condvar::new();
 
-fn looks() -> MutexGuard<'static, BTreeMap<PathBuf, Instant>> {
+fn looks() -> MutexGuard<'static, Looks> {
     LOOKS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Looks at a folder in a thread of its own, since nothing ends a look at a disk that does not answer. There is one such
-/// thread for each folder at most: others wait for it, but not once it has taken longer than `limit`. `None` when the
-/// folder does not answer.
-fn in_time<T: Send + 'static>(
+/// thread for each folder at most. Who asks for the same `what` meanwhile gets the same answer; others look after it.
+/// `None` when a look takes longer than `limit`: then the folder does not answer.
+fn in_time<T: Clone + Send + 'static>(
     folder: &Path,
+    what: &str,
     limit: Duration,
     look: impl FnOnce() -> T + Send + 'static,
 ) -> Option<T> {
-    struct Look(PathBuf);
-    impl Drop for Look {
+    /// Also after a panic.
+    struct Ends(PathBuf, Arc<Look>);
+    impl Drop for Ends {
         fn drop(&mut self) {
             looks().remove(&self.0);
             LOOK_ENDED.notify_all();
         }
     }
-    let deadline = Instant::now() + limit;
-    let mut others = looks();
-    while let Some(since) = others.get(folder) {
-        let left = deadline
-            .min(*since + limit)
-            .saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return None;
+    let wait = |look: &Arc<Look>, all: MutexGuard<'static, Looks>| {
+        let left = (look.since + limit).saturating_duration_since(Instant::now());
+        let goes_on = |all: &mut Looks| all.get(folder).is_some_and(|l| Arc::ptr_eq(l, look));
+        let waited = LOOK_ENDED.wait_timeout_while(all, left, goes_on);
+        let (all, waited) = waited.unwrap_or_else(PoisonError::into_inner);
+        (!waited.timed_out()).then_some(all)
+    };
+    let answer = |look: &Look| look.seen().as_ref()?.downcast_ref::<T>().cloned();
+
+    let mut all = looks();
+    while let Some(other) = all.get(folder).cloned() {
+        all = wait(&other, all)?;
+        if other.what == what {
+            return answer(&other);
         }
-        let waited = LOOK_ENDED.wait_timeout(others, left);
-        others = waited.unwrap_or_else(PoisonError::into_inner).0;
     }
-    others.insert(folder.into(), Instant::now());
-    drop(others);
-    let this = Look(folder.into());
-    let (tx, seen) = sync_channel(1);
+    let mine = Look::new(what, Instant::now());
+    all.insert(folder.into(), Arc::clone(&mine));
+    drop(all);
+    let ends = Ends(folder.into(), Arc::clone(&mine));
     let thread = thread::Builder::new().spawn(move || {
         let seen = look();
-        drop(this);
-        let _ = tx.send(seen);
+        *ends.1.seen() = Some(Box::new(seen));
     });
     thread.ok()?;
-    seen.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .ok()
+    drop(wait(&mine, looks())?);
+    answer(&mine)
 }
 
 /// So that several folders that do not answer take no longer than one.
@@ -490,8 +526,9 @@ fn is_in_cloud_drive(names: &[String], system: System) -> bool {
 /// As it is written when it cannot be opened now.
 fn real(path: &Path) -> PathBuf {
     let folder = path.to_path_buf();
-    let look = in_time(path, PATIENCE, move || follow(&folder).ok());
-    look.flatten().map_or(path.into(), |(_, real)| real)
+    let look = in_time(path, "follow", PATIENCE, move || follow(&folder));
+    look.and_then(Result::ok)
+        .map_or(path.into(), |(_, real)| real)
 }
 
 /// The name to show for a folder that a cloud service keeps in step with its servers. A guess: one with a name of its own
@@ -742,7 +779,7 @@ pub fn check_not_shared_twice(mine: &Shared, others: &[Shared]) -> Result<(), St
         parts_here(path).iter().map(same).collect()
     };
     let here = mine.here();
-    let look = in_time(&mine.here(), PATIENCE, move || follow(&here));
+    let look = in_time(&mine.here(), "follow", PATIENCE, move || follow(&here));
     let mine = names(&look.ok_or(NO_ANSWER)??.1);
     for other in at_once(others, |other| real(&other.here())) {
         let other = names(&other);
@@ -776,7 +813,8 @@ pub fn default_shared(home: &Path, device_name: &str) -> Shared {
 pub(crate) mod tests {
     use super::*;
     use std::fs;
-    use std::sync::mpsc::channel;
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    use std::sync::mpsc::{channel, Sender};
 
     /// A folder on a disk that does not answer, until this is dropped.
     pub struct Hanging(PathBuf);
@@ -784,7 +822,7 @@ pub(crate) mod tests {
     impl Hanging {
         pub fn new(folder: &Path) -> Self {
             let long_ago = Instant::now() - PATIENCE;
-            looks().insert(folder.into(), long_ago);
+            looks().insert(folder.into(), Look::new("", long_ago));
             Self(folder.into())
         }
     }
@@ -806,38 +844,78 @@ pub(crate) mod tests {
             // Dropped once the look is over.
             tell
         };
-        assert!(in_time(folder, short, hangs).is_none());
+        assert!(in_time(folder, "", short, hangs).is_none());
         // No second thread for it, and no more waiting.
         let again = || panic!("asked again");
-        assert_eq!(in_time(folder, short, again), None::<()>);
-        assert_eq!(in_time(other, PATIENCE, || 1), Some(1));
+        assert_eq!(in_time(folder, "", short, again), None::<()>);
+        assert_eq!(in_time(other, "", PATIENCE, || 1), Some(1));
         drop(answer);
         assert!(ended.recv().is_err());
-        assert_eq!(in_time(folder, PATIENCE, || 2), Some(2));
+        assert_eq!(in_time(folder, "", PATIENCE, || 2), Some(2));
     }
 
-    #[test]
-    fn two_looks_at_a_folder_follow_each_other() {
-        let folder = Path::new("/busy/disk");
+    /// The first look of these goes on until the test says so.
+    fn while_one_looks(folder: &Path, others: impl FnOnce(Sender<()>)) {
         let (go_on, wait) = channel::<()>();
         let (begun, has_begun) = channel();
         std::thread::scope(|scope| {
             let first = scope.spawn(move || {
                 let look = move || {
                     begun.send(()).unwrap();
-                    wait.recv_timeout(PATIENCE).is_ok()
+                    wait.recv_timeout(PATIENCE).map_or(0u32, |()| 1)
                 };
-                in_time(folder, PATIENCE * 2, look)
+                in_time(folder, "same", PATIENCE * 2, look)
             });
             has_begun.recv_timeout(PATIENCE).unwrap();
-            let second = scope.spawn(|| in_time(folder, PATIENCE * 2, || 2));
+            others(go_on);
+            assert_eq!(first.join().unwrap(), Some(1));
+        });
+    }
+
+    #[test]
+    fn who_asks_the_same_about_a_folder_gets_the_same_answer() {
+        let folder = Path::new("/busy/disk");
+        while_one_looks(folder, |go_on| {
+            let ask = |what: &'static str| {
+                let own = Arc::new(AtomicU32::new(0));
+                let looks = Arc::clone(&own);
+                let look = move || looks.fetch_add(1, SeqCst) + 2;
+                let asked = std::thread::spawn(move || in_time(folder, what, PATIENCE * 2, look));
+                (asked, own)
+            };
+            let asked = [ask("same"), ask("same"), ask("other")];
+            // They wait for it by then.
+            let waits = || {
+                looks()
+                    .get(folder)
+                    .is_some_and(|look| Arc::strong_count(look) == 6)
+            };
+            crate::test_app::until("all of them ask", waits);
             go_on.send(()).unwrap();
-            assert_eq!(first.join().unwrap(), Some(true));
-            assert_eq!(second.join().unwrap(), Some(2));
+            let seen = asked.map(|(asked, own)| (asked.join().unwrap(), own.load(SeqCst)));
+            assert_eq!(seen, [(Some(1), 0), (Some(1), 0), (Some(2), 1)]);
         });
         // One that panics leaves nothing behind.
-        assert_eq!(in_time(folder, PATIENCE, || panic!("made up")), None::<()>);
-        assert_eq!(in_time(folder, PATIENCE, || 3), Some(3));
+        assert_eq!(
+            in_time(folder, "", PATIENCE, || panic!("made up")),
+            None::<()>
+        );
+        assert_eq!(in_time(folder, "", PATIENCE, || 3), Some(3));
+    }
+
+    /// A slow disk is not a dead one.
+    #[test]
+    fn another_look_at_a_folder_has_its_whole_time() {
+        let (folder, limit) = (Path::new("/slow/disk"), Duration::from_secs(2));
+        let part = limit * 3 / 5;
+        while_one_looks(folder, |go_on| {
+            let (_never, wait) = channel::<()>();
+            let look = move || wait.recv_timeout(part).is_err();
+            let asked = std::thread::spawn(move || in_time(folder, "other", limit, look));
+            std::thread::sleep(part);
+            go_on.send(()).unwrap();
+            assert_eq!(asked.join().unwrap(), Some(true));
+        });
     }
 
     #[test]

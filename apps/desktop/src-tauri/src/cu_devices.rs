@@ -317,6 +317,7 @@ pub(crate) fn media_changed(places: &Places, id: &str) -> Result<bool, String> {
 }
 
 /// What a phone needs on this computer.
+#[cfg_attr(test, derive(Clone))]
 struct Tools {
     program: PathBuf,
     /// A full path.
@@ -326,6 +327,10 @@ struct Tools {
 
 impl Tools {
     fn find<R: Runtime>(app: &AppHandle<R>) -> Result<Self, String> {
+        #[cfg(test)]
+        if let Some(tools) = app.try_state::<Self>() {
+            return Ok(tools.inner().clone());
+        }
         Ok(Self {
             program: installed_program().ok_or(NO_PROGRAM)?,
             driver: installed_driver(app).ok_or(NO_DRIVER)?,
@@ -808,6 +813,10 @@ pub(crate) fn files_of<R: Runtime>(app: &AppHandle<R>, id: &str, name: &str) -> 
 impl<R: Runtime> Files for FilesOf<R> {
     fn start_again(&self, wanted: &dyn Fn() -> bool) -> Result<bool, String> {
         let Self { app, id, name } = self;
+        // First without the lock, since a folder can take seconds to answer. One that does not is known by then.
+        if !wanted() || !media_changed(&places(app)?, id)? {
+            return Ok(false);
+        }
         app.state::<CuSwitch>().alone(|| {
             // It may have waited long for that.
             if !wanted() {
@@ -820,6 +829,15 @@ impl<R: Runtime> Files for FilesOf<R> {
     }
 
     fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
+        if !wanted() {
+            return Ok(None);
+        }
+        // First without the lock, as in `start_again`.
+        let places = places(&self.app)?;
+        let folders = Phones::load(&places.app_data)?.folders();
+        if shared_of(&folders, &self.id, &places)?.shared.is_none() {
+            return Ok(None);
+        }
         // Alone, so that nothing is written into the folder of a phone that is being removed.
         self.app.state::<CuSwitch>().alone(|| {
             if !wanted() {
@@ -1001,6 +1019,10 @@ pub(crate) mod tests {
     use crate::cu_copy::{Copies, CopyError};
     use crate::cu_storage::tests::Hanging;
     use crate::test_app::TestApp;
+    #[cfg(unix)]
+    use crate::{computer_use::CU_EVENT_NAME, test_app::stand_in};
+    #[cfg(unix)]
+    use tauri::Listener;
 
     const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-plan6.mjs");
     const PATIENCE: Duration = Duration::from_secs(20);
@@ -2280,6 +2302,182 @@ pub(crate) mod tests {
         // Nobody knows what its engine has read.
         assert_eq!(files.start_again(&wanted), Err(NO_PROGRAM.into()));
         assert!(!engine_dir(&app.data_dir, PHONE).join("plan6.toml").exists());
+    }
+
+    /// The page of a phone whose engine is a program that the test writes. The first one runs already, and nobody knows
+    /// what folders it has read, so the first goal starts it again.
+    #[cfg(unix)]
+    struct Page {
+        app: TestApp,
+        said: Receiver<Value>,
+    }
+
+    /// `files_of`, with less patience.
+    #[cfg(unix)]
+    struct Impatient(Arc<dyn Files>);
+
+    #[cfg(unix)]
+    impl Files for Impatient {
+        fn start_again(&self, wanted: &dyn Fn() -> bool) -> Result<bool, String> {
+            self.0.start_again(wanted)
+        }
+
+        fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
+            self.0.copy(wanted)
+        }
+
+        fn tell(&self, ev: &Value) {
+            self.0.tell(ev);
+        }
+
+        fn ended_early(&self) {
+            self.0.ended_early();
+        }
+
+        fn ready_within(&self) -> Duration {
+            Duration::from_millis(50)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Page {
+        /// Says that it runs, and nothing about its phone.
+        const SILENT: &str = r#"echo '{"t":"up"}'
+            while read -r line; do case "$line" in *quit*) exit;; esac; done"#;
+
+        fn new(name: &str, engine: &str) -> Self {
+            let app = TestApp::new(name);
+            let program = app.data_dir.join("plan6");
+            crate::test_app::script(&program, engine);
+            app.manage(Tools {
+                program,
+                driver: app.data_dir.join(DRIVER),
+                adb: app.data_dir.join("adb"),
+            });
+            save_phone(&app.data_dir, PHONE, true);
+            let (tx, said) = channel();
+            app.listen_any(CU_EVENT_NAME, move |e| {
+                let _ = tx.send(serde_json::from_str(e.payload()).unwrap());
+            });
+            let page = Self { app, said };
+            let engines = page.app.state::<CuEngines>();
+            engines.start(&page.app, PHONE, "Phone", stand_in());
+            while page.next("status")["state"] != "ready" {}
+            page
+        }
+
+        fn next(&self, t: &str) -> Value {
+            loop {
+                let ev = self.said.recv_timeout(Duration::from_secs(20)).expect(t);
+                if ev["t"] == t {
+                    return ev;
+                }
+            }
+        }
+
+        fn send(&self, cmd: Value) {
+            self.app.state::<CuEngines>().send(PHONE, cmd).unwrap();
+        }
+
+        fn goal(&self, goal: &str) {
+            self.send(json!({ "t": "goal", "goal": goal }));
+        }
+
+        /// The goal has ended, and the page knows that nothing is under way.
+        fn is_free(&self) -> Value {
+            let result = self.next("result");
+            assert_eq!(result["ok"], false);
+            let status = self.next("status");
+            assert_eq!(
+                (&status["state"], &status["goal"]),
+                (&json!("offline"), &Value::Null)
+            );
+            let engines = self.app.state::<CuEngines>();
+            // Also one that opens now.
+            assert_eq!(engines.snapshot(&self.app.state())[0], status);
+            result
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_page_is_free_after_a_goal_that_ends_while_the_engine_starts_again() {
+        if !has_node() {
+            return;
+        }
+        let page = Page::new("page stop", Page::SILENT);
+        page.goal("x");
+        page.next("up");
+        page.send(json!({ "t": "stop_agent" }));
+        assert_eq!(page.is_free()["cancelled"], true);
+
+        let page = Page::new("page settings", "echo 'bad settings' >&2; exit 2");
+        page.goal("x");
+        page.is_free();
+
+        let page = Page::new("page time", Page::SILENT);
+        let engines = page.app.state::<CuEngines>();
+        let files = Impatient(files_of(&page.app, PHONE, "Phone"));
+        engines.with_files(PHONE, Arc::new(files));
+        page.goal("x");
+        assert_eq!(page.is_free()["cancelled"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_engine_starts_again_once_and_then_gets_the_goal() {
+        if !has_node() {
+            return;
+        }
+        let fake = &stand_in().args[0];
+        let engine = format!(
+            "echo started >> \"$(dirname \"$0\")/starts\"\nPLAN6_FAKE_MS=10 exec node '{fake}' \"$@\""
+        );
+        let page = Page::new("page again", &engine);
+        for _ in 0..2 {
+            page.goal("models");
+            while page.next("status")["state"] != "agent" {}
+            page.next("result");
+            while page.next("status")["state"] != "ready" {}
+        }
+        let starts = std::fs::read_to_string(page.app.data_dir.join("starts")).unwrap();
+        assert_eq!(starts, "started\n");
+        assert!(engine_dir(&page.app.data_dir, PHONE)
+            .join("plan6.toml")
+            .exists());
+    }
+
+    /// A folder can take seconds to answer. A change of another phone does not wait for that.
+    #[test]
+    fn folders_are_looked_at_without_holding_up_changes() {
+        let app = TestApp::new("no lock");
+        save_phone(&app.data_dir, PHONE, true);
+        let dead = app.data_dir.join("dead");
+        let shared = Shared {
+            on: true,
+            parent: dead,
+            on_phone: "Unstuck".into(),
+        };
+        let _hanging = Hanging::new(&shared.here());
+        let storage = Storage {
+            shared: Some(shared),
+            media: vec![],
+        };
+        save_storage(&app.data_dir, PHONE, storage);
+        let dir = engine_dir(&app.data_dir, PHONE);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plan6.toml"), "").unwrap();
+        assert_eq!(media_changed(&places(&app).unwrap(), PHONE), Ok(false));
+        let files = files_of(&app, PHONE, "Phone");
+        app.state::<CuSwitch>().alone(|| {
+            let (tx, looked) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send((files.start_again(&|| true), files.copy(&|| true).err()));
+            });
+            let looked = looked.recv_timeout(Duration::from_secs(20));
+            let no_answer = "This folder does not answer. Is its drive or network connected?";
+            assert_eq!(looked, Ok((Ok(false), Some(no_answer.into()))));
+        });
     }
 
     #[test]

@@ -7,7 +7,9 @@ use crate::cu_copy::{Copied, Current, Turn};
 /// How long an engine may take until it has reached its phone.
 const READY: Duration = Duration::from_secs(30);
 const STOPPED: &str = "Stopped before it began.";
-const NOT_READY: &str = "The agent of this phone did not start again in time with its changed media folders, so the task did not begin. Try it once more.";
+const NOT_READY: &str =
+    "The agent of this phone did not get ready, so the task did not begin. Try it once more.";
+const NOT_PREPARED: &str = "Something went wrong before the task began. Try it once more.";
 const NOT_SENT: &str =
     "The agent of this phone is not running, so the task did not begin. Try it once more.";
 const COPY_STOPPED: &str = "Copying was stopped.";
@@ -195,6 +197,18 @@ impl Folders {
     }
 }
 
+/// Ends the goal when nobody works on it any more, also after a panic, unless the engine has it.
+struct Waiting {
+    engine: Arc<ComputerUseManager>,
+    goal: Arc<Preparing>,
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.engine.end_early(Some(&self.goal), NOT_PREPARED, false);
+    }
+}
+
 impl ComputerUseManager {
     fn folders(&self) -> Option<Arc<Folders>> {
         lock(&self.folders).clone()
@@ -226,10 +240,15 @@ impl ComputerUseManager {
         if !self.reports.begin_preparing(&goal)? {
             return self.send(goal.cmd.clone());
         }
-        let engine = Arc::clone(self);
-        thread::spawn(move || {
-            if let Err(why) = engine.get_ready(&folders, &goal) {
-                engine.end_early(Some(&goal), &why, false);
+        let waiting = Waiting {
+            engine: Arc::clone(self),
+            goal,
+        };
+        // Without a thread it ends right here.
+        let _ = thread::Builder::new().spawn(move || {
+            let Waiting { engine, goal } = &waiting;
+            if let Err(why) = engine.get_ready(&folders, goal) {
+                engine.end_early(Some(goal), &why, false);
             }
         });
         Ok(())
@@ -246,6 +265,11 @@ impl ComputerUseManager {
         if let Some(turn) = folders.copies.wait(&folders.device, wanted) {
             goal.owns(&turn.current);
             folders.copy(&self.reports, &turn);
+        }
+        // It was closed before the engine is told to quit.
+        if folders.copies.is_closed() {
+            self.end_early(Some(goal), STOPPED, true);
+            return Ok(());
         }
         self.hand_over(goal)
     }
@@ -350,6 +374,7 @@ pub(crate) mod tests {
 
     /// Stands in for what the app knows about the folders.
     struct Fake {
+        device: &'static str,
         engines: Weak<CuEngines>,
         said: Mutex<Sender<Value>>,
         /// How to copy, or why that cannot be.
@@ -359,10 +384,12 @@ pub(crate) mod tests {
         /// Each check of the folders tells this that it has begun, and waits for the answer.
         slow: Mutex<Option<Sender<Sender<()>>>>,
         ready_within: Duration,
+        panics: bool,
     }
 
     impl Files for Fake {
         fn start_again(&self, wanted: &dyn Fn() -> bool) -> Result<bool, String> {
+            assert!(!self.panics, "made up");
             self.check();
             let Some(again) = lock(&self.again).take().filter(|_| wanted()) else {
                 return Ok(false);
@@ -370,7 +397,7 @@ pub(crate) mod tests {
             let engines = self.engines.upgrade().ok_or("no engines")?;
             let said = lock(&self.said).clone();
             let say = move |ev: &Value| drop(said.send(ev.clone()));
-            Ok(engines.start_if(wanted, PHONE, again?, |_| Duration::ZERO, say))
+            Ok(engines.start_if(wanted, self.device, again?, |_| Duration::ZERO, say))
         }
 
         fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
@@ -407,6 +434,7 @@ pub(crate) mod tests {
 
     /// A phone whose engine is the stand-in, with what its windows are told.
     struct Rig {
+        device: &'static str,
         engines: Arc<CuEngines>,
         files: Arc<Fake>,
         copier: Copier,
@@ -419,22 +447,33 @@ pub(crate) mod tests {
         }
 
         fn with(change: impl FnOnce(&mut Fake)) -> Self {
-            let (engines, copier) = (Arc::new(CuEngines::default()), Copier::new());
+            Self::of(Arc::default(), PHONE, change)
+        }
+
+        fn of(
+            engines: Arc<CuEngines>,
+            device: &'static str,
+            change: impl FnOnce(&mut Fake),
+        ) -> Self {
+            let copier = Copier::new();
             let (tx, said) = channel();
             let mut files = Fake {
+                device,
                 engines: Arc::downgrade(&engines),
                 said: Mutex::new(tx.clone()),
                 copy: Mutex::new(Ok(Some(copier.spawn()))),
                 again: Mutex::default(),
                 slow: Mutex::default(),
                 ready_within: PATIENCE,
+                panics: false,
             };
             change(&mut files);
             let files = Arc::new(files);
-            engines.with_files(PHONE, files.clone());
+            engines.with_files(device, files.clone());
             let say = move |ev: &Value| drop(tx.send(ev.clone()));
-            engines.start_with(PHONE, stand_in(), |_| Duration::ZERO, say);
+            engines.start_with(device, stand_in(), |_| Duration::ZERO, say);
             let rig = Self {
+                device,
                 engines,
                 files,
                 copier,
@@ -445,11 +484,11 @@ pub(crate) mod tests {
         }
 
         fn engine(&self) -> Arc<ComputerUseManager> {
-            self.engines.engine(PHONE)
+            self.engines.engine(self.device)
         }
 
         fn send(&self, cmd: Value) -> Result<(), String> {
-            self.engines.send(PHONE, cmd)
+            self.engines.send(self.device, cmd)
         }
 
         fn goal(&self, text: &str) {
@@ -805,6 +844,59 @@ pub(crate) mod tests {
             .all(|ev| ev != "files failed"));
         rig.engine_is_idle();
         assert!(rig.copier.none_started());
+    }
+
+    #[test]
+    fn two_phones_do_not_wait_for_each_other() {
+        if !has_node() {
+            return;
+        }
+        let one = Rig::new();
+        let two = Rig::of(Arc::clone(&one.engines), "phone-0000000b", |_| {});
+        one.goal("models");
+        two.goal("models");
+        let copying = [&one, &two].map(|rig| rig.copier.started());
+        one.stop();
+        assert_eq!(one.wait("result"), stopped());
+        let [of_one, of_two] = copying;
+        of_one.wait_gone();
+        assert!(!one.engine().goal_under_way() && two.engine().goal_under_way());
+        done(of_two);
+        assert_eq!(two.wait_state("agent")["goal"], "models");
+        two.wait("result");
+        done(two.copier.started());
+        one.engine_is_idle();
+        assert!(one.copier.none_started());
+    }
+
+    #[test]
+    fn a_goal_ends_when_its_preparation_panics() {
+        if !has_node() {
+            return;
+        }
+        let rig = Rig::with(|files| files.panics = true);
+        rig.goal("x");
+        let result = rig.wait("result");
+        assert_eq!(
+            (&result["ok"], &result["cancelled"]),
+            (&json!(false), &json!(false))
+        );
+        assert!(!rig.engines.goal_under_way());
+    }
+
+    #[test]
+    fn no_goal_begins_once_the_app_ends() {
+        if !has_node() {
+            return;
+        }
+        let rig = Rig::new();
+        rig.goal("x");
+        let copying = rig.copier.started();
+        // As `stop_all` does before it stops the engines.
+        rig.engines.copies.close(true);
+        copying.wait_gone();
+        assert_eq!(rig.wait("result"), stopped());
+        rig.engine_is_idle();
     }
 
     #[test]
