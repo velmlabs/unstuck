@@ -2123,7 +2123,7 @@ pub(crate) mod tests {
         let end = |before: Option<&str>, text: &str| {
             let mut c = rig();
             start(&mut c, "a", "goal-0001");
-            for text in before {
+            if let Some(text) = before {
                 let effects = c.engine_event(&line(text));
                 assert!(said(&effects, "a").is_empty(), "{text}");
             }
