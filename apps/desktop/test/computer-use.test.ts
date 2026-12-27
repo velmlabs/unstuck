@@ -67,10 +67,10 @@ describe('reduceCuEvent', () => {
   it('ends the recorded conversation with no open question and a result', () => {
     const state = play(recorded);
     expect(state.question).toBeNull();
-    expect(state.result).toMatchObject({ cancelled: true, ok: false });
+    expect(state.result).toMatchObject({ cancelled: false, ok: true });
     expect(state.apps.map((a) => a.name)).toEqual(['bank', 'notes']);
-    expect(state.status?.state).toBe('agent');
-    expect(state.activity.at(-1)?.text).toContain('Stopped:');
+    expect(state.status?.state).toBe('ready');
+    expect(state.activity.at(-1)?.text).toContain('Done:');
   });
 
   it.each([ask, need])('keeps a $t open through a ready status until its own closed', (question) => {

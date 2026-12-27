@@ -206,16 +206,22 @@ async fn tell_cloud<F: Future<Output = Result<(), String>>>(times: Times, report
     }
 }
 
-/// What a run costs its credit for: the engine has made its plan, has done something, or asks or calls a person. Any
-/// other line does not count, also one of a later engine.
+/// What a run costs its credit for: the engine has made its plan, has done something, also without asking because a
+/// person allowed it for good, or asks or calls a person. Any other line does not count, also one of a later engine.
 fn is_step(ev: &Value) -> bool {
     match ev["t"].as_str() {
         Some("approve_request" | "needs_you") => true,
         Some("activity") => {
             let text = ev["text"].as_str().unwrap_or_default();
-            ["Planned ", "Did: ", "Asks you: ", "Needs you: "]
-                .iter()
-                .any(|line| text.starts_with(line))
+            [
+                "Planned ",
+                "Did: ",
+                "Asks you: ",
+                "By your standing permission: ",
+                "Needs you: ",
+            ]
+            .iter()
+            .any(|line| text.starts_with(line))
         }
         _ => false,
     }
@@ -510,6 +516,7 @@ mod tests {
             step("Planned 2 steps"),
             step("Did: open notes"),
             step("Asks you: tap \"Send\""),
+            step("By your standing permission: tap \"Save\""),
             step("Needs you: sign in"),
             question,
             help,

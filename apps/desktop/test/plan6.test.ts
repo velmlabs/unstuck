@@ -22,8 +22,17 @@ const cases: Record<Plan6ToApp['t'], { good: object[]; bad: object[] }> = {
     good: [
       { t: 'approve_request', id: 'a', text: 'Send', details: 'all of it', seconds: 60 },
       { t: 'approve_request', id: 'a', text: 'Send', details: 'all of it', seconds: 60, picture: 'abc' },
+      { t: 'approve_request', id: 'a', text: 'Save', details: '', seconds: 60, always: { text: 'tap "Save" in notes' } },
     ],
-    bad: [{ id: '' }, { id: 1 }, { details: undefined }, { seconds: Number.NaN }, { picture: 1 }],
+    bad: [{ id: '' }, { id: 1 }, { details: undefined }, { seconds: Number.NaN }, { picture: 1 }, { always: true }, { always: {} }],
+  },
+  permits: {
+    good: [
+      { t: 'permits', permits: [{ id: 1, from: 'agent-7', text: 'tap "Save" in notes', most: 5, today: 1 }] },
+      { t: 'permits', permits: [{ id: 2, from: null, text: 'tap "Save" in notes', most: 0, today: 0 }] },
+      { t: 'permits', permits: [] },
+    ],
+    bad: [{ permits: {} }, { permits: [{ id: '1' }] }, { permits: [{ id: 1, from: 1, text: 'a', most: 1, today: 0 }] }],
   },
   needs_you: {
     good: [{ t: 'needs_you', id: 'a', kind: 'question', text: 'Which note?', seconds: 600 }],

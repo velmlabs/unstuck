@@ -210,7 +210,15 @@ struct EngineSettings<'a> {
     desktop: Option<EngineDesktop>,
     planner: &'a ModelRef,
     decider: ModelRef,
+    memory: EngineMemory,
     rules: EngineRules<'a>,
+}
+
+/// The engine would keep notes about what worked in an app, in the folder with the logs, and pay the planner to write
+/// them. Without memory it uses no lessons either.
+#[derive(Serialize)]
+struct EngineMemory {
+    off: bool,
 }
 
 #[derive(Serialize)]
@@ -298,6 +306,7 @@ pub(crate) fn write_engine_settings(
             price_out: None,
             ..settings.quick.clone()
         },
+        memory: EngineMemory { off: true },
         rules: EngineRules {
             apps,
             max_steps: settings.max_steps,
@@ -608,7 +617,7 @@ pub async fn cu_delete_runs(app: AppHandle, device: Option<String>) -> Result<()
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::json;
     use std::cell::{Cell, RefCell};
@@ -665,7 +674,14 @@ mod tests {
             rules.remove("apps");
             rules.remove("links");
         }
+        nothing_is_remembered(&mut ours);
         assert_eq!(ours, example);
+    }
+
+    /// The engine keeps notes about earlier goals unless it is told not to.
+    pub(crate) fn nothing_is_remembered(ours: &mut toml::Table) {
+        let memory = ours.remove("memory").expect("on without this");
+        assert_eq!(memory["off"].as_bool(), Some(true));
     }
 
     #[test]

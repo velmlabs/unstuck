@@ -4,53 +4,87 @@
 {"from": "plan6", "m": {"device": "linux", "goal": null, "paused": false, "protocol": 1, "state": "ready", "t": "status", "takeover": false, "watching": false}}
 {"from": "app", "m": {"t": "goal", "goal": "In the app Notes, open the note Meeting and share it with rina@example.com."}}
 {"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, open the note Meeting and share it with rina@example.com.", "paused": false, "protocol": 1, "state": "agent", "t": "status", "takeover": false, "watching": false}}
-{"from": "plan6", "m": {"at": 1798191831347, "t": "activity", "text": "Goal: In the app Notes, open the note Meeting and share it with rina@example.com."}}
-{"from": "plan6", "m": {"at": 1798191833566, "t": "activity", "text": "Planned 1 step"}}
-{"from": "plan6", "m": {"at": 1798191834382, "t": "activity", "text": "Did: open notes"}}
-{"from": "plan6", "m": {"at": 1798191838975, "t": "activity", "text": "Planned 7 steps"}}
-{"from": "plan6", "m": {"at": 1798191839926, "t": "activity", "text": "Did: tap \"Meeting\" (this only selected it)"}}
-{"from": "plan6", "m": {"at": 1798191839926, "t": "activity", "text": "Planning again: Did this: tap \"Meeting\". It only selected it; nothing else changed, so it is not open. If it has to be open, use `double`. Otherwise go on."}}
-{"from": "plan6", "m": {"at": 1798191845170, "t": "activity", "text": "Planned 1 step"}}
-{"from": "plan6", "m": {"at": 1798191846049, "t": "activity", "text": "Did: double-click \"Meeting\""}}
-{"from": "plan6", "m": {"at": 1798191850039, "t": "activity", "text": "Planned 1 step"}}
-{"from": "plan6", "m": {"at": 1798191850521, "t": "activity", "text": "Asks you: tap \"Share…\""}}
-{"from": "plan6", "m": {"details": "The agent wants to tap \"Share…\"\nin notes\n\nWARNING:\n  not written by the agent: \"Meeting\" in \"Title / Title\"\n  not written by the agent: \"Monday 10.00, room 4\" in \"Text\"\n\nWhy you are asked:\n  \"Share…\" contains \"share\"\n\nText on the screen:\n  Title / Title: Meeting\n  Text: Monday 10.00, room 4\n", "id": "28315-1", "picture": "/9j/cGljdHVyZQ==", "seconds": 600, "t": "approve_request", "text": "Allow plan6 to tap \"Share…\"?"}}
-{"from": "app", "m": {"t": "approve", "id": "28315-1", "decision": "once"}}
+{"from": "plan6", "m": {"at": 1798330219591, "t": "activity", "text": "Goal: In the app Notes, open the note Meeting and share it with rina@example.com."}}
+{"from": "plan6", "m": {"at": 1798330222619, "t": "activity", "text": "Planned 8 steps"}}
+{"from": "plan6", "m": {"at": 1798330223663, "t": "activity", "text": "Did: open notes"}}
+{"from": "plan6", "m": {"at": 1798330224690, "t": "activity", "text": "Did: tap \"Meeting\" (this only selected it)"}}
+{"from": "plan6", "m": {"at": 1798330224690, "t": "activity", "text": "Planning again: Did this: tap \"Meeting\". It only selected it; nothing else changed, so it is not open. If it has to be open, use `double`. Otherwise go on."}}
+{"from": "plan6", "m": {"at": 1798330226249, "t": "activity", "text": "Planned 3 steps"}}
+{"from": "plan6", "m": {"at": 1798330227376, "t": "activity", "text": "Did: double-click \"Meeting\""}}
+{"from": "plan6", "m": {"at": 1798330227948, "t": "activity", "text": "Did: checked: the Title box shows \"Meeting\""}}
+{"from": "plan6", "m": {"at": 1798330228832, "t": "activity", "text": "Asks you: tap \"Share…\""}}
+{"from": "plan6", "m": {"details": "The agent wants to tap \"Share…\"\nin notes\n\nWARNING:\n  not written by the agent: \"Meeting\" in \"Title / Title\"\n  not written by the agent: \"Monday 10.00, room 4\" in \"Text\"\n\nWhy you are asked:\n  \"Share…\" contains \"share\"\n\nText on the screen:\n  Title / Title: Meeting\n  Text: Monday 10.00, room 4\n", "id": "21281-1", "picture": "/9j/cGljdHVyZQ==", "seconds": 600, "t": "approve_request", "text": "Allow plan6 to tap \"Share…\"?"}}
+{"from": "app", "m": {"t": "approve", "id": "21281-1", "decision": "once"}}
 {"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, open the note Meeting and share it with rina@example.com.", "paused": false, "protocol": 1, "state": "needs_you", "t": "status", "takeover": false, "watching": false}}
-{"from": "plan6", "m": {"how": "answered", "id": "28315-1", "t": "closed"}}
+{"from": "plan6", "m": {"how": "answered", "id": "21281-1", "t": "closed"}}
 {"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, open the note Meeting and share it with rina@example.com.", "paused": false, "protocol": 1, "state": "agent", "t": "status", "takeover": false, "watching": false}}
-{"from": "plan6", "m": {"at": 1798191850523, "t": "activity", "text": "You allowed: tap \"Share…\""}}
-{"from": "plan6", "m": {"at": 1798191851128, "t": "activity", "text": "Did: tap \"Share…\" (approved by the owner)"}}
-{"from": "plan6", "m": {"at": 1798191853764, "t": "activity", "text": "Planned 3 steps"}}
-{"from": "plan6", "m": {"at": 1798191854606, "t": "activity", "text": "Did: type \"rina@example.com\" into \"Email address / Email address\""}}
-{"from": "plan6", "m": {"at": 1798191855000, "t": "activity", "text": "Planning again: Before this: tap \"Send\". It seems that a part of the goal is still missing which has to come first. Compare the goal with what is done and with this screen. Do what is missing; if nothing is, plan this step again."}}
-{"from": "plan6", "m": {"at": 1798191855081, "t": "activity", "text": "Asks you: tap \"Send\""}}
-{"from": "plan6", "m": {"details": "The agent wants to tap \"Send\"\nin notes\n\nWARNING:\n  already approved and done in this run, result not checked: tap \"Share…\"\n\nWhy you are asked:\n  \"Send\" contains \"send\"\n  the decision model thinks others will see this or it cannot be undone\n  the planning model marked it as risky\n\nText on the screen:\n  Email address / Email address: rina@example.com\n", "id": "28315-2", "picture": "/9j/cGljdHVyZQ==", "seconds": 600, "t": "approve_request", "text": "Allow plan6 to tap \"Send\"?"}}
-{"from": "app", "m": {"t": "approve", "id": "28315-2", "decision": "once"}}
+{"from": "plan6", "m": {"at": 1798330228833, "t": "activity", "text": "You allowed: tap \"Share…\""}}
+{"from": "plan6", "m": {"at": 1798330229408, "t": "activity", "text": "Did: tap \"Share…\" (approved by the owner)"}}
+{"from": "plan6", "m": {"at": 1798330231868, "t": "activity", "text": "Planned 3 steps"}}
+{"from": "plan6", "m": {"at": 1798330232713, "t": "activity", "text": "Did: type \"rina@example.com\" into \"Email address / Email address\""}}
+{"from": "plan6", "m": {"at": 1798330232713, "t": "activity", "text": "Planning again: Before this: tap \"Send\". It seems that a part of the goal is still missing which has to come first. Compare the goal with what is done and with this screen. Do what is missing; if nothing is, plan this step again."}}
+{"from": "plan6", "m": {"at": 1798330233543, "t": "activity", "text": "Asks you: tap \"Send\""}}
+{"from": "plan6", "m": {"details": "The agent wants to tap \"Send\"\nin notes\n\nWARNING:\n  already approved and done in this run, result not checked: tap \"Share…\"\n\nWhy you are asked:\n  \"Send\" contains \"send\"\n  the decision model thinks others will see this or it cannot be undone\n  the planning model marked it as risky\n\nText on the screen:\n  Email address / Email address: rina@example.com\n", "id": "21281-2", "picture": "/9j/cGljdHVyZQ==", "seconds": 600, "t": "approve_request", "text": "Allow plan6 to tap \"Send\"?"}}
+{"from": "app", "m": {"t": "approve", "id": "21281-2", "decision": "once"}}
 {"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, open the note Meeting and share it with rina@example.com.", "paused": false, "protocol": 1, "state": "needs_you", "t": "status", "takeover": false, "watching": false}}
-{"from": "plan6", "m": {"how": "answered", "id": "28315-2", "t": "closed"}}
+{"from": "plan6", "m": {"how": "answered", "id": "21281-2", "t": "closed"}}
 {"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, open the note Meeting and share it with rina@example.com.", "paused": false, "protocol": 1, "state": "agent", "t": "status", "takeover": false, "watching": false}}
-{"from": "plan6", "m": {"at": 1798191855082, "t": "activity", "text": "You allowed: tap \"Send\""}}
-{"from": "plan6", "m": {"at": 1798191855000, "t": "activity", "text": "the answer came from another window, so notes was brought back"}}
-{"from": "plan6", "m": {"at": 1798191855589, "t": "activity", "text": "Did: tap \"Send\" (approved by the owner)"}}
-{"from": "plan6", "m": {"at": 1798191856353, "t": "activity", "text": "Did: checked: the Share note dialog has closed and the Meeting note is visible again"}}
-{"from": "plan6", "m": {"at": 1798191858642, "t": "activity", "text": "Planned 2 steps"}}
-{"from": "plan6", "m": {"at": 1798191859472, "t": "activity", "text": "Did: checked: the note Meeting is open and the status line reads \"Sent to rina@example.com\""}}
-{"from": "plan6", "m": {"at": 1798191859472, "t": "activity", "text": "Done: The note Meeting is shared with rina@example.com; Notes confirms it with \"Sent to rina@example.com\"."}}
-{"from": "plan6", "m": {"cancelled": false, "confirmed": true, "dollars": 0.008, "ok": true, "seconds": 28, "t": "result", "text": "The note Meeting is shared with rina@example.com; Notes confirms it with \"Sent to rina@example.com\"."}}
+{"from": "plan6", "m": {"at": 1798330233544, "t": "activity", "text": "You allowed: tap \"Send\""}}
+{"from": "plan6", "m": {"at": 1798330233544, "t": "activity", "text": "the answer came from another window, so notes was brought back"}}
+{"from": "plan6", "m": {"at": 1798330234199, "t": "activity", "text": "Did: tap \"Send\" (approved by the owner)"}}
+{"from": "plan6", "m": {"at": 1798330235231, "t": "activity", "text": "Did: checked: the share dialog is closed and the note Meeting is shown again"}}
+{"from": "plan6", "m": {"at": 1798330238118, "t": "activity", "text": "Planned 2 steps"}}
+{"from": "plan6", "m": {"at": 1798330239006, "t": "activity", "text": "Did: checked: The status line under the buttons reads \"Sent to rina@example.com\" and the open note's title is \"Meeting\""}}
+{"from": "plan6", "m": {"at": 1798330240996, "t": "activity", "text": "Done: The note Meeting is open and shows \"Sent to rina@example.com\", so it has been shared with rina@example.com."}}
+{"from": "plan6", "m": {"cancelled": false, "confirmed": true, "dollars": 0.0069, "ok": true, "seconds": 21, "t": "result", "text": "The note Meeting is open and shows \"Sent to rina@example.com\", so it has been shared with rina@example.com."}}
+{"from": "plan6", "m": {"device": "linux", "goal": null, "paused": false, "protocol": 1, "state": "ready", "t": "status", "takeover": false, "watching": false}}
 {"from": "app", "m": {"t": "goal", "goal": "In the app Notes, open the note Meeting and share it with rina@example.com."}}
 {"from": "plan6", "m": {"device": "linux", "goal": null, "paused": false, "protocol": 1, "state": "ready", "t": "status", "takeover": false, "watching": false}}
 {"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, open the note Meeting and share it with rina@example.com.", "paused": false, "protocol": 1, "state": "agent", "t": "status", "takeover": false, "watching": false}}
-{"from": "plan6", "m": {"at": 1798191859532, "t": "activity", "text": "Goal: In the app Notes, open the note Meeting and share it with rina@example.com."}}
-{"from": "plan6", "m": {"at": 1798191868061, "t": "activity", "text": "Planned 5 steps"}}
+{"from": "plan6", "m": {"at": 1798330241068, "t": "activity", "text": "Goal: In the app Notes, open the note Meeting and share it with rina@example.com."}}
+{"from": "plan6", "m": {"at": 1798330244676, "t": "activity", "text": "Planned 2 steps"}}
 {"from": "app", "m": {"t": "stop_agent"}}
-{"from": "plan6", "m": {"at": 1798191868353, "t": "activity", "text": "Asks you: tap \"Share…\""}}
-{"from": "plan6", "m": {"details": "The agent wants to tap \"Share…\"\nin notes\n\nWARNING:\n  not written by the agent: \"Meeting\" in \"Title / Title\"\n  not written by the agent: \"Monday 10.00, room 4\" in \"Text\"\n\nWhy you are asked:\n  \"Share…\" contains \"share\"\n  the decision model thinks others will see this or it cannot be undone\n\nText on the screen:\n  Title / Title: Meeting\n  Text: Monday 10.00, room 4\n", "id": "28315-4", "picture": "/9j/cGljdHVyZQ==", "seconds": 600, "t": "approve_request", "text": "Allow plan6 to tap \"Share…\"?"}}
-{"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, open the note Meeting and share it with rina@example.com.", "paused": false, "protocol": 1, "state": "needs_you", "t": "status", "takeover": false, "watching": false}}
-{"from": "plan6", "m": {"how": "cancelled", "id": "28315-4", "t": "closed"}}
-{"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, open the note Meeting and share it with rina@example.com.", "paused": false, "protocol": 1, "state": "agent", "t": "status", "takeover": false, "watching": false}}
-{"from": "plan6", "m": {"at": 1798191868355, "t": "activity", "text": "Stopped: nobody answered, so this was not done: tap \"Share…\""}}
-{"from": "plan6", "m": {"cancelled": true, "confirmed": false, "dollars": 0.002, "ok": false, "seconds": 8, "t": "result", "text": "nobody answered, so this was not done: tap \"Share…\""}}
+{"from": "plan6", "m": {"at": 1798330244726, "t": "activity", "text": "Stopped: cancelled"}}
+{"from": "plan6", "m": {"cancelled": true, "confirmed": false, "dollars": 0.0017, "ok": false, "seconds": 3, "t": "result", "text": "cancelled"}}
+{"from": "app", "m": {"t": "goal", "goal": "In the app Notes, make a new note with the title Milk and the text Buy milk, then save it.", "from": "agent-7"}}
+{"from": "plan6", "m": {"device": "linux", "goal": null, "paused": false, "protocol": 1, "state": "ready", "t": "status", "takeover": false, "watching": false}}
+{"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, make a new note with the title Milk and the text Buy milk, then save it.", "paused": false, "protocol": 1, "state": "agent", "t": "status", "takeover": false, "watching": false}}
+{"from": "plan6", "m": {"at": 1798330244727, "t": "activity", "text": "Goal: In the app Notes, make a new note with the title Milk and the text Buy milk, then save it."}}
+{"from": "plan6", "m": {"at": 1798330248793, "t": "activity", "text": "Planned 6 steps"}}
+{"from": "plan6", "m": {"at": 1798330249744, "t": "activity", "text": "Did: tap \"File\""}}
+{"from": "plan6", "m": {"at": 1798330250671, "t": "activity", "text": "Did: tap \"New note\""}}
+{"from": "plan6", "m": {"at": 1798330251452, "t": "activity", "text": "Did: type \"Milk\" into \"Title / Title\""}}
+{"from": "plan6", "m": {"at": 1798330252423, "t": "activity", "text": "Did: type \"Buy milk\" into \"Text\""}}
+{"from": "plan6", "m": {"at": 1798330253298, "t": "activity", "text": "Asks you: tap \"Save\""}}
+{"from": "plan6", "m": {"always": {"text": "tap \"Save\" in notes, whatever text is there"}, "details": "The agent wants to tap \"Save\"\nin notes\n\nWhy you are asked:\n  \"Save\" contains \"save\"\n\nText on the screen:\n  Title / Title: Milk\n  Text: Buy milk\n", "id": "21281-4", "picture": "/9j/cGljdHVyZQ==", "seconds": 600, "t": "approve_request", "text": "Allow plan6 to tap \"Save\"?"}}
+{"from": "app", "m": {"t": "approve", "id": "21281-4", "decision": "always", "most": 5}}
+{"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, make a new note with the title Milk and the text Buy milk, then save it.", "paused": false, "protocol": 1, "state": "needs_you", "t": "status", "takeover": false, "watching": false}}
+{"from": "plan6", "m": {"how": "answered", "id": "21281-4", "t": "closed"}}
+{"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, make a new note with the title Milk and the text Buy milk, then save it.", "paused": false, "protocol": 1, "state": "agent", "t": "status", "takeover": false, "watching": false}}
+{"from": "plan6", "m": {"at": 1798330253300, "t": "activity", "text": "You allowed: tap \"Save\""}}
+{"from": "plan6", "m": {"at": 1798330253998, "t": "activity", "text": "Did: tap \"Save\" (approved by the owner)"}}
+{"from": "plan6", "m": {"at": 1798330254774, "t": "activity", "text": "Did: checked: A note titled \"Milk\" with the text \"Buy milk\" is shown as saved in the notes list"}}
+{"from": "plan6", "m": {"at": 1798330256461, "t": "activity", "text": "Planned 2 steps"}}
+{"from": "plan6", "m": {"at": 1798330257354, "t": "activity", "text": "Did: checked: A note titled \"Milk\" with the text \"Buy milk\" is shown, with \"Saved Milk\" at the bottom"}}
+{"from": "plan6", "m": {"at": 1798330257668, "t": "activity", "text": "Planning again: This quote was not on the screen like that: \"Milk  with the text  Buy milk\". Copy it exactly and completely; use `read` if it was not read yet."}}
+{"from": "plan6", "m": {"at": 1798330259751, "t": "activity", "text": "Planned 2 steps"}}
+{"from": "plan6", "m": {"at": 1798330260685, "t": "activity", "text": "Did: checked: Title field shows \"Milk\", text area shows \"Buy milk\", and the status bar shows \"Saved Milk\""}}
+{"from": "plan6", "m": {"at": 1798330261014, "t": "activity", "text": "Done: The note titled \"Milk\" with the text \"Buy milk\" is saved in Notes."}}
+{"from": "plan6", "m": {"cancelled": false, "confirmed": false, "dollars": 0.006, "ok": true, "seconds": 16, "t": "result", "text": "The note titled \"Milk\" with the text \"Buy milk\" is saved in Notes."}}
+{"from": "app", "m": {"t": "goal", "goal": "In the app Notes, make a new note with the title Rina and the text Call Rina, then save it.", "from": "agent-7"}}
+{"from": "plan6", "m": {"device": "linux", "goal": null, "paused": false, "protocol": 1, "state": "ready", "t": "status", "takeover": false, "watching": false}}
+{"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, make a new note with the title Rina and the text Call Rina, then save it.", "paused": false, "protocol": 1, "state": "agent", "t": "status", "takeover": false, "watching": false}}
+{"from": "plan6", "m": {"at": 1798330261015, "t": "activity", "text": "Goal: In the app Notes, make a new note with the title Rina and the text Call Rina, then save it."}}
+{"from": "plan6", "m": {"at": 1798330264780, "t": "activity", "text": "Planned 7 steps"}}
+{"from": "plan6", "m": {"at": 1798330265624, "t": "activity", "text": "Did: tap \"File\""}}
+{"from": "plan6", "m": {"at": 1798330266674, "t": "activity", "text": "Did: tap \"New note\""}}
+{"from": "plan6", "m": {"at": 1798330267341, "t": "activity", "text": "Did: type \"Rina\" into \"Title / Title\""}}
+{"from": "plan6", "m": {"at": 1798330268134, "t": "activity", "text": "Did: type \"Call Rina\" into \"Text\""}}
+{"from": "plan6", "m": {"at": 1798330269270, "t": "activity", "text": "By your standing permission: tap \"Save\""}}
+{"from": "plan6", "m": {"at": 1798330269977, "t": "activity", "text": "Did: tap \"Save\" (approved by the owner in a standing permission)"}}
+{"from": "plan6", "m": {"at": 1798330270833, "t": "activity", "text": "Did: checked: Saved Rina"}}
+{"from": "plan6", "m": {"at": 1798330272231, "t": "activity", "text": "Done: Created and saved the note Rina with the text Call Rina."}}
+{"from": "plan6", "m": {"cancelled": false, "confirmed": true, "dollars": 0.003, "ok": true, "seconds": 11, "t": "result", "text": "Created and saved the note Rina with the text Call Rina."}}
 {"from": "plan6", "m": {"device": "linux", "goal": null, "paused": false, "protocol": 1, "state": "ready", "t": "status", "takeover": false, "watching": false}}
 {"from": "app", "m": {"t": "goal", "goal": "In the app Notes, share the note Meeting."}}
 {"from": "plan6", "m": {"device": "linux", "goal": "In the app Notes, share the note Meeting.", "paused": false, "protocol": 1, "state": "agent", "t": "status", "takeover": false, "watching": false}}

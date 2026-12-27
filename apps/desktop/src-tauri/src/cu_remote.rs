@@ -1115,15 +1115,17 @@ impl Running {
     fn for_agent(&self, text: &str) -> Option<String> {
         let shown = match text.strip_prefix("Goal: ") {
             // It is cut when it is long.
-            Some(goal) => (!goal.is_empty() && self.goal.text.starts_with(goal)).then_some(text)?,
+            Some(goal) => {
+                (!goal.is_empty() && self.goal.text.starts_with(goal)).then(|| text.to_string())?
+            }
             None => harmless(text)?,
         };
         if !self.answered {
-            return (!self.hides(text)).then(|| shown.into());
+            return (!self.hides(text)).then_some(shown);
         }
         let neutral = match shown.split(' ').next()? {
             "Planned" => "Planned the next steps.",
-            "Planning" => shown,
+            "Planning" => &shown,
             "Did:" => "Did a step.",
             _ => return None,
         };
@@ -1141,38 +1143,51 @@ fn ends_with_start_of(text: &str, hidden: &str) -> bool {
 
 /// The part of the engine's line that tells what the agent did, in the forms that `words` in `host.rs` and `name` in
 /// `run.rs` of the engine give it. `None` for every other line: a new engine can have lines that nobody has looked at.
-fn harmless(text: &str) -> Option<&str> {
-    const AGAIN: &str = "Planning again.";
+/// A text that was typed is left out, since it can come from the clipboard, a chat or another app.
+fn harmless(text: &str) -> Option<String> {
     if text.starts_with("Planning again: ") {
-        return Some(AGAIN);
+        return Some("Planning again.".into());
     }
     if let Some(steps) = text.strip_prefix("Planned ") {
         let count = steps
             .strip_suffix(" steps")
             .or(steps.strip_suffix(" step"))?;
-        return is_number(count).then_some(text);
+        return is_number(count).then(|| text.into());
     }
     let did = text.strip_prefix("Did: ")?;
+    // The words of the app.
+    let did = did.split(" (then the app said \"").next().unwrap_or(did);
     // What it looks for is in the words of the model.
-    let (did, shown) = match did.split_once(", looking for \"") {
-        Some((scroll, _)) if scroll.starts_with("scroll ") => {
-            (scroll, &text[..text.len() - did.len() + scroll.len()])
-        }
-        _ => (did, text),
+    let did = match did.split_once(", looking for \"") {
+        Some((scroll, _)) if scroll.starts_with("scroll ") => scroll,
+        _ => did,
     };
-    let did = [" (nothing visible changed)", " (this only selected it)"]
+    let (did, after) = [" (nothing visible changed)", " (this only selected it)"]
         .iter()
-        .find_map(|after| did.strip_suffix(after))
-        .unwrap_or(did);
-    let did = [
+        .find_map(|after| Some((did.strip_suffix(after)?, *after)))
+        .unwrap_or((did, ""));
+    let (before, did) = [
         "closed a pop-up: ",
         "refused notifications: ",
         "the text was gone, so again: ",
     ]
     .iter()
-    .find_map(|before| did.strip_prefix(before))
-    .unwrap_or(did);
-    is_action(did).then_some(shown)
+    .find_map(|before| Some((*before, did.strip_prefix(before)?)))
+    .unwrap_or(("", did));
+    let shown = without_text(did).or_else(|| is_action(did).then(|| did.into()))?;
+    Some(format!("Did: {before}{shown}{after}"))
+}
+
+/// What was done with a text, without the text. The last place that fits counts, so that no part of the text is taken for
+/// the box.
+fn without_text(did: &str) -> Option<String> {
+    let (verb, between, fits): (_, _, fn(&str) -> bool) = match did.split_once(' ')?.0 {
+        "type" => ("type", " into ", |to| to == "a text box" || is_quoted(to)),
+        "share" => ("share", " to ", is_app),
+        _ => return None,
+    };
+    let (text, to) = did[verb.len() + 1..].rsplit_once(between)?;
+    (is_quoted(text) && fits(to)).then(|| format!("{verb} a text{between}{to}"))
 }
 
 fn is_action(did: &str) -> bool {
@@ -1194,17 +1209,13 @@ fn is_action(did: &str) -> bool {
             .split_once(',')
             .is_some_and(|(x, y)| is_number(x) && is_number(y));
     }
-    let two = |rest: &str, between: &str, second: fn(&str) -> bool| {
-        rest.match_indices(between)
-            .any(|(at, _)| is_element(&rest[..at]) && second(&rest[at + between.len()..]))
-    };
     let Some((verb, rest)) = did.split_once(' ') else {
         return false;
     };
     match verb {
-        "drag" => two(rest, " to ", is_element),
-        "type" => two(rest, " into ", |to| to == "a text box" || is_quoted(to)),
-        "share" => two(rest, " to ", is_app),
+        "drag" => rest
+            .match_indices(" to ")
+            .any(|(at, to)| is_element(&rest[..at]) && is_element(&rest[at + to.len()..])),
         "press" => !rest.contains(char::is_whitespace),
         "scroll" => matches!(rest, "up" | "down" | "left" | "right"),
         "hide" => rest == "the keyboard",
@@ -1218,6 +1229,10 @@ fn is_quoted(text: &str) -> bool {
 }
 
 fn is_element(text: &str) -> bool {
+    // Then it tells what the microphone heard.
+    if text.contains("\" and record this: ") {
+        return false;
+    }
     let area = |rest: &str| {
         let (kind, area) = rest.split_once(" at [")?;
         let numbers = area.strip_suffix(']')?;
@@ -1871,6 +1886,9 @@ pub(crate) mod tests {
             "owner",
             "It seems",
             "another window",
+            "standing permission",
+            "whatever text is there",
+            "Buy milk\" into",
         ]
         .map(String::from)
         .to_vec();
@@ -1903,7 +1921,7 @@ pub(crate) mod tests {
             agent.extend(said(&effects, "a"));
             phone.extend(said(&effects, "p"));
         }
-        assert_eq!(goals, 3);
+        assert_eq!(goals, 5);
         let mut shown = vec![];
         agent.iter().for_each(|m| texts(m, &mut shown));
         for secret in &secrets {
@@ -1914,15 +1932,39 @@ pub(crate) mod tests {
             (count(&agent, "question"), count(&phone, "question")),
             (0, 4)
         );
-        assert_eq!((count(&agent, "result"), count(&phone, "result")), (3, 3));
+        assert_eq!((count(&agent, "result"), count(&phone, "result")), (5, 5));
         // And it still learns what happens.
         assert!(shown.iter().any(|s| s == "Did: open notes"));
         assert!(shown.iter().any(|s| s == "Planning again."));
         assert!(shown
             .iter()
-            .any(|s| s.starts_with("The note Meeting is shared")));
-        assert_eq!(agent.iter().filter(|m| m["ok"] == true).count(), 2);
+            .any(|s| s.starts_with("The note Meeting is open")));
+        assert!(shown
+            .iter()
+            .any(|s| s == "Did: type a text into \"Title / Title\""));
+        assert_eq!(agent.iter().filter(|m| m["ok"] == true).count(), 4);
         assert_eq!(agent.iter().filter(|m| m["state"] == "waiting").count(), 4);
+    }
+
+    #[test]
+    fn an_offer_to_allow_for_good_changes_nothing_for_now() {
+        let asked = |ask: &Value| {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            (c.engine_event(ask), c)
+        };
+        let plain = approval("q1");
+        let mut offer = plain.clone();
+        offer["always"] = json!({ "text": "tap \"Send\" in notes, whatever text is there" });
+        let (effects, mut c) = asked(&offer);
+        assert_eq!(effects, asked(&plain).0);
+        let always = message("approve", json!({ "question": "q1", "decision": "always" }));
+        assert!(to_engine(&c.incoming("p", &always)).is_empty());
+        let once = message("approve", json!({ "question": "q1", "decision": "once" }));
+        assert_eq!(
+            to_engine(&c.incoming("p", &once)),
+            [&json!({ "t": "approve", "id": "q1", "decision": "once" })]
+        );
     }
 
     #[test]
@@ -2630,23 +2672,52 @@ pub(crate) mod tests {
             "Did: right-click the unnamed button at [1, 20, 3, 4]",
             "Did: point at \"File\"",
             "Did: drag \"a\" to the unnamed image at [-1, 2, 3, 4]",
-            "Did: type \"rina@example.com\" into \"Email address / Email address\"",
-            "Did: type \"x\" into a text box",
             "Did: press ctrl+s",
             "Did: tap the point 10,20",
             "Did: scroll down",
             "Did: hide the keyboard",
-            "Did: share \"Hello\" to com.example.app",
             "Did: closed a pop-up: tap \"Close\"",
             "Did: refused notifications: tap \"Don't allow\"",
-            "Did: the text was gone, so again: type \"x\" into \"To\"",
         ] {
             assert_eq!(shown(text).as_deref(), Some(text));
         }
-        assert_eq!(
-            shown("Did: scroll down, looking for \"the one\"").as_deref(),
-            Some("Did: scroll down")
-        );
+        // What was typed can be from the clipboard, a chat or another app, and an app's message is from the app.
+        for (text, part) in [
+            (
+                "Did: scroll down, looking for \"the one\"",
+                "Did: scroll down",
+            ),
+            (
+                "Did: type \"rina@example.com\" into \"Email address / Email address\"",
+                "Did: type a text into \"Email address / Email address\"",
+            ),
+            (
+                "Did: type \"x\" into a text box",
+                "Did: type a text into a text box",
+            ),
+            (
+                "Did: type \"my password\" into \"or\" into \"To\"",
+                "Did: type a text into \"To\"",
+            ),
+            (
+                "Did: the text was gone, so again: type \"x\" into \"To\"",
+                "Did: the text was gone, so again: type a text into \"To\"",
+            ),
+            (
+                "Did: share \"Hello\" to com.example.app",
+                "Did: share a text to com.example.app",
+            ),
+            (
+                "Did: tap \"Save\" (then the app said \"Saved for Rina\")",
+                "Did: tap \"Save\"",
+            ),
+            (
+                "Did: scroll down (then the app said \"tap \"x\"\")",
+                "Did: scroll down",
+            ),
+        ] {
+            assert_eq!(shown(text).as_deref(), Some(part));
+        }
         for text in [
             "Planning again: Before this: tap \"Send\". It seems that a part of the goal is still missing",
             "Planning again: The owner dealt with a sign-in or security check.",
@@ -2659,6 +2730,7 @@ pub(crate) mod tests {
             "Asks you: tap \"Send\"",
             "Needs you: sign in",
             "You allowed: tap \"Send\"",
+            "By your standing permission: tap \"Save\"",
             "The approval no longer counts: the screen changed",
             "Not done: x",
             "Waiting: the person uses the mouse",
@@ -2667,6 +2739,8 @@ pub(crate) mod tests {
             "Done: x",
             "Stopped: the owner did not approve: tap \"Send\"",
             "Did: tap \"Send\" (approved by the owner)",
+            "Did: tap \"Save\" (approved by the owner in a standing permission)",
+            "Did: tap \"Save\" (approved by the owner) (then the app said \"Saved\")",
             "Did: open notes (approved by the owner)",
             "Did: open notes, which the person allowed",
             "Did: press ctrl+s after the person said yes",
@@ -2674,6 +2748,22 @@ pub(crate) mod tests {
             "Did: tap \"Send\" because the person agreed",
             "Did: checked: the mail was sent",
             "Did: picked from the owner's folders and put on the computer: x.jpg",
+            "Did: asked the owner \"Which one?\"; answer: \"the red one\"",
+            "Did: wrote the message to Rina: \"See you at 8\"; it is in the message box, not sent yet",
+            "Did: listened to the voice message; the words are given separately",
+            "Did: tap \"Mic\" and record this: a computer's voice says: \"Hello\"",
+            "Did: hold \"Mic\" and record this: a computer's voice says: \"Hello\"",
+            "Did: opened the notification \"Rina\" of com.example.app",
+            "Did: copied {copied1}: \"Jl. Example 1\"",
+            "Did: wrote the caption: \"Hello\"",
+            "Did: the phone's cameras see this now: a.jpg",
+            "Did: switch Wi-Fi on (approved by the owner)",
+            "Did: set \"Volume\" to 30",
+            "Did: watched 3 posts",
+            "Did: listened to \"Song\": it fits 80%, singing 10%",
+            "Did: sent 1 of 2 watched posts to sheet, for \"offers\"",
+            "Did: seen in the picture, but not proven: the mail was sent",
+            "notes was on screen instead of mail (it closed, crashed or was left), so it was opened again",
             "Did: a thing of a later version",
             "Goal: something else",
             "Did: hide",

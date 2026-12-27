@@ -991,6 +991,7 @@ mod tests {
             rules.remove("apps");
             rules.remove("links");
         }
+        crate::cu_settings::tests::nothing_is_remembered(&mut ours);
         assert_eq!(ours, example);
     }
 

@@ -9,9 +9,13 @@ export type Plan6FieldKind = 'text' | 'email' | 'password' | 'otp';
 export interface Plan6Field { x: number; y: number; w: number; h: number; kind: Plan6FieldKind }
 export interface Plan6App { name: string; allowed: boolean; commands: boolean }
 
+/** `from` is the id the app gave with the goal, null for the person's own. */
+export interface Plan6Permit { id: number; from: string | null; text: string; most: number; today: number }
+
 export type Plan6ToApp =
   | { t: 'status'; protocol: number; state: Plan6State; device: Plan6Device; goal: string | null; paused: boolean; watching: boolean; takeover: boolean }
-  | { t: 'approve_request'; id: string; text: string; details: string; seconds: number; picture?: string }
+  | { t: 'approve_request'; id: string; text: string; details: string; seconds: number; picture?: string; always?: { text: string } }
+  | { t: 'permits'; permits: Plan6Permit[] }
   | { t: 'needs_you'; id: string; kind: 'question' | 'takeover'; text: string; seconds: number }
   | { t: 'closed'; id: string; how: Plan6Closed }
   | { t: 'activity'; at: number; text: string }
@@ -24,8 +28,12 @@ export type Plan6ToApp =
 
 /** Only Rust sends `quit`. */
 export type AppToPlan6 =
-  | { t: 'goal'; goal: string }
+  | { t: 'goal'; goal: string; from?: string }
   | { t: 'approve'; id: string; decision: 'once' | 'deny' }
+  | { t: 'approve'; id: string; decision: 'always'; most?: number }
+  | { t: 'permits' }
+  | { t: 'permit_remove'; id: number }
+  | { t: 'permits_forget'; from: string }
   | { t: 'needs_you_answer'; id: string; text: string }
   | { t: 'needs_you_answer'; id: string; outcome: 'done' | 'cant_solve' }
   | { t: 'stop_agent' | 'pause' | 'resume' | 'takeover' | 'apps' | 'quit' }
@@ -52,7 +60,8 @@ const kind = of('text', 'email', 'password', 'otp');
 const field = obj({ x: num, y: num, w: num, h: num, kind });
 const SHAPES: Record<Plan6ToApp['t'], Test> = {
   status: obj({ protocol: num, state: of('ready', 'agent', 'needs_you', 'offline'), device: of('android', 'linux', 'macos', 'windows'), goal: or(str, of(null)), paused: bool, watching: bool, takeover: bool }),
-  approve_request: obj({ id, text: str, details: str, seconds: num, picture: or(str, missing) }),
+  approve_request: obj({ id, text: str, details: str, seconds: num, picture: or(str, missing), always: or(obj({ text: str }), missing) }),
+  permits: obj({ permits: list(obj({ id: num, from: or(str, of(null)), text: str, most: num, today: num })) }),
   needs_you: obj({ id, kind: of('question', 'takeover'), text: str, seconds: num }),
   closed: obj({ id, how: of('answered', 'resolved', 'cancelled', 'timed_out') }),
   activity: obj({ at: num, text: str }),
