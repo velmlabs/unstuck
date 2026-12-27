@@ -13,6 +13,15 @@ export interface CuDevice {
   max_steps: number;
   max_dollars: number;
   enabled: boolean;
+  /** Only of a phone, and only to show: Rust takes no folder from here. */
+  storage?: CuStorage;
+}
+
+export interface CuStorage {
+  /** `here` is the full path of the folder that is the same as `on_phone`. */
+  shared: { on: boolean; here: string; on_phone: string; cloud: string | null } | null;
+  /** `cloud` is the name of the service that keeps the folder in step with its servers. */
+  media: { folder: string; cloud: string | null }[];
 }
 
 /** The serial is only for `addPhone`: a phone that is added already comes without it. */

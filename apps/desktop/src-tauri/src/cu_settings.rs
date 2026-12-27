@@ -14,6 +14,7 @@ use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
 use crate::cu_devices;
 use crate::cu_link;
 use crate::cu_permits;
+use crate::cu_storage::Checked;
 use crate::secrets::{is_model_key_name, SecretsState, MODEL_KEY_NAME_RULE};
 use crate::sidecar::QUIT_TIMEOUT;
 
@@ -25,6 +26,10 @@ const PROGRAM: &str = if cfg!(windows) { "plan6.exe" } else { "plan6" };
 const PROGRAM_VARIABLE: &str = "UNSTUCK_PLAN6_BIN";
 /// Seconds that the mouse and keyboard have to be left alone before the agent goes on.
 const QUIET: u32 = 5;
+/// So many of the newest photos and videos in the media folders are looked through.
+const NEWEST: u32 = 100;
+/// Larger files are not copied.
+const MOST_MB: u32 = 500;
 /// This app, as a person or the system may call it (its program is `unstuck-desktop`). In here the agent could answer
 /// its own questions.
 const OWN_NAMES: [&str; 3] = ["Unstuck", "Unstuck Desktop", "unstuck-desktop"];
@@ -251,6 +256,8 @@ struct EngineSettings<'a> {
     phone: Option<EnginePhone<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     desktop: Option<EngineDesktop>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<EngineFiles<'a>>,
     planner: &'a ModelRef,
     decider: ModelRef,
     memory: EngineMemory,
@@ -276,6 +283,21 @@ struct EngineDesktop {
     quiet: u32,
 }
 
+/// Either what the agent may choose from, or what is copied.
+#[derive(Default, Serialize)]
+struct EngineFiles<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder: Option<&'a str>,
+    /// In `folder` and on the phone. Written also when it is empty: the engine has a folder of its own for this.
+    folders: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_mb: Option<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    from: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    newest: Option<u32>,
+}
+
 #[derive(Serialize)]
 struct EngineRules<'a> {
     apps: &'a [String],
@@ -293,7 +315,8 @@ pub fn write_plan6_toml(
     if !matches!(platform, "macos" | "windows" | "linux") {
         return Err(format!("Computer use does not work on {platform}."));
     }
-    write_engine_settings(settings, &engine_dir(data_dir, HERE), &Target::Here)
+    let (folder, nothing) = (engine_dir(data_dir, HERE), Checked::default());
+    write_engine_settings(settings, &folder, &Target::Here, &nothing)
 }
 
 /// What an engine works on.
@@ -306,12 +329,63 @@ pub(crate) enum Target<'a> {
     },
 }
 
+/// Writes `copy.toml`, for the program that copies the shared folder, and returns where it is. `None` when nothing is
+/// shared.
+#[cfg_attr(not(test), expect(dead_code, reason = "nothing copies yet"))]
+pub(crate) fn write_copy_settings(
+    settings: &CuSettings,
+    engine_dir: &Path,
+    target: &Target,
+    storage: &Checked,
+) -> Result<Option<PathBuf>, String> {
+    let Some(shared) = storage.shared.as_ref().filter(|shared| shared.on) else {
+        return Ok(None);
+    };
+    let files = EngineFiles {
+        folder: Some(text(&shared.parent)?),
+        folders: vec![&shared.on_phone],
+        max_mb: Some(MOST_MB),
+        ..EngineFiles::default()
+    };
+    let file = engine_dir.join("copy.toml");
+    // The engine holds a lock in its own `runs` for as long as it runs. What was copied is noted in here, so it also
+    // stays when the logs are deleted.
+    write_settings(
+        &file,
+        settings,
+        &engine_dir.join("copy"),
+        target,
+        Some(files),
+    )?;
+    Ok(Some(file))
+}
+
 /// Writes `plan6.toml` in the folder of a device and returns where it is.
 pub(crate) fn write_engine_settings(
     settings: &CuSettings,
     engine_dir: &Path,
     target: &Target,
+    storage: &Checked,
 ) -> Result<PathBuf, String> {
+    let from = storage.media.iter().map(|folder| text(folder));
+    let from = from.collect::<Result<Vec<_>, _>>()?;
+    let files = (!from.is_empty()).then(|| EngineFiles {
+        from,
+        newest: Some(NEWEST),
+        ..EngineFiles::default()
+    });
+    let file = engine_dir.join("plan6.toml");
+    write_settings(&file, settings, &runs_dir(engine_dir), target, files)?;
+    Ok(file)
+}
+
+fn write_settings(
+    file: &Path,
+    settings: &CuSettings,
+    runs: &Path,
+    target: &Target,
+    files: Option<EngineFiles>,
+) -> Result<(), String> {
     settings.check()?;
     let none = [NO_APP_PLACEHOLDER.to_string()];
     let apps = if settings.apps.is_empty() {
@@ -337,12 +411,12 @@ pub(crate) fn write_engine_settings(
             None,
         ),
     };
-    let runs = runs_dir(engine_dir);
     let toml = toml::to_string(&EngineSettings {
-        runs: text(&runs)?,
+        runs: text(runs)?,
         driver,
         phone,
         desktop,
+        files,
         planner: &settings.planner,
         decider: ModelRef {
             api: None,
@@ -357,9 +431,7 @@ pub(crate) fn write_engine_settings(
         },
     })
     .map_err(|e| e.to_string())?;
-    let file = engine_dir.join("plan6.toml");
-    write(&file, &toml)?;
-    Ok(file)
+    write(file, &toml)
 }
 
 /// The engine: the program that `UNSTUCK_PLAN6_BIN` names, or else the one in `resource_dir`, the folder of the app's

@@ -42,3 +42,6 @@ tauri = { version = "2", features = ["test"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 keyring = { version = "3", features = ["windows-native", "sync-secret-service"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+xattr = "1"

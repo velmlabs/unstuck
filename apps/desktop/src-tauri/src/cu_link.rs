@@ -521,9 +521,13 @@ fn serve(
 pub(crate) mod tests {
     use super::*;
     use crate::computer_use::{tell, CuSpawn};
+    use crate::cu_devices::cu_devices;
+    use crate::cu_devices::tests::{save_phone, save_storage};
     use crate::cu_remote::tests::{approval, goal, message, with_id, AGENT, PHONE};
     use crate::cu_remote::PausedBy;
+    use crate::cu_storage::Storage;
     use crate::secrets::tests::with_own_relay;
+    use crate::test_app::{stand_in, until, TestApp};
     use tauri::Listener;
 
     pub const PATIENCE: Duration = Duration::from_secs(20);
@@ -1044,6 +1048,67 @@ pub(crate) mod tests {
         assert!(app.state::<CuRemote>().lock(&engine).pause.is_none());
         switched(app, false);
         engine.stop(PATIENCE);
+    }
+
+    /// The folders of a phone are for the person at this computer. What a paired agent or phone and the cloud get goes
+    /// through `waiting`.
+    #[test]
+    fn no_folder_of_a_phone_leaves_this_computer() {
+        if !has_node() {
+            return;
+        }
+        const DEVICE: &str = "phone-0000000a";
+        let app = TestApp::new("folders");
+        save_phone(&app.data_dir, DEVICE, true);
+        let storage = Storage {
+            shared: None,
+            media: vec!["/secret-folder".into()],
+        };
+        save_storage(&app.data_dir, DEVICE, storage);
+        let remote = app.state::<CuRemote>();
+        let waiting = remote.waiting.lock().unwrap().take().unwrap();
+        let engines = app.state::<CuEngines>();
+        switched(&app, true);
+        engines.start(&app, HERE, "This computer", stand_in());
+        engines.start(&app, DEVICE, "Phone", stand_in());
+        until("both are ready", || {
+            let said = engines.snapshot(&remote);
+            said.iter().filter(|ev| ev["state"] == "ready").count() == 2
+        });
+        for (session, device, kind) in [("a", AGENT, "agent"), ("p", PHONE, "phone")] {
+            sidecar_said(
+                &app,
+                &json!({ "t": "cu_open", "sessionId": session, "deviceId": device, "kind": kind, "name": "x" }),
+            );
+        }
+        // As when the drive of the folder is not connected.
+        engines.not_started(&app, DEVICE, "Phone", "/secret-folder is not there");
+        sidecar_said(
+            &app,
+            &json!({ "t": "cu_in", "sessionId": "a", "m": goal("goal-0001") }),
+        );
+        let mut lines = vec![];
+        let mut refused = false;
+        while !refused {
+            match waiting.recv_timeout(PATIENCE).expect("an answer") {
+                Later::Line(line) => lines.push(line.to_string()),
+                Later::Start(first) => {
+                    remote.send_goal(&here(&app), &first, Ok(None));
+                    // Another one is refused, which is the last answer of this test.
+                    let second = json!({ "t": "cu_in", "sessionId": "a", "m": goal("goal-0002") });
+                    sidecar_said(&app, &second);
+                }
+                _ => {}
+            }
+            refused = lines.iter().any(|line| line.contains("goal-0002"));
+        }
+        assert!(lines.iter().any(|line| line.contains(r#""sessionId":"p""#)));
+        assert!(!lines.concat().contains("secret-folder"), "{lines:?}");
+        // The person sees it on the page.
+        let shown = engines.snapshot(&remote);
+        assert!(json!(shown).to_string().contains("secret-folder"));
+        let devices = tauri::async_runtime::block_on(cu_devices(app.clone())).unwrap();
+        assert!(json!(devices).to_string().contains("secret-folder"));
     }
 
     #[test]

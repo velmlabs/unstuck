@@ -245,6 +245,7 @@ jobs:
         if: runner.os == 'Windows'
         # It has never run, so it may not hold up a release. Remove this line after the first green run.
         continue-on-error: true
+        timeout-minutes: 15
         shell: pwsh
         working-directory: apps/desktop/src-tauri
         run: |

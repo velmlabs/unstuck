@@ -5,6 +5,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::net::Ipv6Addr;
+use std::ops::Deref;
 use std::path::{is_separator, Path, PathBuf};
 
 use icu_normalizer::ComposingNormalizerBorrowed;
@@ -14,10 +15,13 @@ const HOLDS_MORE: &str = "This folder cannot be shared: it holds more than you m
 const KEYS: &str = "This folder cannot be shared: programs keep passwords and keys there.";
 const NO_PATH: &str = "This is not the full path of a folder. Choose the folder again.";
 const NO_FOLDER: &str = "This folder cannot be opened. Choose another folder.";
+const MOVED: &str = "The shared folder is a link to another place now. Choose the folder again.";
 const NETWORK: &str = "This network path leads to a whole drive or back to this computer. Choose the folder where it really is.";
 const TWICE: &str =
     "Another phone already uses this folder, or one inside or around it. Choose another folder.";
 const PHONE_FOLDER: &str = "The folder on the phone can have plain letters, digits, spaces, - and _ in its name, and at most three levels, such as DCIM/Camera. It cannot be Android or a name that Windows keeps for itself.";
+/// In the home folder, with a folder for each phone.
+const OFFERED: &str = "Unstuck";
 /// Of one name. The systems allow 255, and some of them count other units.
 const MOST_BYTES: usize = 100;
 /// So many levels below a chosen folder are searched for home folders, as in `Backup/C/Users/me`.
@@ -52,6 +56,61 @@ impl Shared {
         let mut here = self.parent.clone();
         here.extend(self.on_phone.split('/'));
         here
+    }
+}
+
+/// Folders that were checked just now, as real paths. Only these are written for the engine.
+#[derive(Debug, Default, PartialEq)]
+pub struct Checked(Storage);
+
+impl Deref for Checked {
+    type Target = Storage;
+
+    fn deref(&self) -> &Storage {
+        &self.0
+    }
+}
+
+impl Storage {
+    /// Checks all folders that are in use. Makes none, and says which one is gone. Not for the main thread.
+    pub fn check(&self, places: &Places) -> Result<Checked, String> {
+        let mut checked = self.clone();
+        if let Some(shared) = checked.shared.as_mut().filter(|shared| shared.on) {
+            check_phone_folder(&shared.on_phone)?;
+            shared.parent = check_there(&shared.parent, places)?;
+            // The engine is told the parent and the name, so what is in between may lead nowhere else.
+            let here = shared.here();
+            if parts_here(&check_folder(&here, places)?) != parts_here(&here) {
+                return Err(MOVED.into());
+            }
+        }
+        for folder in &mut checked.media {
+            *folder = check_there(folder, places)?;
+        }
+        Ok(Checked(checked))
+    }
+}
+
+/// Makes the folder that is offered first, and no other one: a folder that the person chose may be on a drive that is
+/// not connected. For the moment when sharing is turned on.
+pub fn make_default(shared: &Shared, places: &Places) -> Result<(), String> {
+    let real = |path: &Path| follow(path).ok().map(|(_, real)| real);
+    let around = shared.parent.parent().and_then(real);
+    if around.is_none() || around != real(&places.home.join(OFFERED)) {
+        return Ok(());
+    }
+    check_folder(&shared.here(), places)?;
+    fs::create_dir_all(&shared.parent).map_err(|_| "The shared folder could not be made.".into())
+}
+
+/// `check_folder` for one that has to be there.
+fn check_there(folder: &Path, places: &Places) -> Result<PathBuf, String> {
+    match fs::metadata(folder) {
+        Err(e) if e.kind() != ErrorKind::PermissionDenied => Err(format!(
+            "The folder {} is not there. Is its drive connected?",
+            folder.display()
+        )),
+        _ => check_folder(folder, places),
     }
 }
 
@@ -335,17 +394,19 @@ fn is_in_cloud_drive(names: &[String], system: System) -> bool {
     system == System::Mac && names.len() > 3 && is_drive
 }
 
-/// The name to show for a folder that a cloud service keeps in step with its servers.
+/// The name to show for a folder that a cloud service keeps in step with its servers. A guess: one with a name of its own
+/// is not noticed.
 pub fn cloud_of(folder: &Path, places: &Places) -> Option<String> {
     let real = |path: &Path| follow(path).map_or(path.to_path_buf(), |(_, real)| real);
-    let [folder, home] = [folder, &places.home].map(|path| parts_here(&real(path)));
-    cloud_name(&folder, &home, HERE).map(String::from)
+    let (folder, home) = (parts_here(&real(folder)), real(&places.home));
+    cloud_name(&folder, &parts_here(&home), HERE)
+        .or_else(|| cloud_by_attribute(&folder, &home, HERE, attribute))
+        .map(String::from)
 }
 
 /// Never the name of the account, which is part of some of the folders' names. On paths from `parts`.
 fn cloud_name(folder: &[String], home: &[String], system: System) -> Option<&'static str> {
-    let names = folder.strip_prefix(home)?;
-    let names: Vec<_> = names.iter().map(|name| without_capitals(name)).collect();
+    let names = folder.strip_prefix(home).unwrap_or_default();
     let at = |level: usize| names.get(level).map_or("", String::as_str);
     if system == System::Mac && at(0) == "library" {
         return match at(1) {
@@ -359,13 +420,56 @@ fn cloud_name(folder: &[String], home: &[String], system: System) -> Option<&'st
             _ => None,
         };
     }
-    match at(0) {
+    // The first part can be a server with the name of what it shares.
+    let (drive, names) = folder.split_first()?;
+    let share = drive.rsplit('\\').next();
+    let mut names = share.into_iter().chain(names.iter().map(String::as_str));
+    names.find_map(|name| match without_capitals(name).as_str() {
         "dropbox" => Some("Dropbox"),
         "google drive" => Some("Google Drive"),
         "iclouddrive" => Some("iCloud Drive"),
-        name if name == "onedrive" || name.starts_with("onedrive - ") => Some("OneDrive"),
+        "onedrive" => Some("OneDrive"),
+        name if name.starts_with("onedrive - ") => Some("OneDrive"),
+        name if name.starts_with("dropbox (") && name.ends_with(')') => Some("Dropbox"),
         _ => None,
+    })
+}
+
+/// A Mac can keep Desktop and Documents in iCloud while they stay where they are. As far as is known it then marks both:
+/// up to macOS 14 with the first attribute, later with the second, which names the service. Apple documents neither.
+fn cloud_by_attribute(
+    folder: &[String],
+    home: &Path,
+    system: System,
+    read: impl Fn(&Path, &str) -> Option<Vec<u8>>,
+) -> Option<&'static str> {
+    let names = folder.strip_prefix(&*parts(&home.to_string_lossy(), system))?;
+    let marked = match names.first()?.as_str() {
+        "desktop" => home.join("Desktop"),
+        "documents" => home.join("Documents"),
+        _ => return None,
+    };
+    if system != System::Mac {
+        return None;
     }
+    if read(&marked, "com.apple.icloud.desktop").is_some() {
+        return Some("iCloud Drive");
+    }
+    let service = read(&marked, "com.apple.file-provider-domain-id")?;
+    if service.starts_with(b"com.apple.CloudDocs.") {
+        return Some("iCloud Drive");
+    }
+    Some("a cloud service")
+}
+
+#[cfg(target_os = "macos")]
+fn attribute(folder: &Path, name: &str) -> Option<Vec<u8>> {
+    xattr::get(folder, name).ok()?
+}
+
+#[cfg(not(target_os = "macos"))]
+fn attribute(_: &Path, _: &str) -> Option<Vec<u8>> {
+    None
 }
 
 /// Names in the home folder. Flatpak's `.var` is hidden, so it needs no name here.
@@ -560,7 +664,7 @@ pub fn default_shared(home: &Path, device_name: &str) -> Shared {
     };
     Shared {
         on: false,
-        parent: home.join("Unstuck").join(name),
+        parent: home.join(OFFERED).join(name),
         on_phone: "Unstuck".into(),
     }
 }
@@ -1102,19 +1206,79 @@ mod tests {
                 ("Google Drive/x", Some("Google Drive")),
                 ("iCloudDrive/x", Some("iCloud Drive")),
                 ("Pictures", None),
-                ("Pictures/Dropbox", None),
+                ("Dropbox (Acme)/Photos", Some("Dropbox")),
+                ("Work/onedrive - acme/Photos", Some("OneDrive")),
+                ("Pictures/Dropbox", Some("Dropbox")),
                 ("OneDriver", None),
+                ("OneDrive-old", None),
                 ("Dropbox photos", None),
+                ("Dropbox (old", None),
+                ("My Google Drive", None),
             ] {
                 let folder = format!("{home}/{folder}");
                 assert_eq!(named(&folder, home, system), name, "{folder}");
             }
             assert_eq!(named(home, home, system), None);
         }
+        for (folder, name) in [
+            (r"D:\OneDrive", Some("OneDrive")),
+            (r"D:\OneDrive - Acme\Photos", Some("OneDrive")),
+            (r"D:\Data\Dropbox (Acme)\x", Some("Dropbox")),
+            (r"\\nas\Dropbox\x", Some("Dropbox")),
+            (r"\\nas\photos\x", None),
+            (r"D:\Photos", None),
+        ] {
+            assert_eq!(named(folder, r"C:\Users\Me", System::Windows), name);
+        }
         let elsewhere = named("/mnt/Dropbox/x", "/home/me", System::Linux);
-        assert_eq!(elsewhere, None);
-        let not_a_mac = "/home/me/Library/CloudStorage/Dropbox/x";
+        assert_eq!(elsewhere, Some("Dropbox"));
+        let not_a_mac = "/home/me/Library/CloudStorage/x";
         assert_eq!(named(not_a_mac, "/home/me", System::Linux), None);
+    }
+
+    #[test]
+    fn desktop_and_documents_in_icloud_are_known_by_their_attributes() {
+        let old = ("com.apple.icloud.desktop", "x");
+        let new = |value| ("com.apple.file-provider-domain-id", value);
+        let icloud = new("com.apple.CloudDocs.iCloudDriveFileProvider/1C1C");
+        let found = |folder: &str, system, on: &str, (name, value): (&str, &str)| {
+            let read = |path: &Path, asked: &str| {
+                let is_it = path == Path::new("/Users/me").join(on) && asked == name;
+                is_it.then(|| value.as_bytes().to_vec())
+            };
+            let folder = parts(folder, system);
+            cloud_by_attribute(&folder, Path::new("/Users/me"), system, read)
+        };
+        for on in ["Desktop", "Documents"] {
+            for folder in [on.to_string(), format!("{on}/Photos/2026")] {
+                let folder = format!("/Users/me/{folder}");
+                for sign in [old, icloud] {
+                    let name = found(&folder, System::Mac, on, sign);
+                    assert_eq!(name, Some("iCloud Drive"), "{folder}");
+                    assert_eq!(found(&folder, System::Linux, on, sign), None);
+                }
+                let other = found(&folder, System::Mac, on, new("com.example.files/1"));
+                assert_eq!(other, Some("a cloud service"));
+                let nothing = found(&folder, System::Mac, on, ("com.apple.other", "x"));
+                assert_eq!(nothing, None);
+            }
+        }
+        for folder in ["/Users/me/Pictures", "/Users/me", "/Volumes/a/Desktop"] {
+            assert_eq!(found(folder, System::Mac, "Desktop", icloud), None);
+        }
+        // The other one of the two.
+        let documents = found("/Users/me/Documents", System::Mac, "Desktop", icloud);
+        assert_eq!(documents, None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn attributes_of_a_folder_can_be_read() {
+        let computer = Computer::new("attributes");
+        let folder = computer.home("Desktop");
+        assert_eq!(attribute(&folder, "sh.unstuck.test"), None);
+        xattr::set(&folder, "sh.unstuck.test", b"yes").unwrap();
+        assert_eq!(attribute(&folder, "sh.unstuck.test"), Some(b"yes".into()));
     }
 
     #[test]
@@ -1705,5 +1869,143 @@ mod tests {
         };
         let text = serde_json::to_string(&some).unwrap();
         assert_eq!(serde_json::from_str::<Storage>(&text).unwrap(), some);
+    }
+
+    fn gone(folder: &Path) -> String {
+        let folder = folder.display();
+        format!("The folder {folder} is not there. Is its drive connected?")
+    }
+
+    fn checked(computer: &Computer, storage: &Storage) -> Result<Storage, String> {
+        let checked = storage.check(&computer.places);
+        checked.map(|checked| Storage::clone(&checked))
+    }
+
+    #[test]
+    fn a_missing_folder_is_said_and_not_made() {
+        let computer = Computer::new("missing");
+        let there = computer.home("Pictures");
+        let missing = computer.root.join("drive/Photos");
+        let sharing = Storage {
+            shared: Some(shared(&missing, "Unstuck")),
+            media: vec![there.clone()],
+        };
+        assert_eq!(checked(&computer, &sharing), Err(gone(&missing)));
+        let choosing = Storage {
+            shared: None,
+            media: vec![there.clone(), missing.clone()],
+        };
+        assert_eq!(checked(&computer, &choosing), Err(gone(&missing)));
+        // Chosen by the person, so turning it on does not make it either.
+        assert_eq!(
+            make_default(&shared(&missing, "x"), &computer.places),
+            Ok(())
+        );
+        assert!(!computer.root.join("drive").exists());
+
+        // The engine makes the one inside.
+        let fine = Storage {
+            shared: Some(shared(&there, "DCIM/Camera")),
+            media: vec![],
+        };
+        assert_eq!(checked(&computer, &fine), Ok(fine));
+        assert!(!there.join("DCIM").exists());
+        // While it is off it is not used.
+        let mut off = shared(&missing, "Unstuck");
+        off.on = false;
+        let off = Storage {
+            shared: Some(off),
+            media: vec![],
+        };
+        assert_eq!(checked(&computer, &off), Ok(off));
+    }
+
+    #[test]
+    fn the_folder_that_is_offered_first_is_made_when_sharing_is_turned_on() {
+        let computer = Computer::new("first");
+        let offered = default_shared(&computer.places.home, "Pixel 7");
+        let on = Storage {
+            shared: Some(Shared {
+                on: true,
+                ..offered.clone()
+            }),
+            media: vec![],
+        };
+        assert_eq!(checked(&computer, &on), Err(gone(&offered.parent)));
+        assert!(!offered.parent.exists());
+        make_default(&offered, &computer.places).unwrap();
+        assert!(offered.parent.is_dir());
+        assert_eq!(checked(&computer, &on), Ok(on));
+        // Again does no harm.
+        make_default(&offered, &computer.places).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_that_is_offered_first_is_not_made_among_keys() {
+        let computer = Computer::new("first link");
+        let ssh = computer.home(".ssh");
+        std::os::unix::fs::symlink(&ssh, computer.places.home.join("Unstuck")).unwrap();
+        let offered = default_shared(&computer.places.home, "Pixel 7");
+        let made = make_default(&offered, &computer.places);
+        assert_eq!(made, Err(KEYS.into()));
+        assert_eq!(fs::read_dir(ssh).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn every_folder_in_use_is_checked() {
+        let computer = Computer::new("every");
+        let (pictures, ssh) = (computer.home("Pictures"), computer.home(".ssh"));
+        let of = |shared: Option<Shared>, media: &[&PathBuf]| Storage {
+            shared,
+            media: media.iter().map(|folder| folder.to_path_buf()).collect(),
+        };
+        let keys = Err(KEYS.to_string());
+        let none = of(None, &[]);
+        assert_eq!(checked(&computer, &none), Ok(none));
+        let second = of(None, &[&pictures, &ssh]);
+        assert_eq!(checked(&computer, &second), keys);
+        let hidden = of(Some(shared(&ssh, "Unstuck")), &[]);
+        assert_eq!(checked(&computer, &hidden), keys);
+        let home = of(Some(shared(&computer.places.home, "Unstuck")), &[]);
+        assert_eq!(checked(&computer, &home), Err(HOLDS_MORE.into()));
+        // As a changed file could have it.
+        for name in ["Android", "../../.ssh", ""] {
+            let odd = of(Some(shared(&pictures, name)), &[]);
+            assert_eq!(checked(&computer, &odd), Err(PHONE_FOLDER.into()));
+        }
+        let file = pictures.join("cat.jpg");
+        fs::write(&file, "cat").unwrap();
+        let file = of(None, &[&file]);
+        assert_eq!(checked(&computer, &file), Err(NO_FOLDER.into()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_checked_and_written_as_what_they_lead_to() {
+        use std::os::unix::fs::symlink;
+        let computer = Computer::new("written");
+        let (real, ssh) = (computer.home("real"), computer.home(".ssh"));
+        let link = computer.places.home.join("link");
+        symlink(&real, &link).unwrap();
+        let storage = |parent: &Path, media: &Path| Storage {
+            shared: Some(shared(parent, "a/b")),
+            media: vec![media.to_path_buf()],
+        };
+        let used = checked(&computer, &storage(&link, &link));
+        assert_eq!(used, Ok(storage(&real, &real)));
+
+        // The folder with the name on the phone is a link itself. The engine is told only the one that holds it.
+        let elsewhere = computer.home("elsewhere");
+        for (target, error) in [(&ssh, KEYS), (&elsewhere, MOVED)] {
+            symlink(target, real.join("a")).unwrap();
+            let used = checked(&computer, &storage(&real, &elsewhere));
+            assert_eq!(used, Err(error.into()));
+            fs::remove_file(real.join("a")).unwrap();
+        }
+        // Its drive is not connected.
+        fs::remove_dir(&real).unwrap();
+        let used = checked(&computer, &storage(&elsewhere, &link));
+        assert_eq!(used, Err(gone(&link)));
     }
 }
