@@ -355,15 +355,15 @@ impl CuReports {
         lock(&self.0).restarting = false;
     }
 
-    /// For a new start of the program. A goal that waits for that goes on waiting. The windows have seen it in the last
-    /// status, so that is kept for them: the goal can end before the program says a new one.
-    fn clear(&self) {
+    /// For a new start of the program. A goal that waits for that goes on waiting. The windows of a phone
+    /// may have seen it in the last status, so that is kept without it: the goal can end before the program says a new one,
+    /// or have ended just now, and then they are told this one.
+    fn clear(&self, is_phone: bool) {
         let mut kept = lock(&self.0);
         kept.go_offline();
-        let preparing = kept.preparing.take();
         *kept = Kept {
-            status: kept.status.take().filter(|_| preparing.is_some()),
-            preparing,
+            status: kept.status.take().filter(|_| is_phone),
+            preparing: kept.preparing.take(),
             files: kept.files.take(),
             connecting: true,
             ..Kept::default()
@@ -479,7 +479,7 @@ impl ComputerUseManager {
             return false;
         }
         self.stop_run(QUIT_TIMEOUT);
-        self.reports.clear();
+        self.reports.clear(self.folders().is_some());
         let run = Arc::new(Run::default());
         *lock(&self.run) = Some(Arc::clone(&run));
         let reports = Arc::clone(&self.reports);

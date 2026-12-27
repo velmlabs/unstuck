@@ -210,7 +210,7 @@ impl Drop for Waiting {
 }
 
 impl ComputerUseManager {
-    fn folders(&self) -> Option<Arc<Folders>> {
+    pub(super) fn folders(&self) -> Option<Arc<Folders>> {
         lock(&self.folders).clone()
     }
 

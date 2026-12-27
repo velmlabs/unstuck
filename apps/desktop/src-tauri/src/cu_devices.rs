@@ -813,10 +813,12 @@ pub(crate) fn files_of<R: Runtime>(app: &AppHandle<R>, id: &str, name: &str) -> 
 impl<R: Runtime> Files for FilesOf<R> {
     fn start_again(&self, wanted: &dyn Fn() -> bool) -> Result<bool, String> {
         let Self { app, id, name } = self;
-        // First without the lock, since a folder can take seconds to answer. One that does not is known by then.
-        if !wanted() || !media_changed(&places(app)?, id)? {
+        if !wanted() {
             return Ok(false);
         }
+        // Without the lock only so that a folder that does not answer is known by then, and does not hold up others. What
+        // this says does not count: a change that is under way may have written settings that it puts back.
+        let _ = places(app).and_then(|places| media_changed(&places, id));
         app.state::<CuSwitch>().alone(|| {
             // It may have waited long for that.
             if !wanted() {
@@ -832,12 +834,11 @@ impl<R: Runtime> Files for FilesOf<R> {
         if !wanted() {
             return Ok(None);
         }
-        // First without the lock, as in `start_again`.
-        let places = places(&self.app)?;
-        let folders = Phones::load(&places.app_data)?.folders();
-        if shared_of(&folders, &self.id, &places)?.shared.is_none() {
-            return Ok(None);
-        }
+        // As in `start_again`.
+        let _ = places(&self.app).and_then(|places| {
+            let folders = Phones::load(&places.app_data)?.folders();
+            shared_of(&folders, &self.id, &places)
+        });
         // Alone, so that nothing is written into the folder of a phone that is being removed.
         self.app.state::<CuSwitch>().alone(|| {
             if !wanted() {
@@ -2314,24 +2315,31 @@ pub(crate) mod tests {
 
     /// `files_of`, with less patience.
     #[cfg(unix)]
-    struct Impatient(Arc<dyn Files>);
+    struct Impatient {
+        files: Arc<dyn Files>,
+        /// What happens at the moment when a goal ends.
+        at_result: Box<dyn Fn() + Send + Sync>,
+    }
 
     #[cfg(unix)]
     impl Files for Impatient {
         fn start_again(&self, wanted: &dyn Fn() -> bool) -> Result<bool, String> {
-            self.0.start_again(wanted)
+            self.files.start_again(wanted)
         }
 
         fn copy(&self, wanted: &dyn Fn() -> bool) -> Result<Option<CuSpawn>, String> {
-            self.0.copy(wanted)
+            self.files.copy(wanted)
         }
 
         fn tell(&self, ev: &Value) {
-            self.0.tell(ev);
+            if ev["t"] == "result" {
+                (self.at_result)();
+            }
+            self.files.tell(ev);
         }
 
         fn ended_early(&self) {
-            self.0.ended_early();
+            self.files.ended_early();
         }
 
         fn ready_within(&self) -> Duration {
@@ -2364,6 +2372,15 @@ pub(crate) mod tests {
             engines.start(&page.app, PHONE, "Phone", stand_in());
             while page.next("status")["state"] != "ready" {}
             page
+        }
+
+        fn with_files(&self, at_result: impl Fn() + Send + Sync + 'static) {
+            let files = Impatient {
+                files: files_of(&self.app, PHONE, "Phone"),
+                at_result: Box::new(at_result),
+            };
+            let engines = self.app.state::<CuEngines>();
+            engines.with_files(PHONE, Arc::new(files));
         }
 
         fn next(&self, t: &str) -> Value {
@@ -2416,11 +2433,33 @@ pub(crate) mod tests {
         page.is_free();
 
         let page = Page::new("page time", Page::SILENT);
-        let engines = page.app.state::<CuEngines>();
-        let files = Impatient(files_of(&page.app, PHONE, "Phone"));
-        engines.with_files(PHONE, Arc::new(files));
+        page.with_files(|| {});
         page.goal("x");
         assert_eq!(page.is_free()["cancelled"], false);
+
+        // Stop takes the goal, then the engine starts, and only then the windows are told that nothing is under way.
+        let page = Page::new("page race", Page::SILENT);
+        let media = page.app.data_dir.join("media");
+        let storage = Storage {
+            shared: None,
+            media: vec![media.clone()],
+        };
+        save_storage(&page.app.data_dir, PHONE, storage);
+        let app = (*page.app).clone();
+        let program = page.app.data_dir.join("plan6");
+        let (tx, started) = channel();
+        page.with_files(move || {
+            let mut silent = stand_in();
+            silent.program = program.clone();
+            let engines = app.state::<CuEngines>();
+            let _ = tx.send(engines.start_wanted(&app, PHONE, "Phone", silent, || true));
+        });
+        let slow = Hanging::slow(&media);
+        page.goal("x");
+        crate::test_app::until("the goal waits for the folder", || slow.is_asked());
+        page.send(json!({ "t": "stop_agent" }));
+        assert_eq!(started.try_recv(), Ok(true));
+        assert_eq!(page.is_free()["cancelled"], true);
     }
 
     #[cfg(unix)]
@@ -2447,37 +2486,70 @@ pub(crate) mod tests {
             .exists());
     }
 
-    /// A folder can take seconds to answer. A change of another phone does not wait for that.
+    /// A folder can take seconds to answer. A change of another phone does not wait for that. But what the settings of
+    /// the engine say counts only once no change is under way: one that is refused puts them back.
     #[test]
-    fn folders_are_looked_at_without_holding_up_changes() {
+    fn folders_are_looked_at_before_the_lock_and_decided_about_inside() {
         let app = TestApp::new("no lock");
         save_phone(&app.data_dir, PHONE, true);
-        let dead = app.data_dir.join("dead");
+        let media = app.data_dir.join("media");
         let shared = Shared {
             on: true,
-            parent: dead,
+            parent: app.data_dir.join("shared"),
             on_phone: "Unstuck".into(),
         };
-        let _hanging = Hanging::new(&shared.here());
         let storage = Storage {
-            shared: Some(shared),
-            media: vec![],
+            shared: Some(shared.clone()),
+            media: vec![media.clone()],
         };
         save_storage(&app.data_dir, PHONE, storage);
         let dir = engine_dir(&app.data_dir, PHONE);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("plan6.toml"), "").unwrap();
-        assert_eq!(media_changed(&places(&app).unwrap(), PHONE), Ok(false));
-        let files = files_of(&app, PHONE, "Phone");
-        app.state::<CuSwitch>().alone(|| {
-            let (tx, looked) = channel();
-            std::thread::spawn(move || {
-                let _ = tx.send((files.start_again(&|| true), files.copy(&|| true).err()));
-            });
-            let looked = looked.recv_timeout(Duration::from_secs(20));
-            let no_answer = "This folder does not answer. Is its drive or network connected?";
-            assert_eq!(looked, Ok((Ok(false), Some(no_answer.into()))));
+        let file = dir.join("plan6.toml");
+        let places = places(&app).unwrap();
+        // The engine that runs has read other folders than those that can be used now.
+        let read = "[files]\nfolders = []\nfrom = ['/old']\n";
+        std::fs::write(&file, read).unwrap();
+        assert_eq!(media_changed(&places, PHONE), Ok(true));
+
+        let ask = |work: fn(&dyn Files) -> Result<bool, String>| {
+            let files = files_of(&app, PHONE, "Phone");
+            let (tx, answer) = channel();
+            std::thread::spawn(move || tx.send(work(&*files)));
+            answer
+        };
+        let asked = |slow: Hanging| {
+            crate::test_app::until("a look without the lock", || slow.is_asked());
+        };
+        let still_waits = |answer: &Receiver<_>| {
+            let answer = answer.recv_timeout(Duration::from_millis(300));
+            assert!(answer.is_err(), "decided during a change: {answer:?}");
+        };
+        let restarted = app.state::<CuSwitch>().alone(|| {
+            // A change has written its settings, with which nothing would have to be done.
+            std::fs::write(&file, "").unwrap();
+            assert_eq!(media_changed(&places, PHONE), Ok(false));
+            let slow = Hanging::slow(&media);
+            let answer = ask(|files| files.start_again(&|| true));
+            asked(slow);
+            still_waits(&answer);
+            // It is refused, since a goal is under way.
+            std::fs::write(&file, read).unwrap();
+            answer
         });
+        // So it tries to start the engine again, which this computer does not have.
+        let restarted = restarted.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(restarted.is_err(), "{restarted:?}");
+
+        let copied = app.state::<CuSwitch>().alone(|| {
+            let slow = Hanging::slow(&shared.here());
+            let answer = ask(|files| files.copy(&|| true).map(|copy| copy.is_some()));
+            asked(slow);
+            still_waits(&answer);
+            answer
+        });
+        let copied = copied.recv_timeout(Duration::from_secs(20)).unwrap();
+        assert!(copied.is_err(), "{copied:?}");
     }
 
     #[test]

@@ -825,11 +825,25 @@ pub(crate) mod tests {
             looks().insert(folder.into(), Look::new("", long_ago));
             Self(folder.into())
         }
+
+        /// One that takes its time, but not too long yet.
+        pub fn slow(folder: &Path) -> Self {
+            looks().insert(folder.into(), Look::new("", Instant::now()));
+            Self(folder.into())
+        }
+
+        /// Whether somebody waits for it.
+        pub fn is_asked(&self) -> bool {
+            looks()
+                .get(&self.0)
+                .is_some_and(|look| Arc::strong_count(look) > 1)
+        }
     }
 
     impl Drop for Hanging {
         fn drop(&mut self) {
             looks().remove(&self.0);
+            LOOK_ENDED.notify_all();
         }
     }
 
