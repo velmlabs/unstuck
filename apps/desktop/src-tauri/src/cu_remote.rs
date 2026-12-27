@@ -51,6 +51,20 @@ const COPIED_WORDS: [&str; 7] = [
     "something else was copied",
     "the very text that was copied before",
 ];
+/// In these words the model can say it without being told, since it sees such a box. They do not count as the engine's.
+const COPIED_SAID: [&str; 11] = [
+    "owner copied",
+    "owner had copied",
+    "had copied",
+    "you copied",
+    "you had copied",
+    "copied by the owner",
+    "hidden: what",
+    "disalin pemilik",
+    "pemilik salin",
+    "anda salin",
+    "disalin oleh",
+];
 /// Parts of words with which the model can say that too, once it was told.
 const COPIED_PARTS: [&str; 6] = ["copi", "copy", "paste", "salin", "tempel", "papan klip"];
 /// The engine cuts its lines here, without a sign.
@@ -1224,8 +1238,7 @@ impl Running {
 
     /// Nor that the person had copied something.
     fn tells_of_copied(&self, result: &str) -> bool {
-        let result = result.to_lowercase();
-        has_any(&result, &COPIED_WORDS) || self.copied && has_any(&result, &COPIED_PARTS)
+        tells_whose_copy(result) || self.copied && has_any(&result.to_lowercase(), &COPIED_PARTS)
     }
 
     /// What the agent of this goal gets to know of a line. `None` for all lines that are not known to be harmless. A step
@@ -1239,7 +1252,7 @@ impl Running {
             }
             None => harmless(text)
                 .filter(|shown| !self.repeats_typed(shown, text) && !tells_a_place(shown))
-                .filter(|shown| !has_any(&shown.to_lowercase(), &COPIED_WORDS))?,
+                .filter(|shown| !tells_whose_copy(shown))?,
         };
         if !self.answered {
             return (!self.hides(text)).then_some(shown);
@@ -1252,6 +1265,12 @@ impl Running {
         };
         Some(neutral.into())
     }
+}
+
+/// Whether it says that the person had copied something.
+fn tells_whose_copy(text: &str) -> bool {
+    let text = plain(text);
+    has_any(&text, &COPIED_WORDS) || has_any(&text, &COPIED_SAID)
 }
 
 fn has_any(text: &str, words: &[&str]) -> bool {
@@ -1270,6 +1289,11 @@ fn tells_a_place(text: &str) -> bool {
     let is_part = |c: &char| c.is_alphanumeric();
     let slash = |(at, _)| {
         let before = text[..at].chars().next_back();
+        // As in "C++/Java/Go" or "50.000,-/orang/malam".
+        let is_joined = before.is_some_and(|c| "+#-".contains(c))
+            && text[..at]
+                .trim_end_matches(|c| "+#-,.".contains(c))
+                .ends_with(|c: char| c.is_alphanumeric());
         let rest: &str = &text[at + 1..];
         let Some((folder, _)) = rest.split_once('/') else {
             return before == Some('~');
@@ -1281,7 +1305,7 @@ fn tells_a_place(text: &str) -> bool {
             // As in "and/or", "50%/60%", or later in a path.
             Some(c) if c.is_ascii_alphanumeric() || "/%".contains(c) => false,
             // Not every language has a space before it.
-            Some(c) if c.is_alphanumeric() => ROOTS.contains(&folder),
+            Some(c) if c.is_alphanumeric() || is_joined => ROOTS.contains(&folder),
             _ => is_name,
         }
     };
@@ -2206,7 +2230,7 @@ pub(crate) mod tests {
         let told = "Not done: What the owner copied themselves is not available to this goal.";
         for text in [
             "I could not paste the text that is there.",
-            "Teks yang disalin pemilik tidak tersedia.",
+            "Teks yang disalin tidak tersedia.",
         ] {
             assert_eq!(end(Some(told), text), RESULT_PERMITTED, "{text}");
             assert_eq!(end(None, text), text);
@@ -2241,6 +2265,43 @@ pub(crate) mod tests {
             said(&effects, "a")[0]["text"],
             "Did: type a text into a text box"
         );
+    }
+
+    /// The model sees how the engine calls such a box, also in a goal in which nothing was put in.
+    #[test]
+    fn an_agent_does_not_hear_in_other_words_that_the_person_had_copied_something() {
+        let told = |text: &str| {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            let did = said(&c.engine_event(&line(&format!("Did: tap \"{text}\""))), "a");
+            let over = c.engine_event(&result(true, text));
+            (
+                did.len(),
+                said(&over, "a")[0]["text"].as_str().unwrap().to_string(),
+            )
+        };
+        for text in [
+            "The box holds text the owner copied",
+            "The Owner had copied a text",
+            "It shows what the person had copied",
+            "The box holds the text you copied",
+            "It is what you had copied before",
+            "A text copied by the owner is in the box",
+            "The box says hidden: what",
+            "Kotak itu berisi teks yang disalin pemilik",
+            "Isinya teks yang pemilik salin",
+            "Isinya teks yang Anda salin",
+            "Teks itu disalin oleh pemilik",
+        ] {
+            assert_eq!(told(text), (0, RESULT_PERMITTED.into()), "{text}");
+        }
+        for text in [
+            "Copied the link into Notes",
+            "The link was copied",
+            "Tautan disalin ke Notes",
+        ] {
+            assert_eq!(told(text), (1, text.into()), "{text}");
+        }
     }
 
     #[test]
@@ -2279,6 +2340,8 @@ pub(crate) mod tests {
             "→/home/rina/a.txt",
             "_/home/rina/a.txt_",
             "#/home/rina/a.txt",
+            "-/Notes/a.txt",
+            "C++/home/rina/a.txt",
             "…/Notes/a.txt",
             "../Notes/a.txt",
             "a,/home/rina/a.txt",
@@ -2311,6 +2374,9 @@ pub(crate) mod tests {
             "+/- 3 / 4",
             "//",
             "Café/Bar/Restaurant",
+            "C++/Java/Go",
+            "C#/Java/Kotlin",
+            "50.000,-/orang/malam",
         ] {
             assert_eq!(told(text), (1, text.into()), "{text}");
         }
