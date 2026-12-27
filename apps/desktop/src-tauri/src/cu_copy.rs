@@ -337,10 +337,10 @@ impl Turn {
         };
         let looks = watch(sides, limits.look);
         let (mut signs, mut moved) = ([None, None], Instant::now());
-        // When it was sure that something moved. `moved` is later while the phone does not say.
+        // When it was sure that something moved. `moved` is later while the phone does not say, or makes a checksum.
         let mut sure = moved;
         let (mut is_unsure, mut why, mut gone_by) = (false, None, None);
-        let mut largest = 0;
+        let (mut largest, mut check) = (0, String::new());
         let exit = loop {
             match said.recv_timeout(POLL) {
                 Ok(said) => hear(said),
@@ -352,7 +352,9 @@ impl Turn {
                 why = why.or(look.trouble);
                 is_unsure = look.is_unsure;
                 largest = largest.max(look.part);
-                if is_unsure && sure.elapsed() < limits.unsure {
+                let is_checking = !look.check.is_empty() && look.check != check;
+                check = look.check;
+                if (is_unsure || is_checking) && sure.elapsed() < limits.unsure {
                     moved = Instant::now();
                 }
                 for (sign, new) in signs.iter_mut().zip(look.signs) {
@@ -811,6 +813,41 @@ pub(crate) mod tests {
         assert_eq!(LIMITS.still_with(0), STILL);
     }
 
+    /// On a slow phone that can take very long.
+    #[test]
+    fn a_copy_goes_on_while_the_phone_makes_a_checksum_but_not_for_good() {
+        if !has_node() {
+            return;
+        }
+        let copier = Copier::new();
+        let checking = || {
+            let n = AtomicU32::new(0);
+            let look = move || Look {
+                check: format!("sha256sum {}", n.fetch_add(1, SeqCst)),
+                ..signs(Some(7), Some(7))
+            };
+            Fake {
+                look: Box::new(look),
+                ..Fake::default()
+            }
+        };
+        thread::scope(|scope| {
+            let copy = scope.spawn(|| run(&copier, checking()));
+            let copying = copier.started();
+            thread::sleep(SHORT * 2);
+            copying.end("sent Unstuck/a\n", "", 0);
+            assert_eq!(copy.join().unwrap().unwrap().to_phone, 1);
+        });
+        thread::scope(|scope| {
+            let since = Instant::now();
+            let copy = scope.spawn(|| run(&copier, checking()));
+            copier.started().wait_gone();
+            let still = Err(CopyError::Because(Trouble::StoodStill));
+            assert_eq!(copy.join().unwrap(), still);
+            assert!(since.elapsed() >= IN_TEST.unsure);
+        });
+    }
+
     #[test]
     fn a_phone_that_is_there_but_does_not_say_is_given_longer() {
         if !has_node() {
@@ -1009,6 +1046,33 @@ pub(crate) mod tests {
             let record = Record::begin(&sides.folder, true).unwrap();
             assert!(record.is_anew && !notes.exists(), "{text}");
             record.told();
+        }
+    }
+
+    /// The engine writes a new file and then renames it. A stop between the two costs nothing.
+    #[test]
+    fn a_half_written_record_costs_nothing() {
+        let sides = Fake::default();
+        let (notes, new) = (
+            sides.folder.join(NOTES),
+            sides.folder.join(NOTES).with_extension("new"),
+        );
+        for text in ["", r#"{ "folder": "/x", "kno"#] {
+            note(&sides.folder, &["a"]);
+            std::fs::write(&new, text).unwrap();
+            let record = Record::begin(&sides.folder, true).unwrap();
+            assert!(!record.is_anew, "{text}");
+            assert_eq!(known(&sides.folder), ["a"], "{text}");
+            // Nothing of another folder is left.
+            assert!(Record::begin(&sides.folder, false).unwrap().is_anew);
+            assert!(!notes.exists() && !new.exists());
+            record.told();
+            // The first one was not finished: nothing was known.
+            for is_same in [true, false] {
+                std::fs::write(&new, text).unwrap();
+                assert!(!Record::begin(&sides.folder, is_same).unwrap().is_anew);
+            }
+            assert!(!new.exists());
         }
     }
 

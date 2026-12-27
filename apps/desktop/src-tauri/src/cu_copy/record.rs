@@ -25,7 +25,9 @@ pub struct Record {
 impl Record {
     /// Before a copy. `is_same` says whether the last one was for the same phone and folders.
     pub fn begin(folder: &Path, is_same: bool) -> io::Result<Self> {
-        if !is_same || !files(folder)?.iter().all(|file| is_read(file)) {
+        // One that is not finished was never read, and the engine writes it anew.
+        let mut finished = files(folder)?.into_iter().filter(|file| is_finished(file));
+        if !is_same || !finished.all(|file| is_read(&file)) {
             forget(folder)?;
         }
         fs::create_dir_all(folder)?;
@@ -50,7 +52,7 @@ fn is_read(file: &Path) -> bool {
 /// All of it. `folder` may be missing.
 pub(crate) fn forget(folder: &Path) -> io::Result<()> {
     let files = files(folder)?;
-    if !files.is_empty() {
+    if files.iter().any(|file| is_finished(file)) {
         // A full disk may refuse this, and must not keep the rest from being deleted.
         let _ = fs::write(folder.join(FORGOTTEN), "");
     }
@@ -58,6 +60,12 @@ pub(crate) fn forget(folder: &Path) -> io::Result<()> {
         gone(fs::remove_file(file))?;
     }
     Ok(())
+}
+
+/// The engine writes a new file next to it and then renames that.
+fn is_finished(file: &Path) -> bool {
+    file.extension()
+        .is_some_and(|extension| extension == "json")
 }
 
 fn files(folder: &Path) -> io::Result<Vec<PathBuf>> {

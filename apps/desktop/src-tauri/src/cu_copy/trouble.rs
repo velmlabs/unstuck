@@ -11,8 +11,8 @@ const PHONE_FULL: &str =
     "The phone is full: less than 100 MB is free. Make space on it and try once more.";
 const COMPUTER_FULL: &str =
     "This computer's disk is full: less than 100 MB is free. Make space on it and try once more.";
-const STOOD_STILL: &str = "Nothing moved for some minutes, so copying was ended. What has arrived stays, and the next copy goes on from there.";
-const NO_SIGN: &str = "The phone did not say for 30 minutes whether the copy goes on, so it was ended. What has arrived stays, and the next copy goes on from there.";
+const STOOD_STILL: &str = "Nothing moved for some minutes, so copying was ended. Files that have arrived whole stay. The one that was being copied starts over with the next copy.";
+const NO_SIGN: &str = "The phone did not say for 30 minutes whether the copy goes on, so it was ended. Files that have arrived whole stay. The one that was being copied starts over with the next copy.";
 
 /// In MB, as the engine counts it: with what has to stay free.
 #[derive(Debug, Clone, Copy, PartialEq)]

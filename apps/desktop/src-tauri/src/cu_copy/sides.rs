@@ -28,6 +28,8 @@ pub struct Look {
     pub signs: [Option<String>; 2],
     /// Bytes of the largest file that was being copied then.
     pub part: u64,
+    /// What says how long the phone has worked on checksums. Empty when it makes none.
+    pub check: String,
     /// The phone is there but did not say.
     pub is_unsure: bool,
     /// Why the copy has to end.
@@ -144,10 +146,12 @@ impl Sides for Both {
         let part = part.map(|(at, size)| (size < self.most).then_some((at, size)));
         let size_here = part.flatten().map_or(0, |(_, size)| size);
         // Only the part files: nobody but the engine writes them. A small one is there for a moment, so it is looked for
-        // more than once.
+        // more than once. The last loop finds what makes a checksum there, with the time that it has worked.
         let cmd = format!(
             "{}; echo; for i in 1 2 3; do find {} -name {PART} -size -{}c -exec stat -c '%i %s %Y %n' {{}} + 2>/dev/null; \
-             sleep 0.3; done",
+             sleep 0.3; done; \
+             for s in /proc/[0-9]*/stat; do {{ read -r l < $s; }} 2>/dev/null || continue; \
+             case $l in *'(sha256sum)'*) echo \"check $l\";; esac; done",
             self.df(),
             self.there(),
             self.most,
@@ -157,14 +161,21 @@ impl Sides for Both {
             .filter(|said| said.ok);
         let out = said.map(|said| said.out).unwrap_or_default();
         let (df, sign) = match out.split_once("\n\n") {
-            Some((df, sign)) => (df, Some(sign.trim().to_string())),
+            Some((df, rest)) => (df, Some(rest)),
             None => (&*out, None),
         };
+        let checks = sign.iter().flat_map(|rest| rest.lines());
+        let checks: Vec<_> = checks.filter_map(|l| l.strip_prefix("check ")).collect();
+        let sign = sign.map(|rest| {
+            let parts = rest.lines().filter(|line| !line.starts_with("check "));
+            parts.collect::<Vec<_>>().join("\n")
+        });
         let sizes = sign.iter().flat_map(|sign| sign.lines());
         let sizes = sizes.filter_map(|line| line.split(' ').nth(1)?.parse().ok());
         let size_there = sizes.filter(|size| *size < self.most).max();
         Look {
             part: size_here.max(size_there.unwrap_or(0)),
+            check: checks.join("\n"),
             is_unsure: sign.is_none() && self.is_there(),
             signs: [Some(format!("{part:?}")), sign],
             trouble: enough(free_here(&self.here), free_in(df)).err(),
@@ -334,9 +345,10 @@ cat '{}/there'",
         fs::write(rig.part().with_file_name("photo.jpg"), "x").unwrap();
         assert_eq!(phone.look().signs[0], large.signs[0]);
 
-        there("70 500 1000 /sdcard/DCIM/Camera/.plan6-part\n71 9 1000 /sdcard/DCIM/Camera/a b/.plan6-part");
+        there("70 500 1000 /sdcard/DCIM/Camera/.plan6-part\n71 9 1000 /sdcard/DCIM/Camera/a b/.plan6-part\ncheck 5 (sha256sum) R 1\ncheck 6 (sha256sum) S 1");
         let look = phone.look();
         assert_eq!(look.part, 500);
+        assert_eq!(look.check, "5 (sha256sum) R 1\n6 (sha256sum) S 1");
         assert_ne!(look.signs[1], large.signs[1]);
         assert!(rig.asked().contains(".plan6-part"));
         // It does not answer just now, which is no sign.
@@ -373,6 +385,25 @@ cat '{}/there'",
         // Another program puts files there.
         fs::write(there.join("photo.jpg"), "x").unwrap();
         assert_eq!(phone.look().signs[1], more);
+        // The checksum of a file: only what works on it changes something.
+        let mut sum = std::process::Command::new("sha256sum")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut feed = sum.stdin.take().unwrap();
+        let mut seen = vec![];
+        for _ in 0..2 {
+            for _ in 0..100 {
+                feed.write_all(&[7; 1_000_000]).unwrap();
+            }
+            let look = phone.look();
+            assert_eq!((look.part, &look.signs[1]), (4, &more));
+            seen.push(look.check);
+        }
+        drop(feed);
+        sum.wait().unwrap();
+        assert!(seen[0].contains("(sha256sum)") && seen[0] != seen[1]);
         // The next file, of the same size and time.
         let time = part.metadata().unwrap().modified().unwrap();
         let next = there.join("next");
