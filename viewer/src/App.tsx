@@ -3,13 +3,13 @@ import type { AskAnswer, EngineToViewer, Field, FieldKind, Frame, SessionStatus,
 import { connect as defaultConnect, e2eCodec, type Codec, type ConnectionHandlers, type Phase, type ViewerSocket } from './connection';
 import { importE2eKey } from '@velmlabs/unstuck-protocol';
 import { drawFrameOnCanvas } from './draw';
-import { attachBridge, configureBridge } from './bridge';
+import { attachBridge, configureBridge, textMessages } from './bridge';
 import { bridgeBox, clipBox, fieldBox, hitField, keepInside, liftOffset, type Box } from './fields';
 import { keyEventToMessage, modifiersOf } from './keys';
 import { FIT_VIEW, MAX_ZOOM, NO_INSET, clampToPage, clampView, imageRect, isFit, pinchView, sizeChangedALot, toPagePoint, viewTransform, visiblePageRect, zoomAt, type Inset, type Pinch, type Point, type Rect, type View } from './mapping';
 import { forgetFragment, modeHint, parseFragment, relayFor, sessionIdFromPath } from './url';
 import { cleanLabel, type Sender, type StartMode } from './alert-link';
-import { CheckIcon, ChevronDownIcon, ChevronUpIcon, DragIcon, FitIcon, FlagIcon, HelpIcon, KeyboardIcon, ZoomInIcon, ZoomOutIcon } from './icons';
+import { CheckIcon, ChevronDownIcon, ChevronUpIcon, DragIcon, FitIcon, FlagIcon, HelpIcon, KeyboardIcon, PasteIcon, ZoomInIcon, ZoomOutIcon } from './icons';
 import { HelpSheet } from './help';
 import { TipButton, useFirstTimeHint, useTips } from './tips';
 import { ApprovalScreen } from './ApprovalScreen';
@@ -86,6 +86,12 @@ const FINAL_SCREENS: Partial<Record<SessionStatus, Screen>> = {
 const APPROVED_SCREEN: Screen = { kind: 'message', title: 'Approved, thank you', body: 'The sign-in went through and your agent carried on. You can close this tab.', tone: 'ok' };
 /** An approval session that ended `failed`: the engine found no proof on the page that the sign-in went through. */
 const NOT_APPROVED_SCREEN: Screen = { kind: 'message', title: "The sign-in didn't go through", body: 'Your agent will try again or ask you. You can close this tab.', tone: 'warn' };
+
+export const PASTE_BLOCKED = "Your browser didn't allow reading the clipboard. Tap Paste again and allow it.";
+export const PASTE_EMPTY = 'Nothing to paste: copy some text first.';
+export const PASTE_NOTE_MS = 4000;
+/** False on a page that isn't served over https (or localhost) and in browsers that can't read the clipboard. */
+const canReadClipboard = () => typeof navigator.clipboard?.readText === 'function';
 
 /** The viewer's own controls: keys pressed on them are not sent to the agent's page. */
 const CHROME = 'button, .topbar, .bottombar, .stage-controls, .sheet';
@@ -236,6 +242,8 @@ export function App({ location, connectFn = defaultConnect, drawFrame = drawFram
   const refocusHelp = useRef(false);
   /** What a screen reader announces when Drag mode changes. */
   const [announce, setAnnounce] = useState('');
+  /** Why Paste did nothing, shown for a moment. */
+  const [pasteNote, setPasteNote] = useState<string | null>(null);
   /** The ring under the finger when a hold engages (stage px), and its timer. */
   const [holdRing, setHoldRing] = useState<{ x: number; y: number; n: number } | null>(null);
   const holdRingTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -520,6 +528,27 @@ export function App({ location, connectFn = defaultConnect, drawFrame = drawFram
     showRing(field ? ringOver(field) : null);
     relift(); // the keyboard may already be open (another field was being typed into)
   };
+  /**
+   * The Paste button. The keyboard bridge lets touches through to the mirror, so a phone has no long-press Paste menu
+   * there. The clipboard is read inside the tap's own handler, or iOS refuses (it asks the person to confirm).
+   */
+  const pasteClipboard = async () => {
+    setPasteNote(null);
+    let text: string;
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      return setPasteNote(PASTE_BLOCKED);
+    }
+    if (!text) return setPasteNote(PASTE_EMPTY);
+    if (!liveRef.current || helpingRef.current) return; // it ended, dropped or Help opened while the person confirmed
+    for (const m of textMessages(text.replace(/\r\n?/g, '\n'), bridgeKind.current)) send(m);
+  };
+  useEffect(() => {
+    if (!pasteNote) return;
+    const id = setTimeout(() => setPasteNote(null), PASTE_NOTE_MS);
+    return () => clearTimeout(id);
+  }, [pasteNote]);
   /** Where a field (or, for null, the mirror's bottom strip) sits over the mirror, in CSS px of the stage. */
   const canvasRect = () => {
     const cr = viewportRef.current!.getBoundingClientRect();
@@ -1189,6 +1218,12 @@ export function App({ location, connectFn = defaultConnect, drawFrame = drawFram
             {remaining}
           </span>
         ) : null}
+        {info && canReadClipboard() ? (
+          <TipButton tips={tips} id="paste" side="bottom" align="end" class="btn paste-btn" keepFocus tip="Paste what you copied into the field you tapped." onClick={() => void pasteClipboard()}>
+            <PasteIcon />
+            <span>Paste</span>
+          </TipButton>
+        ) : null}
         <TipButton tips={tips} id="help" side="bottom" align="end" class="btn rail-btn help-btn" label="Help" tip="How to tap, move, drag and zoom." buttonRef={helpButton} onClick={openHelp}>
           <HelpIcon />
         </TipButton>
@@ -1250,6 +1285,11 @@ export function App({ location, connectFn = defaultConnect, drawFrame = drawFram
         {hint && !embed ? (
           <p class="first-hint" role="note">
             {hint}
+          </p>
+        ) : null}
+        {pasteNote ? (
+          <p class="first-hint" role="status" data-testid="paste-note">
+            {pasteNote}
           </p>
         ) : null}
         {ring ? (

@@ -1542,7 +1542,7 @@ describe('zoom', () => {
       expect(d.textContent).toContain('How to use this screen');
       const rows = [...d.querySelectorAll('li')].map((li) => li.querySelector('strong')!.textContent);
       expect(rows).toEqual(HELP_ITEMS.map((i) => i.name));
-      expect(rows).toEqual(['Tap', 'Swipe', 'Press and hold, then drag', 'Pinch, Zoom in, Zoom out', 'Scroll up, Scroll down', 'Drag mode', 'Keyboard', "Can't solve", 'Done']);
+      expect(rows).toEqual(['Tap', 'Swipe', 'Press and hold, then drag', 'Pinch, Zoom in, Zoom out', 'Scroll up, Scroll down', 'Drag mode', 'Keyboard', 'Paste', "Can't solve", 'Done']);
       for (const li of d.querySelectorAll('li')) expect(li.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
       expect(document.activeElement).toBe(btn('Close'));
       act(() => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })));

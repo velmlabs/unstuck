@@ -282,6 +282,15 @@ body {
   color: var(--color-muted-foreground);
 }
 
+.btn.paste-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  background: var(--color-muted);
+  color: var(--color-foreground);
+}
+
 .rail-btn:disabled {
   opacity: 0.35;
   cursor: default;
