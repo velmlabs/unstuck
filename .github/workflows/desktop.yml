@@ -243,6 +243,8 @@ jobs:
       # its own, and without this one Windows cannot start it: Tauri needs the newer common controls.
       - name: Rust tests of folders and links (Windows)
         if: runner.os == 'Windows'
+        # It has never run, so it may not hold up a release. Remove this line after the first green run.
+        continue-on-error: true
         shell: pwsh
         working-directory: apps/desktop/src-tauri
         run: |

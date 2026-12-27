@@ -22,6 +22,10 @@ const PHONE_FOLDER: &str = "The folder on the phone can have plain letters, digi
 const MOST_BYTES: usize = 100;
 /// So many levels below a chosen folder are searched for home folders, as in `Backup/C/Users/me`.
 const LEVELS_TO_HOMES: usize = 3;
+/// So many folders are listed in that search. What it does not reach is allowed.
+const MOST_FOLDERS: usize = 2_000;
+/// With more than this in it, a folder that a hidden link leads to counts as one that may hold keys.
+const MOST_MEDIA: usize = 2_000;
 /// Where a Mac really keeps `/Users` and the rest; the same folders can be reached through both.
 const MAC_DATA: [&str; 4] = ["/", "system", "volumes", "data"];
 
@@ -75,7 +79,7 @@ const HERE: System = if cfg!(windows) {
 
 /// Gives the real path, links followed. The folder does not have to exist yet: then the nearest one above it that does
 /// is followed. For a shared folder this has to be asked about `Shared::here`, and again before each copy, since a
-/// folder can become a link later.
+/// folder can become a link later. It lists many folders, so it must not run on the main thread.
 pub fn check_folder(folder: &Path, places: &Places) -> Result<PathBuf, String> {
     let text = folder.to_str().ok_or(NO_PATH)?;
     let is_top = folder.parent().is_none();
@@ -100,21 +104,16 @@ pub fn check_folder(folder: &Path, places: &Places) -> Result<PathBuf, String> {
     }
     let folder = parts_here(&real);
     for target in hidden_targets(&home, HERE)? {
-        let target = parts_here(&target);
-        if folder.starts_with(&target) || target.starts_with(&folder) {
+        let names = parts_here(&target);
+        let near = folder.starts_with(&names) || names.starts_with(&folder);
+        if near && !is_only_media(&target, MOST_MEDIA) {
             return Err(KEYS.into());
         }
     }
-    // What is above the home folder says nothing about the folders in it.
-    let is_home = |folder: &&Path| *folder == home && real.starts_with(&home);
-    if real
-        .ancestors()
-        .take_while(|f| !is_home(f))
-        .any(is_of_programs)
-    {
+    if is_in_other_programs(&real, &home, HERE) {
         return Err(KEYS.into());
     }
-    if holds_a_home(&real, LEVELS_TO_HOMES) {
+    if find_home(&real, MOST_FOLDERS).0 {
         return Err(HOLDS_MORE.into());
     }
     if exists == real && is_mounted_drive(&real) {
@@ -152,8 +151,8 @@ fn follow(path: &Path) -> Result<(PathBuf, PathBuf), String> {
 }
 
 /// Where the links lead that are hidden in the home folder or in a folder of programs there, or one level inside those:
-/// `~/.ssh` may be kept in `~/dotfiles/ssh`. What cannot be read is left out, and so are links to the home folder or above it, which
-/// say nothing about the folders in it.
+/// `~/.ssh` may be kept in `~/dotfiles/ssh`. What cannot be read is left out, and so are links to the home folder or
+/// above it, which say nothing about the folders in it.
 fn hidden_targets(home: &Path, system: System) -> Result<Vec<PathBuf>, String> {
     let mut targets = Vec::new();
     // Nothing if it is no link.
@@ -189,21 +188,89 @@ fn is_of_programs(folder: &Path) -> bool {
         })
 }
 
-/// Links are not followed: the engine does not copy through them.
-fn holds_a_home(folder: &Path, levels: usize) -> bool {
-    if ["AppData", "Library"]
-        .iter()
-        .any(|programs| is_of_programs(&folder.join(programs)))
-    {
-        return true;
+/// In such a folder, but not only in this person's own: `judge` knows which parts of that are fine.
+fn is_in_other_programs(folder: &Path, home: &Path, system: System) -> bool {
+    let is_own = |path: &Path| {
+        let name = path.file_name().unwrap_or_default();
+        path.parent() == Some(home) && is_for_programs(&name.to_string_lossy(), system)
+    };
+    // What is above the home folder says nothing about the folders in it.
+    let in_home = folder.starts_with(home);
+    let below_home = |path: &&Path| !in_home || *path != home;
+    let mut around = folder.ancestors().take_while(below_home);
+    around.any(|path| !is_own(path) && is_of_programs(path))
+}
+
+/// Whether a home folder is in this one, or is this one, and how many folders were listed to know it, at most `most`.
+/// Goes level by level. The engine copies neither through links nor hidden folders, so both are left out.
+fn find_home(folder: &Path, most: usize) -> (bool, usize) {
+    let mut listed = 0;
+    let mut level = vec![folder.to_path_buf()];
+    for _ in 0..=LEVELS_TO_HOMES {
+        let mut next = Vec::new();
+        for folder in level {
+            if listed == most {
+                return (false, listed);
+            }
+            listed += 1;
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if is_of_programs(&path) {
+                    return (true, listed);
+                }
+                let hidden = entry.file_name().to_string_lossy().starts_with('.');
+                let is_folder = || entry.file_type().is_ok_and(|kind| kind.is_dir());
+                if next.len() < most && !hidden && is_folder() {
+                    next.push(path);
+                }
+            }
+        }
+        level = next;
     }
-    levels > 0
-        && fs::read_dir(folder)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-            .any(|entry| holds_a_home(&entry.path(), levels - 1))
+    (false, listed)
+}
+
+/// A picture, video or sound file, or a folder with nothing but those and at most `most` entries. Many desktops have
+/// such links, as `~/.face` to a picture of the person.
+fn is_only_media(target: &Path, most: usize) -> bool {
+    if target.is_file() {
+        return is_media(target);
+    }
+    let Ok(entries) = fs::read_dir(target) else {
+        return false;
+    };
+    let mut any = false;
+    for (number, entry) in entries.enumerate() {
+        let Ok(entry) = entry else { return false };
+        // Not true for a link either.
+        let is_file = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if number == most || !is_file {
+            return false;
+        }
+        // The systems put these there themselves.
+        let name = entry.file_name();
+        let of_system = [".DS_Store", "Thumbs.db", "desktop.ini"];
+        if of_system.iter().any(|own| name.eq_ignore_ascii_case(own)) {
+            continue;
+        }
+        if !is_media(&entry.path()) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+fn is_media(file: &Path) -> bool {
+    let endings = [
+        "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "bmp", "tif", "tiff", "svg",
+        "jxl", "dng", "mp4", "m4v", "mov", "mkv", "webm", "avi", "3gp", "mp3", "m4a", "aac", "wav",
+        "flac", "ogg", "oga", "opus",
+    ];
+    let ending = file.extension().unwrap_or_default();
+    endings
+        .iter()
+        .any(|known| ending.eq_ignore_ascii_case(known))
 }
 
 #[cfg(unix)]
@@ -236,7 +303,8 @@ fn judge(
     let hidden = below.iter().any(|name| name.starts_with('.'));
     let of_programs = in_home
         .and_then(|names| names.first())
-        .is_some_and(|name| is_for_programs(name, system));
+        .is_some_and(|name| is_for_programs(name, system))
+        && !is_in_cloud_drive(below, system);
     // The home folder of root, for one, is in such a folder itself.
     let of_system =
         is_of_system(folder, system) && !(in_home.is_some() && is_of_system(home, system));
@@ -256,6 +324,50 @@ fn judge(
     Ok(())
 }
 
+/// A Mac keeps cloud drives in the Library. Only what is inside one is fine, not the drive itself. `names` are those
+/// below the home folder.
+fn is_in_cloud_drive(names: &[String], system: System) -> bool {
+    let at = |level: usize| names.get(level).map_or("", String::as_str);
+    let is_drive = matches!(
+        (at(0), at(1), at(2)),
+        ("library", "mobile documents", "com~apple~clouddocs") | ("library", "cloudstorage", _)
+    );
+    system == System::Mac && names.len() > 3 && is_drive
+}
+
+/// The name to show for a folder that a cloud service keeps in step with its servers.
+pub fn cloud_of(folder: &Path, places: &Places) -> Option<String> {
+    let real = |path: &Path| follow(path).map_or(path.to_path_buf(), |(_, real)| real);
+    let [folder, home] = [folder, &places.home].map(|path| parts_here(&real(path)));
+    cloud_name(&folder, &home, HERE).map(String::from)
+}
+
+/// Never the name of the account, which is part of some of the folders' names. On paths from `parts`.
+fn cloud_name(folder: &[String], home: &[String], system: System) -> Option<&'static str> {
+    let names = folder.strip_prefix(home)?;
+    let names: Vec<_> = names.iter().map(|name| without_capitals(name)).collect();
+    let at = |level: usize| names.get(level).map_or("", String::as_str);
+    if system == System::Mac && at(0) == "library" {
+        return match at(1) {
+            "mobile documents" => Some("iCloud Drive"),
+            "cloudstorage" => Some(match at(2).split('-').next() {
+                Some("dropbox") => "Dropbox",
+                Some("onedrive") => "OneDrive",
+                Some("googledrive") => "Google Drive",
+                _ => "a cloud service",
+            }),
+            _ => None,
+        };
+    }
+    match at(0) {
+        "dropbox" => Some("Dropbox"),
+        "google drive" => Some("Google Drive"),
+        "iclouddrive" => Some("iCloud Drive"),
+        name if name == "onedrive" || name.starts_with("onedrive - ") => Some("OneDrive"),
+        _ => None,
+    }
+}
+
 /// Names in the home folder. Flatpak's `.var` is hidden, so it needs no name here.
 fn is_for_programs(name: &str, system: System) -> bool {
     match system {
@@ -271,8 +383,11 @@ fn is_of_system(folder: &[String], system: System) -> bool {
     let top = at(1);
     match system {
         System::Linux => {
-            // Drives, and the home folders of systems such as Fedora Silverblue.
-            let other = matches!((top, at(2)), ("run", "media") | ("var", "home"));
+            // Drives, and the home folders and drives of systems such as Fedora Silverblue.
+            let other = matches!(
+                (top, at(2)),
+                ("run", "media") | ("var", "home") | ("var", "mnt")
+            );
             let names = [
                 "etc", "proc", "sys", "dev", "boot", "root", "usr", "bin", "sbin", "lib", "lib32",
                 "lib64", "libx32", "var", "run", "opt",
@@ -903,6 +1018,122 @@ mod tests {
     }
 
     #[test]
+    fn folders_inside_cloud_drives_of_a_mac_are_fine() {
+        for folder in [
+            "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/Photos",
+            "/users/me/library/mobile documents/COM~APPLE~CLOUDDOCS/a/b",
+            "/System/Volumes/Data/Users/me/Library/CloudStorage/Dropbox/Photos",
+            "/Users/me/Library/CloudStorage/GoogleDrive-me@example.com/My Drive",
+        ] {
+            assert_eq!(on_a_mac(folder), Ok(()), "{folder}");
+        }
+        for folder in [
+            "/Users/me/Library/Mobile Documents",
+            "/Users/me/Library/Mobile Documents/com~apple~CloudDocs",
+            "/Users/me/Library/Mobile Documents/com~apple~CloudDocs/.Trash/x",
+            "/Users/me/Library/Mobile Documents/com~apple~Pages/Documents/x",
+            "/Users/me/Library/CloudStorage",
+            "/Users/me/Library/CloudStorage/Dropbox",
+            "/Users/me/Library/CloudStorage/Dropbox/work/.git",
+            "/Users/me/Library/CloudStorage/.x/Photos",
+            "/Users/me/Library/Mail/CloudStorage/Dropbox/Photos",
+            "/Library/CloudStorage/Dropbox/Photos",
+        ] {
+            assert_eq!(on_a_mac(folder), Err(KEYS.into()), "{folder}");
+        }
+        let windows = r"C:\Users\Me\AppData\CloudStorage\Dropbox\Photos";
+        assert_eq!(on_windows(windows), Err(KEYS.into()));
+    }
+
+    /// The Library of this person has keychains, but `judge` knows which folders in it are fine.
+    #[test]
+    fn ones_own_library_is_not_the_one_of_another_home() {
+        let computer = Computer::new("own library");
+        let home = &computer.places.home;
+        computer.home("Library/Keychains");
+        let photos = computer.home("Library/CloudStorage/Dropbox/Photos");
+        assert!(!is_in_other_programs(&photos, home, System::Mac));
+        assert!(is_in_other_programs(&photos, home, System::Linux));
+        let old = computer.home("Library/CloudStorage/Dropbox/old/Library/Keychains");
+        assert!(is_in_other_programs(&old, home, System::Mac));
+        assert!(is_in_other_programs(
+            &photos,
+            &computer.root.join("people/other"),
+            System::Mac
+        ));
+    }
+
+    #[test]
+    fn the_names_of_cloud_services() {
+        let named = |folder: &str, home: &str, system| {
+            cloud_name(&parts(folder, system), &parts(home, system), system)
+        };
+        let library = "/Users/me/Library";
+        for (folder, name) in [
+            (
+                "Mobile Documents/com~apple~CloudDocs/Photos",
+                "iCloud Drive",
+            ),
+            ("CloudStorage/Dropbox/Photos", "Dropbox"),
+            ("CloudStorage/Dropbox-Personal/Photos", "Dropbox"),
+            ("CloudStorage/OneDrive-Personal/x", "OneDrive"),
+            ("CloudStorage/OneDrive-SharedLibraries-Acme/x", "OneDrive"),
+            (
+                "CloudStorage/GoogleDrive-me@example.com/My Drive",
+                "Google Drive",
+            ),
+            ("CloudStorage/Box-Box/x", "a cloud service"),
+            ("CloudStorage/me@example.com/x", "a cloud service"),
+        ] {
+            let folder = format!("{library}/{folder}");
+            let found = named(&folder, "/Users/me", System::Mac);
+            assert_eq!(found, Some(name), "{folder}");
+        }
+        for (home, system) in [
+            ("/home/me", System::Linux),
+            ("/Users/me", System::Mac),
+            (r"C:\Users\Me", System::Windows),
+        ] {
+            for (folder, name) in [
+                ("OneDrive", Some("OneDrive")),
+                ("OneDrive/Photos", Some("OneDrive")),
+                ("OneDrive - Acme Inc/Photos", Some("OneDrive")),
+                ("Dropbox/Photos", Some("Dropbox")),
+                ("Google Drive/x", Some("Google Drive")),
+                ("iCloudDrive/x", Some("iCloud Drive")),
+                ("Pictures", None),
+                ("Pictures/Dropbox", None),
+                ("OneDriver", None),
+                ("Dropbox photos", None),
+            ] {
+                let folder = format!("{home}/{folder}");
+                assert_eq!(named(&folder, home, system), name, "{folder}");
+            }
+            assert_eq!(named(home, home, system), None);
+        }
+        let elsewhere = named("/mnt/Dropbox/x", "/home/me", System::Linux);
+        assert_eq!(elsewhere, None);
+        let not_a_mac = "/home/me/Library/CloudStorage/Dropbox/x";
+        assert_eq!(named(not_a_mac, "/home/me", System::Linux), None);
+    }
+
+    #[test]
+    fn a_folder_of_a_cloud_service_is_known_by_its_real_path() {
+        let computer = Computer::new("cloud");
+        let photos = computer.home("Dropbox/Photos");
+        let of = |folder: &Path| cloud_of(folder, &computer.places);
+        assert_eq!(of(&photos), Some("Dropbox".into()));
+        assert_eq!(of(&photos.join("new")), Some("Dropbox".into()));
+        assert_eq!(of(&computer.home("Pictures")), None);
+        #[cfg(unix)]
+        {
+            let link = computer.places.home.join("link");
+            std::os::unix::fs::symlink(&photos, &link).unwrap();
+            assert_eq!(of(&link), Some("Dropbox".into()));
+        }
+    }
+
+    #[test]
     fn capitals_and_names_of_other_systems_matter_on_linux() {
         let data = "/home/me/.local/share/sh.unstuck";
         let on_linux = |folder| judged(folder, "/home/me", data, System::Linux);
@@ -917,6 +1148,7 @@ mod tests {
             "/media/me/card/usr",
             "/run/media/me/card/DCIM",
             "/var/home/other/Pictures",
+            "/var/mnt/photos",
             "/library",
         ] {
             assert_eq!(on_linux(folder), Ok(()), "{folder}");
@@ -1128,6 +1360,111 @@ mod tests {
             let folder = computer.root.join(folder);
             assert_eq!(computer.check(&folder), Ok(folder.clone()));
         }
+    }
+
+    #[test]
+    fn homes_are_searched_level_by_level_and_not_without_end() {
+        let computer = Computer::new("search");
+        let top = computer.outside("top");
+        for folder in ["a/1/2", "a/3", "b", ".git/objects/x"] {
+            computer.outside(&format!("top/{folder}"));
+        }
+        fs::write(top.join("file"), "x").unwrap();
+        // top, a, b, 1, 3 and 2: no file, and nothing hidden.
+        assert_eq!(find_home(&top, MOST_FOLDERS), (false, 6));
+        assert_eq!(find_home(&top, 4), (false, 4));
+        assert_eq!(find_home(&top, 0), (false, 0));
+
+        computer.outside("top/b/Library/Keychains");
+        // top and then a and b, before what is in a.
+        let (found, listed) = find_home(&top, MOST_FOLDERS);
+        assert!(found && listed <= 3, "{listed}");
+        assert_eq!(find_home(&top, 1), (false, 1));
+
+        // Three levels below is the last one.
+        let deep = computer.outside("deep");
+        computer.outside("deep/1/2/3/4/AppData/Roaming");
+        assert_eq!(find_home(&deep, MOST_FOLDERS), (false, 4));
+        computer.outside("deep/1/2/3/appdata/Roaming");
+        assert_eq!(find_home(&deep, MOST_FOLDERS), (true, 4));
+    }
+
+    #[test]
+    fn a_folder_with_very_many_folders_is_allowed() {
+        assert_eq!(MOST_FOLDERS, 2_000);
+        let computer = Computer::new("many");
+        let many = computer.outside("many");
+        for number in 0..MOST_FOLDERS + 5 {
+            fs::create_dir(many.join(number.to_string())).unwrap();
+        }
+        assert_eq!(find_home(&many, MOST_FOLDERS), (false, MOST_FOLDERS));
+        assert_eq!(computer.check(&many), Ok(many));
+    }
+
+    /// `~/.face` is the picture of a person on many desktops.
+    #[cfg(unix)]
+    #[test]
+    fn hidden_links_to_pictures_do_not_matter() {
+        use std::os::unix::fs::symlink;
+        let computer = Computer::new("pictures");
+        let home = &computer.places.home;
+        let pictures = computer.home("Pictures");
+        let wall = computer.home("Pictures/wall");
+        for file in ["me.JPG", "wall/a.png", "wall/b.mp4", "wall/c.mp3"] {
+            fs::write(pictures.join(file), "x").unwrap();
+        }
+        for file in [".DS_Store", "Thumbs.db", "desktop.ini"] {
+            fs::write(wall.join(file), "x").unwrap();
+        }
+        symlink(pictures.join("me.JPG"), home.join(".face")).unwrap();
+        symlink(&wall, home.join(".wallpapers")).unwrap();
+        for folder in [&pictures, &wall] {
+            assert_eq!(computer.check(folder), Ok(folder.clone()));
+        }
+        // The link itself stays hidden.
+        assert_eq!(computer.check(home.join(".wallpapers")), refused(KEYS));
+
+        fs::write(wall.join("id_ed25519"), "x").unwrap();
+        for folder in [&pictures, &wall] {
+            assert_eq!(computer.check(folder), refused(KEYS));
+        }
+    }
+
+    #[test]
+    fn only_folders_with_nothing_but_pictures_are_harmless() {
+        let computer = Computer::new("harmless");
+        let folder = computer.outside("folder");
+        let file = |name: &str| fs::write(folder.join(name), "x").unwrap();
+        assert!(!is_only_media(&folder, 10), "empty");
+        file("Thumbs.db");
+        assert!(!is_only_media(&folder, 10), "nothing to look at");
+        file("a.jpeg");
+        file("b.heic");
+        assert!(is_only_media(&folder, 10));
+        assert!(is_only_media(&folder, 3));
+        assert!(!is_only_media(&folder, 2), "not all was looked at");
+        assert!(is_only_media(&folder.join("a.jpeg"), 10));
+        assert!(!is_only_media(&folder.join("Thumbs.db"), 10));
+        assert!(!is_only_media(&folder.join("gone.jpg"), 10));
+
+        for other in ["keys", "key.txt", ".jpg", "a.jpg.gpg"] {
+            file(other);
+            assert!(!is_only_media(&folder, 10), "{other}");
+            fs::remove_file(folder.join(other)).unwrap();
+        }
+        // A folder, even with the name of a picture.
+        fs::create_dir(folder.join("c.jpg")).unwrap();
+        assert!(!is_only_media(&folder, 10));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_with_the_name_of_a_picture_is_not_harmless() {
+        let computer = Computer::new("picture link");
+        let folder = computer.outside("folder");
+        fs::write(folder.join("a.jpg"), "x").unwrap();
+        std::os::unix::fs::symlink("/etc", folder.join("b.jpg")).unwrap();
+        assert!(!is_only_media(&folder, 10));
     }
 
     /// The home folder of a test or a guest may be in the app data of another.
