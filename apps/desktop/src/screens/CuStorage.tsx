@@ -43,6 +43,10 @@ interface Action {
   onlyLooks?: boolean;
 }
 
+/** The guides say it in the same words. When more is sent, `MEDIA_CONSENT_VERSION` has to be one more. */
+const MEDIA_TEXT =
+  'The agent may choose photos and videos from your media folders. When a goal needs one, small versions of the newest 100, with their names and dates, are sent to Cloudflare. So are larger versions of those that could fit, and of a video several moments. The name, the date and a description of what is chosen are sent to Cloudflare and TypeSafe. If there are no photos or videos, the path of the folder is sent to Cloudflare. Your files are only read. Cloudflare and TypeSafe are the model services by default; Settings shows yours.';
+
 /** The folders of a phone: one that is copied both ways, and those that the agent may choose photos and videos from. */
 export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop, onChanged }: CuStorageProps) {
   const { shared, media } = storage;
@@ -408,10 +412,7 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
               tabIndex={-1}
               onKeyDown={(e) => e.key === 'Escape' && closeQuestion()}
             >
-              <p>
-                The agent may choose photos and videos from this folder. Small versions of the newest 100, with
-                their names and dates, go to your AI model. Your files are only read.
-              </p>
+              <p>{MEDIA_TEXT}</p>
               <div className="row">
                 <button type="button" className="btn btn-sm" onClick={closeQuestion}>
                   Cancel
@@ -430,10 +431,7 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
           )}
           {errorOf('add')}
           {asking ? null : (
-            <p className="muted storage-about">
-              The agent may choose photos and videos from here. Small versions of the newest 100, with their
-              names and dates, go to your AI model. Your files are only read.
-            </p>
+            <p className="muted storage-about">{MEDIA_TEXT}</p>
           )}
         </div>
       </div>

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -181,9 +182,14 @@ const NAME = 'input[aria-label="Folder on the phone"]';
 const COPIES = 'Files are copied before and after each goal. Nothing is deleted. Up to 500 MB each.';
 const READERS = 'Every app on the phone that may read its storage can read these files.';
 const QUESTION =
-  'The agent may choose photos and videos from this folder. Small versions of the newest 100, with their names and dates, go to your AI model. Your files are only read.';
+  'The agent may choose photos and videos from your media folders. When a goal needs one, small versions of the newest 100, with their names and dates, are sent to Cloudflare. So are larger versions of those that could fit, and of a video several moments. The name, the date and a description of what is chosen are sent to Cloudflare and TypeSafe. If there are no photos or videos, the path of the folder is sent to Cloudflare. Your files are only read. Cloudflare and TypeSafe are the model services by default; Settings shows yours.';
 
 describe('Storage of a phone', () => {
+  it('says in the guide what is sent, in the same words', () => {
+    const guide = readFileSync('../../docs/computer-use.md', 'utf8');
+    expect(guide).toContain(QUESTION);
+  });
+
   it('is there for a phone, with both parts off, and not for this computer', async () => {
     await open();
     expect(toggle().checked).toBe(false);
@@ -536,7 +542,7 @@ describe('Storage of a phone', () => {
     expect(app.asked('cu_storage_add_media', 'cu_storage_give_media_consent')).toEqual([]);
     await click('Cancel');
     expect(question()).toBeNull();
-    expect(mediaPart().textContent).toContain('with their names and dates, go to your AI model.');
+    expect(mediaPart().textContent).toContain(QUESTION);
     expect(document.activeElement).toBe(named('Add folder')[0]);
     await click('Add folder');
     await act(async () => void question()!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true })));

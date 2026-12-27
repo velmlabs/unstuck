@@ -74,6 +74,7 @@ A folder on this computer and one on the phone get the same files. Tick **Shared
 - **Left out:** files over 500 MB, hidden files, links, and names that don't work on every system. The page says which files were left out, but not the hidden ones and the links.
 - **Names that differ only in capital letters,** such as `Photo.jpg` and `photo.jpg`, are one file for the phone. Don't use both.
 - **Dates:** a file from the phone keeps its date here. A file from here gets the date of the copy on the phone.
+- **When a copy ends early:** a copy may take as long as it needs, but it ends when nothing has moved for 5 minutes, when the phone goes away, or when less than 100 MB is free on the phone or on this computer. The page says why. What has arrived stays. The next copy may compare all files first, which can take as long as copying them. A file that came only in part can be there twice after that: the one with "(phone)" in its name is whole.
 - **It is not a backup.** Keep a copy of important files somewhere else. Leave the phone connected until the copy is over, and see that there is enough space on both sides.
 - **Who can read the files:** every app on the phone that may read its storage. Photos also show in the phone's gallery. Put only files there that these apps may see.
 
@@ -82,7 +83,7 @@ A folder on this computer and one on the phone get the same files. Tick **Shared
 The agent may choose photos and videos from these folders, for a goal such as "post the photo of the clay cup". Click **Add folder**. Before the first one, Unstuck asks whether you agree to what is sent.
 
 - **Your files are only read.** Nothing is changed or added in these folders.
-- **What goes to your AI model:** small versions of the newest 100, with the names and dates of the files, and larger versions of those that could fit. Of a video, a few moments of it are sent as pictures. This happens when a goal needs a photo or a video. If the agent finds none, the path of the folder can be sent too.
+- **What is sent:** The agent may choose photos and videos from your media folders. When a goal needs one, small versions of the newest 100, with their names and dates, are sent to Cloudflare. So are larger versions of those that could fit, and of a video several moments. The name, the date and a description of what is chosen are sent to Cloudflare and TypeSafe. If there are no photos or videos, the path of the folder is sent to Cloudflare. Your files are only read. Cloudflare and TypeSafe are the model services by default; Settings shows yours.
 - **What goes to the phone:** only what the agent chose, in a folder of its own in **Pictures**. It stays there after the goal, and every app that may read the storage can read it.
 - **Videos and HEIC photos** need a program that doesn't come with Unstuck: `ffmpeg` for videos, `libheif` for HEIC photos. Without it the agent knows such a file only by its name and date.
 
@@ -90,7 +91,7 @@ The agent may choose photos and videos from these folders, for a goal such as "p
 
 You choose a folder in your system's own window. An agent of yours, a phone or Unstuck Cloud can't choose one, and none of them is told which folders and files you use or what was copied.
 
-- **Refused:** a whole drive, your home folder itself, folders of the system, and folders where programs are known to keep passwords and keys.
+- **Refused:** a whole drive, your home folder itself, folders of the system, and folders where programs are known to keep passwords and keys. So is a folder that is both shared and a media folder, also when one is inside the other.
 - **Look before you share.** Unstuck knows such places by their names. It doesn't notice a key file that you saved in an ordinary folder, or a copy of such a place deep inside the folder you choose.
 - **Cloud folders** (iCloud Drive, Dropbox, OneDrive, Google Drive): Unstuck asks before it uses one. In a shared folder, files that come from the phone are uploaded there too and appear on your other devices. Files that are only in the cloud may be downloaded: before a copy, or when the agent looks through a media folder. Unstuck knows these folders by their usual names and places; another service, or a folder you moved, may not be noticed.
 
@@ -193,7 +194,7 @@ When a new version sends more than you agreed to, Unstuck asks you once more bef
 - **TypeSafe (api.typesafe.ai)** makes the quick decisions. It gets your goal, the step, what was done so far with your answers to the agent's questions, what the agent wrote or read, and the text on the screen. To find a button by its looks or to check a result, it also gets a picture of the screen, and cut-outs of the buttons.
 - **Sound of a phone** goes to Cloudflare. When the agent listens to a piece of music or watches a video, it records what the phone plays, never its microphone. The phone is silent meanwhile. The same goes for a voice message that your goal asks it to listen to. When your goal asks for a voice message to be sent, the words go to Cloudflare, and a computer's voice says them. TypeSafe gets the words of voice messages too.
 - **Notifications, quick settings and copied text.** When your goal needs it, the agent can read the notifications of the apps you ticked and the names of the quick settings on a phone. On a phone and on this computer it can copy a text and paste it: only what it copied itself during the same goal, never what you copied. Such text goes to the same two services.
-- **Photos and videos for a goal.** When you added [media folders](#media-folders) for a phone and a goal needs a photo or a video, Cloudflare gets small versions of the newest 100, with their names and dates, and larger ones of those that could fit. The name of the chosen one and what it shows can go to TypeSafe too, as part of what was done so far.
+- **Photos and videos for a goal.** When you added [media folders](#media-folders) for a phone and a goal needs a photo or a video, Cloudflare gets small versions of the newest 100, with their names and dates, and larger ones of those that could fit, of a video several moments. The name, the date and a description of what is chosen go to Cloudflare and TypeSafe, as part of what was done so far. If there are no photos or videos, the path of the folder goes to Cloudflare.
 
 All of this can include names, messages and anything else that is on the screen. While an app that you did not tick is in front, the agent sends only its name, except for the system's own permission windows. The terms of both services apply. **Settings** shows their addresses; the app has no choice of other services.
 
