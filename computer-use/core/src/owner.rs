@@ -1,12 +1,12 @@
 //! The owner: approves, signs in, answers and pauses. Runs in a separate program that no model can reach.
-use crate::{config::UnstuckConfig, hands::Hands, host::Link, device::{Device, DeviceError}, screen::Shot, unstuck::{Event, Far, Page, Session}};
+use crate::{config::UnstuckConfig, hands::Hands, host::Link, permit::{Always, Permits}, device::{Device, DeviceError}, screen::Shot, stop::Stop, unstuck::{Event, Far, Page, Session}};
 use serde_json::json;
 use serde::{Deserialize, Serialize};
-use std::{io, path::{Path, PathBuf}, sync::{atomic::{AtomicBool, Ordering::SeqCst}, Arc}, thread::sleep, time::{Duration, Instant}};
+use std::{io, path::{Path, PathBuf}, sync::{atomic::AtomicBool, Arc}, thread::sleep, time::{Duration, Instant}};
 
 /// What the owner sees before saying yes.
 #[derive(Clone, Debug, Default)]
-pub struct Approval { pub action: String, pub app: String, pub reasons: Vec<String>, /** Every text box on screen, in full. */ pub texts: Vec<String>, pub warnings: Vec<String>, pub shot: Option<Shot> }
+pub struct Approval { pub action: String, pub app: String, pub reasons: Vec<String>, /** Every text box on screen, in full. */ pub texts: Vec<String>, pub warnings: Vec<String>, pub shot: Option<Shot>, /** What "always" would permit. None when this has to be asked each time. */ pub always: Option<Always> }
 pub trait Owner {
     fn approve(&mut self, a: &Approval) -> bool;
     /// The last question got no answer at all.
@@ -18,12 +18,22 @@ pub trait Owner {
     fn pause_point(&mut self, _: &mut dyn Device) -> Result<(), String> { Ok(()) }
     /// The one who gave the task has cancelled it.
     fn stopped(&self) -> bool { false }
+    /// The same, for whatever waits meanwhile.
+    fn stop(&self) -> Option<Stop> { None }
 }
 
 /// Talks to the owner's program through files in a private folder.
-pub struct Files { pub dir: PathBuf, pub minutes: f64, /** Set when the task is cancelled. */ pub stop: Arc<AtomicBool>, /** Asks on the owner's own device too. */ pub unstuck: Option<(UnstuckConfig, String)>, /** The app that started us shows the questions too. */ pub host: Option<Link>, silent: bool }
-#[derive(Serialize, Deserialize)]
-struct Question { id: String, kind: String, text: String }
+pub struct Files { pub dir: PathBuf, pub minutes: f64, /** Set when the task is cancelled. */ pub stop: Arc<AtomicBool>, /** Asks on the owner's own device too. */ pub unstuck: Option<(UnstuckConfig, String)>, /** The app that started us shows the questions too. */ pub host: Option<Link>, silent: bool, /** The last yes was an "always", for so many times a day. */ keep: Option<usize> }
+/// A question of the agent. `kind` is approve, hand_over or ask.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Question { pub id: String, pub kind: String, pub text: String }
+impl Question {
+    /// The one that waits for an answer.
+    pub fn open(dir: &Path) -> Option<Question> { get(&dir.join("ask.json")) }
+    pub fn answer(&self, dir: &Path, text: &str) -> io::Result<()> { put(&dir.join("answer.json"), &serde_json::to_vec(&Answer { id: self.id.clone(), text: text.into() })?) }
+}
+/// Ends what an agent with this folder works on, before its next step.
+pub fn stop(dir: &Path) -> io::Result<()> { std::fs::write(dir.join("stop"), "") }
 #[derive(Serialize, Deserialize)]
 struct Answer { id: String, text: String }
 
@@ -36,10 +46,18 @@ impl Files {
     pub fn new(dir: &Path, minutes: f64) -> io::Result<Files> {
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?; }
-        Ok(Files { dir: dir.into(), minutes, stop: Default::default(), unstuck: None, host: None, silent: false })
+        Ok(Files { dir: dir.into(), minutes, stop: Default::default(), unstuck: None, host: None, silent: false, keep: None })
     }
     /// Held while an agent works, because approvals and the device cannot be shared.
-    pub fn lock(&self) -> Result<std::fs::File, String> { let f = std::fs::File::create(self.dir.join("lock")).map_err(|e| e.to_string())?; f.try_lock().map_err(|_| "another agent is already using this device".to_string())?; Ok(f) }
+    pub fn lock(&self) -> Result<std::fs::File, String> { let f = std::fs::File::create(self.dir.join("lock")).map_err(|e| e.to_string())?; f.try_lock().map_err(|_| "another agent is already using this device".to_string())?; self.fresh(); Ok(f) }
+    fn stop(&self) -> Stop { Stop { flag: self.stop.clone(), file: Some(self.dir.join("stop")) } }
+    /// A stop was for the work before.
+    pub fn fresh(&self) { let _ = std::fs::remove_file(self.dir.join("stop")); }
+    /// Sends a page to the owner's phones, open for this long. The note says so when no alert went out.
+    pub fn page(&self, page: Page, time: Duration) -> Result<(Box<dyn Far>, String), String> {
+        let (cfg, key) = self.unstuck.as_ref().ok_or("there is no [unstuck] block")?; let mut s = Session::open(cfg, key, page, time)?;
+        let how = match s.alert() { Ok(_) => String::new(), Err(e) => format!("no alert could be sent: {e}. Open this on any device, whoever has it can answer: {}", s.link()) }; Ok((Box::new(s), how))
+    }
     /// Opens a link and sends it to the owner's phones. The note is for the window where `plan6 owner` runs, never for the agent's own output: whoever has the link can answer.
     fn send(&self, page: Page) -> (Option<Session>, String) {
         let Some((cfg, key)) = &self.unstuck else { return (None, String::new()) };
@@ -52,19 +70,21 @@ impl Files {
         }
     }
     /// Asks here and on the owner's own device; the first answer counts. None when nobody answers in time or the folder does not work.
-    fn question(&mut self, kind: &str, text: String, page: Page, shot: Option<&Shot>, mut phone: Option<&mut dyn Device>) -> Result<Option<String>, String> {
+    fn question(&mut self, kind: &str, text: String, page: Page, shot: Option<&Shot>, always: Option<&str>, mut phone: Option<&mut dyn Device>) -> Result<Option<String>, String> {
+        self.silent = false; self.keep = None; if self.stopped() { return Ok(None); }
         let choices = match &page { Page::Question { choices, .. } => choices.clone(), _ => vec![] }; let time = Duration::from_secs_f64(self.minutes * 60.0); let mut far: Vec<(Box<dyn Far>, Hands)> = vec![]; let mut gone = None;
-        if let Some(h) = &self.host { far.push((Box::new(h.ask(&page, shot, time)), Hands::default())); } let (s, note) = self.send(page); if let Some(s) = s { far.push((Box::new(s), Hands::default())); }
+        if let Some(h) = &self.host { far.push((Box::new(h.ask(&page, shot, time, always)), Hands::default())); } let (s, note) = self.send(page); if let Some(s) = s { far.push((Box::new(s), Hands::default())); }
         let q = Question { id: format!("{}-{}", now(), std::process::id()), kind: kind.into(), text: text + &note }; let (ask, answer) = (self.dir.join("ask.json"), self.dir.join("answer.json"));
         let _ = std::fs::remove_file(&answer); let Some(()) = serde_json::to_vec(&q).ok().and_then(|b| put(&ask, &b).ok()) else { return Ok(None) };
         eprintln!("Waiting for you, at most {} minutes: answer in the window where `plan6 owner` runs{}.", self.minutes, if !far.is_empty() { " or on your own device" } else { "" });
         let end = Instant::now() + time; let mut got = None; let mut how = ("cancelled", None);
-        'ask: while Instant::now() < end && !self.stop.load(SeqCst) && got.is_none() {
+        'ask: while Instant::now() < end && !self.stopped() && got.is_none() {
             if let Some(a) = get::<Answer>(&answer).filter(|a| a.id == q.id) { if a.text == "done" { how.0 = "resolved"; } got = Some(a.text); break; }
             if far.is_empty() { sleep(Duration::from_millis(100)); }
             let mut over = None;
             for (n, (s, hands)) in far.iter_mut().enumerate() { match s.poll(Duration::from_millis(20)) {
                 Some(Event::Choice(i)) => { how = ("answered", Some(json!({"choice": i, "label": choices[i]}))); got = Some(if i == 0 { "yes" } else { "no" }.into()); }
+                Some(Event::Always(n)) => { how = ("answered", Some(json!({"choice": 0, "label": choices[0]}))); got = Some("yes".into()); self.keep = Some(n); }
                 Some(Event::Text(t)) => { how = ("answered", Some(json!({"text": t}))); got = Some(t); }
                 Some(Event::Done) => { how.0 = "resolved"; got = Some("done".into()); }
                 Some(Event::CannotSolve) => got = Some("the person could not do it".into()),
@@ -77,7 +97,7 @@ impl Files {
         if got.is_none() && Instant::now() >= end { how.0 = "timed_out"; }
         for (s, mut hands) in far { if let Some(p) = &mut phone { if gone.is_none() { gone = hands.lift(&mut **p).err(); } } s.end(how.0, how.1.clone()); }
         let _ = std::fs::remove_file(ask); let _ = std::fs::remove_file(answer); self.silent = got.is_none();
-        gone.map_or(Ok(got), |e| Err(words(e)))
+        gone.filter(|e| !e.is_cancelled()).map_or(Ok(got), |e| Err(words(e)))
     }
 }
 fn words(e: DeviceError) -> String { match e { DeviceError::Lost(e) => e, DeviceError::Refused { why, .. } => why } }
@@ -90,18 +110,21 @@ impl Owner for Files {
         // On the phone the warnings come first, so that a long text cannot push them out of sight. The whole text is there, above the buttons.
         let (why, texts, warn) = (list("Why you are asked:", &a.reasons), list("Text on the screen:", &a.texts), list("WARNING:", &a.warnings)); let what = format!("The agent wants to {}\nin {}\n", a.action, a.app);
         let page = Page::Question { text: plain(&format!("Allow plan6 to {}?", a.action)).chars().take(200).collect(), details: plain(&format!("{what}{warn}{why}{texts}")), choices: ALLOW.map(String::from).to_vec() };
-        self.question("approve", format!("{what}{why}{texts}{warn}{pic}"), page, a.shot.as_ref(), None).ok().flatten().as_deref() == Some("yes")
+        let yes = self.question("approve", format!("{what}{why}{texts}{warn}{pic}"), page, a.shot.as_ref(), a.always.as_ref().map(|x| x.text.as_str()), None).ok().flatten().as_deref() == Some("yes");
+        // Kept before the step. When that fails it is an ordinary yes, and the app hears why.
+        if let (true, Some(n), Some(x)) = (yes && !self.stopped(), self.keep.take(), &a.always) { if let (Err(e), Some(h)) = (Permits::new(&self.dir).give(x, n), &self.host) { h.failed(&format!("allowed this once, but not for good: {e}")); } } yes
     }
-    fn hand_over(&mut self, why: &str, phone: &mut dyn Device) -> Result<bool, String> { let page = Page::Live { reason: plain(why).chars().take(300).collect(), kind: phone.kind() }; Ok(self.question("hand_over", format!("The {} needs you: do this on it yourself.\n{why}\n", phone.kind().word()), page, None, Some(phone))?.as_deref() == Some("done")) }
-    fn ask(&mut self, q: &str) -> Option<String> { let page = Page::Question { text: plain(q), details: String::new(), choices: vec![] }; self.question("ask", format!("The agent asks: {q}\n"), page, None, None).ok().flatten().filter(|a| !a.is_empty()) }
+    fn hand_over(&mut self, why: &str, phone: &mut dyn Device) -> Result<bool, String> { let page = Page::Live { reason: plain(why).chars().take(300).collect(), kind: phone.kind() }; Ok(self.question("hand_over", format!("The {} needs you: do this on it yourself.\n{why}\n", phone.kind().word()), page, None, None, Some(phone))?.as_deref() == Some("done")) }
+    fn ask(&mut self, q: &str) -> Option<String> { let page = Page::Question { text: plain(q), details: String::new(), choices: vec![] }; self.question("ask", format!("The agent asks: {q}\n"), page, None, None, None).ok().flatten().filter(|a| !a.is_empty()) }
     fn pause_point(&mut self, phone: &mut dyn Device) -> Result<(), String> {
-        let paused = |me: &Self| me.dir.join("paused").exists() && !me.stop.load(SeqCst); if !paused(self) { return Ok(()); }
-        let Some(mut far) = self.host.as_ref().map(|h| h.hold()) else { while paused(self) { sleep(Duration::from_millis(200)); } return Ok(()) }; let mut hands = Hands::default();
+        let paused = |me: &Self| me.dir.join("paused").exists() && !me.stopped(); if !paused(self) { return Ok(()); }
+        let Some(mut far) = self.host.as_ref().map(|h| h.hold()) else { while paused(self) { sleep(Duration::from_millis(100)); } return Ok(()) }; let mut hands = Hands::default();
         while paused(self) { match far.poll(Duration::from_millis(50)) { Some(Event::Input(i)) => hands.input(phone, i), _ => hands.tick(phone, &mut far) }.map_err(words)?; }
         hands.lift(phone).map_err(words)
     }
     fn unanswered(&self) -> bool { self.silent }
-    fn stopped(&self) -> bool { self.stop.load(SeqCst) }
+    fn stopped(&self) -> bool { Files::stop(self).came() }
+    fn stop(&self) -> Option<Stop> { Some(Files::stop(self)) }
 }
 
 /// Screen text made safe to print: no terminal commands, no invisible or direction-changing characters.
@@ -114,7 +137,7 @@ pub fn serve_once(dir: &Path, out: &mut dyn io::Write, read: &mut dyn FnMut() ->
     write!(out, "\n----------------------------------------\n{}\n{how}", plain(&q.text))?; out.flush()?;
     let text = read().unwrap_or_default().trim().to_string();
     if get::<Question>(&ask).is_none_or(|n| n.id != q.id) { writeln!(out, "too late: the agent has stopped waiting")?; return Ok(true); }
-    put(&dir.join("answer.json"), &serde_json::to_vec(&Answer { id: q.id.clone(), text })?)?;
+    q.answer(dir, &text)?;
     // wait until it is taken, so the same question is not shown twice
     for _ in 0..50 { if get::<Question>(&ask).is_none_or(|n| n.id != q.id) { break; } sleep(Duration::from_millis(100)); }
     Ok(true)
@@ -123,6 +146,7 @@ pub fn serve_once(dir: &Path, out: &mut dyn io::Write, read: &mut dyn FnMut() ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering::SeqCst;
     use std::thread;
     struct NoPhone;
     impl Device for NoPhone {
@@ -138,7 +162,7 @@ mod tests {
         while !serve_once(&d, &mut out, &mut || Some(line.into())).unwrap() { if Instant::now() > end || h.is_finished() { break; } thread::sleep(Duration::from_millis(20)); }
         (h.join().unwrap(), String::from_utf8(out).unwrap())
     }
-    fn a() -> Approval { Approval { action: "tap \"Publish\"".into(), app: "app".into(), reasons: vec!["REASON".into()], texts: vec!["Body: line one\nline two \u{1b}[2Jend".into()], warnings: vec!["WARN".into()], shot: Some(Shot { jpeg: "QUJD".into(), size: [1, 1] }) } }
+    fn a() -> Approval { Approval { action: "tap \"Publish\"".into(), app: "app".into(), reasons: vec!["REASON".into()], texts: vec!["Body: line one\nline two \u{1b}[2Jend".into()], warnings: vec!["WARN".into()], shot: Some(Shot { jpeg: "QUJD".into(), size: [1, 1] }), always: None } }
     #[test] fn yes_is_yes_and_the_owner_sees_everything() {
         let (ok, seen) = with("yes", "yes", |f| f.approve(&a())); assert!(ok); for w in ["Publish", "app", "REASON", "line two", "WARN", ".jpg"] { assert!(seen.contains(w), "{w}: {seen}"); } assert!(!seen.contains('\u{1b}'));
     }

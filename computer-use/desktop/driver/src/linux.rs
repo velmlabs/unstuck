@@ -1,7 +1,7 @@
 //! Linux with X11: windows, installed apps, and whether anyone is at the mouse.
 use crate::desk::*;
 use std::{collections::HashMap, path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
-use x11rb::{connection::Connection, protocol::{screensaver::ConnectionExt as _, xproto::{Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, MapState, Window, WindowClass}}, rust_connection::RustConnection};
+use x11rb::{connection::Connection, protocol::{Event, screensaver::ConnectionExt as _, xproto::{Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, MapState, Window, WindowClass}}, rust_connection::RustConnection};
 
 pub const KIND: &str = "linux";
 pub struct System { x: RustConnection, root: Window, names: HashMap<&'static str, Atom> }
@@ -12,7 +12,7 @@ impl System {
         if std::env::var("DISPLAY").is_err() { return Err("there is no X11 desktop here (DISPLAY is not set). With Wayland, choose an Xorg session at the sign-in screen, or use a separate desktop".into()); }
         if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland") { return Err("this desktop runs on Wayland, which does not say where windows are. Choose an Xorg session at the sign-in screen, or use a separate desktop".into()); }
         let (x, n) = x11rb::connect(None).map_err(|e| format!("cannot reach the desktop: {e}"))?; let root = x.setup().roots[n].root; let mut names = HashMap::new();
-        for a in ["_NET_ACTIVE_WINDOW", "_NET_WM_PID", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP", "WM_STATE"] { names.insert(a, x.intern_atom(false, a.as_bytes()).map_err(say)?.reply().map_err(say)?.atom); }
+        for a in ["_NET_ACTIVE_WINDOW", "_NET_WM_PID", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP", "WM_STATE", "CLIPBOARD", "TARGETS", "PLAN6_CLIP", "INCR", "x-kde-passwordManagerHint"] { names.insert(a, x.intern_atom(false, a.as_bytes()).map_err(say)?.reply().map_err(say)?.atom); }
         Ok(System { x, root, names })
     }
     fn number(&self, w: Window, name: &str) -> Option<u32> { self.x.get_property(false, w, self.names[name], AtomEnum::ANY, 0, 1).ok()?.reply().ok()?.value32()?.next() }
@@ -40,6 +40,20 @@ impl System {
     pub fn raise(&mut self, w: &Win) -> Result<(), String> {
         let m = ClientMessageEvent::new(32, w.id as Window, self.names["_NET_ACTIVE_WINDOW"], [2, 0, 0, 0, 0]);
         self.x.send_event(false, self.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, m).map_err(say)?.check().map_err(say)
+    }
+    /// X11 keeps no copy: the app that has it is asked for it.
+    pub fn clip(&mut self) -> Result<String, String> {
+        let w = self.x.generate_id().map_err(say)?; self.x.create_window(0, w, self.root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &Default::default()).map_err(say)?;
+        let r = self.ask_clip(w, "TARGETS").and_then(|t| { let t = t.chunks_exact(4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>(); if t.contains(&self.names["x-kde-passwordManagerHint"]) { return Err("secret".into()); } if t.is_empty() { return Ok(vec![]); } self.ask_clip(w, "UTF8_STRING") });
+        let _ = self.x.destroy_window(w); let _ = self.x.flush(); r.map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+    fn ask_clip(&self, w: Window, what: &str) -> Result<Vec<u8>, String> {
+        let to = self.names["PLAN6_CLIP"]; self.x.convert_selection(w, self.names["CLIPBOARD"], self.names[what], to, x11rb::CURRENT_TIME).map_err(say)?; self.x.flush().map_err(say)?; let end = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < end {
+            let Some(Event::SelectionNotify(e)) = self.x.poll_for_event().map_err(say)? else { std::thread::sleep(Duration::from_millis(5)); continue }; if e.requestor != w || e.target != self.names[what] { continue; } if e.property == x11rb::NONE { return Ok(vec![]); }
+            let p = self.x.get_property(true, w, to, AtomEnum::ANY, 0, 1 << 20).map_err(say)?.reply().map_err(say)?; if p.type_ == self.names["INCR"] || p.bytes_after > 0 { return Err("what was copied is too long".into()); } return Ok(p.value);
+        }
+        Err("the app that has the copied text did not answer".into())
     }
     /// Counts what a viewer such as VNC sends too, so whoever watches the desktop also comes first.
     pub fn idle(&mut self) -> Result<Duration, String> { Ok(Duration::from_millis(self.x.screensaver_query_info(self.root).map_err(say)?.reply().map_err(say)?.ms_since_user_input as u64)) }

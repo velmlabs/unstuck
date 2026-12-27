@@ -27,7 +27,8 @@ The program ends by itself when its input closes. After `quit` it takes at most 
 | `t` | Fields | Meaning |
 |---|---|---|
 | `status` | `state`, `device`, `goal`, `paused`, `watching`, `takeover`, `protocol` | Sent at the start and at every change. `state`: `ready`, `agent` (works on `goal`), `needs_you` (a question is open), `offline` (the device cannot be reached). `device`: `android`, `linux`, `macos`, `windows`. `takeover`: input moves the device now. `protocol` is 1 |
-| `approve_request` | `id`, `text`, `details`, `seconds`, `picture` | May the agent do this? `details` has the action, warnings, reasons and all text on the screen. `picture` is a JPEG in base64; it is missing if there is none |
+| `approve_request` | `id`, `text`, `details`, `seconds`, `picture`, `always` | May the agent do this? `details` has the action, warnings, reasons and all text on the screen. `picture` is a JPEG in base64; it is missing if there is none. `always` is there only when this may be allowed for good: `{"text": "tap \"Save\" in Notes"}` says what exactly that would allow, in at most 200 characters |
+| `permits` | `permits`: `id`, `from`, `text`, `most`, `today` | The standing permissions, after `permits`, `permit_remove` and `permits_forget`. `id` is a number. `from` is the agent a permission is for, `null` for the person's own. `most` is how often a day it counts, `today` how often it was used today |
 | `needs_you` | `id`, `kind`, `text`, `seconds` | `kind` is `question` (wants a written answer) or `takeover` (the person has to do something on the device) |
 | `closed` | `id`, `how` | That question is over: `answered`, `resolved`, `cancelled` or `timed_out`. Close its window, also when the answer came from elsewhere |
 | `activity` | `at`, `text` | One line of what happens; `at` is milliseconds since 1970 |
@@ -51,10 +52,13 @@ Lines are never longer than 1 MiB. A question whose picture would not fit comes 
 
 | `t` | Fields | Effect |
 |---|---|---|
-| `goal` | `goal` | Works on it. One at a time, else `busy` |
-| `approve` | `id`, `decision` | `once` or `deny`. There is no "always" |
+| `goal` | `goal`, `from` | Works on it. One at a time, else `busy`. `from` (optional, 1 to 64 characters) says whose goal it is when an agent in the app gives it: an id that you choose and never change. It is only compared, never shown and never given to a model. Without it the goal is the person's own |
+| `approve` | `id`, `decision`, `most` | `once`, `deny`, or `always` when the question carried `always`: does it now and keeps the permission for goals with the same `from`. `most` (optional, 1 to 200, else 20) is how often a day it may be used. A wrong `most`, or `always` where it was not offered, is a `bad_message` and the question stays open. If the permission can't be kept, the step is done once and an error `failed` says why |
+| `permits` | | Asks for the standing permissions. Works at any time, also during a goal and while the device is away |
+| `permit_remove` | `id` | Takes one away. The answer is the new list, also when it was gone already. Counts from the next step on, also in the goal under way |
+| `permits_forget` | `from` | Takes away all of that agent, for example when it is deleted. Answers in the same way |
 | `needs_you_answer` | `id` and `text`, or `id` and `outcome` | `text` answers a question. `outcome` is `done` or `cant_solve` |
-| `stop_agent` | | Ends the goal before its next step. A `result` with `cancelled` follows; it can take until the model has answered |
+| `stop_agent` | | Ends the goal at once, also while a model is still answering: its connection is closed and a late answer is thrown away. A `result` with `cancelled` follows, normally within 0.1 seconds. See [how long a stop takes](#how-long-a-stop-takes) for what can take longer |
 | `pause`, `resume` | | While paused the person can use the device, and `takeover` in the status is true |
 | `takeover` | | Gives the person the device when no goal is under way. Ends with `needs_you_answer`, `done` |
 | `watch` | `on` | Starts and stops the live picture |
@@ -79,12 +83,27 @@ A whole goal:
 → {"t":"goal","goal":"In Notes, share the note Meeting with rina@example.com"}
 ← {"t":"status","state":"agent","goal":"In Notes, share …",…}
 ← {"t":"activity","at":1798152000000,"text":"Planned 4 steps"}
-← {"t":"approve_request","id":"4711-1","text":"Allow plan6 to tap \"Send\"?","details":"…","seconds":600,"picture":"/9j/…"}
+← {"t":"approve_request","id":"4711-1","text":"Allow plan6 to tap \"Send\"?","details":"…","seconds":600,"picture":"/9j/…"}      (no `always`: the words of a note would go out)
 ← {"t":"status","state":"needs_you",…}
 → {"t":"approve","id":"4711-1","decision":"once"}
 ← {"t":"closed","id":"4711-1","how":"answered"}
 ← {"t":"result","ok":true,"confirmed":true,"cancelled":false,"text":"The note was shared.","seconds":26,"dollars":0.0066}
 ← {"t":"status","state":"ready",…}
+```
+
+A goal of an agent, with a permission that stays:
+
+```
+→ {"t":"goal","goal":"In Notes, write \"Buy milk\" and save it","from":"agent-7"}
+← {"t":"approve_request","id":"4711-2","text":"Allow plan6 to tap \"Save\"?","details":"…","seconds":600,"always":{"text":"tap \"Save\" in Notes, whatever text is there"}}
+→ {"t":"approve","id":"4711-2","decision":"always","most":20}
+← {"t":"closed","id":"4711-2","how":"answered"}
+← {"t":"result","ok":true,…}
+→ {"t":"goal","goal":"In Notes, write \"Call Rina\" and save it","from":"agent-7"}
+← {"t":"activity","at":1798152060000,"text":"By your standing permission: tap \"Save\""}
+← {"t":"result","ok":true,…}
+→ {"t":"permits"}
+← {"t":"permits","permits":[{"id":1,"from":"agent-7","text":"tap \"Save\" in Notes, whatever text is there","most":20,"today":1}]}
 ```
 
 ## Building it into Unstuck Desktop
@@ -94,6 +113,28 @@ The work plan, message types, a stand-in for plan6 and a recorded conversation a
 ## What matters for safety
 
 - **Show `details` in full,** as plain text and never as HTML: it holds whatever is on the screen, and that can be written by strangers. Don't let the "Allow once" button have the focus when the window opens, so that a key pressed for something else doesn't allow it.
-- **Never answer for the person,** and add no "always allow". plan6 decides what needs a yes; the app only carries the answer.
+- **Never answer for the person.** plan6 decides what needs a yes and what may be allowed for good; the app only carries the answer. Send `always` only after the person chose it for this question, and show `always.text` next to that choice, as plain text: it is what they agree to.
+- **What "always" covers** is one action in one app, with the person, group or page at the top of the screen if there is one. These are compared by plan6 itself, letter by letter; a name on a button can't widen it. A model has to be at least 90 % sure on top of that, and every use is counted before it is done.
+- **Words that others will see** are never allowed in general. For a button that sends or posts, "always" covers exactly the same words to exactly the same place, and `text` quotes them. It is not offered when it can't be said who gets them, when they have more than one line, or when `text` would be too long. Saving is different: it covers whatever text is there.
+- **Never offered, and never done by a permission:** paying, buying, deleting, installing, calling and the like, links, amounts of money, warnings, system windows, apps that run commands, private screens, and text in which the agent may have made something up.
+- **Only the app can say "always".** A phone that answers through `[unstuck]` still has "Allow once" and "No".
+- **Where permissions are:** `permits.json` in the `runs` folder, and `permitted.jsonl` next to it, which lists every use. Keep both when the person deletes logs; everything else there except `paused` may go while plan6 is not running. Each device has its own `runs` folder and so its own permissions. If `permits.json` can't be read, everything is asked.
 - **The computer's own desktop:** the approval window comes to the front of the app the agent uses. That is fine: after the answer plan6 waits until the mouse is left alone, brings the app back, and does it only if nothing there has changed. If something has, it asks again. Close the window after the answer so that it doesn't cover the app. Don't put Unstuck Desktop itself in `rules.apps`.
 - **Live picture:** offer it for phones and separate desktops. For the desktop the person sits at it would show itself.
+
+## How long a stop takes
+
+It is the same for `stop_agent`, `quit`, the end of the input, `plan6 stop`, "stop" in the chat and a cancelled MCP call. After a stop nothing more is done on the device, nothing is asked and no standing permission is used.
+
+| What it is doing | A stop takes |
+|---|---|
+| Asking a model: connecting, waiting for the first word, in the middle of the answer, or waiting before another try | under 0.1 s |
+| Looking at the device, watching a video, listening | under 0.1 s. The driver may finish on its own; after a film or a recording it is started anew for the next goal, which costs that goal a few seconds |
+| Waiting for you to leave the mouse alone, for a reply in a chat, for a page to load, or for your answer | under 0.1 s |
+| Connecting again to a device that dropped off | under 0.1 s between two tries, up to a minute during one |
+| Doing something: a click, a drag, typing, a voice message | until that is finished, so that no key stays pressed. Mostly under a second. A long text, or an app that opens slowly, takes longer: at most 40 s, 90 s for opening, 200 s for a recording |
+| Sending to a table or an address of yours (`send`) | until the other side has answered, at most 40 s: otherwise nobody could say whether it arrived |
+| Sending a question to your phone through Unstuck | until the relay has answered, at most a few seconds each |
+| A device over Appium | until its server has answered |
+
+A request that was broken off is not in `dollars` unless the server had already said what it used. The log says so then (`cost`).

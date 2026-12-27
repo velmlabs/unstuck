@@ -6,6 +6,7 @@ use std::io::{BufRead, Write};
 fn act(q: &Value) -> Option<Act> {
     let i = q["i"].as_u64().map(|i| i as usize); let s = |k: &str| q[k].as_str().map(String::from);
     Some(match q["kind"].as_str()? { "tap" => match i { Some(i) => Act::Tap { i }, None => Act::TapAt { x: q["x"].as_i64()? as i32, y: q["y"].as_i64()? as i32 } }, "long" => Act::Long { i: i? }, "type" => Act::Type { i: i?, text: s("text")? }, "scroll" => Act::Scroll { i, dir: s("dir")? },
+        "double" => Act::Double { i: i? }, "swipe" => Act::Swipe { i: i?, dir: s("dir")? }, "drag" => Act::Drag { i: i?, to: q["to"].as_u64()? as usize }, "zoom" => Act::Zoom { i, out: q["out"] == true }, "rotate" => Act::Rotate { i, dir: s("dir")? }, "refresh" => Act::Refresh,
         "key" => Act::Key { key: s("key")? }, "hide_keyboard" => Act::HideKeyboard, "open" => Act::Open { app: s("app")? }, "link" => Act::Link { app: s("app")?, url: s("url")? }, "share" => Act::Share { app: s("app")?, text: s("text")? }, _ => return None })
 }
 /// As our driver prints it: without what is empty or false.

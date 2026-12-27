@@ -33,7 +33,7 @@ class Phone:
         end = time.time() + 8
         while time.time() < end:
             s = self.look()
-            if any(e.get("text", "").startswith(("New post", "Sign in", "Long list", "Jump", "Clock", "Dead", "Picky", "Tone", "Test blog")) for e in s["elements"]): return s
+            if any(e.get("text", "").startswith(("New post", "Sign in", "Long list", "Jump", "Clock", "Dead", "Fingers", "Picky", "Tone", "Test blog")) for e in s["elements"]): return s
             time.sleep(0.1)
         raise AssertionError(f"{path} did not load: {s}")
     def close(self): (self.p.stdin.close(), self.p.wait(20)) if WIRE else self.p.kill() if SERIAL else self.s.close()
@@ -95,7 +95,7 @@ def test_scrolling_skips_nothing_and_does_not_wait_for_every_move(p):
     s = p.page("/long"); rows = lambda s: [int(e["text"][4:]) for e in s["elements"] if e.get("text", "").startswith("Row ")]; took = []
     for _ in range(4):
         old = rows(s); t = time.time(); r = p.ask("act", kind="scroll", dir="down", screen=s["number"]); took.append(time.time() - t); s = r["screen"]; new = rows(s); assert r["changed"] and old[0] < new[0] <= old[-1] < new[-1], (old, new)
-    assert sorted(took)[1] < 2, took
+    assert sorted(took)[1] < (4 if WIRE else 2), took # Appium reads the screen more slowly
 def test_scrolls(p): s = p.page("/long"); r = p.ask("act", kind="scroll", dir="down", screen=s["number"]); assert not has(r["screen"], "Row 0"), [e.get("text") for e in r["screen"]["elements"]][:5]; r = p.ask("act", kind="scroll", dir="up", screen=r["screen"]["number"]); assert has(r["screen"], "Row 0")
 def test_passwords_hidden_and_refused(p):
     s = p.page("/login"); e = next(e for e in s["elements"] if e.get("password")); assert "hunter2" not in json.dumps(s) and "•" not in json.dumps(s), s
@@ -122,6 +122,45 @@ def test_links_arrive_whole_and_run_nothing(p):
     mark = "/data/local/tmp/plan6-pwned"; bad = f"{WEB}/new?a=1&b='2';touch${{IFS}}{mark};c=$(touch${{IFS}}{mark})"; r = p.ask("act", kind="link", app=APP, url=bad, screen=p.look()["number"]); assert "error" not in r, r
     u = find(r["screen"], ref="url_field")["text"]; assert "&b=" in u and "c=$(touch" in u, u; assert subprocess.run(["docker", "exec", NAME, "/system/bin/sh", "-c", f"ls {mark}"], capture_output=True).returncode != 0, "it ran"
     r = p.ask("act", kind="share", app=APP, text=f"it's; touch {mark} $(touch {mark})", screen=r["screen"]["number"]); assert subprocess.run(["docker", "exec", NAME, "/system/bin/sh", "-c", f"ls {mark}"], capture_output=True).returncode != 0, "it ran"
+def test_every_gesture_arrives_as_what_it_is(p):
+    s = p.page("/fingers"); i = lambda t: next(e["i"] for e in s["elements"] if t in (e.get("text"), e.get("label")))
+    for want, q in (("Double Heart", dict(kind="double", i="Heart")), ("Swiped Mail from Ana left", dict(kind="swipe", i="Mail from Ana", dir="left")), ("Swiped Mail from Ana right", dict(kind="swipe", i="Mail from Ana", dir="right")), ("Swiped Mail from Ana down", dict(kind="swipe", i="Mail from Ana", dir="down")), ("Swiped Archive up", dict(kind="swipe", i="Archive", dir="up")),
+                    ("Dragged Mail from Ana to Archive", dict(kind="drag", i="Mail from Ana", to="Archive")), ("Larger", dict(kind="zoom")), ("Smaller", dict(kind="zoom", out=True)), ("Turned right", dict(kind="rotate", dir="right")), ("Turned left", dict(kind="rotate", dir="left"))):
+        q = {k: i(v) if k in ("i", "to") else v for k, v in q.items()}; r = p.ask("act", screen=s["number"], **q); assert "error" not in r, (want, r); s = r["screen"]; assert has(s, want), (want, [e.get("text") for e in s["elements"]][-1:])
+    assert p.ask("act", kind="swipe", i=i("Archive"), dir="in", screen=s["number"])["error"] == "bad_request"; assert p.ask("act", kind="rotate", dir="up", screen=p.look()["number"])["error"] == "bad_request"
+def photogram(p, mode, *more):
+    f = "/data/data/plan6.practice/files"; sh = lambda c: subprocess.run(["docker", "exec", NAME, "/system/bin/sh", "-c", c], capture_output=True, text=True).stdout
+    u = sh("stat -c %u /data/data/plan6.practice").strip(); sh(f"mkdir -p {f}; rm -f {f}/events; echo '{{\"name\":\"{mode}\",\"seed\":3}}' > {f}/scenario; chown -R {u}:{u} {f}"); ash = lambda c: subprocess.run([f"{ROOT}/android/runtime/ash", NAME, c], capture_output=True, text=True).stdout
+    ash("am force-stop plan6.practice; pm grant plan6.practice android.permission.POST_NOTIFICATIONS"); r = p.ask("act", kind="open", app="plan6.practice", screen=p.look()["number"]); time.sleep(1); return p.ask("wait")["screen"], lambda: sh(f"cat {f}/events")
+def test_pull_to_refresh_goes_to_the_top_and_loads_once(p): # needs android/practice/bin/practice.apk on the phone
+    s, events = photogram(p, "fresh"); old = lambda s: any("Midnight" in e.get("text", "") for e in s["elements"]); assert not old(s)
+    for _ in range(3): s = p.ask("act", kind="scroll", dir="down", screen=s["number"])["screen"]
+    r = p.ask("act", kind="refresh", screen=s["number"]); assert r["changed"], r; time.sleep(1.5); assert old(p.look()), [e.get("text") for e in p.look()["elements"]]; assert events().count("refreshed") == 1, events()
+def notices(p, n): # a busy phone posts them late
+    end = time.time() + 10
+    while len((r := p.ask("notices", apps=["plan6.practice"])).get("notices", [])) != n and time.time() < end: time.sleep(0.3)
+    assert len(r.get("notices", [])) == n, r; return r
+def test_notifications_only_of_allowed_apps(p):
+    if WIRE: return
+    s, events = photogram(p, "notice"); p.ask("act", kind="key", key="home", screen=p.look()["number"]); r = notices(p, 1); n = r["notices"][0]; assert (n["app"], n["title"], n["text"]) == ("plan6.practice", "rudi posted a photo", "See you soon"), n
+    o = p.ask("notices", apps=["com.android.settings"]); assert o["notices"] == [] and o["others"] == r["others"] + 1, o; assert p.ask("notices", apps=["com.android.settings"], open=n["key"])["error"] == "no_notice"
+    r = p.ask("notices", apps=["plan6.practice"], open=n["key"]); assert r["screen"]["app"] == "plan6.practice" and any("Medan" in e.get("text", "") for e in r["screen"]["elements"]), r; assert events().count('"notification"') == 1, events()
+def test_opens_a_notification_that_is_folded_away_in_a_group(p):
+    if WIRE: return
+    s, events = photogram(p, "notice"); subprocess.run([f"{ROOT}/android/runtime/ash", NAME, "am start -n plan6.practice/.Main --es person many"], capture_output=True); time.sleep(2); p.ask("act", kind="key", key="home", screen=p.look()["number"]); l = notices(p, 7)["notices"]
+    assert len(l) == 7 and l[-1]["title"].startswith("rudi"), l; n = next(n for n in l if n["title"].startswith("guest 3")); r = p.ask("notices", apps=["plan6.practice"], open=n["key"]); assert r.get("screen", {}).get("app") == "plan6.practice" and "error" not in r, {k: v for k, v in r.items() if k != "screen"}; assert events().count('"guest') == 1 and '"guest 3"' in events(), events()
+def setting(k): return subprocess.run([f"{ROOT}/android/runtime/ash", NAME, f"settings get {k}"], capture_output=True, text=True).stdout.strip() != "0"
+def test_quick_settings_are_read_on_every_page(p):
+    if WIRE: return
+    app = p.page("/dead")["app"]; r = p.ask("quick"); assert "error" not in r, r; t = {x["name"]: x["on"] for x in r["tiles"]}; assert {"Wi-Fi", "Airplane mode", "Battery Saver", "Alarm", "Screen record"} <= set(t), t; assert t["Airplane mode"] is setting("global airplane_mode_on") and t["Alarm"] is None, t
+    assert p.look()["app"] == app, "the panel is closed again"; assert {x["name"]: x["on"] for x in p.ask("quick")["tiles"]} == t, "the same again"
+def test_quick_settings_switch_once_and_say_what_came_of_it(p):
+    if WIRE: return
+    get = setting; app = p.page("/dead")["app"]; t = [x["name"] for x in p.ask("quick")["tiles"]]; turn = next(n for n in t if n.startswith("Auto-rotate"))
+    for name, k in (("Airplane mode", "global airplane_mode_on"), (turn, "system accelerometer_rotation"), ("Wi-Fi", None)): # these phones have no Wi-Fi to look at, only its switch
+        was = get(k) if k else next(x["on"] for x in p.ask("quick")["tiles"] if x["name"] == name)
+        for on in (not was, not was, was): r = p.ask("quick", set=name, on=on); assert r.get("on") is on and (not k or get(k) == on), (name, on, r.get("on"), r.get("why")); assert r["screen"]["app"] == app, r["screen"]["app"]
+    assert p.ask("quick", set="Alarm", on=True)["error"] == "no_switch"; assert p.ask("quick", set="Nothing", on=True)["error"] == "no_switch"
 def test_opens_apps_and_goes_home(p): r = p.ask("act", kind="open", app="com.android.settings", screen=p.look()["number"]); assert r["screen"]["app"] == "com.android.settings", r; r = p.ask("act", kind="key", key="home", screen=r["screen"]["number"]); assert r["screen"]["app"] != "com.android.settings", r["screen"]["app"]
 def test_screenshot_fits_every_model(p): r = p.ask("look", shot=True); b = base64.b64decode(r["shot"]); assert max(r["shot_size"]) <= 1280, r["shot_size"]; assert b[:3] == b"\xff\xd8\xff" and len(b) > 5000
 def test_hears_what_the_phone_plays_and_nothing_else(p):

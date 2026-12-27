@@ -1,5 +1,5 @@
 //! What other agents can do with the device: look, act, or hand over a whole goal.
-use crate::{config::Config, ears::{Ears, Omni}, mcp::{self, Tools}, models::*, owner::Files, device::Device, run::*, screen::*};
+use crate::{config::Config, ears::{Ears, Omni}, mcp::{self, Tools}, memory::Memory, models::*, owner::Files, device::Device, run::*, screen::*};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -37,10 +37,10 @@ impl DeviceTools<'_> {
             "act" => { let n = args.as_object_mut().and_then(|a| a.remove("screen")); if args["do"].is_null() { return Err("wrong arguments: `do` is missing".into()); } Job::Act(read(args)?, n.and_then(|n| n.as_u64())) }
             _ => Job::Run(read::<Goal>(args)?.goal),
         };
-        let (planner, mut decider) = (self.models)(matches!(job, Job::Run(_)))?; let mut planner = planner.unwrap_or(Box::new(NoPlanner)); let mut ears = if matches!(job, Job::Run(_)) { Omni::of(self.cfg)? } else { None };
+        self.files.fresh(); let (planner, mut decider) = (self.models)(matches!(job, Job::Run(_)))?; let mut planner = planner.unwrap_or(Box::new(NoPlanner)); let mut ears = if matches!(job, Job::Run(_)) { Omni::of(self.cfg)? } else { None }; let mut memory = if matches!(job, Job::Run(_)) { Memory::of(self.cfg)? } else { None };
         if self.state.phone.is_none() { let lock = self.files.lock()?; self.state.session.forget_screen(); self.state.phone = Some(((self.connect)()?, lock)); }
         let (phone, st) = (&mut self.state.phone.as_mut().unwrap().0, &mut self.state.session);
-        let mut agent = Agent { rules: &self.cfg.rules, device: phone.as_mut(), planner: planner.as_mut(), decider: decider.as_mut().map(|d| d.as_mut() as &mut dyn Decider), ears: ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.files, log: &mut self.log, pause: Duration::from_secs(1) };
+        let mut agent = Agent { rules: &self.cfg.rules, device: phone.as_mut(), planner: planner.as_mut(), decider: decider.as_mut().map(|d| d.as_mut() as &mut dyn Decider), ears: ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.files, log: &mut self.log, memory: memory.as_mut(), job: None, pause: Duration::from_secs(1) };
         let r = match job {
             Job::Look(picture) => agent.look(st, picture).map(|(s, shot)| { let mut o = vec![text(show(&s) + &shot.as_ref().map_or(String::new(), |p| format!("\nThe picture is {} x {} pixels.", p.size[0], p.size[1])))]; if let Some(p) = shot { o.push(json!({"type": "image", "data": p.jpeg, "mimeType": "image/jpeg"})); } o }),
             // What was done must be told even when the screen after it cannot be read.
@@ -66,9 +66,9 @@ impl Tools for DeviceTools<'_> {
                     "screen": n("The number of the newest screen you were shown. Needed for everything with an element."), "element": n("The element's number on that screen."),
                     "x": {"type": "number", "description": "tap, only when the element is not listed: pixels in the newest picture."}, "y": {"type": "number"},
                     "target": s("What the element is, in words."), "text": s(if desk { "type: the exact text." } else { "type, share: the exact text." }), "app": s(if desk { "open, link: the app's name, one of the allowed apps." } else { "open, link, share: the app's package name." }), "url": s("link: the address."),
-                    "direction": {"type": "string", "enum": ["up", "down", "left", "right"], "description": "scroll: where to look for more"}, "risky": {"type": "boolean", "description": "true when others will see it, it costs money or it cannot be undone."}}}}),
+                    "direction": {"type": "string", "enum": if desk { vec!["up", "down", "left", "right"] } else { vec!["up", "down", "left", "right", "in", "out", "on", "off"] }, "description": if desk { "scroll: where to look for more" } else { "scroll: where to look for more. swipe: where the finger goes. zoom: in or out. rotate: left or right. quick_settings: on or off." }}, "risky": {"type": "boolean", "description": "true when others will see it, it costs money or it cannot be undone."}}}}),
         ];
-        if desk { let p = &mut l[1]["inputSchema"]["properties"]; p["to_element"] = n("drag: the number of the element to drop it on."); p["to"] = s("drag: what that is, in words."); p["keys"] = s("keys: the shortcut, such as ctrl+s or escape."); }
+        { let p = &mut l[1]["inputSchema"]["properties"]; p["to_element"] = n("drag: the number of the element to drop it on."); p["to"] = s("drag: what that is, in words."); if desk { p["keys"] = s("keys: the shortcut, such as ctrl+s or escape."); } }
         if self.goals { l.push(json!({"name": "run", "title": "Hand over a goal", "description": format!("Let the {it}'s own agent do a whole task and wait until it is finished, often a minute or more. Cheaper than doing each step yourself. Allowed apps: {apps}."), "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true},
             "inputSchema": {"type": "object", "additionalProperties": false, "required": ["goal"], "properties": {"goal": s("The task in full, with the app and any exact text.")}}})); }
         json!(l)
@@ -107,6 +107,9 @@ mod tests {
         with("goal2", true, |t, _| { assert_eq!(t.list().as_array().unwrap().len(), 3); assert!(t.call("run", json!({"goal": "x"})).unwrap().unwrap_err().contains("no such post")); assert!(t.call("run", json!({})).unwrap().is_err()); let r = t.call("run", json!({"goal": "easy"})).unwrap().unwrap(); assert_eq!(r[0]["text"], "Done: the goal is reached"); }) }
     #[test] fn a_lost_phone_is_connected_again() { with("lost", false, |t, p| { t.call("look", Value::Null); p.borrow_mut().lost = true; assert!(t.call("look", Value::Null).unwrap().unwrap_err().contains("lost the connection")); p.borrow_mut().lost = false; assert!(t.call("act", json!({"do": "tap", "screen": 7, "element": 1})).unwrap().is_err(), "old numbers are void"); assert!(t.call("look", Value::Null).unwrap().is_ok()); assert_eq!(p.borrow().starts, 2); }) }
     #[test] fn only_one_agent_gets_the_phone() { with("one", false, |t, p| { let other = Files::new(&t.files.dir, 1.0).unwrap(); let l = other.lock().unwrap(); assert!(t.call("look", Value::Null).unwrap().unwrap_err().contains("already")); drop(l); assert!(t.call("look", Value::Null).unwrap().is_ok()); assert_eq!(p.borrow().starts, 1); }) }
+    #[test] fn a_cancelled_goal_does_not_wait_for_the_model() { with("stop2", true, |t, p| {
+        let v = stop_tests::Server::new(vec![stop_tests::Behave::Silent]); let u = v.url.clone(); t.models = Box::new(move |_| Ok((Some(Box::new(stop_tests::chat(&u))), None))); let (stop, came) = (t.files.stop.clone(), v.came.clone());
+        let h = std::thread::spawn(move || { stop_tests::until("it", || came.load(SeqCst) == 1); let t = std::time::Instant::now(); stop.store(true, SeqCst); t }); let e = t.call("run", json!({"goal": "x"})).unwrap().unwrap_err(); let took = h.join().unwrap().elapsed(); println!("stop of an MCP call: {} ms", took.as_millis()); assert_eq!(e, "Stopped: cancelled"); assert!(took < Duration::from_secs(1)); assert_eq!(p.borrow().taps, 0); }) }
     #[test] fn a_cancelled_call_does_nothing() { with("stop", false, |t, p| { t.call("look", Value::Null); t.files.stop.store(true, SeqCst); assert!(t.files.stopped()); assert!(t.call("act", json!({"do": "tap", "screen": 7, "element": 1})).unwrap().is_err()); assert_eq!(p.borrow().taps, 0); }) }
     #[test] fn a_desktop_offers_its_own_actions() {
         let cfg = Config::parse(include_str!("../../plan6.desktop.example.toml")).unwrap(); let dir = std::env::temp_dir().join(format!("plan6-tools-desk-{}", std::process::id()));

@@ -146,6 +146,7 @@ impl<D: Desk> Driver<D> {
             "text" => { let i = self.item(q)?; if i.password { return no("password", "passwords are never read"); } Ok(json!({"text": if i.edit { self.desk.read(&i.handle)? } else { i.text }})) }
             "act" => self.act(q),
             "apps" => { self.apps = self.desk.apps(); let mut l: Vec<String> = self.apps.iter().map(|a| a.names[0].clone()).collect(); for w in self.desk.windows()? { l.push(called(&self.apps, &w.class)); } l.retain(|n| !n.is_empty()); l.sort_by_key(|n| n.to_lowercase()); l.dedup(); Ok(json!({"apps": l})) }
+            "clip" => match self.desk.clip() { Ok(t) if t.is_empty() => no("no_clip", "nothing was copied, or it is not text"), Ok(t) => Ok(json!({"text": t})), Err(w) if w == "secret" => no("password", "what was copied is marked as secret"), Err(w) => no("no_clip", w) },
             "hand" => { self.hand(q)?; Ok(json!({"ok": true})) }
             _ => no("bad_request", "unknown cmd"),
         }

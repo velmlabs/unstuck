@@ -55,6 +55,8 @@ pub trait Desk {
     fn apps(&mut self) -> Vec<App>;
     fn start(&mut self, app: &App, url: Option<&str>) -> Result<(), String>;
     fn raise(&mut self, w: &Win) -> Result<(), String>;
+    /// The text that was copied last. An error says why there is none; "secret" when an app marked it so.
+    fn clip(&mut self) -> Result<String, String>;
     /// Since anyone, a person or this program, last used the mouse or keyboard.
     fn idle(&mut self) -> Duration;
 }

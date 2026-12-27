@@ -9,6 +9,11 @@ name = "phone1"
 # url = "http://127.0.0.1:4723"
 # capabilities = { "appium:udid" = "emulator-5554" }
 
+# More phones, one per account, see "Several phones and accounts" in docs/agent.md. A goal for this one begins with "on shop: ".
+# [devices.shop]
+# phone = { connect = "container", name = "phone2" }
+# about = "the shop's Instagram"
+
 # Plans the steps and writes text. Any model that can call tools works, over one of two APIs.
 [planner]
 api = "openai"               # the OpenAI-style API: Cloudflare, OpenAI, DeepSeek, OpenRouter, Ollama and many others
@@ -40,12 +45,41 @@ price_in = 0.042
 # [unstuck]
 # key_env = "UNSTUCK_API_KEY"
 
+# `plan6 chat`: the hours in which you can write to it from your phone at any time, see docs/unstuck.md. Needs [unstuck]; about one alert an hour.
+# [assistant]
+# phone = "08:00-21:00"
+
 # How the agent listens to music on the phone, see "Choosing music" in docs/agent.md. It works without this block when the planner is at Cloudflare.
 # [music]
 # theme = "calm, warm coffee-shop music without singing"  # for goals that do not say what music you want
 # fits = 0.5                 # how well a piece must fit, 0 to 1
 # seconds = 10               # how long to listen to each piece
 # off = true                 # never listen
+
+# How it writes posts, see "Creating posts" in docs/agent.md.
+# [content]
+# style = "warm and short, in Indonesian, first person, at most one emoji"
+# about = "a small coffee shop in Bandung"   # what may be said about you
+# hashtags = ["#kopisenja"]                  # always added
+# never = ["murah", "terbaik"]               # words that must not be in a post
+# business = true                            # take only music that the app offers for commercial use
+# apps = { threads = "one casual sentence, no emoji" }   # another style for single apps
+
+# How it writes messages, see "Conversations" in docs/agent.md. You approve each one.
+# [chat]
+# style = "warm and short, in the language of the other person"
+# about = "I run a small coffee shop in Bandung, open every day from 8 to 21."   # what others may be told
+# minutes = 10                                       # how long to wait for an answer
+# people = { Ibu = "polite, in Javanese" }           # another style for single people
+
+# What the phone's microphone hears, see "Camera and microphone" in docs/agent.md. Spoken texts are in English only.
+# [voice]
+# speaker = "asteria"               # the computer's voice
+# from = ["/home/me/Recordings"]    # your own recordings, for voice messages in your own voice
+
+# Remember which way worked in an app, see "Memory" in docs/agent.md. On without this block.
+# [memory]
+# off = true
 
 [rules]
 apps = ["org.chromium.webview_shell"]   # the only apps the agent may use; ["*"] is the whole phone

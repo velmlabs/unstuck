@@ -105,6 +105,7 @@ impl Desk for Here {
         let near = |e: &&Element| (e.name.as_deref() == Some(w.title.as_str()), e.bounds.map_or(i64::MIN, |b| -((b.x - w.area[0]).abs() as i64 + (b.y - w.area[1]).abs() as i64)));
         let l = Its::by_pid(w.pid, Duration::from_millis(500)).map_err(say)?.children().map_err(say)?; l.iter().filter(|e| matches!(e.role, Role::Window | Role::Dialog)).max_by_key(near).ok_or("that window is gone")?.activate().map_err(say)
     }
+    fn clip(&mut self) -> Result<String, String> { self.system()?.clip() }
     fn idle(&mut self) -> Duration { self.system.as_mut().and_then(|s| s.idle().ok()).unwrap_or(Duration::MAX) }
 }
 /// The same element as it is now.

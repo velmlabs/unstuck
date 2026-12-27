@@ -1,5 +1,5 @@
 //! Keeps a device within reach: when the connection breaks or the driver fails, it is made again.
-use crate::{device::*, screen::{Kind, Screen, Shot}};
+use crate::{device::*, screen::{Kind, Screen, Shot}, stop};
 use std::time::Duration;
 
 type Connect = Box<dyn FnMut() -> Result<Box<dyn Device>, String>>;
@@ -7,21 +7,24 @@ type Connect = Box<dyn FnMut() -> Result<Box<dyn Device>, String>>;
 const WAITS: [u64; 6] = [0, 1, 2, 5, 10, 20];
 /// How often one question may break the connection.
 const TRIES: usize = 3;
-pub struct Steady { connect: Connect, device: Option<Box<dyn Device>>, kind: Kind, /** A new driver counts its screens from 1. These two keep an old number from meaning a new screen. */ base: u64, top: u64, second: Duration }
+pub struct Steady { /** What the cameras see, for a new driver too. */ sight: Option<String>, connect: Connect, device: Option<Box<dyn Device>>, kind: Kind, /** A new driver counts its screens from 1. These two keep an old number from meaning a new screen. */ base: u64, top: u64, second: Duration }
 
 impl Steady {
-    pub fn new(mut connect: Connect) -> Result<Steady, String> { let d = connect()?; Ok(Steady { kind: d.kind(), device: Some(d), connect, base: 0, top: 0, second: Duration::from_secs(1) }) }
+    pub fn new(mut connect: Connect) -> Result<Steady, String> { let d = connect()?; Ok(Steady { sight: None, kind: d.kind(), device: Some(d), connect, base: 0, top: 0, second: Duration::from_secs(1) }) }
     fn again(&mut self, why: &str) -> Result<(), DeviceError> {
         self.device = None; let mut last = String::new(); // the old one has to be gone first
-        for w in WAITS { std::thread::sleep(self.second * w as u32); match (self.connect)() { Ok(d) => { self.device = Some(d); self.base = self.top; return Ok(()); } Err(e) => last = e } }
+        for w in WAITS { if !stop::nap(self.second * w as u32) { return Err(DeviceError::cancelled()); } match (self.connect)() { Ok(mut d) => { if let Some(f) = &self.sight { let _ = d.camera(f); } self.device = Some(d); self.base = self.top; return Ok(()); } Err(e) => last = e } }
         Err(DeviceError::Lost(format!("{why}; connecting again failed {} times: {last}", WAITS.len())))
     }
     fn seen(&mut self, s: &mut Screen) { s.number += self.base; self.top = self.top.max(s.number); }
     fn refused(&mut self, mut e: DeviceError) -> DeviceError { if let DeviceError::Refused { screen: Some(s), .. } = &mut e { self.seen(s); } e }
+    /// The last look for a stop, directly before something is done.
+    fn go() -> Result<(), DeviceError> { if stop::came() { Err(DeviceError::cancelled()) } else { Ok(()) } }
     /// For questions that change nothing: ask again after connecting again.
     fn ask<T>(&mut self, f: impl Fn(&mut dyn Device) -> Result<T, DeviceError>) -> Result<T, DeviceError> {
         let mut n = 0;
         loop {
+            Self::go()?;
             if self.device.is_none() { self.again("the connection is broken")?; }
             match f(self.device.as_mut().unwrap().as_mut()) { Err(DeviceError::Lost(w)) => { n += 1; if n == TRIES { return Err(DeviceError::Lost(w)); } self.again(&w)?; } Err(e) => return Err(self.refused(e)), Ok(t) => return Ok(t) }
         }
@@ -42,11 +45,21 @@ impl Device for Steady {
     }
     /// Never done twice: whoever asked for it hears that it is unknown whether it happened. The connection is made again all the same.
     fn act(&mut self, act: &Act, number: u64, exact: bool) -> Result<Acted, DeviceError> {
-        let Some(n) = self.own(number) else { return Err(old()) };
+        Self::go()?; let Some(n) = self.own(number) else { return Err(old()) };
         match self.device.as_mut().unwrap().act(act, n, exact) { Ok(mut a) => { self.seen(&mut a.screen); Ok(a) } Err(DeviceError::Lost(w)) => { self.again(&w)?; Err(DeviceError::Lost(w)) } Err(e) => Err(self.refused(e)) }
     }
     fn apps(&mut self) -> Result<Vec<String>, DeviceError> { self.ask(|d| d.apps()) }
+    fn notices(&mut self, apps: &[String]) -> Result<(Vec<Notice>, usize), DeviceError> { self.ask(|d| d.notices(apps)) }
+    fn open_notice(&mut self, apps: &[String], key: &str) -> Result<Screen, DeviceError> { Self::go()?; match self.device.as_mut() { None => { self.again("the connection is broken")?; Err(DeviceError::Lost("the connection was made again".into())) } Some(d) => match d.open_notice(apps, key) { Ok(mut s) => { self.seen(&mut s); Ok(s) } Err(DeviceError::Lost(w)) => { self.again(&w)?; Err(DeviceError::Lost(w)) } Err(e) => Err(self.refused(e)) } } }
+    /// A break in the middle loses what was seen, so it is never asked again.
+    fn follow(&mut self, apps: Option<&[String]>) -> Result<Vec<Seen>, DeviceError> { if apps.is_some() { return self.ask(|d| d.follow(apps)); } match self.device.as_mut() { None => Err(DeviceError::Lost("the connection broke while you showed it; please show it again".into())), Some(d) => d.follow(None) } }
+    fn clip(&mut self) -> Result<String, DeviceError> { self.ask(|d| d.clip()) }
+    fn quick(&mut self) -> Result<Vec<Tile>, DeviceError> { self.ask(|d| d.quick()) }
+    fn switch(&mut self, name: &str, on: bool) -> Result<(Screen, bool), DeviceError> { Self::go()?; match self.device.as_mut() { None => { self.again("the connection is broken")?; Err(DeviceError::Lost("the connection was made again".into())) } Some(d) => match d.switch(name, on) { Ok((mut s, on)) => { self.seen(&mut s); Ok((s, on)) } Err(DeviceError::Lost(w)) => { self.again(&w)?; Err(DeviceError::Lost(w)) } Err(e) => Err(self.refused(e)) } } }
     fn listen(&mut self, ms: u64) -> Result<Sound, DeviceError> { self.ask(|d| d.listen(ms)) }
+    fn camera(&mut self, file: &str) -> Result<(), DeviceError> { self.ask(|d| d.camera(file))?; self.sight = Some(file.into()); Ok(()) }
+    /// Like a tap, never twice.
+    fn hear(&mut self, i: usize, number: u64, ms: u64) -> Result<Sound, DeviceError> { Self::go()?; let Some(n) = self.own(number) else { return Err(old()) }; match self.device.as_mut().unwrap().hear(i, n, ms) { Err(DeviceError::Lost(w)) => { self.again(&w)?; Err(DeviceError::Lost(w)) } Err(e) => Err(self.refused(e)), r => r } }
     fn film(&mut self, ms: u64, every: u64) -> Result<Film, DeviceError> { self.ask(|d| d.film(ms, every)) }
     /// A person sees that a touch did nothing, and touches again.
     fn hand(&mut self, h: &Hand) -> Result<(), DeviceError> { if self.device.is_none() { self.again("the connection is broken")?; } match self.device.as_mut().unwrap().hand(h) { Err(DeviceError::Lost(w)) => self.again(&w), r => r } }
@@ -57,9 +70,14 @@ mod tests {
     use super::*;
     use std::{cell::RefCell, rc::Rc};
     /// What each new connection does: how many calls work before it breaks. Everything that was done, by connection.
-    #[derive(Default)] struct Log { works: Vec<usize>, starts: usize, acts: Vec<(usize, u64)> }
+    #[derive(Default)] struct Log { works: Vec<usize>, starts: usize, acts: Vec<(usize, u64)>, shown: Vec<(usize, String)> }
     struct Fake { log: Rc<RefCell<Log>>, me: usize, left: usize, n: u64 }
     impl Fake { fn go(&mut self) -> Result<Screen, DeviceError> { if self.left == 0 { return Err(DeviceError::Lost("gone".into())); } self.left -= 1; self.n += 1; Ok(Screen { number: self.n, ..Default::default() }) } }
+    #[test] fn after_a_stop_nothing_is_done() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst}; let flag = std::sync::Arc::new(AtomicBool::new(false)); let _d = stop::during(Some(stop::Stop { flag: flag.clone(), file: None })); let (mut s, log) = steady(&[99, 99]); let n = s.wait(1).unwrap().number; flag.store(true, SeqCst);
+        let no = |r: Result<(), DeviceError>| assert!(r.unwrap_err().is_cancelled()); no(s.act(&Act::Tap { i: 1 }, n, true).map(|_| ())); no(s.wait(1).map(|_| ())); no(s.hear(1, n, 1).map(|_| ())); no(s.switch("wifi", true).map(|_| ())); no(s.open_notice(&[], "k").map(|_| ())); no(s.camera("x")); assert!(log.borrow().acts.is_empty());
+        flag.store(false, SeqCst); assert!(s.act(&Act::Tap { i: 1 }, n, true).is_ok());
+    }
     impl Device for Fake {
         fn look(&mut self, _: bool) -> Result<(Screen, Option<Shot>), DeviceError> { Ok((self.go()?, None)) }
         fn wait(&mut self, _: u64) -> Result<Screen, DeviceError> { self.go() }
@@ -67,6 +85,8 @@ mod tests {
         fn act(&mut self, _: &Act, n: u64, _: bool) -> Result<Acted, DeviceError> { self.log.borrow_mut().acts.push((self.me, n)); if n != self.n { return Err(DeviceError::Refused { code: "old_screen".into(), why: String::new(), screen: Some(Box::new(self.go()?)) }); } Ok(Acted { screen: self.go()?, changed: true, typed: None }) }
         fn apps(&mut self) -> Result<Vec<String>, DeviceError> { self.go()?; Ok(vec!["app".into()]) }
         fn hand(&mut self, _: &Hand) -> Result<(), DeviceError> { self.go().map(|_| ()) }
+        fn camera(&mut self, f: &str) -> Result<(), DeviceError> { self.log.borrow_mut().shown.push((self.me, f.into())); Ok(()) }
+        fn hear(&mut self, _: usize, n: u64, _: u64) -> Result<Sound, DeviceError> { self.log.borrow_mut().acts.push((self.me, n)); self.go()?; Ok(Sound { wav: "W".into(), peak: 0.1 }) }
     }
     /// 0 means that this connection cannot be made.
     fn steady(works: &[usize]) -> (Steady, Rc<RefCell<Log>>) {
@@ -88,6 +108,10 @@ mod tests {
         let (mut s, log) = steady(&[1]); s.wait(1).unwrap(); assert!(matches!(s.wait(1), Err(DeviceError::Lost(w)) if w.contains("6 times") && w.contains("not there"))); assert_eq!(log.borrow().starts, 1 + WAITS.len());
         let (mut s, log) = steady(&[1; 20]); s.wait(1).unwrap(); s.wait(1).unwrap(); // each connection answers once
         for d in 0..3 { log.borrow_mut().works[d + 3] = 1; } assert!(s.wait(1).is_ok()); assert!(Steady::new(Box::new(|| Err("no".into()))).is_err());
+    }
+    #[test] fn a_new_driver_shows_the_camera_the_same_and_a_message_is_not_played_twice() {
+        let (mut s, log) = steady(&[1, 5]); s.camera("f").unwrap(); let n = s.wait(1).unwrap().number; assert!(matches!(s.hear(1, n, 9), Err(DeviceError::Lost(_)))); assert_eq!(log.borrow().shown, [(0, "f".to_string()), (1, "f".into())]); assert!(matches!(s.hear(1, n, 9), Err(DeviceError::Refused { code, .. }) if code == "old_screen")); assert_eq!(log.borrow().acts.len(), 1);
+        let n = s.wait(1).unwrap().number; assert_eq!(s.hear(1, n, 9).unwrap().wav, "W");
     }
     #[test] fn hands_go_on_after_a_break() { let (mut s, log) = steady(&[1, 3]); let h = Hand::Key { key: "enter".into() }; for _ in 0..3 { s.hand(&h).unwrap(); } assert_eq!(log.borrow().starts, 2); }
 }

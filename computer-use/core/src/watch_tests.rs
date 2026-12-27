@@ -52,7 +52,7 @@ fn spot(author: &str, more: Value) -> Value { let mut s = json!({"author": autho
 fn t(spots: Vec<Value>, posts: Vec<Value>) -> T { T { phone: Phone(Default::default()), eyes: Eyes { spots: spots.into_iter().map(Ok).collect(), posts: posts.into_iter().map(Ok).collect(), ..Default::default() }, ears: None, rules: Rules { apps: vec!["app".into()], ..Default::default() }, log: vec![], st: Session::default() } }
 impl T { fn go(&mut self, count: usize) -> String {
     self.st.screen = self.phone.0.borrow().screen(); let mut phone = self.phone.clone(); let log = &mut self.log;
-    let r = Agent { rules: &self.rules, device: &mut phone, planner: &mut self.eyes, decider: None, ears: self.ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut Nobody, log: &mut |v| log.push(v), pause: Default::default() }.watch(Step { what: Do::Watch, target: "the price".into(), count, ..Default::default() }, &mut self.st);
+    let r = Agent { rules: &self.rules, device: &mut phone, planner: &mut self.eyes, decider: None, ears: self.ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut Nobody, log: &mut |v| log.push(v), memory: None, job: None, pause: Default::default() }.watch(Step { what: Do::Watch, target: "the price".into(), count, ..Default::default() }, &mut self.st);
     match r.unwrap() { Next::Replan(w) => w, Next::Again(_) => "again".into(), _ => panic!() } }
     fn acts(&self) -> Vec<String> { self.phone.0.borrow().acts.clone() } }
 fn simple(by: &str) -> Value { json!({"author": by, "kind": "photo", "ad": false, "about": "x", "caption": "kopi  Beans are…"}) }
@@ -81,12 +81,12 @@ fn simple(by: &str) -> Value { json!({"author": by, "kind": "photo", "ad": false
     let half = || spot("kopi", json!({"whole": false})); let mut a = t(vec![half(), spot("kopi", json!({}))], vec![simple("kopi")]); a.go(1); assert_eq!(a.acts()[0], "down");
     let mut b = t(vec![half(), half(), half()], vec![simple("kopi")]); b.go(1); assert_eq!((b.acts()[..2].to_vec(), b.st.posts.len()), (vec!["down".to_string(); 2], 1), "one that never fits is taken as it is");
     let s = |y: i32, below: bool| { let mut v = vec![Element { area: [0, y, 600, 1200], ..e(2, "", y, 1) }]; if below { v.push(e(3, "caption", 1199, 1)); } Screen { size: [600, 1200], elements: v, ..Default::default() } };
-    for (y, below, whole) in [(700, false, false), (700, true, true), (0, false, true)] { let mut t = t(vec![spot("kopi", json!({}))], vec![]); t.st.screen = s(y, below); let mut phone = t.phone.clone(); let got = Agent { rules: &t.rules, device: &mut phone, planner: &mut t.eyes, decider: None, ears: None, owner: &mut Nobody, log: &mut |_| {}, pause: Default::default() }.spots(None, &t.st).unwrap(); assert_eq!(got[0].whole, whole, "{y} {below}"); }
+    for (y, below, whole) in [(700, false, false), (700, true, true), (0, false, true)] { let mut t = t(vec![spot("kopi", json!({}))], vec![]); t.st.screen = s(y, below); let mut phone = t.phone.clone(); let got = Agent { rules: &t.rules, device: &mut phone, planner: &mut t.eyes, decider: None, ears: None, owner: &mut Nobody, log: &mut |_| {}, memory: None, job: None, pause: Default::default() }.spots(None, &t.st).unwrap(); assert_eq!(got[0].whole, whole, "{y} {below}"); }
 }
 #[test] fn it_only_taps_what_shows_more() {
     for (n, yes) in [("View 3 replies", true), ("Lihat 2 balasan", true), ("3 replies", true), ("Reply", false), ("Balas", false), ("View profile", false)] { assert_eq!(unfolds_replies(n), yes, "{n}"); }
     let mut t = t(vec![spot("kopi", json!({"comments": 7, "more": 99}))], vec![simple("kopi")]); t.go(1); assert!(!t.acts().contains(&"Follow".to_string()), "{:?}", t.acts()); assert!(t.log.iter().any(|v| v["left_alone"] == "Follow"));
-    let mut d = self::t(vec![], vec![]); d.phone.0.borrow_mut().open = true; d.phone.0.borrow_mut().draft = true; d.st.screen = d.phone.0.borrow().screen(); let mut phone = d.phone.clone(); assert!(!Agent { rules: &d.rules, device: &mut phone, planner: &mut d.eyes, decider: None, ears: None, owner: &mut Nobody, log: &mut |_| {}, pause: Default::default() }.unfold(3, &mut d.st).unwrap(), "not while a text waits to be sent");
+    let mut d = self::t(vec![], vec![]); d.phone.0.borrow_mut().open = true; d.phone.0.borrow_mut().draft = true; d.st.screen = d.phone.0.borrow().screen(); let mut phone = d.phone.clone(); assert!(!Agent { rules: &d.rules, device: &mut phone, planner: &mut d.eyes, decider: None, ears: None, owner: &mut Nobody, log: &mut |_| {}, memory: None, job: None, pause: Default::default() }.unfold(3, &mut d.st).unwrap(), "not while a text waits to be sent");
 }
 #[test] fn it_stops_for_money_other_apps_and_models_that_fail() {
     let mut a = t(vec![spot("kopi", json!({})), spot("roti", json!({}))], vec![simple("kopi")]); a.rules.max_dollars = 0.015; assert!(a.go(3).contains("spending limit")); assert_eq!(a.st.posts.len(), 1);
@@ -112,7 +112,7 @@ impl Decider for Judge {
 #[test] fn the_answer_is_compared_with_the_posts() {
     for (fits, told, right, again) in [(0.9, 0.9, true, false), (0.01, 0.9, false, true), (0.7, 0.01, false, false)] {
         let mut t = t(vec![spot("kopi", json!({}))], vec![simple("kopi")]); t.go(1); let mut j = Judge { fits, told, asked: 0 }; let mut phone = t.phone.clone();
-        let r = Agent { rules: &t.rules, device: &mut phone, planner: &mut t.eyes, decider: Some(&mut j), ears: None, owner: &mut Nobody, log: &mut |_| {}, pause: Default::default() }.answer("watch one post", "Beans are back", &mut t.st).unwrap();
+        let r = Agent { rules: &t.rules, device: &mut phone, planner: &mut t.eyes, decider: Some(&mut j), ears: None, owner: &mut Nobody, log: &mut |_| {}, memory: None, job: None, pause: Default::default() }.answer("watch one post", "Beans are back", &mut t.st).unwrap();
         assert_eq!((t.st.checked, matches!(r, Some(Next::Replan(_))), j.asked), (right, again, 1), "{fits} {told}");
     }
 }
@@ -128,7 +128,7 @@ fn to(url: &str) -> SendConfig { SendConfig { url: url.into(), ..Default::defaul
 use crate::{config::SendConfig, run::send::deliver};
 struct Fits(Vec<f64>); impl Decider for Fits { fn pick(&mut self, _: &str, _: &Step, _: &Screen, _: &[usize]) -> Result<Pick, String> { unreachable!() } fn check(&mut self, _: &str, _: &Screen, _: Option<&Shot>) -> Result<f64, String> { unreachable!() } fn judge(&mut self, s: Value, _: &str) -> Option<Result<f64, String>> { assert_eq!(s["rule"], "has a price"); Some(if self.0.is_empty() { Err("down".into()) } else { Ok(self.0.remove(0)) }) } }
 impl T { fn send(&mut self, name: &str, rule: &str, mut d: Option<Fits>) -> String { let mut phone = self.phone.clone(); let log = &mut self.log;
-    let r = Agent { rules: &self.rules, device: &mut phone, planner: &mut self.eyes, decider: d.as_mut().map(|d| d as &mut dyn Decider), ears: None, owner: &mut Nobody, log: &mut |v| log.push(v), pause: Default::default() }.send(Step { what: Do::Send, target: name.into(), text: rule.into(), ..Default::default() }, &mut self.st);
+    let r = Agent { rules: &self.rules, device: &mut phone, planner: &mut self.eyes, decider: d.as_mut().map(|d| d as &mut dyn Decider), ears: None, owner: &mut Nobody, log: &mut |v| log.push(v), memory: None, job: None, pause: Default::default() }.send(Step { what: Do::Send, target: name.into(), text: rule.into(), ..Default::default() }, &mut self.st);
     match r.unwrap() { Next::Replan(w) => w, _ => panic!() } } }
 fn with_posts(n: usize, url: &str) -> T { let mut t = t(vec![], vec![]); t.st.posts = (1..=n).map(|k| json!({"author": format!("a{k}"), "id": format!("id{k}"), "number": k})).collect(); t.rules.send.insert("sheet".into(), to(url)); t }
 
@@ -153,4 +153,15 @@ fn with_posts(n: usize, url: &str) -> T { let mut t = t(vec![], vec![]); t.st.po
     std::env::set_var("PLAN6_TEST_SEND", "s3cret"); let (u, h) = place(vec![(200, "", ""), (200, "", ""), (400, "", "s3cret is wrong")]); let mut p = SendConfig { key_env: "PLAN6_TEST_SEND".into(), ..to(&u) };
     deliver(&p, &json!({}), "r").unwrap(); p.key_in_body = true; deliver(&p, &json!({}), "r").unwrap(); let e = deliver(&p, &json!({}), "r").unwrap_err(); assert!(e.contains("***") && !e.contains("s3cret")); let g = h.join().unwrap();
     assert!(g[0].0.contains("Bearer s3cret") && g[0].1["key"].is_null()); assert!(!g[1].0.contains("s3cret")); assert_eq!(g[1].1["key"], "s3cret"); p.key_env = "PLAN6_TEST_NONE".into(); assert!(deliver(&p, &json!({}), "r").unwrap_err().contains("is not set"));
+}
+
+#[test] fn a_later_run_passes_by_what_was_watched_without_asking() {
+    let d = std::env::temp_dir().join(format!("plan6-watch-job-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); let mut a = t(vec![spot("kopi", json!({})), spot("roti", json!({}))], vec![simple("kopi"), simple("roti")]); a.go(2);
+    assert!(!a.st.seen.is_empty());
+    let mut b = t(vec![spot("cat", json!({}))], vec![simple("cat")]); (b.st.posts, b.st.seen, b.st.passing) = (a.st.posts.clone(), a.st.seen.clone(), true); let w = b.go(1);
+    assert!(w.contains("1 posts were watched, 3 in all"), "{w}"); assert_eq!(b.eyes.asked.len(), 2, "one look for posts and one post: {:?}", b.eyes.asked); assert_eq!((&b.st.posts[2]["author"], &b.st.posts[2]["number"]), (&json!("cat"), &json!(3))); assert!(!b.st.passing);
+}
+#[test] fn the_planner_gets_older_posts_in_short() {
+    let mut a = t(vec![], vec![]); a.st.posts = vec![json!({"number": 1, "author": "kopi", "ad": true, "about": "beans\nfor sale", "facts": [{"name": "price", "value": "20"}]}), json!({"number": 2, "author": "roti"})]; a.st.read = vec![format!("{WATCHED}\n{{}}\n")];
+    let e = earlier(&a.st); assert!(e.contains("# 1 posts") && e.contains("1. kopi (ad): beans for sale | price: 20") && !e.contains("roti"), "{e}"); a.st.read.push(format!("{WATCHED}\n{{}}\n")); assert_eq!(earlier(&a.st), "");
 }

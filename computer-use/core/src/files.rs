@@ -118,9 +118,12 @@ impl End {
     /// A phone in the network can drop off.
     fn reach(&self) { if let End::Phone(PhoneConfig::Adb { serial }) = self { if serial.contains(':') { let _ = Command::new("adb").args(["connect", serial]).output(); } } }
     /// Put one file there, as a new one.
-    pub fn put(&self, from: &Path, rel: &str) -> Result<(), String> {
-        self.reach(); let to = format!("{}/{rel}", self.base()); let dir = to.rsplit_once('/').unwrap().0; let tmp = quote(&format!("{dir}/.plan6-part")); let size = fs::metadata(from).map_err(|e| e.to_string())?.len();
-        let got = self.sh(&format!("umask 022; mkdir -p {} && cat > {tmp} && rm -f {to} && mv -f {tmp} {to} && stat -c %s {to}", quote(dir), to = quote(&to)), Some(File::open(from).map_err(|e| e.to_string())?), None)?; if got.trim() == size.to_string() { Ok(()) } else { Err("it did not arrive whole".into()) }
+    pub fn put(&self, from: &Path, rel: &str) -> Result<(), String> { self.put_at(from, &format!("{}/{rel}", self.base())) }
+    /// Put a file where only our driver looks for it, not among the owner's own, and say where that is. The next one takes its place.
+    pub fn lend(&self, from: &Path, name: &str) -> Result<String, String> { let dir: String = match self { #[cfg(test)] End::Here(d) => d.display().to_string(), _ => "/data/local/tmp".into() }; let to = format!("{dir}/plan6-lent-{name}"); self.put_at(from, &to).map(|_| to) }
+    fn put_at(&self, from: &Path, to: &str) -> Result<(), String> {
+        self.reach(); let (dir, _) = to.rsplit_once('/').unwrap(); let tmp = quote(&format!("{dir}/.plan6-part")); let size = fs::metadata(from).map_err(|e| e.to_string())?.len();
+        let got = self.sh(&format!("umask 022; mkdir -p {} && cat > {tmp} && rm -f {to} && mv -f {tmp} {to} && stat -c %s {to}", quote(dir), to = quote(to)), Some(File::open(from).map_err(|e| e.to_string())?), None)?; if got.trim() == size.to_string() { Ok(()) } else { Err("it did not arrive whole".into()) }
     }
     /// Apps find pictures only after Android has listed them. False when that did not work.
     pub fn scan(&self) -> bool {

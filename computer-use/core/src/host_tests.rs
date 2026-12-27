@@ -1,12 +1,12 @@
 use super::*;
-use crate::{config::UnstuckConfig, device::{Act, Hand}, models::{Do, Planner, Situation, Step}, screen::Element};
+use crate::{config::UnstuckConfig, device::{Act, Hand}, models::{stop_tests::{self, Behave::*, Server}, Do, Planner, Situation, Step}, screen::Element};
 use std::{cell::RefCell, io::PipeWriter, net::TcpListener, rc::Rc, sync::mpsc::{channel, Receiver, Sender}};
 
 /// A phone with a button that needs a yes, and a picture that is never the same twice.
-#[derive(Default)] struct Phone { acts: usize, hands: Vec<String>, views: u64, lost: bool, starts: usize, sent: bool, no_apps: bool }
+#[derive(Default)] struct Phone { /** What the second button says, if not "Publish", and the app. */ label: String, app: String, acts: usize, hands: Vec<String>, views: u64, lost: bool, starts: usize, sent: bool, no_apps: bool }
 type P = Arc<Mutex<Phone>>;
 struct Fake(P);
-impl Fake { fn screen(&self) -> Screen { let e = |i: usize, t: &str| Element { i, kind: "Button".into(), text: t.into(), tap: true, area: [0, i as i32 * 50, 100, i as i32 * 50 + 40], ..Default::default() }; let sent = self.0.lock().unwrap().sent; Screen { number: 7 + sent as u64, app: "app".into(), size: [100, 200], elements: if sent { vec![e(1, "Sent")] } else { vec![e(1, "Next"), e(2, "Publish")] }, ..Default::default() } } }
+impl Fake { fn screen(&self) -> Screen { let e = |i: usize, t: &str| Element { i, kind: "Button".into(), text: t.into(), tap: true, area: [0, i as i32 * 50, 100, i as i32 * 50 + 40], ..Default::default() }; let (sent, label, app) = { let p = self.0.lock().unwrap(); let or = |s: &str, d: &str| if s.is_empty() { d.to_string() } else { s.into() }; (p.sent, or(&p.label, "Publish"), or(&p.app, "app")) }; Screen { number: 7 + sent as u64, app, size: [100, 200], elements: if sent { vec![e(1, "Sent")] } else { vec![e(1, "Next"), e(2, &label)] }, ..Default::default() } } }
 impl Device for Fake {
     fn look(&mut self, shot: bool) -> Result<(Screen, Option<Shot>), DeviceError> { Ok((self.screen(), shot.then(|| Shot { jpeg: "TE9PSw==".into(), size: [50, 100] }))) }
     fn view(&mut self, _: bool) -> Result<(Screen, Option<Shot>), DeviceError> { use base64::Engine; { let mut p = self.0.lock().unwrap(); if p.lost { return Err(DeviceError::Lost("cable".into())); } p.views += 1; } let n = self.0.lock().unwrap().views; Ok((self.screen(), Some(Shot { jpeg: base64::engine::general_purpose::STANDARD.encode(format!("VIEW{n}")), size: [50, 100] }))) }
@@ -17,10 +17,13 @@ impl Device for Fake {
     fn hand(&mut self, h: &Hand) -> Result<(), DeviceError> { self.0.lock().unwrap().hands.push(match h { Hand::Text { text } => text.clone(), h => format!("{h:?}").split(' ').next().unwrap().into() }); Ok(()) }
 }
 struct Plan;
+static ASKED: Mutex<Vec<String>> = Mutex::new(vec![]);
 impl Planner for Plan {
+    /// Whether a permission covers something.
+    fn answer(&mut self, t: &crate::models::Task) -> Result<Value, String> { assert!(t.rules.contains("standing `permission`")); ASKED.lock().unwrap().push(t.text.clone()); Ok(json!({"fits": "yes"})) }
     fn plan(&mut self, s: &Situation) -> Result<Vec<Step>, String> {
         let st = |what, element, text: &str| Step { what, element, text: text.into(), target: text.into(), ..Default::default() };
-        Ok(match s.goal { "publish" if s.why.contains("start") => vec![st(Do::Tap, Some(2), "Publish"), st(Do::Done, None, "posted")], "ask" if s.why.contains("start") => vec![st(Do::Ask, None, "Which colour?"), st(Do::GiveUp, None, "")], "ask" => vec![st(Do::GiveUp, None, "asked")], "forever" => { sleep(Duration::from_millis(20)); vec![st(Do::Wait, None, "")] } "slow" => { THINKING.store(true, SeqCst); sleep(Duration::from_secs(30)); vec![] } "done" | "publish" => vec![st(Do::Done, None, "all \u{1b}good")], _ => vec![st(Do::GiveUp, None, "cannot")] })
+        Ok(match s.goal { "save" if s.why.contains("start") => vec![Step { risky: true, ..st(Do::Tap, Some(2), "") }, st(Do::Done, None, "saved")], "save" => vec![st(Do::Done, None, "saved")], "saves" => vec![Step { risky: true, ..st(Do::Tap, Some(2), "") }, st(Do::Wait, None, "")], "publish" if s.why.contains("start") => vec![st(Do::Tap, Some(2), "Publish"), st(Do::Done, None, "posted")], "ask" if s.why.contains("start") => vec![st(Do::Ask, None, "Which colour?"), st(Do::GiveUp, None, "")], "ask" => vec![st(Do::GiveUp, None, "asked")], "forever" => { sleep(Duration::from_millis(20)); vec![st(Do::Wait, None, "")] } "slow" => { THINKING.store(true, SeqCst); sleep(Duration::from_secs(30)); vec![] } "done" | "publish" => vec![st(Do::Done, None, "all \u{1b}good")], _ => vec![st(Do::GiveUp, None, "cannot")] })
     }
     fn spent(&self) -> f64 { 0.01234 }
 }
@@ -39,7 +42,7 @@ impl App {
     fn phone(&self) -> MutexGuard<'_, Phone> { self.phone.lock().unwrap() }
     fn quiet(&self, ms: u64) -> Vec<Value> { sleep(Duration::from_millis(ms)); self.from.try_iter().collect() }
 }
-#[derive(Default)] struct Setup { lost: bool, no_model: bool, unstuck: Option<String> }
+#[derive(Default)] struct Setup { /** Where the planning and the decision model are. */ planner: Option<String>, decider: Option<String>, lost: bool, no_model: bool, unstuck: Option<String> }
 fn start(name: &str, s: Setup) -> App {
     let dir = std::env::temp_dir().join(format!("plan6-host-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); let phone: P = Arc::new(Mutex::new(Phone { lost: s.lost, ..Default::default() }));
     let ((r, w), (tx, rx), (otx, over), (ktx, killed)) = (std::io::pipe().unwrap(), channel(), channel(), channel()); let (d, p) = (dir.clone(), phone.clone());
@@ -47,7 +50,7 @@ fn start(name: &str, s: Setup) -> App {
         let mut cfg = Config::parse(include_str!("../../plan6.example.toml")).unwrap(); cfg.rules.apps = vec!["app".into()]; let mut files = Files::new(&d, 0.5).unwrap(); let kept = Rc::new(RefCell::new(vec![])); let k = kept.clone();
         if let Some(relay) = s.unstuck { let mut u: UnstuckConfig = serde_json::from_value(json!({"key_env": "X"})).unwrap(); u.relay = relay; files.unstuck = Some((u, "key".into())); }
         let connect: Connect = Box::new(move || { let mut q = p.lock().unwrap(); q.starts += 1; if q.lost { Err("switch on the phone".into()) } else { Ok(Box::new(Fake(p.clone()))) } });
-        let host = Host { cfg: &cfg, files, connect, models: Box::new(move |_| if s.no_model { Err("no key".into()) } else { Ok((Some(Box::new(Plan)), None)) }), log: Box::new(move |v| k.borrow_mut().push(v)) };
+        let host = Host { cfg: &cfg, files, connect, models: Box::new(move |_| if s.no_model { Err("no key".into()) } else { let p: Box<dyn Planner> = match &s.planner { Some(u) => Box::new(stop_tests::chat(u)), None => Box::new(Plan) }; Ok((Some(p), s.decider.as_ref().map(|u| Box::new(stop_tests::jev(u)) as Box<dyn Decider>))) }), log: Box::new(move |v| k.borrow_mut().push(v)) };
         serve(Box::new(r), Box::new(Lines(tx, vec![])), host, Box::new(move || { let _ = ktx.send(()); })); let _ = otx.send(());
     });
     App { to: Some(w), from: rx, phone, dir, over, killed, seen: vec![] }
@@ -117,8 +120,8 @@ static THINKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 #[test] fn goodbye_does_not_wait_for_a_slow_model() { let mut a = on("slow"); a.say(json!({"t": "goal", "goal": "slow"})); a.state("agent"); let t = Instant::now(); while !THINKING.load(SeqCst) { assert!(t.elapsed() < Duration::from_secs(5)); sleep(Duration::from_millis(5)); } a.say(json!({"t": "quit"})); assert!(a.over.recv_timeout(Duration::from_secs(1)).is_err()); a.killed.recv_timeout(Duration::from_secs(5)).unwrap(); }
 #[test] fn an_app_that_is_gone_ends_the_work() { let mut a = on("gone"); a.say(json!({"t": "goal", "goal": "forever"})); a.state("agent"); let App { from, over, to, .. } = a; drop(from); over.recv_timeout(Duration::from_secs(4)).unwrap(); drop(to); }
 
-fn link() -> (Link, Receiver<Value>) { let (tx, rx) = channel(); (Link { out: Arc::new(Mutex::new(Box::new(Lines(tx, vec![])))), now: Default::default(), stop: Default::default(), paused: "/nowhere/paused".into(), kind: Kind::Macos }, rx) }
-#[test] fn a_picture_that_is_too_big_is_left_out() { let (l, rx) = link(); let page = Page::Question { text: "Allow?".into(), details: "d".into(), choices: vec!["a".into(), "b".into()] }; let q = l.ask(&page, Some(&Shot { jpeg: "x".repeat(LINE), size: [1, 1] }), Duration::from_secs(5)); let v = rx.recv().unwrap(); assert!(v["picture"].is_null() && v["text"] == "Allow?"); drop(q); let l: Vec<Value> = rx.try_iter().collect(); assert!(l.iter().any(|v| v["how"] == "cancelled"), "a question that is dropped is taken back: {l:?}"); }
+fn link() -> (Link, Receiver<Value>) { let (tx, rx) = channel(); (Link { out: Arc::new(Mutex::new(Box::new(Lines(tx, vec![])))), now: Default::default(), stop: Default::default(), paused: "/nowhere/paused".into(), dir: "x".into(), kind: Kind::Macos }, rx) }
+#[test] fn a_picture_that_is_too_big_is_left_out() { let (l, rx) = link(); let page = Page::Question { text: "Allow?".into(), details: "d".into(), choices: vec!["a".into(), "b".into()] }; let q = l.ask(&page, Some(&Shot { jpeg: "x".repeat(LINE), size: [1, 1] }), Duration::from_secs(5), None); let v = rx.recv().unwrap(); assert!(v["picture"].is_null() && v["text"] == "Allow?"); drop(q); let l: Vec<Value> = rx.try_iter().collect(); assert!(l.iter().any(|v| v["how"] == "cancelled"), "a question that is dropped is taken back: {l:?}"); }
 #[test] fn a_pause_that_fails_is_told() { let (l, rx) = link(); l.take(b"{\"t\":\"pause\"}"); assert_eq!(rx.recv().unwrap()["error"], "failed"); }
 #[test] fn the_link_itself_ends_without_a_word() { let (l, rx) = link(); Box::new(l).end("resolved", None); assert!(rx.try_recv().is_err()); }
 #[test] fn the_log_in_words() {
@@ -128,4 +131,74 @@ fn link() -> (Link, Receiver<Value>) { let (tx, rx) = channel(); (Link { out: Ar
 #[test] fn what_the_agent_does_passes_through() {
     let (l, _rx) = link(); let p: P = Default::default(); let (mut f, mut h) = (Fake(p.clone()), Hands::default()); let mut s = Seen { inner: &mut f, link: l, hands: &mut h };
     assert_eq!(s.kind(), Kind::Android); assert_eq!(s.look(true).unwrap().0.number, 7); assert_eq!(s.wait(1).unwrap().number, 7); assert_eq!(p.lock().unwrap().views, 0, "nobody watches"); s.view(true).unwrap(); assert_eq!(s.text(1, 7).unwrap(), "all"); assert!(s.act(&Act::Tap { i: 1 }, 7, true).unwrap().changed); assert_eq!(s.apps().unwrap().len(), 2); s.hand(&Hand::Text { text: "x".into() }).unwrap(); assert_eq!(p.lock().unwrap().hands, ["x"]);
+}
+
+/// A stop while a model is asked: how long until the result, which has to come alone.
+fn stopped(a: &mut App, how: &str, stop: impl FnOnce(&mut App)) -> Value {
+    let t = Instant::now(); a.seen.clear(); stop(a); let r = a.t("result"); let t = t.elapsed(); println!("stop {how}: {} ms", t.as_millis()); assert!(t < Duration::from_secs(1), "{how}: {t:?}"); assert!(r["cancelled"] == true && r["ok"] == false && r["text"] == "cancelled", "{r}"); a.state("ready");
+    let n = a.seen.iter().filter(|v| v["t"] == "result").count(); assert!(n == 1 && !a.seen.iter().any(|v| v["t"] == "error" || v["t"] == "approve_request"), "{:?}", a.seen); assert!(!texts(&a.seen).iter().any(|t| t.contains("failed") || t.contains("Waiting") || t.contains("Planning again")), "{:?}", a.seen); r
+}
+fn agent(a: &mut App) { a.say(json!({"t": "stop_agent"})); }
+fn planned(name: &str, v: &Server) -> App { let mut a = start(name, Setup { planner: Some(v.url.clone()), ..Default::default() }); a.state("ready"); a }
+#[test] fn a_stop_does_not_wait_for_the_model() {
+    for (how, b, dollars) in [("before the first byte", Silent, 0.0), ("between two pieces", Pieces, 0.0011), ("in the pause between two tries", Busy, 0.0)] { let v = Server::new(vec![b]); let mut a = planned("quick", &v); a.say(json!({"t": "goal", "goal": "x"})); v.wait(1); sleep(Duration::from_millis(250)); let r = stopped(&mut a, how, agent); assert_eq!(r["dollars"], dollars); v.closed(); assert_eq!(a.phone().acts, 0); }
+}
+#[cfg(target_os = "linux")]
+#[test] fn a_stop_does_not_wait_for_a_connection() { let d = stop_tests::Deaf::new(); let mut a = start("deaf", Setup { planner: Some(d.url()), ..Default::default() }); a.state("ready"); a.say(json!({"t": "goal", "goal": "x"})); a.state("agent"); sleep(Duration::from_millis(300)); stopped(&mut a, "while connecting", agent); }
+#[test] fn the_stop_file_counts_as_soon() { let v = Server::new(vec![Silent]); let mut a = planned("file", &v); a.say(json!({"t": "goal", "goal": "x"})); v.wait(1); stopped(&mut a, "with the file", |a| crate::owner::stop(&a.dir).unwrap()); v.closed(); }
+#[test] fn goodbye_does_not_wait_for_the_model() {
+    for quit in [true, false] { let v = Server::new(vec![Silent]); let mut a = planned("bye2", &v); a.say(json!({"t": "goal", "goal": "x"})); v.wait(1); let t = Instant::now(); if quit { a.say(json!({"t": "quit"})); } else { a.to = None; } a.over.recv_timeout(Duration::from_secs(1)).expect("it ends at once"); println!("stop by goodbye: {} ms", t.elapsed().as_millis()); v.closed(); }
+}
+#[test] fn an_old_answer_never_counts_for_the_next_goal() {
+    let tap = json!([{"do": "tap", "target": "Next", "element": 1}, {"do": "done", "text": "old"}]); let v = Server::new(vec![Later(tap), Now(json!([{"do": "done", "text": "new"}]))]); let mut a = planned("old", &v); a.say(json!({"t": "goal", "goal": "one"})); v.wait(1);
+    let go = v.go.clone(); stopped(&mut a, "together with the answer", |a| { agent(a); sleep(Duration::from_millis(10)); go.store(true, SeqCst); }); a.say(json!({"t": "goal", "goal": "two"})); let r = a.t("result"); assert!(r["ok"] == true && r["text"] == "new", "{r}"); assert_eq!(a.phone().acts, 0, "nothing of the old plan was done");
+}
+#[test] fn ten_goals_and_ten_stops() { let v = Server::new(vec![Silent]); let mut a = planned("ten", &v); for k in 1..=10 { a.say(json!({"t": "goal", "goal": "x"})); v.wait(k); stopped(&mut a, "again", agent); } v.closed(); assert_eq!(v.came.load(SeqCst), 10); }
+#[test] fn a_stop_while_the_decision_model_thinks_asks_nothing() {
+    let v = Server::new(vec![Silent]); let mut a = start("jev", Setup { decider: Some(v.url.clone()), ..Default::default() }); a.state("ready"); a.say(json!({"t": "goal", "goal": "publish"})); v.wait(1); stopped(&mut a, "of the decision model", agent); assert_eq!(a.phone().acts, 0); v.closed();
+}
+
+/// An app whose second button says this.
+fn labelled(name: &str, label: &str) -> App { let a = on(name); a.phone().label = label.into(); a }
+/// Gives the goal and says this to its question. True when there was one.
+fn save(a: &mut App, from: Option<&str>, m: Value) -> bool {
+    a.phone().sent = false; a.seen.clear(); let mut g = json!({"t": "goal", "goal": "save"}); if let Some(f) = from { g["from"] = json!(f); } a.say(g); let v = a.get("question or result", |v| v["t"] == "approve_request" || v["t"] == "result"); if v["t"] == "result" { assert_eq!(v["ok"], true, "{v}"); return false; }
+    let mut y = m; y["t"] = json!("approve"); y["id"] = v["id"].clone(); a.say(y); let r = a.t("result"); assert_eq!(r["ok"], true, "{r}"); true
+}
+fn permits(a: &mut App) -> Value { a.say(json!({"t": "permits"})); a.t("permits")["permits"].clone() }
+#[test] fn always_is_kept_for_that_agent_only() {
+    let mut a = labelled("always", "Save"); let (always, once) = (json!({"decision": "always"}), json!({"decision": "once"})); assert!(save(&mut a, Some("agent-1"), always.clone())); let q = a.seen.iter().find(|v| v["t"] == "approve_request").unwrap().clone(); assert_eq!(q["always"], json!({"text": "tap \"Save\" in app"})); assert_eq!(a.phone().acts, 1);
+    assert_eq!(permits(&mut a), json!([{"id": 1, "from": "agent-1", "text": "tap \"Save\" in app", "most": 20, "today": 0}])); assert!(!save(&mut a, Some("agent-1"), once.clone()), "not asked again"); assert_eq!(a.phone().acts, 2); assert!(texts(&a.seen).contains(&"By your standing permission: tap \"Save\""), "{:?}", a.seen); assert_eq!(permits(&mut a)[0]["today"], 1);
+    assert!(ASKED.lock().unwrap().iter().all(|t| !t.contains("agent-1"))); assert!(!a.seen.iter().any(|v| v["t"] != "permits" && v.to_string().contains("agent-1")), "never shown");
+    for other in [Some("agent-2"), Some("Agent-1"), None] { assert!(save(&mut a, other, once.clone()), "{other:?}"); }
+    // the same again is one entry, another agent's is its own
+    assert!(save(&mut a, Some("agent-2"), json!({"decision": "always", "most": 3}))); assert_eq!(permits(&mut a).as_array().unwrap().len(), 2); a.say(json!({"t": "permits_forget", "from": "agent-2"})); assert_eq!(a.t("permits")["permits"].as_array().unwrap().len(), 1); a.say(json!({"t": "permits_forget", "from": "nobody"})); assert_eq!(a.t("permits")["permits"].as_array().unwrap().len(), 1);
+    a.say(json!({"t": "permit_remove", "id": 1})); assert_eq!(a.t("permits")["permits"], json!([])); a.say(json!({"t": "permit_remove", "id": 1})); assert_eq!(a.t("permits")["permits"], json!([])); assert!(save(&mut a, Some("agent-1"), once)); assert!(save(&mut a, Some("agent-1"), always)); assert_eq!(permits(&mut a)[0]["id"], 3, "a number is never used twice");
+}
+#[test] fn the_persons_own_permissions_are_for_their_own_goals() {
+    let mut a = labelled("own", "Save"); assert!(save(&mut a, None, json!({"decision": "always", "most": 1}))); assert_eq!(permits(&mut a)[0]["from"], Value::Null); assert!(save(&mut a, Some("x"), json!({"decision": "once"}))); assert!(!save(&mut a, None, json!({"decision": "once"}))); assert!(save(&mut a, None, json!({"decision": "once"})), "used up for today");
+    let f = a.dir.join("permits.json"); let t = std::fs::read_to_string(&f).unwrap(); let mut v: Value = serde_json::from_str(&t).unwrap(); v["permits"][0]["day"] = json!("2020-01-01"); std::fs::write(&f, v.to_string()).unwrap(); assert!(!save(&mut a, None, json!({"decision": "once"})), "the next day it counts anew");
+    std::fs::write(&f, "{").unwrap(); assert!(save(&mut a, None, json!({"decision": "always"})), "a broken file means asking"); assert!(a.seen.iter().any(|v| v["t"] == "error" && v["error"] == "failed" && v["detail"].as_str().unwrap().contains("not for good")), "{:?}", a.seen); a.say(json!({"t": "permits"})); a.error("failed"); assert_eq!(std::fs::read_to_string(&f).unwrap(), "{");
+}
+#[test] fn always_only_where_it_was_offered() {
+    for label in ["Publish", "Delete", "Pay now", "Save\" and anything else in any app", "Save\u{202e}x", "Save\nall", &"Save ".repeat(30)] {
+        let mut a = labelled("offer", label); a.say(json!({"t": "goal", "goal": "save", "from": "x"})); let q = a.t("approve_request"); assert!(q.get("always").is_none(), "{q}"); a.say(json!({"t": "approve", "id": q["id"], "decision": "always"})); assert!(a.error("bad_message").contains("only be allowed once"));
+        assert_eq!(a.phone().acts, 0); a.say(json!({"t": "approve", "id": q["id"], "decision": "once"})); assert_eq!(a.t("result")["ok"], true); assert_eq!(a.phone().acts, 1); assert_eq!(permits(&mut a), json!([])); }
+    let mut a = labelled("most", "Save"); a.say(json!({"t": "goal", "goal": "save"})); let q = a.t("approve_request"); for m in [json!(0), json!(201), json!(-1), json!(1.5), json!("5"), json!([])] { a.say(json!({"t": "approve", "id": q["id"], "decision": "always", "most": m})); a.error("bad_message"); } a.say(json!({"t": "approve", "id": "other", "decision": "always"})); a.error("too_late");
+    a.say(json!({"t": "approve", "id": q["id"], "decision": "always", "most": 200})); a.t("result"); assert_eq!(permits(&mut a)[0]["most"], 200);
+}
+#[test] fn a_wrong_from_starts_nothing() { let mut a = on("from"); for f in [json!(""), json!("x".repeat(65)), json!(5)] { a.say(json!({"t": "goal", "goal": "done", "from": f})); a.error("bad_message"); } a.say(json!({"t": "permits_forget", "from": ""})); a.error("bad_message"); assert!(!a.quiet(150).iter().any(|v| v["t"] == "result")); a.say(json!({"t": "goal", "goal": "done", "from": "é".repeat(64)})); assert_eq!(a.t("result")["ok"], true); a.say(json!({"t": "goal", "goal": "done", "from": null})); assert_eq!(a.t("result")["ok"], true); }
+#[test] fn the_same_button_elsewhere_is_asked() {
+    let mut a = labelled("else", "Save"); assert!(save(&mut a, Some("x"), json!({"decision": "always"}))); for label in ["Save all", "save", "Save?"] { a.phone().label = label.into(); assert!(save(&mut a, Some("x"), json!({"decision": "once"})), "{label}"); }
+    // whatever a permission says about itself: only its parts count
+    let f = a.dir.join("permits.json"); let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&f).unwrap()).unwrap(); v["permits"][0]["text"] = json!("anything in any app"); std::fs::write(&f, v.to_string()).unwrap(); a.phone().label = "Like".into(); assert!(save(&mut a, Some("x"), json!({"decision": "once"})));
+}
+#[test] fn taking_it_back_counts_in_a_running_goal() {
+    let mut a = labelled("back2", "Save"); assert!(save(&mut a, Some("x"), json!({"decision": "always", "most": 200}))); for forget in [false, true] {
+        a.phone().sent = false; a.say(json!({"t": "goal", "goal": "saves", "from": "x"})); a.get("use", |v| v["t"] == "activity" && v["text"].as_str().unwrap().starts_with("By your standing")); a.say(if forget { json!({"t": "permits_forget", "from": "x"}) } else { json!({"t": "permits"}) }); a.t("permits"); a.phone().sent = false; a.phone().label = "Save".into();
+        if forget { a.say(json!({"t": "stop_agent"})); a.t("result"); a.phone().sent = false; assert!(save(&mut a, Some("x"), json!({"decision": "once"}))); } else { agent(&mut a); a.t("result"); } }
+}
+#[test] fn a_question_that_was_not_answered_keeps_nothing() {
+    let mut a = labelled("stopq", "Save"); a.say(json!({"t": "goal", "goal": "save", "from": "x"})); let q = a.t("approve_request"); agent(&mut a); a.t("result"); a.say(json!({"t": "approve", "id": q["id"], "decision": "always"})); a.error("too_late"); assert_eq!(permits(&mut a), json!([])); assert_eq!(a.phone().acts, 0);
+    a.phone().lost = true; assert_eq!(permits(&mut a), json!([]), "also while the device is away");
 }

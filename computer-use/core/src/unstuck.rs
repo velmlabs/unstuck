@@ -19,7 +19,7 @@ const AHEAD: u32 = 3;
 /// What the person gets to see.
 #[derive(Clone)]
 pub enum Page { /** A question with buttons, or a line to write. */ Question { text: String, details: String, choices: Vec<String> }, /** The live device. */ Live { reason: String, kind: Kind } }
-pub enum Event { Choice(usize), Text(String), Input(Input), Done, CannotSolve, /** The link is dead. */ Over(String) }
+pub enum Event { Choice(usize), /** Yes, and so many times a day without asking. Only the app that started us can say this. */ Always(usize), Text(String), Input(Input), Done, CannotSolve, /** The link is dead. */ Over(String) }
 /// A person somewhere else who was asked something, whatever carries it there.
 pub trait Far {
     /// The next thing they did, waiting at most this long. Call it often.

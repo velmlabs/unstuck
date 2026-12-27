@@ -25,10 +25,12 @@ pub struct Element {
     pub length: Option<usize>,
     pub edit: bool, pub tap: bool, pub scroll: bool, pub password: bool,
     pub checked: bool, pub selected: bool, pub focused: bool, pub off: bool,
+    /// Of a slider: from, to, now.
+    pub range: Option<[f64; 3]>,
 }
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
-pub struct Screen { pub number: u64, pub app: String, /** Of the front window, on a desktop. */ #[serde(skip_serializing_if = "String::is_empty")] pub title: String, #[serde(skip)] pub kind: Kind, pub keyboard: bool, pub cut: bool, /** The device waits for its owner's PIN or password. */ #[serde(skip_serializing_if = "std::ops::Not::not")] pub locked: bool, /** Why the app in front has no list. */ #[serde(skip_serializing_if = "String::is_empty")] pub unread: String, pub size: [i32; 2], pub elements: Vec<Element> }
+pub struct Screen { pub number: u64, pub app: String, /** Of the front window, on a desktop. */ #[serde(skip_serializing_if = "String::is_empty")] pub title: String, #[serde(skip)] pub kind: Kind, pub keyboard: bool, pub cut: bool, /** Messages that the app showed for a moment after the last action. */ #[serde(skip_serializing_if = "Vec::is_empty")] pub said: Vec<String>, /** The device waits for its owner's PIN or password. */ #[serde(skip_serializing_if = "std::ops::Not::not")] pub locked: bool, /** Why the app in front has no list. */ #[serde(skip_serializing_if = "String::is_empty")] pub unread: String, pub size: [i32; 2], pub elements: Vec<Element> }
 /// A JPEG in base64 and its size, which can be smaller than the screen.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shot { pub jpeg: String, pub size: [i32; 2] }
@@ -48,6 +50,7 @@ impl Element {
         if self.name().is_empty() { o += " (no name)"; }
         if self.edit && self.text.is_empty() { o += if self.password { " (password)" } else { " (empty)" }; }
         for (k, v) in [("text box", self.edit), ("scrolls", self.scroll), ("on", self.checked), ("selected", self.selected), ("focused", self.focused), ("disabled", self.off)] { if v { o += ", "; o += k; } }
+        if let Some([a, b, v]) = self.range { o += &format!(", slider from {a} to {b}, now at {}", (v * 100.0).round() / 100.0); }
         if self.tap && !self.edit { o += ", can be tapped"; }
         o
     }
@@ -57,8 +60,17 @@ impl Screen {
     /// What a touch at this point would most likely hit: the smallest tappable element there.
     pub fn at(&self, p: (i32, i32)) -> Option<&Element> { self.elements.iter().filter(|e| (e.tap || e.edit) && e.holds(p)).min_by_key(|e| e.space()) }
     /// The same, without anything that an app shows.
-    pub fn hidden(&self) -> Screen { Screen { elements: vec![], title: String::new(), ..self.clone() } }
+    pub fn hidden(&self) -> Screen { Screen { elements: vec![], said: vec![], title: String::new(), ..self.clone() } }
     /// How a model is told what is in front.
-    pub fn place(&self) -> String { if self.title.is_empty() { format!("app {}", self.app) } else { format!("app {}, window {}", self.app, serde_json::to_string(&self.title).unwrap()) } }
+    pub fn place(&self) -> String { format!("app {}{}{}", self.app, if self.title.is_empty() { String::new() } else { format!(", window {}", serde_json::to_string(&self.title).unwrap()) }, if self.said.is_empty() { String::new() } else { format!(". After the last action it showed this message for a moment: {}", serde_json::to_string(&self.said.join(" / ")).unwrap()) }) }
+    /// For the list of what was done.
+    pub fn told(&self) -> String { if self.said.is_empty() { String::new() } else { format!(" (then the app said \"{}\")", self.said.join(" / ").chars().take(200).collect::<String>().replace('\n', " ")) } }
     pub fn lines(&self) -> String { self.elements.iter().map(|e| format!("{} {} at {:?}\n", e.i, e.line(), e.area)).collect() }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn a_short_message_is_told() {
+        let s: Screen = serde_json::from_value(serde_json::json!({"app": "a", "said": ["Saved", "to\n\"B\""]})).unwrap(); assert_eq!(s.place(), "app a. After the last action it showed this message for a moment: \"Saved / to\\n\\\"B\\\"\""); assert_eq!(s.told(), " (then the app said \"Saved / to \"B\"\")"); assert_eq!((s.hidden().place(), Screen::default().told()), ("app a".into(), String::new()));
+    }
 }

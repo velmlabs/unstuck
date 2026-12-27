@@ -109,7 +109,7 @@ impl Appium {
     /// Wait until nothing has changed for a moment.
     fn settle(&mut self, ms: u64) -> Result<Seen, DeviceError> {
         let end = Instant::now() + Duration::from_millis(ms); let (mut s, mut since) = (self.see()?, Instant::now());
-        while Instant::now() < end { sleep(Duration::from_millis(50)); let n = self.see()?; if n.screen.number != s.screen.number { since = Instant::now(); } s = n; if since.elapsed() >= QUIET { break; } } Ok(s)
+        while Instant::now() < end && !crate::stop::came() { sleep(Duration::from_millis(50)); let n = self.see()?; if n.screen.number != s.screen.number { since = Instant::now(); } s = n; if since.elapsed() >= QUIET { break; } } Ok(s)
     }
     fn seen(&self, number: u64) -> Result<&Seen, DeviceError> { self.last.as_ref().filter(|s| s.screen.number == number).ok_or_else(|| refused("old_screen", "the screen has changed since it was read")) }
     fn item(&self, i: usize, number: u64) -> Result<Item, DeviceError> { self.seen(number)?.items.get(i.wrapping_sub(1)).cloned().ok_or_else(|| refused("no_element", &format!("no element {i}"))) }
@@ -121,10 +121,21 @@ impl Appium {
     }
     fn full(&self, id: &str) -> Result<String, DeviceError> { let hinting = self.call("GET", &format!("/element/{id}/attribute/showing-hint"), None).is_ok_and(|v| v == "true"); if hinting { return Ok(String::new()); } Ok(self.call("GET", &format!("/element/{id}/text"), None)?.as_str().unwrap_or_default().into()) }
 
-    fn touch(&self, a: (i32, i32), b: (i32, i32), ms: u64) -> Result<(), DeviceError> {
+    fn touch(&self, a: (i32, i32), b: (i32, i32), ms: u64) -> Result<(), DeviceError> { self.finger(a, 0, b, ms, 80) }
+    /// Put a finger down, hold it, move it, rest and lift it.
+    fn finger(&self, a: (i32, i32), hold: u64, b: (i32, i32), ms: u64, rest: u64) -> Result<(), DeviceError> {
         let to = |(x, y): (i32, i32), ms: u64| json!({"type": "pointerMove", "duration": ms, "x": x, "y": y, "origin": "viewport"}); let pause = |ms: u64| json!({"type": "pause", "duration": ms}); let (down, up) = (json!({"type": "pointerDown", "button": 0}), json!({"type": "pointerUp", "button": 0}));
-        let steps = if a == b { vec![to(a, 0), down, pause(ms), up] } else { vec![to(a, 0), down, to(b, ms), pause(80), up] }; // rest at the end so the list does not fling
+        let steps = if a == b { vec![to(a, 0), down, pause(ms), up] } else { vec![to(a, 0), down, pause(hold), to(b, ms), pause(rest), up] }; // rest at the end so the list does not fling
         self.post("/actions", json!({"actions": [{"type": "pointer", "id": "finger", "parameters": {"pointerType": "touch"}, "actions": steps}]})).map(drop)
+    }
+    /// Two fingers on both sides of a point go around it.
+    fn turn(&self, (x, y): (i32, i32), far: f64, turn: f64) -> Result<(), DeviceError> {
+        const STEPS: i32 = 14; let finger = |id: &str, side: f64| {
+            let at = |k: i32, ms: u64| { let a = turn * f64::from(k) / f64::from(STEPS); json!({"type": "pointerMove", "duration": ms, "x": x + (side * far * a.cos()).round() as i32, "y": y + (side * far * a.sin()).round() as i32, "origin": "viewport"}) };
+            let mut l = vec![at(0, 0), json!({"type": "pointerDown", "button": 0})]; l.extend((1..=STEPS).map(|k| at(k, 50))); l.push(json!({"type": "pause", "duration": 80})); l.push(json!({"type": "pointerUp", "button": 0}));
+            json!({"type": "pointer", "id": id, "parameters": {"pointerType": "touch"}, "actions": l})
+        };
+        self.post("/actions", json!({"actions": [finger("one", -1.0), finger("two", 1.0)]})).map(drop)
     }
     fn key(&self, code: u32) -> Result<(), DeviceError> { self.mobile("pressKey", json!({"keycode": code})).map(drop) }
 
@@ -150,7 +161,7 @@ fn package(p: &str) -> Result<(), DeviceError> { if !p.is_empty() && p.chars().a
 
 impl Appium {
     fn perform(&mut self, act: &Act, number: u64, exact: bool) -> Result<Acted, DeviceError> {
-        let before = self.seen(number)?.clone(); let want = match act { Act::Tap { i } | Act::Long { i } | Act::Type { i, .. } | Act::Scroll { i: Some(i), .. } => Some(self.item(*i, number)?), _ => None };
+        let before = self.seen(number)?.clone(); let want = match act { Act::Tap { i } | Act::Long { i } | Act::Double { i } | Act::Swipe { i, .. } | Act::Zoom { i: Some(i), .. } | Act::Rotate { i: Some(i), .. } | Act::Drag { i, .. } | Act::Type { i, .. } | Act::Scroll { i: Some(i), .. } => Some(self.item(*i, number)?), _ => None };
         let s = self.see()?; let old = |w| Err(refused("old_screen", w));
         // `exact` is for approved actions: nothing at all may have changed. Otherwise only the target has to be where it was.
         if exact && s.screen.number != number { return old("the screen has changed since it was approved"); }
@@ -159,6 +170,29 @@ impl Appium {
         let (number, off) = (s.screen.number, || refused("off_screen", "that is outside the screen")); let mut typed = None;
         match (act, &want) {
             (Act::Tap { .. } | Act::Long { .. }, Some(w)) => { let p = inside(&s.screen, &w.e.area).ok_or_else(off)?; uncovered(&s, w, p)?; self.touch(p, p, if matches!(act, Act::Long { .. }) { 800 } else { 60 })?; }
+            (Act::Double { .. }, Some(w)) => { let p = inside(&s.screen, &w.e.area).ok_or_else(off)?; uncovered(&s, w, p)?; self.touch(p, p, 40)?; self.touch(p, p, 40)?; }
+            (Act::Swipe { dir, .. }, Some(w)) => {
+                let (x, y) = inside(&s.screen, &w.e.area).ok_or_else(off)?; uncovered(&s, w, (x, y))?; let [sw, sh] = s.screen.size; let r = w.e.area; let (dx, dy) = ((r[2] - r[0]).min(sw) * 2 / 5, ((r[3] - r[1]).min(sh) * 2 / 5).max(sh / 5)); let far = dx.max(sw / 5);
+                let (a, b) = match dir.as_str() { "left" => ((x + dx, y), (x - far, y)), "right" => ((x - dx, y), (x + far, y)), "up" => ((x, y), (x, y - dy)), "down" => ((x, y), (x, y + dy)), _ => return Err(refused("bad_request", "dir must be up, down, left or right")) }; let on = |(x, y): (i32, i32)| (x.clamp(1, sw - 2), y.clamp(1, sh - 2)); self.touch(on(a), on(b), 250)?;
+            }
+            (Act::Drag { to, .. }, Some(w)) => {
+                let t = self.item(*to, before.screen.number)?; let Some(t) = s.items.iter().find(|i| i.same(&t)) else { return old("the place to drag to moved or is gone") }; let (a, b) = (inside(&s.screen, &w.e.area).ok_or_else(off)?, inside(&s.screen, &t.e.area).ok_or_else(off)?); uncovered(&s, w, a)?; uncovered(&s, t, b)?;
+                self.finger(a, 700, b, 800, 300)?; // Appium's own drag gesture holds too shortly: apps take it for a swipe
+            }
+            (Act::Zoom { out, .. }, _) => {
+                let [w, h] = s.screen.size; let r = want.as_ref().map_or([0, h / 5, w, h * 4 / 5], |i| i.e.area); let r = [r[0].max(0), r[1].max(0), r[2].min(w), r[3].min(h)]; if r[0] >= r[2] || r[1] >= r[3] { return Err(off()); }
+                self.mobile(if *out { "pinchCloseGesture" } else { "pinchOpenGesture" }, json!({"left": r[0], "top": r[1], "width": r[2] - r[0], "height": r[3] - r[1], "percent": 0.75}))?;
+            }
+            (Act::Rotate { dir, .. }, _) => {
+                let turn = match dir.as_str() { "right" => 1.0, "left" => -1.0, _ => return Err(refused("bad_request", "dir must be left or right")) } * std::f64::consts::FRAC_PI_2;
+                let [w, h] = s.screen.size; let r = want.as_ref().map_or([0, h / 5, w, h * 4 / 5], |i| i.e.area); let (x, y) = inside(&s.screen, &r).ok_or_else(off)?; let far = (f64::from((r[2] - r[0]).min(r[3] - r[1])) * 0.4).max(120.0);
+                self.turn((x, y), far, turn)?;
+            }
+            // Appium does not say where a list begins, so go up until nothing moves.
+            (Act::Refresh, _) => {
+                let [w, h] = s.screen.size; let (x, mut n) = (w / 2, number); for _ in 0..8 { self.touch((x, h * 3 / 10), (x, h * 3 / 4), 150)?; let now = self.settle(1500)?.screen.number; if now == n { break; } n = now; }
+                self.touch((x, h / 4), (x, h * 4 / 5), 600)?;
+            }
             (Act::TapAt { x, y }, _) => { if !holds(&[0, 0, s.screen.size[0], s.screen.size[1]], (*x, *y)) { return Err(off()); } self.touch((*x, *y), (*x, *y), 60)?; }
             (Act::Type { text, .. }, Some(w)) => {
                 if w.e.password { return Err(refused("password", "the owner types passwords")); }
@@ -231,6 +265,20 @@ mod tests {
     #[test] fn taps_once_and_ends_the_session() {
         let (mut a, log) = start(usual(page(&node(BUTTON, "[100,200][300,240]", "")), |_, _| None)); let s = a.look(false).unwrap().0; let r = a.act(&Act::Tap { i: 1 }, s.number, true).unwrap(); assert!(!r.changed); drop(a); let log = log.lock().unwrap();
         let t: Vec<_> = log.iter().filter(|l| l.0.ends_with("/actions")).collect(); assert_eq!(t.len(), 1); assert_eq!((&t[0].1["actions"][0]["actions"][0]["x"], &t[0].1["actions"][0]["actions"][0]["y"]), (&json!(200), &json!(220))); assert_eq!(log.last().unwrap().0, "DELETE /session/s1"); assert_eq!(log[0].1["capabilities"]["alwaysMatch"]["appium:udid"], "x");
+    }
+    #[test] fn every_gesture_has_its_own_touches() {
+        let x = page(&(node(BUTTON, "[100,200][300,240]", "") + &node(r#"clickable="true" text="Bin""#, "[100,400][300,440]", ""))); let go = |act: Act| { let (mut a, log) = start(usual(x.clone(), |_, _| None)); let n = a.look(false).unwrap().0.number; let r = code(a.act(&act, n, true)); drop(a); let l = log.lock().unwrap().clone(); (r, l) };
+        let touches = |l: &[(String, Value)]| l.iter().filter(|l| l.0.ends_with("/actions")).map(|l| { let s = l.1["actions"][0]["actions"].as_array().unwrap().clone(); let m: Vec<_> = s.iter().filter(|s| s["type"] == "pointerMove").map(|s| (s["x"].as_i64().unwrap(), s["y"].as_i64().unwrap())).collect(); (m[0], *m.last().unwrap()) }).collect::<Vec<_>>();
+        let mobile = |l: &[(String, Value)], w: &str| l.iter().find(|l| l.1["script"] == format!("mobile: {w}")).map(|l| l.1["args"][0].clone());
+        let (r, l) = go(Act::Double { i: 1 }); assert_eq!((r.as_str(), touches(&l)), ("ok", vec![((200, 220), (200, 220)); 2]));
+        for (dir, f) in [("left", (|a, b| b < a && a > (0, 0)) as fn((i64, i64), (i64, i64)) -> bool), ("right", |a, b| b.0 > a.0 && a.1 == b.1), ("up", |a, b| b.1 < a.1 && a.0 == b.0), ("down", |a, b| b.1 > a.1 && a.0 == b.0)] { let (r, l) = go(Act::Swipe { i: 1, dir: dir.into() }); let t = touches(&l); assert!(r == "ok" && t.len() == 1 && f(t[0].0, t[0].1), "{dir} {r} {t:?}"); }
+        assert_eq!(go(Act::Swipe { i: 1, dir: "in".into() }).0, "bad_request"); let (r, l) = go(Act::Drag { i: 1, to: 2 }); assert_eq!((r.as_str(), touches(&l)), ("ok", vec![((200, 220), (200, 420))])); let held = l.iter().find(|l| l.0.ends_with("/actions")).unwrap().1["actions"][0]["actions"][2].clone(); assert_eq!(held, json!({"type": "pause", "duration": 700}), "held before it moves"); assert_eq!(go(Act::Drag { i: 1, to: 9 }).0, "no_element");
+        let (_, l) = go(Act::Zoom { i: Some(1), out: false }); assert_eq!(mobile(&l, "pinchOpenGesture").unwrap(), json!({"left": 100, "top": 200, "width": 200, "height": 40, "percent": 0.75})); let (_, l) = go(Act::Zoom { i: None, out: true }); assert!(mobile(&l, "pinchCloseGesture").is_some());
+        for (dir, end) in [("right", (200, 540)), ("left", (200, 300))] {
+            let (r, l) = go(Act::Rotate { i: Some(2), dir: dir.into() }); let b = l.iter().find(|l| l.0.ends_with("/actions")).unwrap().1.clone(); assert_eq!((r.as_str(), b["actions"].as_array().unwrap().len()), ("ok", 2)); let two = b["actions"][1]["actions"].as_array().unwrap();
+            assert_eq!((&two[0]["x"], &two[0]["y"]), (&json!(320), &json!(420))); let last = two.iter().rfind(|s| s["type"] == "pointerMove").unwrap(); assert_eq!((&last["x"], &last["y"]), (&json!(end.0), &json!(end.1)), "{dir}");
+        } assert_eq!(go(Act::Rotate { i: None, dir: "up".into() }).0, "bad_request");
+        let (r, l) = go(Act::Refresh); let t = touches(&l); assert!(r == "ok" && t.len() == 2 && t.iter().all(|t| t.1.1 > t.0.1), "once to see that it is at the top, then the pull: {t:?}");
     }
     #[test] fn nothing_is_touched_when_it_should_not_be() {
         let x = page(&(node(BUTTON, "[0,650][99,760]", "") + &node(r#"clickable="true" text="under the bar""#, "[0,0][99,40]", "") + &node(r#"text="p" password="true" input-type="9""#, "[0,100][99,140]", ""))); let (mut a, log) = start(usual(x, |_, _| None)); let n = a.look(false).unwrap().0.number;

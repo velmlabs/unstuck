@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc};
 
 /// A pretend desktop. A handle is the number of a node.
 #[derive(Default)]
-struct World { wins: Vec<Win>, front: Option<u64>, nodes: Vec<Node<usize>>, done: Vec<Input>, wrote: Vec<(usize, String)>, started: Vec<(String, Option<String>)>, raised: Vec<u64>, idle: Option<Duration>, used: Option<Instant>, takes: bool, /** What the keyboard writes into. */ cursor: Option<usize>, sick: Option<&'static str>, steal: usize, /** Enter leaves the box. */ closes: bool, kind: &'static str, /** How often it is too busy to say what it shows. */ busy: usize, /** New windows open behind the front one, or not at all. */ behind: bool, windowless: bool, /** How often raising fails. */ stiff: usize }
+struct World { clip: Option<Result<String, String>>, wins: Vec<Win>, front: Option<u64>, nodes: Vec<Node<usize>>, done: Vec<Input>, wrote: Vec<(usize, String)>, started: Vec<(String, Option<String>)>, raised: Vec<u64>, idle: Option<Duration>, used: Option<Instant>, takes: bool, /** What the keyboard writes into. */ cursor: Option<usize>, sick: Option<&'static str>, steal: usize, /** Enter leaves the box. */ closes: bool, kind: &'static str, /** How often it is too busy to say what it shows. */ busy: usize, /** New windows open behind the front one, or not at all. */ behind: bool, windowless: bool, /** How often raising fails. */ stiff: usize }
 #[derive(Clone, Default)] struct Fake(Rc<RefCell<World>>);
 impl Desk for Fake {
     type Handle = usize;
@@ -24,6 +24,7 @@ impl Desk for Fake {
     fn apps(&mut self) -> Vec<App> { vec![App { names: vec!["app".into(), "The App".into()], start: vec!["app".into()] }, App { names: vec!["other".into()], start: vec!["other".into()] }, App { names: vec!["dead".into()], start: vec![] }] }
     fn start(&mut self, a: &App, u: Option<&str>) -> Result<(), String> { let mut w = self.0.borrow_mut(); if a.start.is_empty() { return Err("no such file".into()); } w.started.push((a.names[0].clone(), u.map(String::from))); if w.windowless { return Ok(()); } let n = win(50, 9, [0, 0, 100, 100], &a.names[0]); if w.behind { w.wins.push(n); } else { w.wins.insert(0, n); w.front = Some(50); } Ok(()) }
     fn raise(&mut self, x: &Win) -> Result<(), String> { let mut w = self.0.borrow_mut(); if w.stiff > 0 { w.stiff -= 1; return Err("not allowed".into()); } w.raised.push(x.id); w.front = Some(x.id); let k = w.wins.iter().position(|y| y.id == x.id).unwrap(); let x = w.wins.remove(k); w.wins.insert(0, x); Ok(()) }
+    fn clip(&mut self) -> Result<String, String> { self.0.borrow().clip.clone().unwrap_or(Ok(String::new())) }
     fn idle(&mut self) -> Duration { let w = self.0.borrow(); let ours = w.used.map_or(Duration::MAX, |t| t.elapsed()); w.idle.map_or(ours, |i| i.min(ours)) }
 }
 fn win(id: u64, pid: u32, area: Area, class: &str) -> Win { Win { id, pid, area, title: format!("w{id}"), class: class.into() } }
@@ -204,4 +205,8 @@ fn list(nodes: Vec<Node<usize>>) -> Vec<Item<usize>> { items(&nodes, &[0, 0, 500
 #[test] fn the_only_cell_of_a_row_is_the_row() {
     let wins = [win(1, 7, [0, 0, 100, 100], "a")]; let l = |two: bool| { let mut v = vec![root(), window(1, "w1", [0, 0, 100, 100]), n(2, 1, "TableRow", "", [0, 0, 100, 20]), n(3, 2, "TableCell", "", [0, 0, 50, 20]), n(4, 3, "StaticText", "Meeting", [0, 0, 40, 20])]; if two { v.extend([n(5, 2, "TableCell", "", [50, 0, 100, 20]), n(6, 5, "StaticText", "Monday", [50, 0, 90, 20])]); } items(&v, &[0, 0, 100, 100], &wins, 7, &[1]).0.iter().map(|i| format!("{} {}", i.kind, i.label)).collect::<Vec<_>>() };
     assert_eq!(l(false), ["TableRow Meeting"]); assert_eq!(l(true), ["TableRow Meeting, Monday", "TableCell Meeting", "TableCell Monday"]);
+}
+#[test] fn what_was_copied_is_told_unless_it_is_secret() {
+    let f = world(); let mut d = on(&f); let mut ask = |c: Result<&str, &str>| { f.0.borrow_mut().clip = Some(c.map(String::from).map_err(String::from)); go(&mut d, json!({"cmd": "clip"})) };
+    assert_eq!(ask(Ok("https://x.y\nZ")).unwrap()["text"], "https://x.y\nZ"); assert_eq!(ask(Ok("")), Err("no_clip")); assert_eq!(ask(Err("secret")), Err("password")); assert_eq!(ask(Err("too long")), Err("no_clip"));
 }

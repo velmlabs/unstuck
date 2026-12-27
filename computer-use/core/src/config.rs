@@ -3,7 +3,7 @@ use serde::Deserialize;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config { /** Folder for approvals, pictures and logs. */ #[serde(default = "runs")] pub runs: String, /** Our program for the phone or the desktop, when it is not where it is built. */ pub driver: Option<String>, pub phone: Option<PhoneConfig>, pub desktop: Option<DesktopConfig>, /** Folders to keep the same here and on the device. */ pub files: Option<FilesConfig>, /** Places that watched posts may be sent to. */ #[serde(default)] pub send: std::collections::BTreeMap<String, SendConfig>, pub planner: ModelConfig, pub decider: Option<JevConfig>, /** Sends questions, approvals and the live phone to the owner's own device. */ pub unstuck: Option<UnstuckConfig>, /** How the agent listens to music. */ pub music: Option<MusicConfig>, pub rules: Rules }
+pub struct Config { /** Folder for approvals, pictures and logs. */ #[serde(default = "runs")] pub runs: String, /** Our program for the phone or the desktop, when it is not where it is built. */ pub driver: Option<String>, pub phone: Option<PhoneConfig>, pub desktop: Option<DesktopConfig>, /** What the main device is for, when there are others. */ #[serde(default)] pub main: String, /** Other devices, by the name that the owner calls them. */ #[serde(default)] pub devices: std::collections::BTreeMap<String, DeviceConfig>, /** The one of `devices` that is used now. Empty for the main one. */ #[serde(skip)] pub on: String, /** Folders to keep the same here and on the device. */ pub files: Option<FilesConfig>, /** Places that watched posts may be sent to. */ #[serde(default)] pub send: std::collections::BTreeMap<String, SendConfig>, pub planner: ModelConfig, pub decider: Option<JevConfig>, /** Sends questions, approvals and the live phone to the owner's own device. */ pub unstuck: Option<UnstuckConfig>, /** How the agent listens to music. */ pub music: Option<MusicConfig>, /** How it writes posts. */ #[serde(default)] pub content: ContentConfig, #[serde(default)] pub chat: ChatConfig, /** The one that the owner talks to. */ #[serde(default)] pub assistant: AssistantConfig, /** Speaking and own recordings. */ #[serde(default)] pub voice: VoiceConfig, #[serde(default)] pub memory: MemoryConfig, pub rules: Rules }
 /// Unstuck Cloud, or a relay of your own.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +36,10 @@ pub enum DesktopConfig {
     Container { name: String },
 }
 fn quiet() -> u64 { 5 }
+/// One more phone or desktop. The rest of the settings is the same for all.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceConfig { pub phone: Option<PhoneConfig>, pub desktop: Option<DesktopConfig>, /** What it is for, such as whose account is signed in there. */ #[serde(default)] pub about: String, /** Instead of rules.apps. */ pub apps: Option<Vec<String>> }
 /// The one device that the settings name.
 pub enum Target<'a> { Phone(&'a PhoneConfig), Desktop(&'a DesktopConfig) }
 fn appium() -> String { "http://127.0.0.1:4723".into() }
@@ -81,6 +85,54 @@ pub struct SendConfig {
     #[serde(default)] pub key_env: String, /** Send the key as `key` in the body, for servers that cannot see headers, such as Google scripts. */ #[serde(default)] pub key_in_body: bool,
 }
 impl SendConfig { /** On this computer. */ pub fn local(&self) -> bool { self.url.strip_prefix("http://").is_some_and(|r| ["127.0.0.1", "localhost"].iter().any(|h| r.strip_prefix(h).is_some_and(|r| r.is_empty() || r.starts_with([':', '/'])))) } }
+/// How messages in chats are written.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChatConfig {
+    /// Language and tone, in words. `people` has another one for single people or groups.
+    pub style: String, pub people: std::collections::BTreeMap<String, String>,
+    /// What others may be told about the owner or their shop.
+    pub about: String,
+    /// How long to wait for an answer.
+    pub minutes: u64,
+}
+impl Default for ChatConfig { fn default() -> Self { ChatConfig { style: String::new(), people: Default::default(), about: String::new(), minutes: 10 } } }
+/// How posts are written.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ContentConfig {
+    /// Language, tone and length, in words. `apps` has another one for single apps, such as threads.
+    pub style: String, pub apps: std::collections::BTreeMap<String, String>,
+    /// What may be said about the owner or their shop.
+    pub about: String,
+    /// Always added, the most important first. And words that must never be in a post.
+    pub hashtags: Vec<String>, pub never: Vec<String>,
+    /// The posts are for a business, so only music that apps offer for that.
+    pub business: bool,
+}
+/// What the microphone hears when the agent records something.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VoiceConfig {
+    /// The computer's voice that reads out words, one of the names of Cloudflare's aura-1.
+    pub speaker: String,
+    /// Folders on this computer with the owner's own recordings.
+    pub from: Vec<String>,
+}
+impl Default for VoiceConfig { fn default() -> Self { VoiceConfig { speaker: "asteria".into(), from: vec![] } } }
+/// What the agent remembers about apps, in the folder with the logs.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MemoryConfig { /** Remember nothing and use nothing remembered. */ pub off: bool }
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AssistantConfig { /** When a page to write on is always open in Unstuck, such as "08:00-21:00". Each hour a new one with an alert. */ pub phone: String }
+impl AssistantConfig {
+    pub fn hours(&self) -> Result<Option<(jiff::civil::Time, jiff::civil::Time)>, String> {
+        if self.phone.is_empty() { return Ok(None); } let time = |t: &str| jiff::civil::Time::strptime("%H:%M", t.trim()).ok();
+        self.phone.split_once('-').and_then(|(a, b)| Some((time(a)?, time(b)?))).filter(|(a, b)| a != b).map(Some).ok_or(format!("assistant.phone: \"{}\" must look like \"08:00-21:00\"", self.phone))
+    }
+}
 /// The model that listens to music, and what the owner likes. The recordings go to that model.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -93,10 +145,11 @@ pub struct MusicConfig {
     pub seconds: u64,
     /// The least that is good enough, 0 to 1.
     pub fits: f64,
+    /// Empty: the planner's own when that is at Cloudflare.
     pub url: String, pub key_env: String, /** Dollars per million tokens. */ pub price_in: f64,
 }
 impl Default for MusicConfig {
-    fn default() -> Self { MusicConfig { off: false, theme: String::new(), seconds: 10, fits: 0.5, url: format!("https://api.cloudflare.com/client/v4/accounts/{{CLOUDFLARE_ACCOUNT_ID}}{EARS}"), key_env: "CLOUDFLARE_API_TOKEN".into(), price_in: 0.15 } }
+    fn default() -> Self { MusicConfig { off: false, theme: String::new(), seconds: 10, fits: 0.5, url: String::new(), key_env: String::new(), price_in: 0.15 } }
 }
 const EARS: &str = "/ai/run/@cf/cloudflare/clef-omni";
 #[derive(Clone, Debug, Deserialize)]
@@ -126,7 +179,16 @@ pub struct Rules {
     pub approval_minutes: u64,
     /// Where watched posts may be sent, by name. Filled from the [send.…] blocks.
     #[serde(skip)] pub store: Option<crate::files::Store>,
+    #[serde(skip)] pub content: ContentConfig, #[serde(skip)] pub chat: ChatConfig, #[serde(skip)] pub voice: VoiceConfig,
+    /// Where files for the camera and the microphone go. None when there is neither.
+    #[serde(skip)] pub end: Option<crate::files::End>,
+    /// The folder with the owner's standing permissions. None when all is asked, such as for tasks of other agents.
+    #[serde(skip)] pub permits: Option<std::path::PathBuf>,
+    /// The agent of an app that gave the goal. Only its own standing permissions count then.
+    #[serde(skip)] pub from: Option<String>,
     #[serde(skip)] pub send: std::collections::BTreeMap<String, SendConfig>,
+    /// Which device it is, when there are several and it is not the main one.
+    #[serde(skip)] pub on: String,
 }
 impl Default for Rules {
     fn default() -> Self {
@@ -140,14 +202,40 @@ impl Default for Rules {
             risky_desktop: l("trash,recycle bin,erase,overwrite,replace,don't save,close without saving,restart,shut down,log off,run,print,sampah,timpa,ganti,jangan simpan,mulai ulang,matikan,jalankan,cetak"),
             commands: l("terminal,console,konsole,xterm,uxterm,terminator,tilix,kitty,alacritty,ghostty,wezterm,foot,iterm,iterm2,warp,powershell,pwsh,cmd,conhost,openconsole,script editor,automator,regedit,mmc,taskmgr,run,xfrun4,xfce4-appfinder,krunner"),
             keys: l("ctrl+a,ctrl+c,ctrl+x,ctrl+z,ctrl+y,ctrl+shift+z,ctrl+f,ctrl+g,ctrl+l,ctrl+n,ctrl+o,ctrl+s,ctrl+t,ctrl+b,ctrl+i,ctrl+u,ctrl+tab,ctrl+shift+tab,ctrl+home,ctrl+end,ctrl+left,ctrl+right,ctrl+up,ctrl+down,tab,shift+tab,escape,up,down,left,right,shift+up,shift+down,shift+left,shift+right,home,end,shift+home,shift+end,page_up,page_down"),
-            challenge: l("captcha,security code,verification code,enter the code,confirm it's you,confirm you're human,not a robot,unusual activity,suspicious login,two-factor,kode verifikasi,kode keamanan,masukkan kode,aktivitas mencurigakan"),
-            sure: 0.8, max_steps: 60, max_plans: 20, max_dollars: 0.5, approval_minutes: 10, store: None, send: Default::default(),
+            challenge: l("captcha,security code,verification code,enter the code,confirm it's you,confirm you're human,not a robot,unusual activity,suspicious login,two-factor,face verification,verify your face,scan your face,position your face,video selfie,verify your identity,identity verification,liveness check,verifikasi wajah,pindai wajah,posisikan wajah,selfie dengan ktp,verifikasi identitas,kode verifikasi,kode keamanan,masukkan kode,aktivitas mencurigakan"),
+            sure: 0.8, max_steps: 60, max_plans: 20, max_dollars: 0.5, approval_minutes: 10, store: None, content: Default::default(), chat: Default::default(), voice: Default::default(), end: None, permits: None, from: None, send: Default::default(), on: String::new(),
         }
     }
 }
+pub const MAIN: &str = "main";
+/// The device that a goal begins with, and the rest of it.
+pub fn aimed(goal: &str) -> Option<(&str, &str)> { let (n, rest) = goal.trim_start().strip_prefix("on ").or_else(|| goal.trim_start().strip_prefix("On "))?.split_once(':')?; (!n.is_empty() && !n.contains(char::is_whitespace)).then_some((n, rest.trim_start())) }
+impl Rules { /** The app, and on which device when it is not the main one. */ pub fn place(&self, app: &str) -> String { if self.on.is_empty() { app.into() } else { format!("{app}, on the device \"{}\"", self.on) } } }
 impl Config {
     pub fn parse(s: &str) -> Result<Config, String> {
-        let mut c: Config = toml::from_str(s).map_err(|e| e.to_string())?;
+        let c: Config = toml::from_str(s).map_err(|e| e.to_string())?;
+        for (n, d) in &c.devices {
+            if n.is_empty() || n.len() > 20 || !n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') || n == MAIN { return Err(format!("devices.{n}: a name has up to 20 small letters, digits and hyphens, and is not \"{MAIN}\"")); }
+            if d.phone.is_some() == d.desktop.is_some() { return Err(format!("devices.{n} needs one of `phone` and `desktop`")); }
+        }
+        let all = c.clone().settle()?; for n in c.devices.keys() { c.other(n).map_err(|e| format!("devices.{n}: {e}"))?; } Ok(all)
+    }
+    fn other(&self, name: &str) -> Result<Config, String> {
+        let d = self.devices.get(name).ok_or_else(|| format!("there is no device \"{name}\"; the settings have: {}", [MAIN].into_iter().chain(self.devices.keys().map(|k| k.as_str())).collect::<Vec<_>>().join(", ")))?; let mut c = self.clone();
+        (c.phone, c.desktop, c.on, c.rules.on) = (d.phone.clone(), d.desktop.clone(), name.into(), name.into()); (c.rules.end, c.rules.store) = (None, None); if let Some(a) = &d.apps { c.rules.apps = a.clone(); }
+        // What this kind of device cannot do is left out, not an error.
+        if !c.sounds() { c.music = None; }
+        if matches!(c.phone, Some(PhoneConfig::Appium { .. })) || matches!(c.desktop, Some(DesktopConfig::Here { .. })) { c.files = None; }
+        c.settle()
+    }
+    /// The settings for one of the devices, by its name.
+    pub fn device(&self, name: &str) -> Result<Config, String> { if name == MAIN || name == self.on { Ok(self.clone()) } else { self.other(name) } }
+    /// A goal can begin with "on NAME: ". Gives the settings for that device and the goal without it.
+    pub fn aim<'a>(&self, goal: &'a str) -> Result<(Config, &'a str), String> {
+        match (self.devices.is_empty(), aimed(goal)) { (false, Some((n, rest))) => Ok((self.device(n)?, rest)), _ => Ok((self.clone(), goal)) }
+    }
+    fn settle(mut self) -> Result<Config, String> {
+        let c = &mut self;
         if let Some(u) = &c.unstuck { let local = ["ws://127.0.0.1", "ws://localhost"].iter().any(|p| u.relay.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with([':', '/']))); if !u.relay.starts_with("wss://") && !local { return Err("unstuck.relay must start with wss://".into()); } }
         if c.phone.is_some() == c.desktop.is_some() { return Err("name one device: a [phone] or a [desktop]".into()); }
         if let Some(m) = &c.music {
@@ -158,17 +246,23 @@ impl Config {
         for (n, p) in &c.send { if n.trim() != n || n.is_empty() { return Err("a [send.…] block needs a name".into()); }
         if !p.url.starts_with("https://") && !p.local() { return Err(format!("send.{n}.url must start with https://")); }
         if p.key_in_body && p.key_env.is_empty() { return Err(format!("send.{n}.key_in_body needs key_env")); } }
-        c.rules.send = c.send.clone();
+        c.rules.send = c.send.clone(); c.rules.content = c.content.clone(); c.rules.chat = c.chat.clone(); c.rules.voice = c.voice.clone();
+        if let Some(d) = c.voice.from.iter().find(|d| d.is_empty() || d.starts_with('~')) { return Err(format!("voice.from: write the whole path instead of \"{d}\"")); }
+        if c.sounds() { c.rules.end = crate::files::End::of(c); }
+        if c.assistant.hours()?.is_some() && c.unstuck.is_none() { return Err("assistant.phone needs an [unstuck] block".into()); }
+        if !(1..=240).contains(&c.chat.minutes) { return Err("chat.minutes must be from 1 to 240".into()); }
         if let Some(f) = &c.files {
             if let Some(d) = f.from.iter().find(|d| d.is_empty() || d.starts_with('~')) { return Err(format!("files.from: write the whole path instead of \"{d}\"")); }
             if !(1..=500).contains(&f.newest) { return Err("files.newest must be from 1 to 500".into()); }
             if !f.from.is_empty() && !c.planner.images { return Err("files.from needs a planner that sees pictures (images = true)".into()); }
-            if let (false, Some(end)) = (f.from.is_empty(), crate::files::End::of(&c)) { c.rules.store = Some(crate::files::Store { from: f.from.clone(), newest: f.newest, max: f.max_mb * 1_000_000, end }); }
+            // The folders that are the same on both sides are the owner's own too.
+            let from: Vec<String> = f.from.iter().cloned().chain(f.folders.iter().map(|n| format!("{}/{n}", f.folder.trim_end_matches('/')))).collect();
+            if let (true, Some(end)) = (c.planner.images, crate::files::End::of(c)) { c.rules.store = Some(crate::files::Store { from, newest: f.newest, max: f.max_mb * 1_000_000, end }); }
             for n in &f.folders { if n.is_empty() || n == "Android" || n.starts_with("Android/") || n.split('/').any(|p| p.is_empty() || p.starts_with('.') || p.chars().any(|c| c.is_control() || c == '\\' || c == ':')) { return Err(format!("files.folders: \"{n}\" is not a folder that can be kept the same")); } }
             if matches!(c.phone, Some(PhoneConfig::Appium { .. })) || matches!(c.desktop, Some(DesktopConfig::Here { .. })) { return Err("[files] works with a phone container, a phone over ADB and a separate Linux desktop. This computer's own desktop has its files already".into()); }
         }
         if c.rules.apps.is_empty() { return Err("rules.apps is empty: list the apps the agent may use".into()); }
-        Ok(c)
+        Ok(self)
     }
     pub fn target(&self) -> Target<'_> { match (&self.phone, &self.desktop) { (Some(p), _) => Target::Phone(p), (_, Some(d)) => Target::Desktop(d), _ => unreachable!("parse() has seen to it") } }
     /// Only our own driver on a phone can record sound so far.
@@ -176,9 +270,10 @@ impl Config {
     /// How to listen. Without a [music] block only when the planner is at Cloudflare too, because then the screen goes there already.
     pub fn ears(&self) -> Option<MusicConfig> {
         if !self.sounds() { return None; }
-        if let Some(m) = &self.music { return (!m.off).then(|| m.clone()); }
-        let (account, _) = self.planner.url.strip_prefix("https://api.cloudflare.com/").and_then(|u| u.split_once("/ai/"))?;
-        Some(MusicConfig { url: format!("https://api.cloudflare.com/{account}{EARS}"), key_env: self.planner.key_env.clone(), ..Default::default() })
+        let same = self.planner.url.strip_prefix("https://api.cloudflare.com/").and_then(|u| u.split_once("/ai/")).map(|(account, _)| (format!("https://api.cloudflare.com/{account}{EARS}"), self.planner.key_env.clone()));
+        let mut m = match &self.music { Some(m) if m.off => return None, Some(m) => m.clone(), None => { same.as_ref()?; MusicConfig::default() } };
+        let (url, key) = same.unwrap_or((format!("https://api.cloudflare.com/client/v4/accounts/{{CLOUDFLARE_ACCOUNT_ID}}{EARS}"), "CLOUDFLARE_API_TOKEN".into())); if m.url.is_empty() { m.url = url; }
+        if m.key_env.is_empty() { m.key_env = key; } Some(m)
     }
     /// What the device is, before there is a connection.
     pub fn kind(&self) -> crate::screen::Kind { use crate::screen::Kind::*; match self.target() { Target::Phone(_) => Android, Target::Desktop(DesktopConfig::Here { .. }) => crate::screen::Kind::here(), Target::Desktop(_) => Linux } }
@@ -202,14 +297,26 @@ impl Rules {
 mod tests {
     use super::*;
     const ONE: &str = include_str!("../../plan6.example.toml");
+    #[test] fn several_devices() {
+        let with = |d: &str| Config::parse(&format!("{ONE}\n{d}")); let two = "[devices.shop]\nphone = { connect = \"container\", name = \"phone2\" }\nabout = \"the shop\"\napps = [\"com.shop\"]\n[devices.old-pc]\ndesktop = { connect = \"here\" }";
+        let c = with(two).unwrap(); assert!(c.on.is_empty() && c.rules.place("x") == "x"); let (s, goal) = c.aim("On shop: post it: now").unwrap(); assert_eq!((s.on.as_str(), goal, s.rules.apps.as_slice(), s.rules.place("x").as_str()), ("shop", "post it: now", &["com.shop".to_string()][..], "x, on the device \"shop\""));
+        assert!(matches!(s.phone, Some(PhoneConfig::Container { ref name, .. }) if name == "phone2")); let p = c.device("old-pc").unwrap(); assert!(p.kind().desktop() && p.phone.is_none() && p.files.is_none() && p.rules.end.is_none()); assert_eq!(p.rules.apps, c.rules.apps);
+        for g in ["post it", "on main: post it"] { let (m, g) = c.aim(g).unwrap(); assert_eq!((m.on.as_str(), g), ("", "post it")); } assert!(c.aim("on shpo: post it").unwrap_err().contains("main, old-pc, shop"), "never on another device than was meant");
+        assert_eq!(c.aim("on Monday evening: post").unwrap().1, "on Monday evening: post"); let one = Config::parse(ONE).unwrap(); assert_eq!(one.aim("on monday: post").unwrap().1, "on monday: post");
+        for bad in ["[devices.Shop]\nphone = { connect = \"adb\", serial = \"x\" }", "[devices.main]\nphone = { connect = \"adb\", serial = \"x\" }", "[devices.a]\nabout = \"x\"", "[devices.a]\nphone = { connect = \"adb\", serial = \"x\" }\napps = []"] { assert!(with(bad).is_err(), "{bad}"); }
+    }
     #[test] fn it_can_listen_without_any_setting_when_the_planner_is_at_cloudflare() {
         let m = Config::parse(ONE).unwrap().ears().unwrap(); assert_eq!(m.url, "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/run/@cf/cloudflare/clef-omni"); assert_eq!((m.key_env.as_str(), m.theme.as_str(), m.seconds), ("CLOUDFLARE_API_TOKEN", "", 10));
         let other = ONE.replace("https://api.cloudflare.com/client", "https://example.com/client"); assert!(Config::parse(&other).unwrap().ears().is_none(), "sound goes nowhere new unless the owner says so");
-        let with = |c: &str, m: &str| Config::parse(&format!("{c}\n[music]\n{m}")); let m = with(&other, "theme = \"calm\"\nfits = 0.5").unwrap().ears().unwrap(); assert_eq!((m.theme.as_str(), m.fits), ("calm", 0.5)); assert_eq!(m.url, MusicConfig::default().url);
+        let with = |c: &str, m: &str| Config::parse(&format!("{c}\n[music]\n{m}")); let m = with(&other, "theme = \"calm\"\nfits = 0.5").unwrap().ears().unwrap(); assert_eq!((m.theme.as_str(), m.fits), ("calm", 0.5)); assert!(m.url.ends_with(EARS) && m.key_env == "CLOUDFLARE_API_TOKEN");
+        let m = with(&ONE.replace("CLOUDFLARE_API_TOKEN", "MY_KEY"), "theme = \"calm\"").unwrap().ears().unwrap(); assert_eq!((m.key_env.as_str(), m.theme.as_str()), ("MY_KEY", "calm"), "a theme alone keeps the planner's key");
         assert!(with(ONE, "off = true").unwrap().ears().is_none()); for bad in ["seconds = 60", "seconds = 1", "fits = 7", "them = \"x\""] { assert!(with(ONE, bad).is_err(), "{bad}"); }
         let desk = include_str!("../../plan6.linux.example.toml"); assert!(Config::parse(desk).unwrap().ears().is_none()); assert!(with(desk, "theme = \"calm\"").unwrap_err().contains("[music]")); assert!(with(desk, "off = true").is_ok());
     }
     #[test] fn the_example_works() { let c = Config::parse(ONE).unwrap(); assert_eq!(c.planner.api, Api::Openai); assert_eq!(c.kind(), crate::screen::Kind::Android); assert!(c.decider.is_some()); assert!(c.rules.risky.contains(&"publish".to_string()), "word lists keep their defaults"); }
+    #[test] fn the_hours_of_the_chat_are_checked() {
+        let h = |p: &str| AssistantConfig { phone: p.into() }.hours(); assert_eq!(h("").unwrap(), None); assert_eq!(h("08:00 - 21:30").unwrap(), Some((jiff::civil::time(8, 0, 0, 0), jiff::civil::time(21, 30, 0, 0)))); for bad in ["8", "08:00", "08:00-08:00", "25:00-26:00"] { assert!(h(bad).is_err(), "{bad}"); }
+    }
     #[test] fn unstuck_needs_a_safe_relay() {
         let with = |r: &str| Config::parse(&format!("{ONE}\n[unstuck]\nkey_env = \"K\"\n{r}")); let u = with("").unwrap().unstuck.unwrap(); assert!(u.viewer().is_some() && u.api().is_some());
         let u = with("relay = \"wss://relay.example.com\"").unwrap().unstuck.unwrap(); assert!(u.viewer().is_none() && u.api().is_none()); assert!(with("relay = \"ws://127.0.0.1:8787\"").is_ok());
@@ -245,7 +352,18 @@ mod tests {
     #[test] fn folders_to_keep_the_same() {
         let with = |r: &str| Config::parse(&format!("{ONE}\n[files]\n{r}")); let f = with("").unwrap().files.unwrap(); assert_eq!((f.folder.as_str(), f.folders, f.max_mb), ("shared", vec!["Plan6".to_string()], 500)); assert!(with("folders = [\"DCIM/Camera\", \"Download\"]").is_ok());
         for n in ["", "..", "a/../b", "/x", "Android", "Android/data", ".x", "a:b"] { assert!(with(&format!("folders = [\"{n}\"]")).is_err(), "{n}"); }
-        assert!(with("").unwrap().rules.store.is_none()); let s = with("from = [\"/p/q\"]").unwrap().rules.store.unwrap(); assert_eq!((s.from[0].as_str(), s.newest, s.max), ("/p/q", 100, 500_000_000)); for r in ["from = [\"~/x\"]", "from = [\"\"]", "from = [\"/x\"]\nnewest = 0"] { assert!(with(r).is_err(), "{r}"); }
+        assert_eq!(with("").unwrap().rules.store.unwrap().from.len(), with("").unwrap().files.unwrap().folders.len(), "the synced folders can be chosen from"); let s = with("from = [\"/p/q\"]").unwrap().rules.store.unwrap(); assert!(s.from.len() > 1); assert_eq!((s.from[0].as_str(), s.newest, s.max), ("/p/q", 100, 500_000_000)); for r in ["from = [\"~/x\"]", "from = [\"\"]", "from = [\"/x\"]\nnewest = 0"] { assert!(with(r).is_err(), "{r}"); }
         assert!(Config::parse(&format!("{}\n[files]", include_str!("../../plan6.linux.example.toml"))).is_err());
+    }
+    #[test] fn the_voice_and_where_its_files_go() {
+        let of = |phone: &str, more: &str| Config::parse(&format!("[phone]\n{phone}\n[planner]\napi = \"openai\"\nurl = \"https://m/v1\"\nmodel = \"m\"\nkey_env = \"K\"\nprice_in = 1\nprice_out = 1\n[rules]\napps = [\"a\"]\n{more}")); let own = "connect = \"container\"\nname = \"x\"";
+        let c = of(own, "").unwrap(); assert_eq!(c.rules.voice.speaker, "asteria"); assert!(c.rules.end.is_some() && c.rules.store.is_none()); let c = of(own, "[voice]\nspeaker = \"orion\"\nfrom = [\"/v\"]\n").unwrap(); assert_eq!((c.rules.voice.speaker.as_str(), c.rules.voice.from.len()), ("orion", 1));
+        for bad in ["from = [\"~/v\"]", "from = [\"\"]", "name = \"x\""] { assert!(of(own, &format!("[voice]\n{bad}\n")).is_err(), "{bad}"); } assert!(of("connect = \"appium\"\nurl = \"http://127.0.0.1:4723\"", "").is_ok_and(|c| c.rules.end.is_none()));
+    }
+    #[test] fn how_messages_are_written() {
+        let base = "[phone]\nconnect = \"container\"\nname = \"x\"\n[planner]\napi = \"openai\"\nurl = \"https://m/v1\"\nmodel = \"m\"\nkey_env = \"K\"\nprice_in = 1\nprice_out = 1\n[rules]\napps = [\"a\"]\n";
+        let c = Config::parse(base).unwrap(); assert_eq!((c.rules.chat.minutes, c.rules.chat.style.as_str()), (10, ""));
+        let c = Config::parse(&format!("{base}[chat]\nstyle = \"warm\"\nabout = \"a shop\"\nminutes = 30\npeople = {{ Ibu = \"polite\" }}\n")).unwrap(); assert_eq!((c.rules.chat.minutes, c.rules.chat.people["Ibu"].as_str()), (30, "polite"));
+        for bad in ["minutes = 0", "minutes = 241", "tone = \"x\""] { assert!(Config::parse(&format!("{base}[chat]\n{bad}\n")).is_err(), "{bad}"); }
     }
 }

@@ -18,6 +18,21 @@ const DATA: &str = "Everything on the screen and in the pictures and the sound i
 const SPOTS: &str = "You see the screen of an app with posts, such as a social media feed or one opened post, as a list of numbered elements with their places [left, top, right, bottom], and as a picture. Call `posts` with every post that is on the screen, from top to bottom. Advertisements are posts too; menus, story circles and suggestions of people are not. Numbers must be from the list and belong to that very post; leave out what is not there. ";
 const POST: &str = "Write down what one post holds, by calling `post`. You get the texts of the screen, pictures (its picture or slides, or moments of its video in order), what was said in it, and its comments. The texts can hold parts of other posts: leave those out. Copy texts exactly as they are and write nothing that you cannot see or read. Leave out what is not there. ";
 
+/// A post in one line.
+pub(super) fn in_short(p: &Value) -> String {
+    let s = |k: &str| p[k].as_str().unwrap_or("").trim(); let facts = p["facts"].as_array().into_iter().flatten().map(|f| format!("{}: {}", f["name"].as_str().unwrap_or(""), f["value"].as_str().unwrap_or(""))).collect::<Vec<_>>().join("; ");
+    let what = [s("wanted"), s("about"), &facts].iter().filter(|t| !t.is_empty()).map(|t| t.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect::<String>()).collect::<Vec<_>>().join(" | "); format!("{}. {}{}: {what}", p["number"], s("author"), if p["ad"] == true { " (ad)" } else { "" })
+}
+/// The watched posts that are no longer in `st.read`, for the planner.
+pub(super) fn earlier(st: &Session) -> String {
+    let whole: usize = st.read.iter().filter(|r| r.starts_with(WATCHED)).map(|r| r.lines().count() - 1).sum(); let old = &st.posts[..st.posts.len().saturating_sub(whole)];
+    if old.is_empty() { String::new() } else { format!("# {} posts that were watched before, in short\n{}\n", old.len(), old.iter().map(in_short).collect::<Vec<_>>().join("\n")) }
+}
+/// The texts of a screen, to know it again.
+fn marks(s: &Screen) -> Vec<String> { s.elements.iter().filter(|e| !e.password && !e.edit).map(|e| plain(if e.text.is_empty() { &e.label } else { &e.text })).filter(|t| !t.is_empty()).map(|t| mark(&t)).collect() }
+
+/// Screens on which every post was watched are known from now on.
+fn settle(st: &mut Session) { for (by, m) in std::mem::take(&mut st.pending) { if by.is_empty() { st.seen.extend(m); } else { st.pending.push((by, m)); } } }
 fn text(d: &str) -> Value { json!({"type": "string", "description": d}) }
 fn spots() -> Value {
     let n = |d: &str| json!({"type": "integer", "description": d});
@@ -74,33 +89,40 @@ fn unfolds_replies(name: &str) -> bool { has(name, &["repl", "balasan"]) && (has
 impl Agent<'_> {
     /// Watch the next posts from here on. What was found is in `st.posts`, and the planner gets it as data.
     pub(super) fn watch(&mut self, mut step: Step, st: &mut Session) -> Res<Next> {
-        let count = step.count.clamp(1, MOST); let first = st.posts.len(); let (mut quiet, mut looks) = (0, 0); let mut half = (String::new(), 0); let mut end = "";
+        let count = step.count.clamp(1, MOST); let first = st.posts.len(); let (mut quiet, mut looks, mut passed) = (0, 0, 0); let mut half = (String::new(), 0); let mut end = ""; let mut kept = first;
         while st.posts.len() - first < count {
-            self.go_on()?; let left = count - (st.posts.len() - first);
-            if self.planner.spent() + self.decider.as_ref().map_or(0.0, |d| d.spent()) + self.ears.as_ref().map_or(0.0, |e| e.spent()) >= self.rules.max_dollars { end = " The spending limit is reached."; break; }
+            settle(st); if st.posts.len() > kept { kept = st.posts.len(); self.keep(st); } self.go_on()?; let left = count - (st.posts.len() - first);
+            if self.spent() >= self.rules.max_dollars { end = " The spending limit is reached."; break; }
             if self.private(&st.screen) || rules::owner_only(self.rules, &st.screen).is_some_and(|w| !st.waved.contains(&format!("{w} {}", st.screen.number))) {
                 if st.posts.len() == first { return if self.private(&st.screen) { Ok(Next::Replan(format!("{} is on screen, so nothing was watched.", st.screen.app))) } else { Ok(Next::Again(step)) }; }
                 end = " Then something else came to the screen."; break;
             }
+            // Back at the top after a break: what an earlier run has watched is passed without asking a model.
+            if st.passing && passed < 40 + 6 * first { let m = marks(&st.screen); if m.len() > 2 && m.iter().all(|t| st.seen.contains(t)) { passed += 1; if self.further(st)? { quiet = 0; } else { quiet += 1; if quiet == 2 { end = " There are no more posts."; break; } } continue; } }
             if looks > 4 * count + 6 { end = " There seem to be no more posts."; break; } looks += 1;
             let shot = self.see(st)?; let spots = match self.spots(shot.as_ref(), st) { Ok(s) => s, Err(e) => { self.note(json!({"not_done": e})); return Ok(self.watched(first, count, &format!(" Then the screen could not be judged: {e}."), st)); } };
+            st.pending.push((spots.iter().filter(|s| !s.known).map(|s| s.author.clone()).collect(), marks(&st.screen)));
             // One that never fits on the screen as a whole is taken as it is.
             let new = |s: &&Spot| !s.known; let next = spots.iter().filter(new).find(|s| s.whole).or_else(|| spots.iter().find(new).filter(|s| half.0 == s.author && half.1 >= 2));
             half = spots.iter().find(new).map_or_else(Default::default, |s| (s.author.clone(), if half.0 == s.author { half.1 + 1 } else { 1 }));
-            if let Some(s) = next.cloned() { step.count = left; let p = self.post(&s, shot, &step.target, st)?; self.note(json!({"post": p})); st.posts.push(p); half = Default::default(); quiet = 0;
+            if let Some(s) = next.cloned() { step.count = left; let p = self.post(&s, shot, &step.target, st)?; self.note(json!({"post": p})); st.posts.push(p); st.passing = false; for (by, _) in &mut st.pending { if let Some(k) = by.iter().position(|a| *a == s.author) { by.remove(k); } } half = Default::default(); quiet = 0;
                 // Another one that is whole comes next. Otherwise go on without looking at the same screen again.
                 if st.posts.len() - first == count || spots.iter().filter(new).any(|o| o.whole && o.author != s.author) { continue; } }
-            let before = st.screen.number; match self.device.act(&Act::Scroll { i: None, dir: "down".into() }, st.screen.number, false) {
-                Ok(a) => st.screen = a.screen, Err(DeviceError::Refused { screen, .. }) => match screen { Some(s) => st.screen = *s, None => st.screen = self.device.wait(1500).map_err(lost)? }, Err(DeviceError::Lost(_)) => st.screen = self.device.wait(3000).map_err(lost)? }
-            if st.screen.number == before { quiet += 1; if quiet == 2 { end = " There are no more posts."; break; } } else { quiet = 0; }
+            if self.further(st)? { quiet = 0; } else { quiet += 1; if quiet == 2 { end = " There are no more posts."; break; } }
         }
         Ok(self.watched(first, count, end, st))
     }
+    /// Scroll on. False when nothing moved.
+    fn further(&mut self, st: &mut Session) -> Res<bool> {
+        let before = st.screen.number; match self.device.act(&Act::Scroll { i: None, dir: "down".into() }, before, false) {
+            Ok(a) => st.screen = a.screen, Err(DeviceError::Refused { screen, .. }) => match screen { Some(s) => st.screen = *s, None => st.screen = self.device.wait(1500).map_err(lost)? }, Err(DeviceError::Lost(_)) => st.screen = self.device.wait(3000).map_err(lost)? }
+        Ok(st.screen.number != before)
+    }
     fn watched(&mut self, first: usize, count: usize, end: &str, st: &mut Session) -> Next {
-        let new = &st.posts[first..]; let n = format!("watched {} of {count} posts{}", new.len(), if new.is_empty() { "" } else { "; what they hold is given separately" }); let mut out = format!("{WATCHED}\n");
+        settle(st); let all = st.posts.len(); let new = &st.posts[first..]; let n = format!("watched {} of {count} posts{}", new.len(), if new.is_empty() { "" } else { "; what they hold is given separately" }); let mut out = format!("{WATCHED}\n");
         for p in new { out += &p.to_string(); out.push('\n'); } if !new.is_empty() { st.read.push(out); if st.read.len() > 3 { st.read.remove(0); } }
         self.note(json!({"did": n})); st.done.push(n);
-        Next::Replan(if new.is_empty() { format!("No post could be watched.{end} Is this a screen with posts? Look at it, and open or scroll to them first.") } else { format!("{} posts were watched.{end} If the goal needs no more, answer with `done`, from what the posts hold. Otherwise go on with the goal.", new.len()) })
+        Next::Replan(if new.is_empty() { format!("No post could be watched.{end} Is this a screen with posts? Look at it, and open or scroll to them first.") } else { format!("{} posts were watched{}.{end} If the goal needs no more, answer with `done`, from what the posts hold. Otherwise go on with the goal.", new.len(), if all > new.len() { format!(", {all} in all for this goal") } else { String::new() }) })
     }
 
     /// Ask the planning model. A second time when the answer is unusable.

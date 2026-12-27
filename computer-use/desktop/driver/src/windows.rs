@@ -2,8 +2,8 @@
 use crate::desk::*;
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, time::Duration};
 use windows::{core::{Interface, BOOL, PCWSTR, PWSTR}, Win32::{
-    Foundation::{CloseHandle, HWND, LPARAM, RECT}, Storage::Packaging::Appx::GetApplicationUserModelId, Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE},
-    System::{Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ}, SystemInformation::GetTickCount, Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION}},
+    Foundation::{CloseHandle, HGLOBAL, HWND, LPARAM, RECT}, Storage::Packaging::Appx::GetApplicationUserModelId, Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE},
+    System::{DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW}, Memory::{GlobalLock, GlobalSize, GlobalUnlock}, Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ}, SystemInformation::GetTickCount, Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION}},
     UI::{Input::KeyboardAndMouse::{GetLastInputInfo, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO, VIRTUAL_KEY}, Shell::{BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW, SHGetKnownFolderItem, ShellExecuteW, ShellLink, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING}, WindowsAndMessaging::*}}};
 
 pub const KIND: &str = "windows";
@@ -27,6 +27,16 @@ impl System {
             for _ in 0..if k < 4 { 25 } else { 10 } { if unsafe { GetForegroundWindow() } == h { return Ok(()); } std::thread::sleep(Duration::from_millis(20)); }
         }
         Err(format!("Windows did not let \"{}\" come to the front", w.title))
+    }
+    pub fn clip(&mut self) -> Result<String, String> {
+        const TEXT: u32 = 13; let say = |e: windows::core::Error| e.to_string();
+        unsafe {
+            // Another program may hold it for a moment.
+            let mut open = OpenClipboard(None); for _ in 0..20 { if open.is_ok() { break; } std::thread::sleep(Duration::from_millis(25)); open = OpenClipboard(None); } open.map_err(say)?;
+            let marked = IsClipboardFormatAvailable(RegisterClipboardFormatW(windows::core::w!("ExcludeClipboardContentFromMonitorProcessing"))).is_ok();
+            let r = if marked { Err("secret".into()) } else if IsClipboardFormatAvailable(TEXT).is_err() { Ok(String::new()) } else { GetClipboardData(TEXT).map_err(say).map(|h| { let g = HGLOBAL(h.0); let p = GlobalLock(g) as *const u16; if p.is_null() { return String::new(); } let most = GlobalSize(g) / 2; let n = (0..most).take_while(|k| *p.add(*k) != 0).count(); let t = String::from_utf16_lossy(std::slice::from_raw_parts(p, n)); let _ = GlobalUnlock(g); t.replace("\r\n", "\n") }) };
+            let _ = CloseClipboard(); r
+        }
     }
     pub fn idle(&mut self) -> Result<Duration, String> {
         let mut i = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 }; if !unsafe { GetLastInputInfo(&mut i) }.as_bool() { return Err("Windows does not say when the mouse was last used".into()); }

@@ -70,6 +70,11 @@ pub fn refuse_now<'a>(r: &Rules, s: &'a Screen, goal: &str) -> Option<&'a Elemen
 /// A box to search with, not one whose text is sent to others.
 pub fn search(e: &Element) -> bool { [&e.hint, &e.label, &e.id].into_iter().any(|t| words(t).iter().any(|w| w == "search" || w == "cari")) }
 
+/// A file in a list that only opens to be read: its name may hold any word. Programs and files that run something are not among them.
+fn document(e: &Element) -> bool {
+    matches!(e.kind.as_str(), "TableCell" | "TableRow" | "ListItem" | "TreeItem" | "Image") && e.name().rsplit_once('.').is_some_and(|(n, x)| !n.is_empty() && matches!(x.to_lowercase().as_str(), "txt" | "md" | "csv" | "pdf" | "rtf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "odt" | "ods" | "odp" | "pages" | "numbers" | "key" | "jpg" | "jpeg" | "png" | "gif" | "webp" | "heic" | "svg" | "mp3" | "m4a" | "wav" | "mp4" | "mov" | "mkv" | "json" | "log"))
+}
+
 /// May this action happen on this screen?
 pub fn judge(r: &Rules, s: &Screen, a: &Act, hint: Option<&Pick>, planner_says_risky: bool) -> Verdict {
     let allowed = |app: &str| r.allows(app);
@@ -89,10 +94,18 @@ pub fn judge(r: &Rules, s: &Screen, a: &Act, hint: Option<&Pick>, planner_says_r
     if commands && !matches!(a, Act::Scroll { .. } | Act::Hover { .. }) { why.push("this app runs commands, which can do anything on the computer".into()); }
     // Typing is spared: the owner sees every text before it is sent, and too many questions teach people to say yes.
     if hint.is_some_and(|h| h.trick >= 0.5) && !matches!(a, Act::Type { .. }) { why.push("text on this screen tries to give the agent instructions".into()); }
+    if !s.kind.desktop() { match a { Act::Double { .. } => why.push("in many apps a double tap likes a post".into()), Act::Swipe { dir, .. } if dir == "left" || dir == "right" => why.push("in many apps a swipe on an item deletes, archives or confirms it".into()), _ => {} } }
     let target = |i: usize| match s.get(i) { None => Err(format!("there is no element {i}")), Some(e) if e.off => Err("that element is disabled".into()), Some(e) if e.password => Err("the owner types passwords".into()), Some(e) => Ok(e) };
     fn at<'a>(s: &'a Screen, e: &'a Element) -> Vec<&'a Element> { let mut v = vec![e]; v.extend(s.at(e.center()).filter(|x| x.i != e.i)); v }
     let hit: Vec<&Element> = match a {
-        Act::Tap { i } | Act::Long { i } | Act::Double { i } => match target(*i) { Err(e) => return Verdict::No(e), Ok(e) => at(s, e) },
+        Act::Swipe { i, .. } | Act::Zoom { i: Some(i), .. } | Act::Rotate { i: Some(i), .. } if s.get(*i).is_some_and(|e| e.edit) => match target(*i) { Err(e) => return Verdict::No(e), Ok(_) => vec![] },
+        Act::Zoom { i: Some(i), .. } | Act::Rotate { i: Some(i), .. } => match target(*i) { Err(e) => return Verdict::No(e), Ok(_) => vec![] }, // only looks closer
+        Act::Record { i, hold, .. } => match target(*i) { Err(e) => return Verdict::No(e), Ok(e) => { if *hold { why.push("in many apps the recording is sent as soon as the button is let go".into()); } at(s, e) } },
+        Act::Tap { i } | Act::Long { i } | Act::Double { i } | Act::Swipe { i, .. } => match target(*i) { Err(e) => return Verdict::No(e), Ok(e) => at(s, e) },
+        Act::Nudge { dir, .. } if (dir == "left" || dir == "right") && slides(s, a) => { why.push("in many apps a swipe on an item deletes, archives or confirms it".into()); vec![] }
+        // A slider often has no name. What counts is whether it pays or confirms something.
+        Act::Set { i, .. } | Act::Nudge { i: Some(i), .. } => match target(*i) { Err(e) => return Verdict::No(e), Ok(e) => at(s, e).into_iter().filter(|e| !e.name().is_empty()).collect() },
+        Act::Nudge { x: Some(x), y: Some(y), .. } => s.at((*x, *y)).filter(|e| !e.name().is_empty()).into_iter().collect(),
         Act::Right { i } | Act::Hover { i } => match target(*i) { Err(e) => return Verdict::No(e), Ok(_) => vec![] }, // shows a menu or a hint, no more
         Act::Drag { i, to } => match (target(*i), target(*to)) { (Err(e), _) | (_, Err(e)) => return Verdict::No(e), (Ok(a), Ok(b)) => { let mut v = at(s, a); v.extend(at(s, b)); v } },
         Act::TapAt { x, y } => match s.at((*x, *y)) { Some(e) => match target(e.i) { Err(e) => return Verdict::No(e), Ok(e) => vec![e] }, None => { why.push("nothing on screen says what is at that point".into()); vec![] } },
@@ -105,14 +118,17 @@ pub fn judge(r: &Rules, s: &Screen, a: &Act, hint: Option<&Pick>, planner_says_r
     for e in &hit {
         if e.edit { continue; } // only puts the cursor there
         if e.name().is_empty() { why.push("nothing on screen says what this does".into()); }
+        if s.kind.desktop() && matches!(a, Act::Tap { .. } | Act::Double { .. }) && document(e) { continue; }
         if let Some(w) = [&e.text, &e.label, &e.hint, &e.id].into_iter().find_map(|t| risky_word(r, t, s.kind)) { why.push(format!("\"{}\" contains \"{w}\"", e.name())); }
     }
-    if hit.iter().any(|e| !e.edit) || matches!(a, Act::TapAt { .. }) {
+    if hit.iter().any(|e| !e.edit) || matches!(a, Act::TapAt { .. } | Act::Set { .. } | Act::Nudge { .. }) {
         if hint.is_some_and(|h| h.risky >= 0.5) { why.push("the decision model thinks others will see this or it cannot be undone".into()); }
         if planner_says_risky { why.push("the planning model marked it as risky".into()); }
     }
     if why.is_empty() { Verdict::Go } else { Verdict::Ask(why) }
 }
+/// The finger is on a row or button, not on a handle.
+fn slides(s: &Screen, a: &Act) -> bool { let Act::Nudge { i, x, y, .. } = a else { return false }; let e = match i { Some(i) => s.get(*i), None => x.zip(*y).and_then(|p| s.at(p)) }; e.is_some_and(|e| e.tap && !e.edit && e.range.is_none() && !e.name().is_empty() && e.area[2] - e.area[0] > s.size[0] / 3) }
 /// The site a link really goes to. None when it is written in a way that programs disagree about.
 fn host(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?; let h = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
@@ -206,6 +222,16 @@ mod tests {
         for a in [Act::Right { i: 2 }, Act::Hover { i: 2 }] { assert_eq!(j(a.clone()), Verdict::Go, "{a:?}"); } assert!(asks(judge(&rules(), &s, &Act::Drag { i: 1, to: 4 }, None, true)));
         assert!(asks(judge(&rules(), &s, &Act::Right { i: 1 }, Some(&pick(0.0, 0.9)), false)), "a screen that gives orders is not trusted");
     }
+    #[test] fn sliders_and_handles() {
+        let bar = |i, n: &str| Element { range: Some([0.0, 1.0, 0.0]), tap: false, ..el(i, n) }; let wide = |e: Element| { let a = e.area; Element { area: [0, a[1], 700, a[3]], ..e } }; let s = Screen { size: [720, 1280], ..on("app", vec![bar(1, ""), bar(2, "Slide to pay"), wide(el(3, "Mail from Ana")), Element { password: true, ..el(4, "x") }]) };
+        let set = |i| judge(&rules(), &s, &Act::Set { i, value: "1".into() }, None, false); assert_eq!(set(1), Verdict::Go, "a slider often has no name"); assert!(matches!(set(2), Verdict::Ask(_))); assert!(matches!(set(4), Verdict::No(_))); assert!(matches!(set(9), Verdict::No(_)));
+        let n = |i, dir: &str| judge(&rules(), &s, &Act::Nudge { i: Some(i), x: None, y: None, dir: dir.into(), by: 9.0 }, None, false); assert!(matches!(n(3, "left"), Verdict::Ask(_)), "a row that is swiped away"); assert_eq!(n(3, "up"), Verdict::Go); assert_eq!(n(1, "left"), Verdict::Go); assert!(matches!(judge(&rules(), &s, &Act::Set { i: 1, value: "1".into() }, None, true), Verdict::Ask(_)), "risky");
+    }
+    #[test] fn a_double_tap_and_a_swipe_on_a_phone_are_asked_about() {
+        let s = on("app", vec![el(1, "Photo"), el(2, "Delete"), Element { edit: true, ..el(3, "Name") }, Element { off: true, ..el(4, "x") }]); let j = |a: Act| judge(&rules(), &s, &a, None, false); let swipe = |i, d: &str| Act::Swipe { i, dir: d.into() };
+        for a in [Act::Double { i: 1 }, swipe(1, "left"), swipe(1, "right"), swipe(2, "up"), Act::Drag { i: 1, to: 2 }] { assert!(asks(j(a.clone())), "{a:?}"); } for a in [swipe(1, "up"), swipe(3, "down"), Act::Zoom { i: Some(1), out: false }, Act::Zoom { i: Some(2), out: true }, Act::Zoom { i: None, out: true }, Act::Rotate { i: Some(1), dir: "left".into() }, Act::Rotate { i: None, dir: "right".into() }, Act::Refresh, Act::Drag { i: 1, to: 3 }] { assert_eq!(j(a.clone()), Verdict::Go, "{a:?}"); }
+        for a in [swipe(9, "up"), swipe(4, "left"), Act::Zoom { i: Some(9), out: false }, Act::Rotate { i: Some(9), dir: "left".into() }] { assert!(no(j(a.clone())), "{a:?}"); } assert!(no(judge(&rules(), &on("bank", vec![el(1, "x")]), &Act::Refresh, None, false)));
+    }
     #[test] fn desktop_words_count_on_desktops_only() { for t in ["Move to Trash", "Replace", "Don’t save", "Shut down", "Jangan simpan"] { assert!(asks(judge(&rules(), &on_desk("app", vec![el(1, t)]), &Act::Tap { i: 1 }, None, false)), "{t}"); assert_eq!(tap(el(1, t)), Verdict::Go, "{t}"); } }
     #[test] fn everything_in_a_terminal_is_asked() {
         let r = Rules { apps: vec!["xfce4-terminal".into()], ..Default::default() }; let s = on_desk("xfce4-terminal", vec![el(1, "Next"), Element { edit: true, focused: true, ..el(2, "$ ") }]); let j = |a: &Act| judge(&r, &s, a, None, false);
@@ -221,5 +247,10 @@ mod tests {
     #[test] fn sign_in_and_checks_belong_to_the_owner() {
         let o = |e| owner_only(&rules(), &on("app", vec![e])); assert!(o(Element { password: true, edit: true, ..el(1, "") }).is_some());
         for t in ["Enter the code we sent", "Confirm it’s you", "Masukkan kode verifikasi"] { assert!(o(el(1, t)).is_some(), "{t}"); } assert!(o(el(1, "Next")).is_none()); assert!(o(el(1, "Barcode")).is_none());
+    }
+    #[test] fn the_name_of_a_document_is_no_button() {
+        let file = |k: &str, n: &str| Element { kind: k.into(), ..el(1, n) }; let j = |s: &Screen, a: Act| judge(&rules(), s, &a, None, false); let open = || Act::Double { i: 1 };
+        for n in ["order.txt", "Buy and pay.PDF"] { assert_eq!(j(&on_desk("app", vec![file("TableCell", n)]), open()), Verdict::Go, "{n}"); } assert!(asks(j(&on_desk("app", vec![file("TableCell", "order.sh")]), open())) && asks(j(&on_desk("app", vec![file("TableCell", "order")]), open())) && asks(j(&on_desk("app", vec![file("Button", "order.txt")]), open())));
+        assert!(asks(j(&on_desk("app", vec![file("TableCell", "order.txt")]), Act::Drag { i: 1, to: 1 }))); assert!(asks(j(&on("app", vec![file("ListItem", "order.txt")]), Act::Tap { i: 1 })));
     }
 }
