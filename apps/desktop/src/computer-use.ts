@@ -30,7 +30,7 @@ export interface FilesState {
   at: number;
   to_phone: number;
   from_phone: number;
-  /** Files that had changed on both sides. */
+  /** Files that were different on each side. */
   kept_both: number;
   /** Files that were deleted on one side may come back, since it was forgotten that they were there. */
   may_return: boolean;

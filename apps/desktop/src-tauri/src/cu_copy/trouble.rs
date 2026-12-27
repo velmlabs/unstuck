@@ -11,11 +11,15 @@ const PHONE_FULL: &str =
     "The phone is full: less than 100 MB is free. Make space on it and try once more.";
 const COMPUTER_FULL: &str =
     "This computer's disk is full: less than 100 MB is free. Make space on it and try once more.";
-const STOOD_STILL: &str = "Nothing moved for 5 minutes, so copying was ended. What has arrived stays. The next copy may compare all files first, which takes longer.";
-const CUT: &str = "A file from the phone did not arrive whole here. The next copy brings it once more, with \"(phone)\" in its name.";
-const NO_SIGN: &str = "The phone did not say for 30 minutes whether the copy goes on, so it was ended. What has arrived stays. The next copy may compare all files first, which takes longer.";
-/// Of a file that only the memory of the phone still has all of, not its disk, or that has holes. After its name.
-pub(super) const DOUBTFUL: &str = "the phone may not have all of it. Restart the phone. If this comes back, delete or move the file on the phone";
+const STOOD_STILL: &str = "Nothing moved for some minutes, so copying was ended. What has arrived stays, and the next copy goes on from there.";
+const NO_SIGN: &str = "The phone did not say for 30 minutes whether the copy goes on, so it was ended. What has arrived stays, and the next copy goes on from there.";
+
+/// In MB, as the engine counts it: with what has to stay free.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Space {
+    needs: u64,
+    has: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Trouble {
@@ -26,30 +30,58 @@ pub enum Trouble {
     NotWritten,
     PhoneFull,
     ComputerFull,
+    /// The next file does not fit.
+    PhoneShort(Space),
+    ComputerShort(Space),
     StoodStill,
-    /// A file here is shorter than on the phone.
-    Cut,
     /// Nor did the phone say whether it goes on.
     NoSign,
 }
 
 impl Trouble {
-    pub(crate) fn text(self) -> &'static str {
-        match self {
+    pub(crate) fn text(self) -> String {
+        let short = |whose: &str, Space { needs, has }| {
+            format!("{whose} does not have enough space for the next file: {needs} MB must be free, and {has} MB is. Make space on it and try once more.")
+        };
+        let text = match self {
             Self::NotConnected => NOT_CONNECTED,
             Self::NotAllowed => NOT_ALLOWED,
             Self::NoSpace => NO_SPACE,
             Self::NotWritten => NOT_WRITTEN,
             Self::PhoneFull => PHONE_FULL,
             Self::ComputerFull => COMPUTER_FULL,
+            Self::PhoneShort(space) => return short("The phone", space),
+            Self::ComputerShort(space) => return short("This computer's disk", space),
             Self::StoodStill => STOOD_STILL,
-            Self::Cut => CUT,
             Self::NoSign => NO_SIGN,
-        }
+        };
+        text.into()
+    }
+}
+
+/// What the engine says when the next file does not fit. It ends the copy then.
+fn does_not_fit(said: &str) -> Option<Trouble> {
+    let (_, said) = said.rsplit_once("there is not enough free space on ")?;
+    let (side, said) = said.split_once(": it needs ")?;
+    let (needs, has) = said
+        .trim_end()
+        .strip_suffix(" MB")?
+        .split_once(" MB and has ")?;
+    let space = Space {
+        needs: needs.parse().ok()?,
+        has: has.parse().ok()?,
+    };
+    match side {
+        "the phone" => Some(Trouble::PhoneShort(space)),
+        "this computer" => Some(Trouble::ComputerShort(space)),
+        _ => None,
     }
 }
 
 pub(crate) fn trouble(said: &str) -> Option<Trouble> {
+    if let Some(space) = does_not_fit(said) {
+        return Some(space);
+    }
     let has = |any: &[&str]| any.iter().any(|part| said.contains(part));
     // Only the last part is the reason: the names of files before it can be anything.
     let reason = said.rsplit(": ").next().unwrap_or_default();
@@ -58,7 +90,8 @@ pub(crate) fn trouble(said: &str) -> Option<Trouble> {
         "No space left on device",
         "Disk quota exceeded",
         "Quota exceeded",
-    ]) || has(&["(os error 28)", "(os error 112)", "(os error 122)"])
+    ]) || reason.starts_with("it needs ") && has(&["there is not enough free space on "])
+        || has(&["(os error 28)", "(os error 112)", "(os error 122)"])
     {
         return Some(Trouble::NoSpace);
     }
@@ -93,11 +126,11 @@ pub(crate) fn trouble(said: &str) -> Option<Trouble> {
 
 /// The file that was left out, and why, unless the program says that in plain words of its own.
 pub(crate) fn odd_reason(said: &str) -> Option<(&str, &str)> {
-    const PLAIN: [&str; 6] = [
-        DOUBTFUL,
+    const PLAIN: [&str; 5] = [
         "its name does not work on every system",
         "there is a link or folder in its place here",
-        "it did not arrive whole, or changed meanwhile",
+        // Also when it changed meanwhile.
+        "it did not arrive whole",
         "it is gone again",
         "larger than ",
     ];
@@ -113,4 +146,9 @@ pub(super) fn went_away(copied: &Copied) -> Option<Trouble> {
         let found = trouble(odd_reason(said)?.1)?;
         (found != Trouble::NotWritten).then_some(found)
     })
+}
+
+/// The phone has no program for the checksums, so nothing can be copied with it.
+pub(crate) fn cannot_check(reason: &str) -> bool {
+    reason.contains("sha256sum: ") && reason.ends_with("not found")
 }

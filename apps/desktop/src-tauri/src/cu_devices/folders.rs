@@ -477,7 +477,7 @@ fn copy_now<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(), String> {
     let copied = app.state::<CuEngines>().copy_now(id);
     copied.map_err(|e| match e {
         CopyError::Failed(why) => why,
-        CopyError::Because(why) => why.text().into(),
+        CopyError::Because(why) => why.text(),
         CopyError::Busy | CopyError::Cancelled => {
             check_idle(app, id).err().unwrap_or(COPYING.into())
         }

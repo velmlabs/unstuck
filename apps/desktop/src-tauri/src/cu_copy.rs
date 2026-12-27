@@ -22,16 +22,16 @@ use record::Record;
 use sides::{Look, Sides};
 use tree::Tree;
 pub use trouble::Trouble;
-pub(crate) use trouble::{odd_reason, trouble};
+pub(crate) use trouble::{cannot_check, odd_reason, trouble};
 
 /// How often to look whether a copy goes on, and whether there is space. That is asked of the phone, too.
 const LOOK: Duration = Duration::from_secs(5);
-/// A copy in which nothing has moved for this long is ended.
+/// A copy in which nothing has moved for this long is ended. With a large file it takes longer, see `still_with`.
 const STILL: Duration = Duration::from_secs(5 * 60);
+/// Bytes in a millisecond that a slow phone stores and checks at the least.
+const CHECKED: u64 = 2_000;
 /// So long a phone that is there may not say whether anything moves, however long that is in the end.
 const UNSURE: Duration = Duration::from_secs(30 * 60);
-/// So long both sides are asked after a copy that did not end well, before nobody can know what is true.
-const ASK: Duration = Duration::from_secs(3);
 /// The program puts this into its list of files that were left out, but none was.
 const NOT_LISTED: &str =
     "the phone could not list the new files yet; apps may show them only later";
@@ -41,7 +41,7 @@ const NOT_LISTED: &str =
 pub struct Copied {
     pub to_phone: u32,
     pub from_phone: u32,
-    /// Files that had changed on both sides.
+    /// Files that had changed on both sides, or had lost their end on one.
     pub kept_both: u32,
     /// Which files were left out, and why.
     pub skipped: Vec<String>,
@@ -60,7 +60,7 @@ pub enum CopyError {
 /// How to copy a shared folder.
 pub struct Job {
     pub spawn: CuSpawn,
-    /// What is on both sides. The program does not notice everything.
+    /// What is on both sides. The program says nothing on its way.
     pub sides: Arc<dyn Sides>,
     pub record: Record,
 }
@@ -134,6 +134,13 @@ struct Limits {
     look: Duration,
     still: Duration,
     unsure: Duration,
+}
+
+impl Limits {
+    /// The engine makes checksums of each file on both sides once it has arrived. Nothing moves then that can be seen.
+    fn still_with(&self, largest: u64) -> Duration {
+        self.still + Duration::from_millis(largest / CHECKED)
+    }
 }
 
 const LIMITS: Limits = Limits {
@@ -273,7 +280,7 @@ impl Turn {
         self.forgot.load(SeqCst)
     }
 
-    /// Blocks until the copy has ended. Then what the program noted about it counts only if it can be true.
+    /// Blocks until the copy has ended.
     pub fn run(&self, job: Job) -> Result<Copied, CopyError> {
         self.run_within(job, &LIMITS)
     }
@@ -289,58 +296,17 @@ impl Turn {
             true => CopyError::Cancelled,
             false => CopyError::Because(why),
         };
-        if let Err(why) = sides.before(&wanted) {
-            record.end(true);
-            return Err(because(why));
-        }
+        sides.before(&wanted).map_err(because)?;
         self.forgot.fetch_or(record.is_anew, SeqCst);
-
-        let mut copied = self.copy(&spawn, &sides, limits);
-        let checked = match &copied {
-            Ok(done) => {
-                let sent = done.to_phone + done.kept_both > 0 || !done.skipped.is_empty();
-                trouble::went_away(done).map_or_else(|| sides.after(sent, &wanted), Err)
-            }
-            // Nothing was noted, so what is known from before is still true.
-            Err(_) if !record.is_changed() => {
-                record.end(true);
-                return copied;
-            }
-            Err(CopyError::Because(why @ (Trouble::PhoneFull | Trouble::ComputerFull))) => {
-                Err(*why)
-            }
-            Err(_) => {
-                let since = Instant::now();
-                sides.after(true, &|| since.elapsed() < ASK)
-            }
-        };
-        match checked {
-            Ok(doubtful) => {
-                let is_cut = record.forget_cut();
-                let mut named = record.forget_files(&doubtful);
-                if let Ok(done) = &mut copied {
-                    record.told();
-                    // First, since not all of them are shown.
-                    let left_out = |file: &mut String| *file += &format!(": {}", trouble::DOUBTFUL);
-                    named.iter_mut().for_each(left_out);
-                    done.skipped.splice(0..0, named);
-                    if is_cut {
-                        copied = Err(because(Trouble::Cut));
-                    }
-                }
-                record.end(true);
-            }
-            Err(why) => {
-                let is_true = !record.is_changed();
-                self.forgot.fetch_or(!is_true, SeqCst);
-                record.end(is_true);
-                copied = copied.and(Err(because(why)));
-            }
-        }
+        let copied = self.copy(&spawn, &sides, limits)?;
         if self.is_cancelled() {
             return Err(CopyError::Cancelled);
         }
-        copied
+        if let Some(why) = trouble::went_away(&copied) {
+            return Err(CopyError::Because(why));
+        }
+        record.told();
+        Ok(copied)
     }
 
     fn copy(
@@ -374,6 +340,7 @@ impl Turn {
         // When it was sure that something moved. `moved` is later while the phone does not say.
         let mut sure = moved;
         let (mut is_unsure, mut why, mut gone_by) = (false, None, None);
+        let mut largest = 0;
         let exit = loop {
             match said.recv_timeout(POLL) {
                 Ok(said) => hear(said),
@@ -384,6 +351,7 @@ impl Turn {
             for look in looks.try_iter() {
                 why = why.or(look.trouble);
                 is_unsure = look.is_unsure;
+                largest = largest.max(look.part);
                 if is_unsure && sure.elapsed() < limits.unsure {
                     moved = Instant::now();
                 }
@@ -399,7 +367,7 @@ impl Turn {
             }
             if is_unsure && sure.elapsed() >= limits.unsure {
                 why = why.or(Some(Trouble::NoSign));
-            } else if moved.elapsed() >= limits.still {
+            } else if moved.elapsed() >= limits.still_with(largest) {
                 why = why.or(Some(Trouble::StoodStill));
             }
             let mut program = lock(&self.current.program);
@@ -487,8 +455,6 @@ pub(crate) mod tests {
         folder: Own,
         before: Result<(), Trouble>,
         look: Looks,
-        after: Result<Vec<String>, Trouble>,
-        sent: Mutex<Option<bool>>,
     }
 
     impl Default for Fake {
@@ -503,8 +469,6 @@ pub(crate) mod tests {
                 folder: Own(std::env::temp_dir().join(name)),
                 before: Ok(()),
                 look: Box::new(Look::default),
-                after: Ok(vec![]),
-                sent: Mutex::default(),
             }
         }
     }
@@ -533,11 +497,6 @@ pub(crate) mod tests {
 
         fn look(&self) -> Look {
             (self.look)()
-        }
-
-        fn after(&self, sent: bool, _: &dyn Fn() -> bool) -> Result<Vec<String>, Trouble> {
-            *lock(&self.sent) = Some(sent);
-            self.after.clone()
         }
     }
 
@@ -818,6 +777,40 @@ pub(crate) mod tests {
         }
     }
 
+    /// Nothing moves while the engine makes the checksum of a file that has arrived.
+    #[test]
+    fn a_large_file_is_given_the_time_to_be_checked() {
+        if !has_node() {
+            return;
+        }
+        let copier = Copier::new();
+        // It is only seen at first.
+        let n = AtomicU32::new(0);
+        let look = move || Look {
+            part: match n.fetch_add(1, SeqCst) {
+                0..3 => 3_000_000,
+                _ => 0,
+            },
+            ..signs(Some(7), Some(7))
+        };
+        let sides = Fake {
+            look: Box::new(look),
+            ..Fake::default()
+        };
+        thread::scope(|scope| {
+            let since = Instant::now();
+            let copy = scope.spawn(|| run(&copier, sides));
+            copier.started().wait_gone();
+            let still = Err(CopyError::Because(Trouble::StoodStill));
+            assert_eq!(copy.join().unwrap(), still);
+            assert!(since.elapsed() >= SHORT + Duration::from_millis(1500));
+        });
+        // What is copied at most, on a phone that reads and checks 2 MB in a second.
+        let most = u64::from(crate::cu_settings::MOST_MB) * 1_000_000;
+        assert!(LIMITS.still_with(most) > Duration::from_secs(9 * 60));
+        assert_eq!(LIMITS.still_with(0), STILL);
+    }
+
     #[test]
     fn a_phone_that_is_there_but_does_not_say_is_given_longer() {
         if !has_node() {
@@ -919,193 +912,64 @@ pub(crate) mod tests {
         });
     }
 
-    fn note(folder: &Path, here: u64, there: u64) {
-        let notes = serde_json::json!({ "Unstuck": {
-            "a.jpg": { "here": [5, 100], "there": [5, 200] },
-            "b.mp4": { "here": [here, 100], "there": [there, 200] },
-        } });
-        std::fs::create_dir_all(folder).unwrap();
-        std::fs::write(folder.join("files-phone-SERIAL1.json"), notes.to_string()).unwrap();
-    }
-
     const NOTES: &str = "files-phone-SERIAL1.json";
 
-    /// The files that are known, in both ways to note them.
+    /// What the engine wrote, with these files of the shared folder in it.
+    fn note(folder: &Path, files: &[&str]) {
+        let same = serde_json::json!({ "here": [5, 100], "there": [5, 200] });
+        let files: BTreeMap<_, _> = files.iter().map(|file| (file, &same)).collect();
+        let notes =
+            serde_json::json!({ "folder": "/x", "unlisted": true, "known": { "Unstuck": files } });
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join(NOTES), notes.to_string()).unwrap();
+    }
+
     fn known(folder: &Path) -> Vec<String> {
-        let Ok(text) = std::fs::read_to_string(folder.join(NOTES)) else {
-            return vec![];
-        };
-        let noted: serde_json::Value = serde_json::from_str(&text).unwrap();
-        let folders = noted.get("known").unwrap_or(&noted);
-        let files = folders["Unstuck"].as_object().unwrap();
-        files.keys().cloned().collect()
+        let text = std::fs::read_to_string(folder.join(NOTES)).unwrap_or_default();
+        let noted: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        let files = noted["known"]["Unstuck"].as_object();
+        files
+            .into_iter()
+            .flatten()
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
+    /// The engine writes down each file once it is whole on both sides, so nothing of that is thrown away.
     #[test]
-    fn a_cut_file_is_forgotten_however_the_program_notes_it() {
-        let sides = Fake::default();
-        let left = |notes: serde_json::Value| {
-            std::fs::create_dir_all(&*sides.folder).unwrap();
-            std::fs::write(sides.folder.join(NOTES), notes.to_string()).unwrap();
-            let record = Record::begin(&sides.folder, true).unwrap();
-            let is_cut = record.forget_cut();
-            record.end(true);
-            (is_cut, known(&sides.folder))
-        };
-        let files = |here: u64| {
-            serde_json::json!({ "Unstuck": {
-                "a": { "here": [here, -1], "there": [5, 2] },
-                "b": { "here": [7, 1], "there": [7, 2] },
-            } })
-        };
-        for here in [3, 5, u64::MAX] {
-            let expected = match here {
-                3 => (true, vec!["b".to_string()]),
-                _ => (false, vec!["a".into(), "b".into()]),
-            };
-            assert_eq!(left(files(here)), expected);
-            // A newer one also says which folder it is about.
-            let newer =
-                serde_json::json!({ "folder": "/x", "unlisted": true, "known": files(here) });
-            assert_eq!(left(newer), expected);
-            let text = std::fs::read_to_string(sides.folder.join(NOTES)).unwrap();
-            assert!(text.contains("\"/x\"") && text.contains("unlisted"));
-        }
-    }
-
-    /// What one copy left behind.
-    struct Left {
-        copied: Result<Copied, CopyError>,
-        /// In what is remembered.
-        known: Vec<String>,
-        has_forgotten: bool,
-    }
-
-    /// `a.jpg` and `b.mp4` are known from before. The program notes `c` too and `b.mp4` with new sizes, if any, and then
-    /// ends as the test says.
-    fn one_copy(
-        sides: &Arc<Fake>,
-        sizes: Option<(u64, u64)>,
-        end: impl FnOnce(&Copies, Copying),
-    ) -> Left {
-        let (copies, copier) = (Arc::new(Copies::default()), Copier::new());
-        let job = with(copier.spawn(), sides);
-        let turn = copies.begin("phone-1").unwrap();
-        let copied = thread::scope(|scope| {
-            let copy = scope.spawn(|| turn.run(job));
-            let copying = copier.started();
-            if let Some((here, there)) = sizes {
-                let notes = serde_json::json!({ "Unstuck": {
-                    "a.jpg": { "here": [5, 100], "there": [5, 200] },
-                    "b.mp4": { "here": [here, 100], "there": [there, 200] },
-                    "c": { "here": [1, 1], "there": [1, 1] },
-                } });
-                std::fs::write(sides.folder.join(NOTES), notes.to_string()).unwrap();
-            }
-            end(&copies, copying);
-            copy.join().unwrap()
-        });
-        Left {
-            copied,
-            known: known(&sides.folder),
-            has_forgotten: turn.has_forgotten(),
-        }
-    }
-
-    fn noted(sides: Fake, sizes: Option<(u64, u64)>, end: impl FnOnce(&Copies, Copying)) -> Left {
-        note(&sides.folder, 9, 9);
-        one_copy(&Arc::new(sides), sizes, end)
-    }
-
-    fn after(after: Result<Vec<String>, Trouble>) -> Fake {
-        Fake {
-            after,
-            ..Fake::default()
-        }
-    }
-
-    fn ends(said: &'static str, code: i32) -> impl FnOnce(&Copies, Copying) {
-        move |_, copying| copying.end(said, "", code)
-    }
-
-    const OLD: [&str; 2] = ["a.jpg", "b.mp4"];
-    const ALL: [&str; 3] = ["a.jpg", "b.mp4", "c"];
-    const FETCHED: &str = "fetched Unstuck/b.mp4\n";
-
-    #[test]
-    fn only_what_can_be_true_is_remembered() {
+    fn what_the_engine_noted_stays_however_the_copy_ended() {
         if !has_node() {
             return;
         }
-        let because = |why| Err(CopyError::Because(why));
-        // Also one that grew while it was copied: it is copied again next time.
-        for sizes in [(20, 20), (25, 20)] {
-            let left = noted(Fake::default(), Some(sizes), ends(FETCHED, 0));
-            assert_eq!(left.copied.unwrap().from_phone, 1);
-            assert_eq!(left.known, ALL);
-            assert!(!left.has_forgotten);
-        }
-        // The phone went away in the middle of the last file, and the program saw nothing.
-        let left = noted(Fake::default(), Some((3, 20)), ends(FETCHED, 0));
-        assert_eq!(left.copied, because(Trouble::Cut));
-        assert_eq!(left.known, ["a.jpg", "c"]);
-        for why in [
-            Trouble::NotConnected,
-            Trouble::PhoneFull,
-            Trouble::ComputerFull,
-        ] {
-            let left = noted(after(Err(why)), Some((3, 20)), ends(FETCHED, 0));
-            assert_eq!(left.copied, because(why));
-            assert_eq!(left.known, [""; 0]);
-            assert!(left.has_forgotten);
-        }
-        // Nothing was noted: what was known before is still true.
         let gone = "not copied: Unstuck/x: adb: device offline\n";
-        let left = noted(Fake::default(), None, ends(gone, 0));
-        assert_eq!(left.copied, because(Trouble::NotConnected));
-        assert_eq!(left.known, OLD);
-        // It failed, or was stopped.
-        let stop = |copies: &Copies, _: Copying| copies.stop("phone-1");
-        for (sizes, checked, known) in [
-            (None, Ok(vec![]), &OLD[..]),
-            (None, Err(Trouble::PhoneFull), &OLD),
-            (Some((20, 20)), Ok(vec![]), &ALL),
-            (Some((20, 20)), Err(Trouble::PhoneFull), &[]),
-            (Some((3, 20)), Ok(vec![]), &["a.jpg", "c"]),
-        ] {
-            let left = noted(after(checked.clone()), sizes, ends("", 1));
-            assert!(matches!(left.copied, Err(CopyError::Failed(_))));
-            assert_eq!(left.known, known, "{sizes:?} {checked:?}");
-            let left = noted(after(checked.clone()), sizes, stop);
-            assert_eq!(left.copied, Err(CopyError::Cancelled));
-            assert_eq!(left.known, known, "{sizes:?} {checked:?}");
-        }
-    }
-
-    #[test]
-    fn files_that_the_phone_may_not_have_all_of_are_named_and_the_others_copied() {
-        if !has_node() {
-            return;
-        }
-        let doubtful = || {
-            Ok(vec![
-                "b.mp4".to_string(),
-                ".hidden".into(),
-                "not copied".into(),
-            ])
+        let full = "plan6: Unstuck/x: there is not enough free space on the phone: it needs 200 MB and has 150 MB\n";
+        let end = |name: &str, copies: &Copies, copying: Copying| match name {
+            "done" => copying.end("fetched Unstuck/b\n", "", 0),
+            "gone" => copying.end(gone, "", 0),
+            "full" => copying.end("", full, 2),
+            "stopped" => copies.stop("phone-1"),
+            // The app quits: nobody comes back to it.
+            _ => copies.close(true),
         };
-        let sides = Arc::new(after(doubtful()));
-        note(&sides.folder, 9, 9);
-        // However often: the same file is never the end of all copies.
-        for _ in 0..3 {
-            let said = "sent Unstuck/c\nnot copied: Unstuck/x: larger than 500 MB\n";
-            let left = one_copy(&sides, Some((20, 20)), ends(said, 0));
-            let copied = left.copied.unwrap();
-            assert_eq!(copied.to_phone, 1);
-            let named = format!("Unstuck/b.mp4: {}", trouble::DOUBTFUL);
-            assert_eq!(copied.skipped, [&*named, "Unstuck/x: larger than 500 MB"]);
-            assert_eq!(left.known, ["a.jpg", "c"]);
-            assert!(!left.has_forgotten);
+        for name in ["done", "gone", "full", "stopped", "quit"] {
+            let sides = Arc::new(Fake::default());
+            note(&sides.folder, &["a"]);
+            let (copies, copier) = (Arc::new(Copies::default()), Copier::new());
+            let turn = copies.begin("phone-1").unwrap();
+            let job = with(copier.spawn(), &sides);
+            let copied = thread::scope(|scope| {
+                let copy = scope.spawn(|| turn.run(job));
+                let copying = copier.started();
+                note(&sides.folder, &["a", "b"]);
+                end(name, &copies, copying);
+                copy.join().unwrap()
+            });
+            assert_eq!(copied.is_ok(), name == "done", "{name}: {copied:?}");
+            assert_eq!(known(&sides.folder), ["a", "b"], "{name}");
+            assert!(!turn.has_forgotten(), "{name}");
+            let next = Record::begin(&sides.folder, true).unwrap();
+            assert!(!next.is_anew, "{name}");
+            assert_eq!(known(&sides.folder), ["a", "b"], "{name}");
         }
     }
 
@@ -1114,25 +978,38 @@ pub(crate) mod tests {
         let sides = Fake::default();
         let notes = sides.folder.join(NOTES);
         let begin = |is_same| Record::begin(&sides.folder, is_same);
-        note(&sides.folder, 9, 9);
+        note(&sides.folder, &["a"]);
+        // The app can end after each of them.
         assert!(!begin(true).unwrap().is_anew);
-        // The app ended in between.
-        assert!(begin(true).unwrap().is_anew && !notes.exists());
-        let failed = begin(true).unwrap();
-        assert!(failed.is_anew);
-        failed.end(false);
-        let good = begin(true).unwrap();
-        assert!(good.is_anew);
-        good.told();
-        good.end(true);
-        assert!(!begin(true).unwrap().is_anew);
-
+        assert!(!begin(true).unwrap().is_anew && notes.exists());
         // Another folder.
-        note(&sides.folder, 9, 9);
         assert!(begin(false).unwrap().is_anew && !notes.exists());
+        assert!(begin(true).unwrap().is_anew, "that copy failed");
+        begin(true).unwrap().told();
+        assert!(!begin(true).unwrap().is_anew);
         // One that could not be forgotten is not used either.
         std::fs::create_dir(&notes).unwrap();
         assert!(begin(true).is_err());
+    }
+
+    /// It ignores such a record without a word, and files that were deleted on one side come back.
+    #[test]
+    fn a_record_that_the_engine_does_not_read_counts_as_forgotten() {
+        let sides = Fake::default();
+        let notes = sides.folder.join(NOTES);
+        std::fs::create_dir_all(&*sides.folder).unwrap();
+        for text in [
+            r#"{ "Unstuck": { "a.jpg": { "here": [5, 100], "there": [5, 200] } } }"#,
+            r#"{ "folder": "/x", "known": "#,
+            r#"{ "folder": "/x", "known": 7 }"#,
+            "{}",
+            "",
+        ] {
+            std::fs::write(&notes, text).unwrap();
+            let record = Record::begin(&sides.folder, true).unwrap();
+            assert!(record.is_anew && !notes.exists(), "{text}");
+            record.told();
+        }
     }
 
     #[test]
@@ -1148,38 +1025,13 @@ pub(crate) mod tests {
             before: Err(Trouble::ComputerFull),
             ..Fake::default()
         });
-        note(&sides.folder, 9, 9);
+        note(&sides.folder, &["a"]);
         for _ in 0..2 {
             let refused = copies.run("phone-1", with(copier.spawn(), &sides));
             assert_eq!(refused, Err(CopyError::Because(Trouble::ComputerFull)));
         }
         assert!(copier.none_started());
-        assert!(sides.folder.join("files-phone-SERIAL1.json").exists());
-    }
-
-    #[test]
-    fn whether_something_went_to_the_phone_is_told() {
-        if !has_node() {
-            return;
-        }
-        for (said, sent) in [
-            ("fetched Unstuck/a\n", false),
-            ("sent Unstuck/a\n", true),
-            (
-                "changed on both sides, kept both: Unstuck/a and Unstuck/a (phone)\n",
-                true,
-            ),
-            ("not copied: Unstuck/a: odd\n", true),
-        ] {
-            let (copies, copier) = (Arc::new(Copies::default()), Copier::new());
-            let sides = Arc::new(Fake::default());
-            thread::scope(|scope| {
-                let copy = scope.spawn(|| copies.run("phone-1", with(copier.spawn(), &sides)));
-                copier.started().end(said, "", 0);
-                copy.join().unwrap().unwrap();
-            });
-            assert_eq!(*lock(&sides.sent), Some(sent), "{said}");
-        }
+        assert_eq!(known(&sides.folder), ["a"]);
     }
 
     #[test]

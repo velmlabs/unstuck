@@ -336,7 +336,7 @@ export function CuStorage({ id, storage, api, files, goalUnderWay, busy, onStop,
                 <span className="cu-text" role="status">
                   {isAsked ? 'Looking at the folders…' : files ? copyText(files, shared) : ''}
                 </span>
-                {files?.kept_both ? <span>{count(files.kept_both)} had changed on both sides. Both versions were kept.</span> : null}
+                {files?.kept_both ? <span>{count(files.kept_both)} {files.kept_both === 1 ? 'was' : 'were'} different on each side. Both versions were kept.</span> : null}
                 {files?.may_return ? <span>Files you deleted on one side may come back once.</span> : null}
               </div>
               <div className="row">

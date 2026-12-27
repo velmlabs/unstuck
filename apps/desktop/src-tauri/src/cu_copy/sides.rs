@@ -1,10 +1,9 @@
-//! What the app sees of both sides of a copy by itself. The engine takes a copy for a good one when the phone went away
-//! while a file came from it, or when a disk was full, and says nothing while it copies.
+//! What the app sees of both sides of a copy by itself. The engine says nothing while it copies.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use super::trouble::{trouble, Trouble};
+use super::trouble::Trouble;
 use crate::adb::{self, Said};
 use crate::cu_storage::in_time;
 
@@ -12,8 +11,6 @@ use crate::cu_storage::in_time;
 const PATIENCE: Duration = Duration::from_secs(5);
 /// With less than this on one side nothing is copied. Android itself says that its storage is full a little later.
 const LEAST: u64 = 100_000_000;
-/// Bytes. Where files lie in blocks, some may be counted in another way.
-const SMALL: u64 = 64 * 1024;
 /// The engine writes each file into one with this name first, on both sides.
 const PART: &str = ".plan6-part";
 
@@ -23,15 +20,14 @@ pub trait Sides: Send + Sync {
     fn before(&self, wanted: &dyn Fn() -> bool) -> Result<(), Trouble>;
     /// While files are copied.
     fn look(&self) -> Look;
-    /// Why what was copied may not be whole, or the files that the phone may not have all of, as named below the shared
-    /// folder. `sent` says whether something went to the phone.
-    fn after(&self, sent: bool, wanted: &dyn Fn() -> bool) -> Result<Vec<String>, Trouble>;
 }
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Look {
     /// What changes while files are copied, here and on the phone. `None` when it could not be seen just now.
     pub signs: [Option<String>; 2],
+    /// Bytes of the largest file that was being copied then.
+    pub part: u64,
     /// The phone is there but did not say.
     pub is_unsure: bool,
     /// Why the copy has to end.
@@ -122,68 +118,36 @@ impl Both {
         format!("df -k {there} 2>/dev/null || df -k '/sdcard'")
     }
 
-    /// An error when the phone does not answer. With `sync` it first writes what it still has in its memory: only then
-    /// is the space taken.
-    fn free_there(&self, sync: bool, wanted: &dyn Fn() -> bool) -> Result<Option<u64>, Trouble> {
-        let ask = |first: &str| {
-            let said = self.ask(&["shell", "-T", &format!("{first}{}", self.df())], wanted);
-            said.filter(|said| said.ok)
-        };
-        let synced = if sync { ask("timeout 3 sync; ") } else { None };
-        let said = synced.or_else(|| ask("")).ok_or(Trouble::NotConnected)?;
-        Ok(free_in(&said.out))
+    /// `None` when the phone does not answer, or not in words that are known here.
+    fn free_there(&self, wanted: &dyn Fn() -> bool) -> Option<u64> {
+        let said = self.ask(&["shell", "-T", &self.df()], wanted)?;
+        free_in(&said.out).filter(|_| said.ok)
     }
 
-    fn is_there(&self, wanted: &dyn Fn() -> bool) -> Result<(), Trouble> {
-        let said = self.ask(&["get-state"], wanted).unwrap_or_default();
-        match said.out.trim() {
-            "device" if said.ok => Ok(()),
-            "unauthorized" => Err(Trouble::NotAllowed),
-            _ => Err(trouble(said.err.trim())
-                .filter(|why| *why == Trouble::NotAllowed)
-                .unwrap_or(Trouble::NotConnected)),
-        }
-    }
-
-    /// When a phone is full, it takes in files whose end its disk does not have. They look whole until it starts again;
-    /// then they are shorter, and would count as newer than the ones here. A healthy file with holes looks the same.
-    fn doubtful(&self, wanted: &dyn Fn() -> bool) -> Vec<String> {
-        // Small numbers: its shell counts with 32 bits. `%b` is in blocks of 512 bytes.
-        let cmd = format!(
-            "cd {} && find . -type f -size +{SMALL}c -size -{}c -exec stat -c '%b %s %n' {{}} + 2>/dev/null | \
-             while read -r b s n; do if [ $((b / 2 + {})) -lt $((s / 1024)) ]; then printf '%s\\n' \"$n\"; fi; done",
-            self.there(),
-            self.most,
-            SMALL / 1024,
-        );
-        let said = self.ask(&["shell", "-T", &cmd], wanted).unwrap_or_default();
-        let names = said.out.lines().filter_map(|line| line.strip_prefix("./"));
-        names.map(String::from).collect()
-    }
-
-    fn free_here_soon(&self) -> Option<u64> {
-        let here = self.here.clone();
-        in_time(&self.here, "space", PATIENCE, move || free_here(&here)).flatten()
+    fn is_there(&self) -> bool {
+        let said = self.ask(&["get-state"], &|| true);
+        said.is_some_and(|said| said.ok && said.out.trim() == "device")
     }
 }
 
 impl Sides for Both {
     fn before(&self, wanted: &dyn Fn() -> bool) -> Result<(), Trouble> {
-        let there = self.free_there(false, wanted).unwrap_or(None);
-        enough(self.free_here_soon(), there)
+        let there = self.free_there(wanted);
+        let here = self.here.clone();
+        let here = in_time(&self.here, "space", PATIENCE, move || free_here(&here));
+        enough(here.flatten(), there)
     }
 
     fn look(&self) -> Look {
-        let part = mark(&self.here.join(PART)).map(|(at, size)| match size {
-            size if size < self.most => format!("{at:?} {size}"),
-            // It is never copied, however long it grows.
-            _ => "large".into(),
-        });
+        let part = mark(&self.here.join(PART));
+        // A larger one is never copied, however long it grows.
+        let part = part.map(|(at, size)| (size < self.most).then_some((at, size)));
+        let size_here = part.flatten().map_or(0, |(_, size)| size);
         // Only the part files: nobody but the engine writes them. A small one is there for a moment, so it is looked for
         // more than once.
         let cmd = format!(
             "{}; echo; for i in 1 2 3; do find {} -name {PART} -size -{}c -exec stat -c '%i %s %Y %n' {{}} + 2>/dev/null; \
-             sleep 0.3; done | cksum",
+             sleep 0.3; done",
             self.df(),
             self.there(),
             self.most,
@@ -193,21 +157,18 @@ impl Sides for Both {
             .filter(|said| said.ok);
         let out = said.map(|said| said.out).unwrap_or_default();
         let (df, sign) = match out.split_once("\n\n") {
-            Some((df, sign)) => (df, Some(sign.trim().into())),
+            Some((df, sign)) => (df, Some(sign.trim().to_string())),
             None => (&*out, None),
         };
+        let sizes = sign.iter().flat_map(|sign| sign.lines());
+        let sizes = sizes.filter_map(|line| line.split(' ').nth(1)?.parse().ok());
+        let size_there = sizes.filter(|size| *size < self.most).max();
         Look {
-            is_unsure: sign.is_none() && self.is_there(&|| true).is_ok(),
+            part: size_here.max(size_there.unwrap_or(0)),
+            is_unsure: sign.is_none() && self.is_there(),
             signs: [Some(format!("{part:?}")), sign],
             trouble: enough(free_here(&self.here), free_in(df)).err(),
         }
-    }
-
-    fn after(&self, sent: bool, wanted: &dyn Fn() -> bool) -> Result<Vec<String>, Trouble> {
-        self.is_there(wanted)?;
-        let there = self.free_there(sent, wanted)?;
-        enough(self.free_here_soon(), there)?;
-        Ok(self.doubtful(wanted))
     }
 }
 
@@ -280,87 +241,13 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_that_is_gone_or_full_after_a_copy_is_noticed() {
-        let rig = Rig::new("after");
-        let refused = |what: &str| format!("echo 'error: {what}' >&2; exit 1");
-        let asks = "echo 'error: device unauthorized.
-Otherwise check for a confirmation dialog on your device.' >&2; exit 1";
-        for (state, df, trouble) in [
-            (CONNECTED, PLENTY, Ok(vec![])),
-            (CONNECTED, LITTLE, Err(Trouble::PhoneFull)),
-            (
-                &*refused("device 'SERIAL1' not found"),
-                PLENTY,
-                Err(Trouble::NotConnected),
-            ),
-            (
-                &*refused("device offline"),
-                PLENTY,
-                Err(Trouble::NotConnected),
-            ),
-            (asks, PLENTY, Err(Trouble::NotAllowed)),
-            ("echo unauthorized", PLENTY, Err(Trouble::NotAllowed)),
-            ("echo recovery", PLENTY, Err(Trouble::NotConnected)),
-            ("exit 1", PLENTY, Err(Trouble::NotConnected)),
-            // It went away just then.
-            (CONNECTED, "exit 1", Err(Trouble::NotConnected)),
-            // Another way to say it. Nobody knows, but the phone is there.
-            (CONNECTED, "echo odd; echo words", Ok(vec![])),
-        ] {
-            let phone = rig.phone(state, df, "");
-            assert_eq!(phone.after(true, &always), trouble, "{state} {df}");
-        }
-        let no_adb = Both {
-            adb: rig.0.join("no adb"),
-            ..rig.phone("", "", "")
-        };
-        assert_eq!(no_adb.after(false, &always), Err(Trouble::NotConnected));
-    }
-
-    #[test]
-    fn files_that_only_the_memory_of_the_phone_has_are_named() {
-        let rig = Rig::new("cut there");
-        for (found, files) in [
-            (
-                "echo './a b/é.mp4'; echo ./c.mp4; echo other",
-                vec!["a b/é.mp4", "c.mp4"],
-            ),
-            ("true", vec![]),
-            // Nobody knows.
-            ("exit 1", vec![]),
-        ] {
-            for sent in [false, true] {
-                let phone = rig.phone(CONNECTED, PLENTY, found);
-                let named = phone.after(sent, &always).unwrap();
-                assert_eq!(named, files, "{found}");
-            }
-        }
-    }
-
-    #[test]
-    fn what_was_sent_is_written_before_the_space_is_asked_for() {
-        let rig = Rig::new("sync");
-        let phone = rig.phone(CONNECTED, PLENTY, "");
-        phone.after(false, &always).unwrap();
-        assert!(!rig.asked().contains("sync"), "{}", rig.asked());
-        phone.after(true, &always).unwrap();
-        assert!(rig.asked().contains("sync"), "{}", rig.asked());
-        // One that needs too long for that is asked once more without.
-        let phone = rig.phone(
-            CONNECTED,
-            &format!("case \"$*\" in *sync*) exit 1;; esac; {LITTLE}"),
-            "",
-        );
-        assert_eq!(phone.after(true, &always), Err(Trouble::PhoneFull));
-    }
-
-    #[test]
     fn a_full_phone_gets_no_copy_and_one_that_is_gone_is_left_to_the_engine() {
         let rig = Rig::new("before");
         for (df, trouble) in [
             (PLENTY, Ok(())),
             (LITTLE, Err(Trouble::PhoneFull)),
             ("exit 1", Ok(())),
+            ("echo odd; echo words", Ok(())),
         ] {
             assert_eq!(
                 rig.phone(CONNECTED, df, "").before(&always),
@@ -399,11 +286,11 @@ Otherwise check for a confirmation dialog on your device.' >&2; exit 1";
             });
             // The person clicked Stop.
             let is_wanted = || wanted.load(SeqCst);
-            assert!(phone.after(true, &is_wanted).is_err());
+            assert_eq!(phone.before(&is_wanted), Ok(()));
         });
         assert!(since.elapsed() < Duration::from_secs(2));
         // Nobody did.
-        assert_eq!(phone.after(true, &always), Err(Trouble::NotConnected));
+        assert_eq!(phone.before(&always), Ok(()));
         assert!(since.elapsed() < PATIENCE * 2);
     }
 
@@ -434,19 +321,22 @@ cat '{}/there'",
         part.write_all(b"more").unwrap();
         let more = phone.look();
         assert_ne!(more.signs[0], begun.signs[0]);
+        assert_eq!((first.part, more.part), (0, 4));
         // A file that never ends does not hold up a goal for good: more than this is never copied.
         part.write_all(&[0; 1000]).unwrap();
         let large = phone.look();
         part.write_all(&[0; 1000]).unwrap();
         assert_eq!(phone.look().signs[0], large.signs[0]);
         assert!(large.signs[0].is_some());
+        assert_eq!(large.part, 0);
 
         // Another program puts files into the folder.
         fs::write(rig.part().with_file_name("photo.jpg"), "x").unwrap();
         assert_eq!(phone.look().signs[0], large.signs[0]);
 
-        there("2");
+        there("70 500 1000 /sdcard/DCIM/Camera/.plan6-part\n71 9 1000 /sdcard/DCIM/Camera/a b/.plan6-part");
         let look = phone.look();
+        assert_eq!(look.part, 500);
         assert_ne!(look.signs[1], large.signs[1]);
         assert!(rig.asked().contains(".plan6-part"));
         // It does not answer just now, which is no sign.
@@ -479,6 +369,7 @@ cat '{}/there'",
         part.write_all(b"more").unwrap();
         let more = phone.look().signs[1].clone();
         assert!(more.is_some() && first != begun && begun != more);
+        assert_eq!(phone.look().part, 4);
         // Another program puts files there.
         fs::write(there.join("photo.jpg"), "x").unwrap();
         assert_eq!(phone.look().signs[1], more);
@@ -494,21 +385,7 @@ cat '{}/there'",
         phone.on_phone = "Unstuck".into();
         assert!(phone.look().signs[1].is_some());
         assert_eq!(phone.before(&always), Ok(()));
-        assert_eq!(phone.doubtful(&always), [""; 0], "not there");
-        phone.on_phone = "DCIM/Camera".into();
-        fs::write(there.join("whole"), [1; 300_000]).unwrap();
-        fs::write(there.join("small"), "x").unwrap();
-        // More than it has on the disk, which is what a full phone leaves behind.
-        for name in ["cut", "it's a  \\n cut"] {
-            let cut = File::create(there.join(name)).unwrap();
-            cut.set_len(400_000).unwrap();
-        }
-        assert_eq!(phone.doubtful(&always), [""; 0], "too large to be copied");
-        phone.most = 500_000_000;
-        let mut named = phone.doubtful(&always);
-        named.sort();
-        assert_eq!(named, ["a b/cut", "a b/it's a  \\n cut"]);
-        let space = phone.free_there(true, &always).unwrap().unwrap();
+        let space = phone.free_there(&always).unwrap();
         let real = free_here(&rig.0).unwrap();
         assert!(space.abs_diff(real) < 1_000_000_000, "{space} {real}");
     }

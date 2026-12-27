@@ -190,7 +190,8 @@ describe('Storage of a phone', () => {
   it('says in the guide what is sent, in the same words', () => {
     const guide = readFileSync('../../docs/computer-use.md', 'utf8');
     expect(guide).toContain(QUESTION);
-    expect(guide).toContain('the phone may not have all of it');
+    expect(guide).toContain('the next copy goes on from there');
+    expect(guide).not.toContain('may not have all of it');
     expect(guide).toContain('may come back once');
   });
 
@@ -334,14 +335,14 @@ describe('Storage of a phone', () => {
       expect(said()).toBe(`Last copied ${time(at)}: ${expected}`);
     }
     await app.emit(files('done', { at, kept_both: 1 }));
-    expect(sharedPart().textContent).toContain('1 file had changed on both sides. Both versions were kept.');
+    expect(sharedPart().textContent).toContain('1 file was different on each side. Both versions were kept.');
     expect(container.textContent).not.toContain(MAY_RETURN);
     await app.emit(files('failed', { at, may_return: true }));
     expect(sharedPart().textContent).toContain(MAY_RETURN);
     await app.emit(files('done', { at, may_return: true }));
     expect(sharedPart().textContent).toContain(MAY_RETURN);
     await app.emit(files('done', { at, kept_both: 2 }));
-    expect(sharedPart().textContent).toContain('2 files had changed on both sides. Both versions were kept.');
+    expect(sharedPart().textContent).toContain('2 files were different on each side. Both versions were kept.');
     // The app can be open for days.
     const old = new Date(2026, 0, 5, 14, 5).getTime();
     await app.emit(files('done', { at: old }));

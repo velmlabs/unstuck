@@ -457,6 +457,50 @@ fn a_file_that_was_deleted_stays_deleted_after_sharing_was_off() {
     assert!(!first.join("Unstuck/b.txt").exists());
 }
 
+/// The words are the engine's own, and what it copied before that stays known.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_does_not_fit_is_said_and_the_next_copy_goes_on_from_there() {
+    let Some(real) = RealRig::new("real full") else {
+        return;
+    };
+    let RealRig { rig, phone } = &real;
+    let here = rig.home.make("first").join("Unstuck");
+    assert_eq!(rig.choose(&Person::picks(here.parent().unwrap())), Ok(true));
+    assert_eq!(rig.share(true, &nobody()), Ok(true));
+    write(&here.join("a.txt"), "a", 1_000);
+    let film = std::fs::File::create(here.join("film.mp4")).unwrap();
+    film.set_len(60_000_000).unwrap();
+    let df = rig.app.data_dir.join("df");
+    crate::test_app::script(
+        &df,
+        "echo Filesystem 1K-blocks Used Available Use% Mounted on; echo /dev/fuse 9 9 146485 99% /",
+    );
+    let adb = format!(
+        "PATH='{}':\"$PATH\"\n{}",
+        rig.app.data_dir.display(),
+        adb_of(phone)
+    );
+    crate::test_app::script(&rig.app.data_dir.join("adb"), &adb);
+    let job = prepare_copy(&rig.app, PHONE).unwrap().unwrap();
+    let engines = rig.app.state::<CuEngines>();
+    let Err(crate::cu_copy::CopyError::Failed(said)) = engines.copies().run(PHONE, job) else {
+        panic!("it was copied");
+    };
+    let plain = crate::cu_copy::trouble(&said).map(|why| why.text());
+    assert_eq!(
+        plain.as_deref(),
+        Some("The phone does not have enough space for the next file: 160 MB must be free, and 150 MB is. Make space on it and try once more."),
+        "{said}"
+    );
+    assert!(phone.join("Unstuck/a.txt").exists() && !phone.join("Unstuck/film.mp4").exists());
+
+    std::fs::remove_file(df).unwrap();
+    std::fs::remove_file(phone.join("Unstuck/a.txt")).unwrap();
+    assert_eq!(real.copy().to_phone, 1, "only the film");
+    assert!(!phone.join("Unstuck/a.txt").exists(), "it was deleted");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn another_folder_gets_all_files_and_loses_none_of_its_own() {

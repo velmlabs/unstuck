@@ -2100,14 +2100,12 @@ pub(crate) mod tests {
         let notes = folder.of(&id).join("copy").join("files-phone-SERIAL1.json");
         let note = || {
             std::fs::create_dir_all(notes.parent().unwrap()).unwrap();
-            std::fs::write(&notes, "{}").unwrap();
+            std::fs::write(&notes, r#"{ "known": {} }"#).unwrap();
         };
         // Nobody knows what they are about.
         note();
         folder.write_copy(&id).unwrap();
         assert!(!notes.exists());
-        // That copy came to its end.
-        std::fs::remove_file(notes.with_file_name("unchecked")).unwrap();
         note();
         folder.write_copy(&id).unwrap();
         assert!(notes.exists(), "the same once more");

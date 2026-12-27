@@ -114,7 +114,6 @@ fn list_within(adb: &Path, patience: Duration) -> Vec<Phone> {
 pub(crate) struct Said {
     pub ok: bool,
     pub out: String,
-    pub err: String,
 }
 
 /// `None` when it does not end in time, or `wanted` is false by then. Blocks.
@@ -129,13 +128,11 @@ pub(crate) fn ask(
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
     without_console(&mut command);
     let mut child = command.spawn().ok()?;
-    let (out, err) = (child.stdout.take()?, child.stderr.take()?);
     let (tx, chunks) = channel();
-    read(out, false, tx.clone());
-    read(err, true, tx);
+    read(child.stdout.take()?, tx);
     let deadline = Instant::now() + patience;
     let ok = loop {
         if let Ok(Some(exit)) = child.try_wait() {
@@ -149,26 +146,22 @@ pub(crate) fn ask(
         thread::sleep(Duration::from_millis(10));
     };
     let deadline = Instant::now() + DRAIN;
-    let (mut out, mut err) = (vec![], vec![]);
-    while let Ok((is_err, chunk)) =
-        chunks.recv_timeout(deadline.saturating_duration_since(Instant::now()))
-    {
-        if is_err { &mut err } else { &mut out }.extend(chunk);
+    let mut out = vec![];
+    while let Ok(chunk) = chunks.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        out.extend(chunk);
     }
-    let text = |said: Vec<u8>| String::from_utf8_lossy(&said).into_owned();
     Some(Said {
         ok,
-        out: text(out),
-        err: text(err),
+        out: String::from_utf8_lossy(&out).into_owned(),
     })
 }
 
-fn read(from: impl Read + Send + 'static, is_err: bool, tx: Sender<(bool, Vec<u8>)>) {
+fn read(from: impl Read + Send + 'static, tx: Sender<Vec<u8>>) {
     let mut from = from.take(MAX_OUTPUT);
     thread::spawn(move || {
         let mut chunk = [0; 4096];
         while let Ok(n @ 1..) = from.read(&mut chunk) {
-            if tx.send((is_err, chunk[..n].to_vec())).is_err() {
+            if tx.send(chunk[..n].to_vec()).is_err() {
                 break;
             }
         }

@@ -2,7 +2,7 @@
 //! used now, and the shared folder is copied; after it, it is copied once more. This computer has no such folders.
 
 use super::*;
-use crate::cu_copy::{odd_reason, trouble, Copied, Current, Job, Trouble, Turn};
+use crate::cu_copy::{cannot_check, odd_reason, trouble, Copied, Current, Job, Trouble, Turn};
 
 /// How long an engine may take until it has reached its phone.
 const READY: Duration = Duration::from_secs(30);
@@ -192,8 +192,8 @@ fn no_files() -> Value {
 }
 
 /// Why a copy failed. What the program said names the program and folders, so it goes nowhere.
-fn in_plain_words(said: &str) -> &'static str {
-    trouble(said.strip_prefix("plan6: ").unwrap_or(said)).map_or(NOT_COPIED, Trouble::text)
+fn in_plain_words(said: &str) -> String {
+    trouble(said.strip_prefix("plan6: ").unwrap_or(said)).map_or(NOT_COPIED.into(), Trouble::text)
 }
 
 /// A file that was left out, and why.
@@ -205,6 +205,7 @@ fn why_left_out(said: &str) -> String {
         Some(Trouble::NotConnected) => "the phone was not connected",
         Some(Trouble::NotAllowed) => "the phone did not allow this computer",
         Some(Trouble::NoSpace) => "there was not enough space",
+        _ if cannot_check(reason) => "this phone cannot check whether files arrive whole",
         // It can as well have been read there.
         _ => "it could not be copied",
     };
@@ -224,7 +225,8 @@ fn left_out(said: &[String]) -> Vec<String> {
 /// What the log says of a copy that went wrong in a way that is not known here. Never the words of the program: they
 /// hold names of files and folders.
 fn unknown(copied: &Result<Copied, CopyError>) -> Option<&'static str> {
-    let is_odd = |said: &String| odd_reason(said).is_some_and(|(_, why)| trouble(why).is_none());
+    let is_known = |why: &str| trouble(why).is_some() || cannot_check(why);
+    let is_odd = |said: &String| odd_reason(said).is_some_and(|(_, why)| !is_known(why));
     match copied {
         Err(CopyError::Failed(why)) if in_plain_words(why) == NOT_COPIED => {
             Some("copy failed: unknown")
@@ -258,8 +260,8 @@ impl Folders {
                         skipped: left_out(&copied.skipped),
                         ..copied
                     }),
-                    Err(CopyError::Because(why)) => Err(why.text().into()),
-                    Err(CopyError::Failed(why)) => Err(in_plain_words(&why).into()),
+                    Err(CopyError::Because(why)) => Err(why.text()),
+                    Err(CopyError::Failed(why)) => Err(in_plain_words(&why)),
                     Err(CopyError::Cancelled | CopyError::Busy) => Err(stopped()),
                 }
             }
@@ -826,6 +828,17 @@ pub(crate) mod tests {
             ),
             (failed("exit code 3"), Some("copy failed: unknown")),
             (failed("plan6: adb: device offline"), None),
+            (
+                failed("plan6: Unstuck/secret: there is not enough free space on the phone: it needs 200 MB and has 150 MB"),
+                None,
+            ),
+            (
+                left_out(&[
+                    "Unstuck/a: it did not arrive whole",
+                    "Unstuck/b: sh: sha256sum: not found",
+                ]),
+                None,
+            ),
             (Err(CopyError::Because(Trouble::StoodStill)), None),
             (Err(CopyError::Cancelled), None),
             (left_out(&[]), None),
@@ -1229,6 +1242,19 @@ pub(crate) mod tests {
                 NOT_WRITTEN,
             ),
             ("plan6: mkdir: '/sdcard/Unstuck': File exists", NOT_WRITTEN),
+            (
+                "plan6: Unstuck/film.mp4: there is not enough free space on the phone: it needs 620 MB and has 140 MB",
+                "The phone does not have enough space for the next file: 620 MB must be free, and 140 MB is. Make space on it and try once more.",
+            ),
+            (
+                "there is not enough free space on this computer: it needs 101 MB and has 0 MB",
+                "This computer's disk does not have enough space for the next file: 101 MB must be free, and 0 MB is. Make space on it and try once more.",
+            ),
+            // In other words than are known here.
+            (
+                "plan6: a: there is not enough free space on the phone: it needs much",
+                NO_SPACE,
+            ),
             // Not on the phone.
             (
                 "plan6: /home/me/Unstuck: Permission denied (os error 13)",
@@ -1249,6 +1275,22 @@ pub(crate) mod tests {
             (
                 "Unstuck/a.jpg: larger than 500 MB",
                 "Unstuck/a.jpg: larger than 500 MB",
+            ),
+            (
+                "Unstuck/a.jpg: it did not arrive whole",
+                "Unstuck/a.jpg: it did not arrive whole",
+            ),
+            (
+                "Unstuck/there is not enough free space on the phone: adb: device offline",
+                "Unstuck/there is not enough free space on the phone: the phone was not connected",
+            ),
+            (
+                "Unstuck/a.jpg: /system/bin/sh: sha256sum: inaccessible or not found",
+                "Unstuck/a.jpg: this phone cannot check whether files arrive whole",
+            ),
+            (
+                "Unstuck/a.jpg: dd: /sdcard/Unstuck/.plan6-part: Input/output error",
+                "Unstuck/a.jpg: it could not be copied",
             ),
             (
                 "Unstuck/a.jpg: it did not arrive whole, or changed meanwhile",
@@ -1277,7 +1319,6 @@ pub(crate) mod tests {
             Trouble::PhoneFull,
             Trouble::ComputerFull,
             Trouble::StoodStill,
-            Trouble::Cut,
             Trouble::NoSign,
         ] {
             // It must be true, and helps nobody without a way out.
