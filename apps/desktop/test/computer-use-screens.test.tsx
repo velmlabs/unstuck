@@ -1882,11 +1882,19 @@ describe('Taking over a phone', () => {
     await tap();
     expect(app.sent).toHaveLength(1);
     await say(HANDS, taken);
-    // Not on the picture from before: the phone may show something else by now.
+    // Not on the picture from before: the phone may show something else by now. A screen that stands still would get
+    // another one only after seconds, so one is asked for.
     expect(controls()).toBe(false);
+    expect(app.sent.slice(1)).toEqual([{ t: 'watch', on: false }]);
     await tap();
-    expect(app.sent).toHaveLength(1);
-    await draw(2);
+    expect(app.sent).toHaveLength(2);
+    await say({ ...taken, watching: false });
+    expect(app.sent.slice(2)).toEqual([{ t: 'watch', on: true }]);
+    await say(taken);
+    await tap();
+    expect(app.sent).toHaveLength(3);
+    // The same number as the one before: the count is new.
+    await draw(1);
     expect(controls()).toBe(true);
     expect(words()).toContain('You control this phone');
     expect(cardOf('Brand A').textContent).toContain('Taken over');
@@ -1935,7 +1943,7 @@ describe('Taking over a phone', () => {
     await click('Take over');
     await say(HANDS, taken);
     await click('Give back');
-    expect(app.sent).toEqual([{ t: 'takeover' }]);
+    expect(app.sent).toEqual([{ t: 'takeover' }, { t: 'watch', on: false }]);
   });
 
   it('pauses the agent for it during a goal, and says so', async () => {
@@ -1975,7 +1983,7 @@ describe('Taking over a phone', () => {
     await draw(2);
     await tap();
     expect(controls()).toBe(false);
-    expect(app.sent.filter((m) => m.t !== 'drawn')).toEqual([]);
+    expect(app.sent.filter((m) => m.t !== 'drawn')).toEqual([{ t: 'watch', on: false }]);
     expect(button('Resume')).toBeDefined();
     await click('Take over');
     await draw(3);
@@ -2073,7 +2081,7 @@ describe('Taking over a phone', () => {
     const { app, say } = await openPhone();
     await say(phoneStatus('agent', { goal: 'share', watching: true, paused: true, takeover: true }));
     await click('Resume');
-    expect(app.sent).toEqual([{ t: 'resume' }]);
+    expect(app.sent).toEqual([{ t: 'watch', on: false }, { t: 'resume' }]);
     expect(button('Take over')!.disabled).toBe(true);
     expect(button('Resume')!.disabled).toBe(true);
   });

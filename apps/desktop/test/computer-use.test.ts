@@ -789,6 +789,28 @@ describe('createCuBridge', () => {
     expect(seen.slice(5)).toEqual(['asked again', 'new engine']);
   });
 
+  it('gets a new picture of a screen that stands still', async () => {
+    const f = fake();
+    const bridge = createCuBridge(f.transport);
+    await bridge.start();
+    f.emit(watched(false));
+    await bridge.renewPicture();
+    expect(f.sent).toEqual([]);
+    const seen: string[] = [];
+    bridge.onPicture((p) => seen.push(p.jpeg));
+    await bridge.watch(true);
+    f.emit(watched(true), picture(1, 'old'));
+    f.sent.length = 0;
+    await bridge.renewPicture();
+    expect(f.sent).toEqual([{ t: 'watch', on: false }]);
+    // The engine says when it has ended the old count. One from before can come until then.
+    f.emit(picture(2, 'on its way'), watched(false));
+    expect(f.sent).toEqual([{ t: 'watch', on: false }, { t: 'watch', on: true }]);
+    f.emit(watched(true), picture(1, 'new'));
+    expect(f.sent).toHaveLength(2);
+    expect(seen).toEqual(['old', 'on its way', 'new']);
+  });
+
   it('stops a live picture that nobody watches, as after the page was loaded again', async () => {
     const f = fake(async () => [watched(true)]);
     const send = vi.fn(async () => {

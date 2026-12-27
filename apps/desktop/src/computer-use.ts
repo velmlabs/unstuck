@@ -329,6 +329,8 @@ export interface CuBridge {
   askApps(): Promise<void>;
   /** Starts and stops the live picture. It is said again when the engine does something else, as after a new start. */
   watch(on: boolean): Promise<void>;
+  /** Gets a new picture soon, also of a screen that stands still. Does nothing while nobody watches. */
+  renewPicture(): Promise<void>;
   /** The receipt for a picture that is on the screen. */
   drawn(n: number): Promise<void>;
   /** Each picture once. */
@@ -687,6 +689,12 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
       watching = on;
       lookAgainWhileOffline();
       await sayWatch();
+    },
+
+    async renewPicture(): Promise<void> {
+      // Only the end is said here. The engine answers with a status, after all pictures from before, and `apply` then
+      // starts it again: the engine begins with a picture, whether anything changed or not.
+      if (watching) await transport.send({ t: 'watch', on: false });
     },
 
     drawn: (n) => transport.send({ t: 'drawn', n }),

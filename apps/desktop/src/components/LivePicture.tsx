@@ -4,7 +4,7 @@ import { useLiveInput, type LiveInput } from '../live-input';
 import type { Plan6FieldKind } from '../plan6';
 import { useWindowFocused, useWindowSeen } from '../window';
 
-export type PictureSource = Pick<CuBridge, 'watch' | 'drawn' | 'onPicture' | 'onEvent'>;
+export type PictureSource = Pick<CuBridge, 'watch' | 'renewPicture' | 'drawn' | 'onPicture' | 'onEvent'>;
 
 export interface LivePictureProps {
   /** Must stay the same object between renders: another one starts the picture again. */
@@ -106,7 +106,11 @@ export function LivePicture({ source, live, working, viewOnly, phone, label, onB
   }, [picture]);
 
   const taken = Boolean(hands?.taken);
-  useEffect(() => setBefore(taken ? count.current : Infinity), [taken]);
+  useEffect(() => {
+    setBefore(taken ? count.current : Infinity);
+    // The engine sends one of a screen that stands still only every 5 seconds.
+    if (taken) source.renewPicture().catch(() => undefined);
+  }, [source, taken]);
 
   useEffect(() => source.onEvent((e) => e.t === 'focus' && setKind(e.kind)), [source]);
 
