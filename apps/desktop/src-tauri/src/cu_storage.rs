@@ -84,6 +84,13 @@ impl Deref for Checked {
     }
 }
 
+#[cfg(test)]
+impl From<Storage> for Checked {
+    fn from(storage: Storage) -> Self {
+        Self(storage)
+    }
+}
+
 impl Storage {
     /// The shared folder, for the copy; nothing while it is off. `others` are those of the other phones. Not for the main
     /// thread.

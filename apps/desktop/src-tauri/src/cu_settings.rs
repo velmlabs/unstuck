@@ -269,14 +269,16 @@ struct EngineSettings<'a> {
     files: Option<EngineFiles<'a>>,
     planner: &'a ModelRef,
     decider: ModelRef,
-    memory: EngineMemory,
+    memory: Off,
+    keep: Off,
     rules: EngineRules<'a>,
 }
 
-/// The engine would keep notes about what worked in an app, in the folder with the logs, and pay the planner to write
-/// them. Without memory it uses no lessons either.
+/// `memory`: the engine would keep notes about what worked in an app, in the folder with the logs, and pay the planner to
+/// write them. Without memory it uses no lessons either. `keep`: it would keep pictures and recordings of the screen, and
+/// what was in posts, when a goal asks for that. The page does not say so, and has no place to see or delete them.
 #[derive(Serialize)]
-struct EngineMemory {
+struct Off {
     off: bool,
 }
 
@@ -312,6 +314,9 @@ struct EngineRules<'a> {
     apps: &'a [String],
     max_steps: u32,
     max_dollars: f64,
+    /// The engine reads those of the ticked apps unless this is `false`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notifications: Option<bool>,
 }
 
 /// Writes the engine's settings file and returns where it is. `platform` is a name as in `std::env::consts::OS`; the
@@ -479,11 +484,14 @@ fn engine_settings(
             price_out: None,
             ..settings.quick.clone()
         },
-        memory: EngineMemory { off: true },
+        memory: Off { off: true },
+        keep: Off { off: true },
         rules: EngineRules {
             apps,
             max_steps: settings.max_steps,
             max_dollars: settings.max_dollars,
+            // The text that the person agreed to says it for phones only.
+            notifications: matches!(target, Target::Here).then_some(false),
         },
     })
     .map_err(|e| e.to_string())
@@ -849,6 +857,7 @@ pub(crate) mod tests {
     use tauri::async_runtime::block_on;
 
     use crate::cu_link::tests::has_node;
+    use crate::cu_storage::{Shared, Storage};
     use crate::test_app::{stand_in, until, TestApp};
 
     /// A folder of its own that goes away with the test.
@@ -903,14 +912,111 @@ pub(crate) mod tests {
             rules.remove("apps");
             rules.remove("links");
         }
-        nothing_is_remembered(&mut ours);
+        nothing_is_kept(&mut ours);
+        // What the person agreed to for this computer says nothing of notifications.
+        let rules = ours["rules"].as_table_mut().unwrap();
+        assert_eq!(rules.remove("notifications"), Some(false.into()));
         assert_eq!(ours, example);
     }
 
-    /// The engine keeps notes about earlier goals unless it is told not to.
-    pub(crate) fn nothing_is_remembered(ours: &mut toml::Table) {
-        let memory = ours.remove("memory").expect("on without this");
-        assert_eq!(memory["off"].as_bool(), Some(true));
+    /// The engine keeps notes about earlier goals, and pictures and recordings of the screen, unless it is told not to.
+    pub(crate) fn nothing_is_kept(ours: &mut toml::Table) {
+        for part in ["memory", "keep"] {
+            let part = ours.remove(part).expect("on without this");
+            assert_eq!(part, toml::Value::Table(toml::toml! { off = true }));
+        }
+    }
+
+    /// Each way to write settings of an engine, with the settings that it wrote.
+    fn all_written(settings: &CuSettings, dir: &Path) -> Vec<(&'static str, String)> {
+        let driver = dir.join("driver.jar");
+        let phone = Target::Phone {
+            serial: "SERIAL1",
+            driver: &driver,
+        };
+        let shared = Shared {
+            on: true,
+            parent: dir.join("shared"),
+            on_phone: "Unstuck".into(),
+        };
+        let with = |shared, media: &[PathBuf]| {
+            Checked::from(Storage {
+                shared,
+                media: media.to_vec(),
+            })
+        };
+        let (none, media) = (with(None, &[]), with(None, &[dir.join("photos")]));
+        let shares = with(Some(shared), &[]);
+        let of = |name: &str| dir.join(name);
+        let (copy, _) = write_copy_settings(settings, &of("copy"), &phone, &shares)
+            .unwrap()
+            .unwrap();
+        [
+            (
+                "here",
+                write_plan6_toml(settings, dir, std::env::consts::OS).unwrap(),
+            ),
+            (
+                "phone",
+                write_engine_settings(settings, &of("a"), &phone, &none).unwrap(),
+            ),
+            (
+                "media",
+                write_engine_settings(settings, &of("b"), &phone, &media).unwrap(),
+            ),
+            ("copy", copy),
+        ]
+        .map(|(name, file)| (name, std::fs::read_to_string(file).unwrap()))
+        .into()
+    }
+
+    #[test]
+    fn no_engine_keeps_pictures_and_only_phones_have_their_notifications_read() {
+        let folder = Folder::new("all files");
+        for settings in [on(&["TextEdit"]), on(&[]), CuSettings::default()] {
+            for (name, text) in all_written(&settings, &folder.0) {
+                let mut read: toml::Table = text.parse().unwrap();
+                nothing_is_kept(&mut read);
+                let notifications = read["rules"].get("notifications");
+                let off = toml::Value::Boolean(false);
+                assert_eq!(notifications, (name == "here").then_some(&off), "{name}");
+                assert!(!read.contains_key("music"), "{name}");
+                assert!(!text.contains("for_others"), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_real_engine_reads_every_file() {
+        let Some(program) = crate::cu_devices::tests::real_engine() else {
+            return;
+        };
+        let folder = Folder::new("real");
+        for (name, text) in all_written(&on(&["TextEdit"]), &folder.0) {
+            let file = folder.0.join("read.toml");
+            std::fs::write(&file, text).unwrap();
+            let mut plan6 = std::process::Command::new(&program);
+            plan6.arg("--config").arg(file).arg("unfinished");
+            let read = plan6.output().unwrap();
+            assert!(read.status.success(), "{name}: {read:?}");
+        }
+    }
+
+    #[test]
+    fn the_file_of_an_older_version_is_written_anew_at_the_start() {
+        let folder = Folder::new("older");
+        let file = engine_dir(&folder.0, HERE).join(ENGINE_FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let older = "[memory]\noff = true\n[rules]\napps = [\"TextEdit\"]\n";
+        std::fs::write(&file, older).unwrap();
+        save(&on(&["TextEdit"]), &folder.0).unwrap();
+        let manager = ComputerUseManager::new();
+        let (result, started) = try_change(&load(&folder.0), &folder.0, Some("plan6"), &manager);
+        assert_eq!(result, Ok(()));
+        assert_eq!(started.unwrap().args[1], file.to_str().unwrap());
+        let mut read: toml::Table = std::fs::read_to_string(file).unwrap().parse().unwrap();
+        nothing_is_kept(&mut read);
+        assert_eq!(read["rules"]["notifications"].as_bool(), Some(false));
     }
 
     #[test]

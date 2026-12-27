@@ -1511,6 +1511,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_file_of_an_older_version_is_written_anew_before_the_engine_starts() {
+        let folder = Folder::agreed("older");
+        let id = folder.add("emulator-5554", "Phone").unwrap();
+        let older = "[memory]\noff = true\n[rules]\napps = [\"Chat\"]\n";
+        std::fs::write(folder.of(&id).join("plan6.toml"), older).unwrap();
+        let phone = Phones::load(&folder.0).unwrap();
+        folder.prepare(phone.get(&id).unwrap()).unwrap();
+        let mut read = folder.toml(&id);
+        crate::cu_settings::tests::nothing_is_kept(&mut read);
+        // The text for phones names the notifications.
+        assert_eq!(read["rules"].get("notifications"), None);
+    }
+
+    #[test]
     fn the_settings_of_a_phone_have_the_fields_of_the_example() {
         let folder = Folder::agreed("example");
         let id = folder.add("emulator-5554", "Phone").unwrap();
@@ -1526,7 +1540,7 @@ pub(crate) mod tests {
             rules.remove("apps");
             rules.remove("links");
         }
-        crate::cu_settings::tests::nothing_is_remembered(&mut ours);
+        crate::cu_settings::tests::nothing_is_kept(&mut ours);
         assert_eq!(ours, example);
     }
 
