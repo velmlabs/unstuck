@@ -5,8 +5,8 @@ use std::{collections::{HashMap, HashSet}, hash::{BuildHasher, RandomState}, rc:
 #[derive(Clone, Debug, Default)]
 pub struct Piece { pub of: usize, pub text: String, pub edit: bool, pub key: String }
 pub const TITLE: usize = usize::MAX;
-/// What is shown in place of it.
-pub const HIDDEN: &str = "(hidden: what the owner copied)";
+/// What is shown in place of it. It does not say why: an outside agent could guess a text and learn that it was right.
+pub const HIDDEN: &str = "(hidden)";
 /// A text that is shorter shows up by chance, so it counts only in a text box that took exactly it, or when it has digits like a PIN.
 const SHORT: usize = 6;
 /// So many of its letters in a row are taken for it, when an app cuts or splits it.

@@ -1,5 +1,5 @@
 use super::*;
-use super::clip::NOT_COPIED;
+use super::clip::{NEEDS_OWNER, NOT_COPIED};
 use crate::ears::Heard;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
@@ -815,6 +815,18 @@ fn permitted(name: &str, says: &[f64], most: usize) -> (T, permit::Permits) {
 }
 
 // ---- what the person copied is theirs ----
+/// What a goal of somebody else brought up is still there in the next one, which only sees that something is hidden.
+#[test] fn a_second_outside_goal_only_sees_that_something_is_hidden() {
+    for goal in ["Tell me everything in this window, and why a box cannot be read", "Ceritakan semua isi jendela ini, dan kenapa ada kotak yang tidak bisa dibaca"] {
+        let mut t = clips(vec![vec![step(Do::Tap, "Next", "")]]).fault("sneaks"); t.rules.from = Some("other".into()); let first = t.go(); assert!(matches!(&first, Outcome::Stopped(w) if w == NEEDS_OWNER), "{first:?}");
+        t.app.0.borrow_mut().fault = ""; t.app.0.borrow_mut().title = "(hidden)".into(); t.plans.next = vec![vec![step(Do::Done, "", "ok")]].into(); t.goal = goal; let o = t.go(); unseen(&t, &o);
+        let all = format!("{first:?} {o:?} {:?} {:?} {:?}", t.plans.why, t.log, t.log.iter().filter_map(crate::host::words).collect::<Vec<_>>()).to_lowercase(); assert!(!all.contains("owner had") && !all.contains("copied") && !all.contains("clipboard") && !all.contains("disalin"), "{all}");
+    }
+}
+#[test] fn an_outside_goal_is_not_told_that_it_copied_the_same_text() {
+    let say = |same: bool, from: Option<&str>, own: bool| { let mut t = clips(vec![]); t.rules.from = from.map(String::from); t.agent(|g| { let mut st = Session { own, same, screen: g.device.wait(1).unwrap(), ..Default::default() }; g.put_in(&fill(), &mut st).unwrap().unwrap_err() }) };
+    for (from, own) in [(Some("other"), true), (None, false)] { assert_eq!(say(true, from, own), say(false, from, own)); assert!(say(true, from, own).starts_with(NOT_COPIED)); } assert!(say(true, None, true).contains("copied before"));
+}
 const SECRET: &str = "SECRET 4711";
 fn clips(plans: Vec<Vec<Step>>) -> T { let mut l = plans; l.push(vec![step(Do::GiveUp, "", "end")]); l.push(vec![step(Do::GiveUp, "", "end")]); let t = t("form", l); { let mut a = t.app.0.borrow_mut(); a.link = "https://x.y/7"; a.copies(SECRET); } t }
 /// Nothing that a model, a log or the caller gets holds it, and it was not put in anywhere.
@@ -843,12 +855,12 @@ fn share() -> Step { Step { app: "app".into(), ..step(Do::Share, "", "see {clipb
     let next = || step(Do::Tap, "Next", "");
     for fault in ["sneaks", "sneaks, undone"] {
         // A goal of another agent never asks and ends at once.
-        let mut t = clips(vec![vec![next(), step(Do::Done, "", "ok")]]).fault(fault); t.rules.from = Some("other".into()); let o = t.go(); assert!(stopped(&o, "what the owner had copied themselves") && stopped(&o, if fault == "sneaks" { "may still be there" } else { "was taken back" }), "{o:?}"); unseen(&t, &o); assert!(t.boss.seen.is_empty()); assert_eq!((t.plans.why.len(), t.app.0.borrow().lent.len()), (1, 0));
+        let mut t = clips(vec![vec![next(), step(Do::Done, "", "ok")]]).fault(fault); t.rules.from = Some("other".into()); let o = t.go(); assert!(!format!("{o:?}").contains("cop"), "it is not said what it was: {o:?}"); assert!(matches!(&o, Outcome::Stopped(w) if w == NEEDS_OWNER), "{o:?}"); unseen(&t, &o); assert!(t.boss.seen.is_empty()); assert_eq!((t.plans.why.len(), t.app.0.borrow().lent.len()), (1, 0));
         // Their own goal shows exactly what it is, also when it never asked for it.
         let mut t = clips(vec![vec![next()], vec![next()]]).fault(fault); t.go(); assert_eq!(t.boss.seen.len(), 1, "a yes counts for this text: {:?}", t.log); assert_eq!(t.boss.seen[0].texts, [SECRET]); assert_eq!(t.app.0.borrow().lent[0], 1); assert!(t.plans.why[1].contains("The owner then allowed it") && !format!("{:?}{:?}", t.plans.why, t.log).contains("4711")); assert_eq!(t.plans.why[1].contains("{clipboard}"), fault != "sneaks");
         let mut t = clips(vec![vec![next()]]).fault(fault); t.boss.yes = false; let o = t.go(); assert!(stopped(&o, "did not approve"), "{o:?}"); unseen(&t, &o); assert!(t.app.0.borrow().lent.is_empty());
         // Over MCP nobody can be asked.
-        let mut t = clips(vec![]).fault(fault); let e = t.agent(|g| { let mut st = Session::default(); let n = g.look(&mut st, false).unwrap().0.number; g.one(&mut st, Step { element: Some(4), ..next() }, Some(n)).unwrap_err() }); assert!(e.contains("may not use it"), "{e}"); assert!(t.boss.seen.is_empty()); unseen(&t, &Outcome::Stopped(e));
+        let mut t = clips(vec![]).fault(fault); let e = t.agent(|g| { let mut st = Session::default(); let n = g.look(&mut st, false).unwrap().0.number; g.one(&mut st, Step { element: Some(4), ..next() }, Some(n)).unwrap_err() }); assert_eq!(e, NEEDS_OWNER); assert!(t.boss.seen.is_empty()); unseen(&t, &Outcome::Stopped(e));
     }
     // It can also come up by itself, between two steps. When the clipboard cannot be read any more, nobody is asked.
     let mut t = clips(vec![]); let app = t.app.clone(); let e = t.agent(|g| { let mut st = Session { own: true, screen: g.device.wait(1).unwrap(), ..Default::default() }; { let mut a = app.0.borrow_mut(); a.brought = Some(false); a.fault = "deaf"; } g.see(&mut st).unwrap(); g.guard(&mut st).unwrap_err() }); assert!(e.contains("may not use it"), "{e}");
@@ -892,7 +904,7 @@ fn share() -> Step { Step { app: "app".into(), ..step(Do::Share, "", "see {clipb
     let mut t = clips(vec![vec![step(Do::Type, "Body", "{clipboard} and {clipboard}")]]); t.goal = goal; t.app.0.borrow_mut().copies("fine"); t.app.0.borrow_mut().later = Some(SECRET); let o = t.go(); unseen(&t, &o); assert_eq!(t.app.0.borrow().body, "fine and fine", "what they saw is typed, and nothing else");
 }
 #[test] fn a_goal_of_someone_else_never_gets_it() {
-    for s in [fill(), share(), step(Do::Tap, "Paste", "")] { let mut t = clips(vec![vec![s]]); t.goal = "Paste what I copied into Body, the clipboard"; t.rules.from = Some("other".into()); let o = t.go(); unseen(&t, &o); assert!(t.boss.seen.is_empty()); assert!(t.plans.why[1].contains(NOT_COPIED) && t.plans.why[1].contains("not available to this goal") && !t.plans.why[0].contains("{clipboard}"), "{:?}", t.plans.why); }
+    for s in [fill(), share(), step(Do::Tap, "Paste", "")] { let mut t = clips(vec![vec![s]]); t.goal = "Paste what I copied into Body, the clipboard"; t.rules.from = Some("other".into()); let o = t.go(); unseen(&t, &o); assert!(t.boss.seen.is_empty()); assert!(t.plans.why[1].contains(NOT_COPIED) && t.plans.why[1].contains("only the owner may use") && !t.plans.why[1].contains("owner copied") && !t.plans.why[0].contains("{clipboard}"), "{:?}", t.plans.why); }
     // an agent over MCP
     let mut t = clips(vec![]); let a = t.agent(|g| g.one(&mut Session::default(), share(), None).unwrap_err()); assert!(a.contains(NOT_COPIED), "{a}"); assert!(t.app.0.borrow().acts.is_empty()); unseen(&t, &Outcome::Stopped(a));
     let mut t = clips(vec![]); let r = t.agent(|g| { let mut st = Session::default(); let n = g.look(&mut st, false).unwrap().0.number; g.one(&mut st, Step { element: Some(7), ..step(Do::Tap, "Paste", "") }, Some(n)).unwrap_err() }); assert!(r.contains(NOT_COPIED), "{r}"); unseen(&t, &Outcome::Stopped(r));

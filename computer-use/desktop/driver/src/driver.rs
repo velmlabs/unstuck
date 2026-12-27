@@ -183,7 +183,7 @@ impl<D: Desk> Driver<D> {
             "look" if q["whole"] == true => self.whole(q["shot"] == true),
             "look" => { self.look()?; self.reply(q) }
             "wait" => { let ok = self.settle(q["ms"].as_u64().unwrap_or(6000))?; let mut r = self.reply(q)?; r["settled"] = json!(ok); Ok(r) }
-            "text" => { let i = self.item(q)?; if i.password { return no("password", "passwords are never read"); } if i.hidden { return no("theirs", "it holds what the owner copied"); } Ok(json!({"text": if i.edit { self.desk.read(&i.handle)? } else if i.text.is_empty() || i.label.is_empty() { i.text } else { i.label }})) }
+            "text" => { let i = self.item(q)?; if i.password { return no("password", "passwords are never read"); } if i.hidden { return no("theirs", "it is hidden"); } Ok(json!({"text": if i.edit { self.desk.read(&i.handle)? } else if i.text.is_empty() || i.label.is_empty() { i.text } else { i.label }})) }
             "act" => self.act(q),
             "apps" => { self.apps = self.desk.apps(); let mut l: Vec<String> = self.apps.iter().map(|a| a.names[0].clone()).collect(); for w in self.desk.windows()? { l.push(called(&self.apps, &w.class)); } l.retain(|n| !n.is_empty() && n != "dunst" /* it only shows the messages of others */); l.sort_by_key(|n| n.to_lowercase()); l.dedup(); Ok(json!({"apps": l})) }
             "clip" => self.clip(q),

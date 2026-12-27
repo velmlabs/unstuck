@@ -6,7 +6,8 @@ import java.util.*;
 final class Guard {
     /** Something the screen says. `of` is the element it belongs to. `key` tells a text box from others, whatever is in it. */
     static final class Piece { final int of; final String text, key; final boolean edit; Piece(int of, String text, boolean edit, String key) { this.of = of; this.text = text; this.edit = edit; this.key = key; } }
-    static final String HIDDEN = "(hidden: what the owner copied)";
+    /** It does not say why: an outside agent could guess a text and learn that it was right. */
+    static final String HIDDEN = "(hidden)";
     /** A text that is shorter shows up by chance, so it counts only in a text box that took exactly it, or when it has digits like a PIN. */
     static final int SHORT = 6;
     /** So many of its letters in a row are taken for it, when an app cuts or splits it. */

@@ -106,7 +106,7 @@ def test_what_a_clipboard_manager_takes_over_is_not_ours(d):
 def test_a_long_text_is_read_whole(d): start(d=d); t = "line of text\n"; p = person(t, times=60000); t *= 60000; r = d.ask("clip"); assert r.get("text") == t, r.get("error") or len(r["text"]); p.kill()
 def test_what_the_person_copied_stays_hidden_when_a_step_pastes_it(d):
     start(d=d); p = person("the PIN is 4711"); n = d.ask("clip")["number"]; d.on("type", "Title", text="Dear Ana"); d.on("tap", "Title"); t = time.time(); r = d.act("keys", keys="ctrl+v"); print(f"      a paste that was taken back took {time.time() - t:.2f} s")
-    assert r["screen"]["theirs"] and r["screen"].get("undone") is True and "4711" not in json.dumps(r), r; assert find(r["screen"], "Title")["text"] == "Dear Ana"; assert "4711" not in json.dumps(d.look()); d.ask("forget"); assert "theirs" not in d.look()
+    assert "(hidden: " not in json.dumps(r); assert r["screen"]["theirs"] and r["screen"].get("undone") is True and "4711" not in json.dumps(r), r; assert find(r["screen"], "Title")["text"] == "Dear Ana"; assert "4711" not in json.dumps(d.look()); d.ask("forget"); assert "theirs" not in d.look()
     r = d.act("keys", keys="ctrl+v", paste=n); assert "4711" in json.dumps(r) and "theirs" not in r["screen"], "a paste that was allowed is shown"
     d.ask("again"); s = d.look(); assert "4711" not in json.dumps(s) and "theirs" not in s, "a new driver after a break hides it"; p.kill()
 def test_shortcuts(d): start(d=d); d.on("type", "Title", text="By key"); r = d.act("keys", keys="ctrl+s"); assert "error" not in r, r; assert event("save")["title"] == "By key"; r = d.act("keys", keys="hyper+x"); assert r["error"] == "failed", r

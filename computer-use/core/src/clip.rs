@@ -9,6 +9,9 @@ const EMPTY: &str = "The clipboard holds no text that may be used.";
 /// Also what an earlier goal copied: nobody can say more about it than this.
 pub(crate) const THEIRS: &str = "you copied this yourself, or another app did; the agent did not copy it for this goal";
 
+/// How a goal of somebody else ends when it touched what the person copied. It does not say what that was.
+pub(super) const NEEDS_OWNER: &str = "This task needed something that only the owner may use, so it ended here.";
+
 impl Agent<'_> {
     /// Fills in {copied} and {clipboard}. The inner error is for the planner and never holds what was copied.
     pub(super) fn put_in(&mut self, step: &Step, st: &mut Session) -> Res<Result<Option<String>, String>> {
@@ -29,15 +32,17 @@ impl Agent<'_> {
         if let Some(t) = &clip { st.put = short(t); let l = format!("used what was copied: \"{}\"", st.put); if !st.done.contains(&l) { st.done.push(l); } }
         Ok(draft::paste(&step.text, &st.copied, &mut || clip.clone().ok_or(NOT_COPIED.into())))
     }
+    /// A goal or step of somebody else. It is not told what the person copied, nor that a text is the same.
+    fn outside(&self, st: &Session) -> bool { !st.own || self.rules.from.is_some() }
     /// What the agent's own step copied, if it is still there.
     fn mine(&mut self, st: &Session) -> Res<Result<Clip, String>> {
-        let Some(n) = st.ours else { return Ok(Err(if st.same { SAME } else { NOT_COPIED }.into())) };
+        let Some(n) = st.ours else { return Ok(Err(if self.outside(st) { format!("{NOT_COPIED} If the text stands on the screen, take it with `copy` and {{copied}} instead.") } else { if st.same { SAME } else { NOT_COPIED }.into() })) };
         match self.device.clip(Some(n)) { Ok(c) => Ok(Ok(c)), Err(DeviceError::Refused { code, .. }) if code == "password" => Ok(Err("What was copied is marked as secret, so it is not used.".into())), Err(DeviceError::Refused { .. }) => Ok(Err(NOT_COPIED.into())), Err(e) => Err(lost(e)) }
     }
     /// Only for the person's own goal, and only when it clearly asks for it.
-    fn theirs_may_be_asked(&self, st: &Session) -> bool { st.own && self.rules.from.is_none() && rules::asks_for_copied(&st.goal) }
+    fn theirs_may_be_asked(&self, st: &Session) -> bool { !self.outside(st) && rules::asks_for_copied(&st.goal) }
     /// Another text in its place would not be what the goal wants.
-    fn unhelpful(&self, w: String, st: &Session) -> String { if rules::asks_for_copied(&st.goal) { format!("{w} What the owner copied themselves is not available to this goal. If the goal means that, `give_up` and say so; do not put something else in its place.") } else { w } }
+    fn unhelpful(&self, w: String, st: &Session) -> String { if !rules::asks_for_copied(&st.goal) { w } else if self.outside(st) { format!("{w} If the goal means something else, that is something that only the owner may use: `give_up` and say just that; do not put something else in its place.") } else { format!("{w} What the owner copied themselves is not available to this goal. If the goal means that, `give_up` and say so; do not put something else in its place.") } }
     /// For the plan of a goal that may ask for it.
     pub(super) fn theirs_hint(&self, st: &Session) -> &'static str { if self.theirs_may_be_asked(st) { " What the owner copied themselves is {clipboard}: put it in with `type` or `share`, they are asked then. Press no copy button before that, it would replace their text." } else { "" } }
     /// Before a step that would paste. Notes in `st.pasting` what it may paste. An error for the planner when it may not.
@@ -54,8 +59,8 @@ impl Agent<'_> {
     /// A step put on the screen what the person had copied, without anyone knowing before that it would. The device hides it. Ends the goal, or asks them if it is their own.
     pub(super) fn brought_up(&mut self, st: &mut Session) -> Res<Next> {
         let undone = st.screen.undone; self.note(json!({"theirs_shown": true, "taken_back": undone})); let what = format!("a step put in what the owner had copied themselves{}", if undone { "; it was taken back" } else { "; it may still be there" });
-        let c = if st.own && self.rules.from.is_none() { match self.device.clip(None) { Ok(c) => Some(c), Err(DeviceError::Refused { .. }) => None, Err(e) => return Err(lost(e)) } } else { None };
-        let Some(c) = c else { self.device.forget_clip().map_err(lost)?; st.ours = None; return Err(format!("{what}. This task may not use it, so it ended here")); };
+        let c = if !self.outside(st) { match self.device.clip(None) { Ok(c) => Some(c), Err(DeviceError::Refused { .. }) => None, Err(e) => return Err(lost(e)) } } else { None };
+        let Some(c) = c else { self.device.forget_clip().map_err(lost)?; st.ours = None; return Err(if self.outside(st) { NEEDS_OWNER.into() } else { format!("{what}. This task may not use it, so it ended here") }); };
         if st.lent.as_ref() != Some(&c.text) {
             let (action, reasons) = (format!("use what you copied; a step put it in, {}", if undone { "and that was taken back" } else { "and it may still be there" }), vec![THEIRS.to_string()]); self.note(json!({"asking_owner": action, "reasons": reasons}));
             if !self.owner.approve(&Approval { action: action.clone(), app: self.rules.place(&st.screen.app), reasons, texts: vec![c.text.clone()], warnings: vec![], shot: None, always: None }) { let w = if self.owner.unanswered() { "nobody answered" } else { "the owner did not approve" }; self.device.forget_clip().map_err(lost)?; return Err(format!("{w}: {action}")); }

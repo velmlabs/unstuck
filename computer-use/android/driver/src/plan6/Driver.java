@@ -135,7 +135,7 @@ public final class Driver {
         switch (q.getString("cmd")) {
             case "look": { look(); return reply(q); }
             case "wait": { boolean ok = settle(q.optLong("ms", 6000)); return reply(q).put("settled", ok); }
-            case "text": { Item i = item(q); if (i.password) throw new Refused("password", "passwords are never read"); if (i.hidden) throw new Refused("theirs", "it holds what the owner copied"); return new JSONObject().put("text", str(i.node.getText())); }
+            case "text": { Item i = item(q); if (i.password) throw new Refused("password", "passwords are never read"); if (i.hidden) throw new Refused("theirs", "it is hidden"); return new JSONObject().put("text", str(i.node.getText())); }
             case "listen": if (q.has("i")) return hear(q); return Ear.listen(Math.max(500, Math.min(20000, q.optInt("ms", 10000))), true);
             case "camera": return new JSONObject().put("ms", Camera.show(q.has("file") ? q.getString("file") : null));
             case "film": return film(Math.max(500, Math.min(20000, q.optInt("ms", 3000))), Math.max(300, q.optInt("every", 1000)));

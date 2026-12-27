@@ -258,7 +258,7 @@ def test_what_the_person_copied_stays_hidden_when_a_step_brings_it_up(p):
         s = r["screen"]; assert s.get("theirs") is True, r; l = [e for e in s["elements"] if "4711" in json.dumps(e) and e.get("hint") != "Own"]; assert not l, l
         if undone is not None: assert s.get("undone", False) is undone, [e for e in s["elements"] if e.get("edit")]
     before = p.ask("look", shot=True); t = time.time(); r = tap(text="Insert"); print(f"      a tap that pasted took {time.time() - t:.2f} s"); clean(r, True); assert find(r["screen"], hint="Box")["text"].strip() == "Dear", "taken back"; p.ask("forget")
-    hide(); r = tap(text="Show"); clean(r, False); shown = [e for e in r["screen"]["elements"] if e.get("text") == "(hidden: what the owner copied)"]; assert shown, r; k = shown[-1]
+    hide(); r = tap(text="Show"); clean(r, False); shown = [e for e in r["screen"]["elements"] if e.get("text") == "(hidden)"]; assert shown, r; k = shown[-1]
     assert p.ask("text", i=k["i"], screen=r["screen"]["number"])["error"] == "theirs"; a, b = (p.ask("look", shot=True, most=4096, whole=w)["shot"] for w in (False, True)); assert differ(a, b), "grey in the picture for the agent"
     p.ask("forget"); s = p.look(); assert not s.get("theirs") and any("hidden" in e.get("text", "") for e in s["elements"]), "the next goal does not see it either"
     tap(text="Clear"); r = tap(text="Late"); assert not r["screen"].get("theirs"); time.sleep(3); clean({"screen": p.look()})

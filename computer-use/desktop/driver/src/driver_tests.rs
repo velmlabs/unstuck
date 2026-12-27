@@ -345,7 +345,7 @@ fn pasted(t: &str, edit: bool, change: impl Fn(&mut World)) -> (Fake, Driver<Fak
     // Undo does nothing here, so the text is put back; in a long text that could lose its look.
     let (f, _, r) = pasted("the PIN is 4711", true, |w| w.firm = true); assert_eq!((r.unwrap()["screen"]["undone"] == true, f.0.borrow().nodes[2].value.as_str()), (true, "Dear Ana "));
     let (f, mut d, r) = pasted("the PIN is 4711", true, |w| { w.firm = true; w.nodes[2].role = "TextArea"; w.wins[0].title = "the PIN is 4711 - Notes".into(); }); let r = r.unwrap(); assert!(r["screen"]["undone"].is_null() && f.0.borrow().nodes[2].value.contains("4711")); assert!(!r.to_string().contains("4711"));
-    let l = go(&mut d, json!({"cmd": "look", "shot": true})).unwrap(); assert_eq!((&l["screen"]["title"], l["screen"]["theirs"] == true), (&json!(HIDDEN), true), "until somebody dealt with it"); assert_eq!(go(&mut d, json!({"cmd": "text", "i": 1, "screen": l["screen"]["number"]})), Err("theirs")); go(&mut d, json!({"cmd": "forget"})).unwrap();
+    assert_eq!(HIDDEN, "(hidden)", "an outside agent must not learn what it is"); let l = go(&mut d, json!({"cmd": "look", "shot": true})).unwrap(); assert_eq!((&l["screen"]["title"], l["screen"]["theirs"] == true), (&json!(HIDDEN), true), "until somebody dealt with it"); assert_eq!(go(&mut d, json!({"cmd": "text", "i": 1, "screen": l["screen"]["number"]})), Err("theirs")); go(&mut d, json!({"cmd": "forget"})).unwrap();
     let l = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(!l.to_string().contains("4711") && l["screen"]["theirs"].is_null(), "the next goal does not see it either");
 }
 #[test] fn a_picture_hides_it_too() {
