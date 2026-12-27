@@ -1,0 +1,59 @@
+use super::*;
+use crate::{ears::{Heard, Said}, files::{End, Keep}, owner::Approval};
+use std::{path::PathBuf, process::{Command, Stdio}};
+
+/// A list with two circles. A tap opens stories that are over after `lasts` looks. What it records is four seconds of red, then four of green.
+#[derive(Default)] struct Phone { dir: PathBuf, open: Option<usize>, looks: usize, lasts: usize, tape: bool, acts: Vec<String>, bank: bool, n: u64, film: usize, slide: u8, covered: bool }
+fn el(i: usize, text: &str, y: i32) -> Element { Element { i, kind: "TextView".into(), text: text.into(), tap: true, area: [0, y, 200, y + 80], ..Default::default() } }
+fn picture(c: [u8; 3]) -> Shot { use base64::Engine; let mut p = image::RgbImage::from_pixel(200, 400, image::Rgb(c)); for x in 0..200 { for y in 0..100 { p.put_pixel(x, y, image::Rgb([255; 3])); } } let mut j = vec![]; image::codecs::jpeg::JpegEncoder::new(&mut j).encode_image(&p).unwrap(); Shot { jpeg: base64::engine::general_purpose::STANDARD.encode(j), size: [200, 400] } }
+impl Phone {
+    fn screen(&self) -> Screen {
+        let (app, v) = if self.bank { ("bank", vec![el(1, "Balance 99", 0)]) } else if let Some(k) = self.open { ("app", vec![el(1, ["kopi 2 h", "kopi 1 h", "kopi 1 h", "kopi 1 h"][k.min(3)], 0), el(2, ["LATTE", "20% OFF", "20% OFF", "20% OFF"][k.min(3)], 90)]) } else { ("app", vec![el(1, "Story of kopi", 0), el(2, "Your story", 90), el(3, "Feed", 180), Element { kind: "ImageView".into(), label: format!("Photo {}", self.slide), area: [0, 300, 600, 1050], ..el(4, "", 300) }, el(5, "Two days ago", 1060)]) };
+        Screen { number: self.n, app: app.into(), size: [600, 1200], elements: v, ..Default::default() }
+    }
+}
+impl Device for Phone {
+    fn look(&mut self, _: bool) -> Result<(Screen, Option<Shot>), DeviceError> { if let Some(k) = self.open { self.looks += 1; self.n += 1; self.open = if self.looks >= self.lasts { None } else { Some(k + 1) }; } Ok((self.screen(), Some(picture([0, 0, self.slide * 80])))) }
+    fn wait(&mut self, _: u64) -> Result<Screen, DeviceError> { Ok(self.screen()) } fn text(&mut self, _: usize, _: u64) -> Result<String, DeviceError> { unreachable!() }
+    fn act(&mut self, a: &Act, _: u64, _: bool) -> Result<Acted, DeviceError> { let b = self.n; self.acts.push(format!("{a:?}")); match a { Act::Tap { i: 1 } if self.open.is_none() => { self.open = Some(0); self.n += 1; } Act::Key { .. } => { self.open = None; self.n += 1; } Act::Scroll { i: Some(_), .. } => { self.slide = (self.slide + 1).min(2); self.n += 1; } _ => {} } Ok(Acted { screen: self.screen(), changed: self.n != b, typed: None, copied: None, same: false }) }
+    fn film(&mut self, ms: u64, _: u64, _: bool) -> Result<Film, DeviceError> { assert!(self.tape || ms < 5000, "it is recorded while it is watched"); self.film += 1; Ok(Film { shots: vec![], sound: None }) }
+    fn snap(&mut self) -> Result<(Screen, Option<Shot>), DeviceError> { Ok((self.screen(), Some(picture([0, 0, self.slide * 80])))) }
+    fn tape(&mut self, _: u64, _: bool) -> Result<(), DeviceError> { self.tape = true; Ok(()) } fn untape(&mut self) { self.tape = false; }
+    fn taped(&mut self) -> Result<Tape, DeviceError> { assert!(std::mem::take(&mut self.tape)); let f = self.dir.join("phone/plan6-lent-tape.mp4"); assert!(Command::new("ffmpeg").args("-v error -y -f lavfi -i color=red:s=200x400:d=4 -f lavfi -i color=lime:s=200x400:d=4 -f lavfi -i sine=440:d=8 -filter_complex [0:v][1:v]concat=n=2 -pix_fmt yuv420p".split(' ')).arg(&f).status().unwrap().success()); Ok(Tape { file: f.display().to_string(), ms: 8000, peak: 0.5, covered: self.covered, ..Default::default() }) }
+}
+struct Nobody; impl Owner for Nobody { fn approve(&mut self, a: &Approval) -> bool { panic!("{a:?}") } fn hand_over(&mut self, _: &str, _: &mut dyn Device) -> Result<bool, String> { unreachable!() } fn ask(&mut self, _: &str) -> Option<String> { unreachable!() } }
+struct Eyes(Vec<Value>, Vec<(String, usize)>); impl Planner for Eyes { fn plan(&mut self, _: &Situation) -> Result<Vec<Step>, String> { unreachable!() } fn answer(&mut self, t: &Task) -> Result<Value, String> { self.1.push((t.text.clone(), t.shots.len())); if self.0.is_empty() { Err("nothing".into()) } else { Ok(self.0.remove(0)) } } }
+struct Voice; impl Ears for Voice { fn theme(&self) -> &str { "" } fn long(&self) -> u64 { 1 } fn enough(&self) -> f64 { 0.5 } fn hear(&mut self, _: &str, _: &str) -> Result<Heard, String> { unreachable!() } fn said(&mut self, w: &str) -> Result<Said, String> { assert!(w.starts_with("UklGR"), "a WAV file"); Ok(Said { words: Some("twenty percent off".into()), music: 0.0 }) } }
+struct T { phone: Phone, eyes: Eyes, st: Session, rules: Rules, log: Vec<Value> } impl Drop for T { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.phone.dir); } }
+fn have() -> bool { let h = Command::new("ffmpeg").arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok(); if !h { eprintln!("ffmpeg is not here, so this was not tested"); } h }
+fn t(name: &str, says: Vec<Value>) -> T { let dir = std::env::temp_dir().join(format!("plan6 story {name} {}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); for d in ["phone", "kept"] { std::fs::create_dir_all(dir.join(d)).unwrap(); } let phone = Phone { dir: dir.clone(), lasts: 4, ..Default::default() }; T { st: Session { screen: phone.screen(), goal: "find offers".into(), ..Default::default() }, rules: Rules { apps: vec!["app".into()], keep: Some(Keep { dir: dir.join("kept"), end: Some(End::Here(dir.join("phone"))), sound: true, others: false }), ..Default::default() }, phone, eyes: Eyes(says, vec![]), log: vec![] } }
+impl T {
+    fn go(&mut self, s: Step) -> String { let log = &mut self.log; let mut a = Agent { rules: &self.rules, device: &mut self.phone, planner: &mut self.eyes, decider: None, ears: Some(&mut Voice), owner: &mut Nobody, log: &mut |v| log.push(v), memory: None, job: None, pause: Default::default() }; match a.watch(s, &mut self.st).unwrap() { Next::Replan(w) => w, _ => panic!() } }
+    fn stories(&mut self) -> String { self.go(Step { what: Do::Watch, to: "stories".into(), target: "Story of kopi".into(), element: Some(1), text: "the discount".into(), ..Default::default() }) }
+    fn listed(&self) -> Vec<Value> { std::fs::read_to_string(self.phone.dir.join("kept/sources.jsonl")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect() }
+}
+fn two() -> Value { json!({"stories": [{"author": "kopi", "from": 0, "to": 3.2, "about": "a latte", "caption": "LATTE"}, {"author": "kopi", "from": 3.2, "to": 9, "about": "twenty percent off", "caption": "30% OFF", "video": true, "audience": "few", "facts": [{"name": "discount", "value": "20%"}]}]}) }
+
+#[test] fn stories_are_recorded_and_told_apart_at_the_cut() {
+    if !have() { return; } let mut t = t("two", vec![two()]); let r = t.stories(); assert!(r.contains("2 posts were watched"), "{r}"); assert!(t.phone.open.is_none() && !t.phone.tape); let p = &t.st.posts; assert_eq!(p.len(), 2);
+    let f = p[0]["files"][0]["file"].as_str().unwrap(); assert!(f.ends_with("-stories-app.mp4") && t.phone.dir.join("kept").join(f).exists()); assert_eq!((&p[0]["files"][0]["from"], &p[0]["files"][0]["seconds"]), (&json!(0.0), &json!(4.0))); assert_eq!((&p[1]["files"][0]["from"], &p[1]["files"][0]["seconds"]), (&json!(4.0), &json!(4.0)), "the cut is where the picture changes");
+    assert_eq!((&p[0]["kind"], &p[1]["kind"], &p[1]["limited"], p[0]["limited"].is_null()), (&json!("photo"), &json!("video"), &json!(true), true)); assert_eq!((p[0]["caption_unsure"].is_null(), &p[1]["caption_unsure"], &p[1]["said"], &p[1]["number"]), (true, &json!(true), &json!("twenty percent off"), &json!(2)));
+    let (text, shots) = &t.eyes.1[0]; assert_eq!(*shots, 1); for w in ["8 s long", "the discount", "\"20% OFF\"", "0 to 4 s: twenty percent off", "changed at: 4.0 s"] { assert!(text.contains(w), "{w}: {text}"); } let l = t.listed(); assert_eq!((l.len(), &l[1]["limited"], &l[1]["author"], &l[1]["from"]), (2, &json!(true), &json!("kopi"), &json!(4.0))); assert!(!t.st.read[0].contains(f), "the planner needs no file names");
+}
+#[test] fn stories_that_cannot_be_kept_say_why() {
+    if !have() { return; } let mut a = t("cover", vec![two()]); a.phone.covered = true; assert!(a.stories().contains("a notification of the owner's")); assert!(a.st.posts.is_empty()); let mut b = t("shut", vec![]); let r = b.go(Step { what: Do::Watch, to: "stories".into(), target: "Feed".into(), element: Some(3), ..Default::default() }); assert!(r.contains("did not open") && !b.phone.tape, "{r}");
+    let mut c = t("blind", vec![]); assert!(c.stories().contains("could not be understood: nothing")); let mut d = t("empty", vec![json!({"stories": []})]); assert!(d.stories().contains("No story could be told apart")); d.rules.keep = None; assert!(d.stories().contains("switched off")); assert!(d.go(Step { what: Do::Watch, to: "keep".into(), ..Default::default() }).contains("switched off"));
+}
+#[test] fn what_only_contacts_see_is_marked() { for (a, want) in [("com.whatsapp", true), ("com.whatsapp.w4b", true), ("org.telegram.messenger", true), ("com.instagram.android", false), ("com.zhiliaoapp.musically", false), ("com.google.android.youtube", false)] { assert_eq!(among_friends(a), want, "{a}"); } }
+#[test] fn words_belong_to_their_own_story() { let mut j = vec![1.0; 79]; for k in [7, 9, 77] { j[k] = 60.0; } assert_eq!(pieces(&j, 0.5, 40.0), [(0.0, 4.0), (4.0, 16.0), (16.0, 28.0), (28.0, 40.0)]); assert_eq!(pieces(&[], 0.5, 2.0), [(0.0, 2.0)]); }
+#[test] fn a_cut_is_found_near_the_time_that_was_said() { let mut j = vec![1.0; 20]; j[7] = 60.0; j[15] = 50.0; assert_eq!(near(3.2, &j, 0.5), 4.0); assert_eq!(near(8.8, &j, 0.5), 8.0); assert_eq!(near(1.0, &j, 0.5), 1.0); assert_eq!(near(5.0, &[], 0.5), 5.0); }
+fn spot(more: Value) -> Value { let mut s = json!({"author": "kopi", "words": "", "known": false, "whole": true, "media": 4}); for (k, v) in more.as_object().unwrap() { s[k] = v.clone(); } json!({"posts": [s]}) }
+#[test] fn a_watched_video_is_kept_with_its_sound() {
+    if !have() { return; } let mut t = t("video", vec![spot(json!({"video": true})), json!({"author": "kopi", "handle": "@feed", "kind": "video", "about": "beans", "caption": "x"})]); t.go(Step { what: Do::Watch, to: "keep".into(), count: 1, ..Default::default() }); let p = &t.st.posts[0]; let f = &p["files"][0]; assert_eq!(t.phone.film, 4, "for the whole time, because nobody speaks");
+    assert_eq!((&f["crop"], &f["seconds"], &p["handle"], &p["silent"]), (&json!([0.0, 0.25, 1.0, 0.875]), &json!(8.0), &json!("feed"), &json!(true))); assert!(t.phone.dir.join("kept").join(f["file"].as_str().unwrap()).exists()); assert_eq!(t.listed()[0]["handle"], "feed"); assert!(!t.phone.tape);
+}
+#[test] fn every_slide_is_kept_without_what_is_around_it() {
+    let mut t = t("slides", vec![spot(json!({"slides": 3})), json!({"author": "kopi", "handle": "@made_up", "kind": "slides", "about": "beans"})]); t.go(Step { what: Do::Watch, to: "keep".into(), count: 1, ..Default::default() }); let p = &t.st.posts[0]; let f = p["files"].as_array().unwrap(); assert_eq!(f.len(), 3, "{p}"); assert!(p["handle"].is_null(), "nobody has seen that name");
+    for (k, f) in f.iter().enumerate() { let i = image::open(t.phone.dir.join("kept").join(f["file"].as_str().unwrap())).unwrap().to_rgb8(); assert_eq!((i.width(), i.height()), (200, 250)); let c = i.get_pixel(100, 150).0; assert!((c[2] as i32 - k as i32 * 80).abs() < 12 && c[0] < 20, "{k} {c:?}"); }
+    let mut o = self::t("photo", vec![spot(json!({})), json!({"author": "kopi", "kind": "photo", "about": "beans"})]); o.go(Step { what: Do::Watch, count: 1, ..Default::default() }); assert!(o.st.posts.first().is_none_or(|p| p["files"].is_null()), "only when asked"); assert_eq!(o.listed().len(), 0);
+}

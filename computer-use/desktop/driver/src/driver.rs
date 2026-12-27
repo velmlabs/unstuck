@@ -1,8 +1,8 @@
 //! Reads the front window, clicks and types. Knows no operating system: that is `Desk`.
-use crate::{desk::*, picture};
+use crate::{desk::*, guard::{Guard, Piece, HIDDEN, TITLE}, picture};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::{io::{BufRead, Write}, thread::sleep, time::{Duration, Instant}};
+use std::{io::{BufRead, Write}, sync::{mpsc::{channel, Receiver}, Mutex}, thread::sleep, time::{Duration, Instant}};
 
 /// Longest text put in a list entry; `text` requests return the rest.
 const CUT: usize = 300;
@@ -10,9 +10,13 @@ const MAX_ELEMENTS: usize = 250;
 const QUIET: Duration = Duration::from_millis(300);
 /// How long after an input of ours the system may still count it as new.
 const OURS: Duration = Duration::from_millis(150);
+/// How high the title of a window is at most.
+const BAR: i32 = 60;
 /// One turn of the wheel for a scroll.
 const NOTCHES: i32 = 5;
 /// Programs of the system that ask for permission in a window over the app, which stays the front one.
+/// The desktop itself and its file managers. They start every program, so having started us says nothing.
+const SHELLS: [&str; 18] = ["explorer", "explorer.exe", "finder", "dock", "gnome-shell", "plasmashell", "kwin_x11", "cinnamon", "xfdesktop", "xfce4-panel", "xfce4-session", "thunar", "nautilus", "org.gnome.nautilus", "nemo", "caja", "dolphin", "pcmanfm"];
 const PROMPTS: [&str; 5] = ["UserNotificationCenter", "SecurityAgent", "CoreServicesUIAgent", "universalAccessAuthWarn", "CredentialUIBroker"];
 /// How long an app may take to show its window, and after what time a window behind another one is raised.
 const OPENS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
@@ -33,7 +37,7 @@ fn no<T>(code: &'static str, why: impl Into<String>) -> Res<T> { Err(Refused { c
 impl From<String> for Refused { fn from(why: String) -> Self { Refused { code: "failed", why } } }
 
 #[derive(Clone, Default)]
-struct Item<H> { handle: H, area: Area, kind: &'static str, text: String, label: String, hint: String, id: String, edit: bool, tap: bool, scroll: bool, password: bool, checked: bool, selected: bool, focused: bool, off: bool }
+struct Item<H> { handle: H, area: Area, kind: &'static str, text: String, label: String, hint: String, id: String, edit: bool, tap: bool, scroll: bool, password: bool, checked: bool, selected: bool, focused: bool, off: bool, /** It holds what the owner copied and a step of ours pasted, so nobody is told. */ hidden: bool }
 impl<H> Item<H> {
     /// Same thing in the same place, whatever it says about focus.
     fn key(&self) -> String { format!("{}|{}|{}|{}|{}|{:?}", self.kind, if self.edit { "" } else { &self.text }, self.label, self.hint, self.id, self.area) }
@@ -41,7 +45,13 @@ impl<H> Item<H> {
     fn named(&self) -> bool { !self.text.is_empty() || !self.label.is_empty() || !self.hint.is_empty() }
 }
 #[derive(Clone, Default)]
-struct Screen<H> { number: u64, app: String, title: String, /** Positions of items count from its corner. */ region: Area, /** Our windows, by id. */ ours: Vec<u64>, items: Vec<Item<H>>, cut: bool, windows: Vec<Win>, print: String, /** Why the app in front has no list. */ unread: String, pid: u32 }
+struct Screen<H> { number: u64, app: String, title: String, /** Positions of items count from its corner. */ region: Area, /** Our windows, by id. */ ours: Vec<u64>, items: Vec<Item<H>>, cut: bool, windows: Vec<Win>, print: String, /** Why the app in front has no list. */ unread: String, pid: u32, /** The title holds it too. */ title_hidden: bool }
+impl<H> Screen<H> {
+    /// All words, for the guard.
+    fn pieces(&self) -> Vec<Piece> {
+        let mut out = vec![Piece { of: TITLE, text: self.title.clone(), ..Default::default() }]; for (of, i) in self.items.iter().enumerate() { let key = if i.edit { format!("{}|{}|{}|{}", i.kind, i.label, i.hint, i.id) } else { String::new() }; out.push(Piece { of, text: i.text.clone(), edit: i.edit, key }); for t in [&i.label, &i.hint] { if !t.is_empty() { out.push(Piece { of, text: t.clone(), ..Default::default() }); } } } out
+    }
+}
 
 /// A busy app takes a moment to move the cursor to where a person clicked. Keys that come sooner go to the wrong place.
 /// How long to wait for an app that does not say what it shows.
@@ -49,19 +59,38 @@ const BUSY: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const AFTER_CLICK: Duration = Duration::from_millis(300);
 /// On macOS 26 an app freezes for good when it is told to save while it still saves by itself what was just typed. Seen in 9 of 16 tries at once and still in 1 of 21 after this long, so it is rare, not gone.
 const SAVES_ITSELF: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 4000 });
-pub struct Driver<D: Desk> { desk: D, quiet: Duration, last: Option<Screen<D::Handle>>, counter: u64, /** When we last used the mouse or keyboard. */ ours: Option<Instant>, held: Option<Button>, /** When a person last clicked through us. */ clicked: Option<Instant>, /** When text was last typed. */ typed: Option<Instant>, apps: Vec<App>, /** An app that never said what it shows, so nobody waits for it again. */ mute: Option<u32>, /** What was started and has not come to the front yet. */ starting: Option<(String, Instant)> }
+struct Reel { film: Box<dyn Film>, area: Area, pid: u32, since: Instant, /** Something of another app lay over it. */ covered: bool }
+pub struct Driver<D: Desk> { desk: D, quiet: Duration, last: Option<Screen<D::Handle>>, /** The programs that started us, the nearest first. */ hosts: Option<Vec<u32>>, counter: u64, /** When we last used the mouse or keyboard. */ ours: Option<Instant>, held: Option<Button>, /** The screen is being recorded. */ film: Option<Reel>, /** When a person last clicked through us. */ clicked: Option<Instant>, /** When text was last typed. */ typed: Option<Instant>, apps: Vec<App>, /** An app that never said what it shows, so nobody waits for it again. */ mute: Option<u32>, /** What was started and has not come to the front yet. */ tape: Option<crate::ear::Ear>, /** The number of what our own last step copied. Gone as soon as a person uses the computer. */ copied: Option<u64>, guard: Guard, starting: Option<(String, Instant)> }
 
-/// Answers until the input ends. False when the desktop cannot be used.
-pub fn serve<D: Desk>(desk: D, quiet: Duration, input: impl BufRead, out: &mut impl Write) -> bool {
-    let mut d = Driver { desk, quiet, last: None, counter: 0, ours: None, held: None, clicked: None, typed: None, apps: vec![], mute: None, starting: None }; let mut say = |v: Value| { let _ = writeln!(out, "{v}"); let _ = out.flush(); };
+/// Marks a question for a picture, which does not wait in the same row as everything else. In a text its quotes would be escaped.
+const PEEK: &str = "\"peek\":";
+/// Pictures of the whole desktop for a person who watches, also while something is being done. "same" when nothing changed since the last one.
+fn peek(asked: Receiver<String>, picture: &mut dyn FnMut() -> Result<(Area, Image), String>, say: &dyn Fn(Value)) {
+    let mut had: Option<Vec<u8>> = None;
+    for l in asked {
+        let Ok(q) = serde_json::from_str::<Value>(&l) else { continue };
+        let r = picture().and_then(|(all, p)| {
+            if q["fresh"] != true && had.as_ref() == Some(&p.rgba) { return Ok(json!({"same": true})); }
+            let c = picture::cut(&p, &all, &all, None); let r = json!({"size": [all[2] - all[0], all[3] - all[1]], "shot": base64::engine::general_purpose::STANDARD.encode(picture::jpeg(&c)?), "shot_size": [c.width, c.height]}); had = Some(p.rgba); Ok(r)
+        });
+        let mut r = r.unwrap_or_else(|why| json!({"error": "no_screenshot", "why": why})); r["peek"] = q["peek"].clone(); say(r);
+    }
+}
+/// Answers until the input ends. False when the desktop cannot be used. `eyes` makes what gives the pictures in between, in a thread of its own.
+pub fn serve<D: Desk, P: FnMut() -> Result<(Area, Image), String>>(desk: D, eyes: impl FnOnce() -> P + Send, quiet: Duration, input: impl BufRead + Send, out: &mut (impl Write + Send)) -> bool {
+    let mut d = Driver { desk, quiet, last: None, hosts: None, counter: 0, ours: None, held: None, clicked: None, typed: None, apps: vec![], mute: None, starting: None, tape: None, film: None, copied: None, guard: Guard::default() }; let out = Mutex::new(out); let say = |v: Value| { let mut o = out.lock().unwrap(); let _ = writeln!(o, "{v}"); let _ = o.flush(); };
     if let Err(why) = d.desk.check() { say(json!({"ready": false, "protocol": 1, "why": why})); return false; }
-    d.apps = d.desk.apps(); say(json!({"ready": true, "protocol": 1, "device": d.desk.kind()}));
-    for line in input.lines() {
-        let Ok(line) = line else { break }; if line.trim().is_empty() { continue; }
+    d.apps = d.desk.apps(); say(json!({"ready": true, "protocol": 1, "eyes": true, "device": d.desk.kind()}));
+    let ((row, lines), (asks, peeks)) = (channel::<String>(), channel()); let say = &say;
+    std::thread::scope(|s| {
+    s.spawn(move || for l in input.lines() { let Ok(l) = l else { break }; if l.trim().is_empty() { continue; } let _ = if l.contains(PEEK) { asks.send(l) } else { row.send(l) }; });
+    s.spawn(move || peek(peeks, &mut eyes(), say));
+    for line in lines {
         let q: Value = match serde_json::from_str(&line) { Ok(q) => q, Err(e) => { say(json!({"id": null, "error": "failed", "why": e.to_string()})); continue; } };
         let mut r = d.handle(&q).unwrap_or_else(|e| { let mut r = json!({"error": e.code, "why": e.why}); if let Some(s) = &d.last { r["screen"] = show(s); } r });
         r["id"] = q["id"].clone(); say(r);
     }
+    });
     let _ = d.lift(); true // never leave a button pressed
 }
 fn text<'a>(q: &'a Value, k: &str) -> Res<&'a str> { q[k].as_str().ok_or(Refused { code: "bad_request", why: format!("{k} is missing") }) }
@@ -71,12 +100,14 @@ fn button(q: &Value) -> Button { match q["button"].as_str() { Some("right") => B
 
 fn show<H>(s: &Screen<H>) -> Value {
     let e: Vec<Value> = s.items.iter().enumerate().map(|(k, i)| {
-        let a = i.area; let (x, y) = (s.region[0], s.region[1]); let mut o = json!({"i": k + 1, "kind": i.kind, "box": [a[0] - x, a[1] - y, a[2] - x, a[3] - y]});
-        for (k, v) in [("text", &i.text), ("label", &i.label), ("hint", &i.hint), ("ref", &i.id)] { if !v.is_empty() { o[k] = json!(v.chars().take(CUT).collect::<String>()); } }
-        let n = i.text.chars().count(); if n > CUT { o["length"] = json!(n); }
+        let a = i.area; let (x, y) = (s.region[0], s.region[1]); let mut o = json!({"i": k + 1, "kind": i.kind, "box": [a[0] - x, a[1] - y, a[2] - x, a[3] - y]}); if i.hidden { o["text"] = json!(HIDDEN); for (k, v) in [("edit", i.edit), ("tap", i.tap)] { if v { o[k] = json!(true); } } return o; }
+        // What it is called is its label, and what it holds its text, as for a box.
+        let (words, called) = if !i.edit && !i.text.is_empty() && !i.label.is_empty() { (&i.label, &i.text) } else { (&i.text, &i.label) };
+        for (k, v) in [("text", words), ("label", called), ("hint", &i.hint), ("ref", &i.id)] { if !v.is_empty() { o[k] = json!(v.chars().take(CUT).collect::<String>()); } }
+        let n = words.chars().count(); if n > CUT { o["length"] = json!(n); }
         for (k, v) in [("edit", i.edit), ("tap", i.tap), ("scroll", i.scroll), ("password", i.password), ("checked", i.checked), ("selected", i.selected), ("focused", i.focused), ("off", i.off)] { if v { o[k] = json!(true); } } o
     }).collect();
-    let mut r = json!({"number": s.number, "app": s.app, "title": s.title.chars().take(CUT).collect::<String>(), "keyboard": false, "cut": s.cut, "size": [s.region[2] - s.region[0], s.region[3] - s.region[1]], "elements": e});
+    let mut r = json!({"number": s.number, "app": s.app, "title": if s.title_hidden { HIDDEN.into() } else { s.title.chars().take(CUT).collect::<String>() }, "keyboard": false, "cut": s.cut, "size": [s.region[2] - s.region[0], s.region[3] - s.region[1]], "elements": e});
     if !s.unread.is_empty() { r["unread"] = json!(s.unread.chars().take(200).collect::<String>()); } r
 }
 
@@ -135,21 +166,76 @@ fn inner<H>(nodes: &[Node<H>], of: usize) -> String {
 /// The name we use for the app of this window.
 /// Its own name counts before the names that apps share: the file manager and its settings may be one program.
 fn known<'a>(apps: &'a [App], name: &str) -> Option<&'a App> { apps.iter().find(|a| a.names[0].eq_ignore_ascii_case(name)).or_else(|| apps.iter().find(|a| a.names.iter().any(|n| n.eq_ignore_ascii_case(name)))) }
+/// "Firefox" says so also when it is listed as firefox-esr. Only when no other app begins like that.
+fn edition<'a>(apps: &'a [App], name: &str) -> Option<&'a App> { let n = format!("{}-", name.trim().to_lowercase()); let mut l = apps.iter().filter(|a| n.len() > 3 && a.names[0].to_lowercase().starts_with(&n)); l.next().filter(|_| l.next().is_none()) }
+/// The app of a message, by its name in our list.
+fn sender(apps: &[App], from: &[String]) -> String { from.iter().find_map(|f| known(apps, f).or_else(|| edition(apps, f))).map_or_else(|| from.first().cloned().unwrap_or_default(), |a| a.names[0].clone()) }
 fn called(apps: &[App], class: &str) -> String { let c = class.trim(); known(apps, c).map_or_else(|| c.to_string(), |a| a.names[0].clone()) }
 
+/// What is in the clipboard is not from us.
+const NOT_OURS: &str = "not_yours";
 impl<D: Desk> Driver<D> {
     fn handle(&mut self, q: &Value) -> Res<Value> {
+        if self.copied.is_some() && self.touched() { self.copied = None; }
+        self.watch_film();
         match q["cmd"].as_str().unwrap_or_default() {
+            "tape" => self.record(q),
             "look" if q["whole"] == true => self.whole(q["shot"] == true),
             "look" => { self.look()?; self.reply(q) }
             "wait" => { let ok = self.settle(q["ms"].as_u64().unwrap_or(6000))?; let mut r = self.reply(q)?; r["settled"] = json!(ok); Ok(r) }
-            "text" => { let i = self.item(q)?; if i.password { return no("password", "passwords are never read"); } Ok(json!({"text": if i.edit { self.desk.read(&i.handle)? } else { i.text }})) }
+            "text" => { let i = self.item(q)?; if i.password { return no("password", "passwords are never read"); } if i.hidden { return no("theirs", "it holds what the owner copied"); } Ok(json!({"text": if i.edit { self.desk.read(&i.handle)? } else if i.text.is_empty() || i.label.is_empty() { i.text } else { i.label }})) }
             "act" => self.act(q),
-            "apps" => { self.apps = self.desk.apps(); let mut l: Vec<String> = self.apps.iter().map(|a| a.names[0].clone()).collect(); for w in self.desk.windows()? { l.push(called(&self.apps, &w.class)); } l.retain(|n| !n.is_empty()); l.sort_by_key(|n| n.to_lowercase()); l.dedup(); Ok(json!({"apps": l})) }
-            "clip" => match self.desk.clip() { Ok(t) if t.is_empty() => no("no_clip", "nothing was copied, or it is not text"), Ok(t) => Ok(json!({"text": t})), Err(w) if w == "secret" => no("password", "what was copied is marked as secret"), Err(w) => no("no_clip", w) },
-            "hand" => { self.hand(q)?; Ok(json!({"ok": true})) }
+            "apps" => { self.apps = self.desk.apps(); let mut l: Vec<String> = self.apps.iter().map(|a| a.names[0].clone()).collect(); for w in self.desk.windows()? { l.push(called(&self.apps, &w.class)); } l.retain(|n| !n.is_empty() && n != "dunst" /* it only shows the messages of others */); l.sort_by_key(|n| n.to_lowercase()); l.dedup(); Ok(json!({"apps": l})) }
+            "clip" => self.clip(q),
+            // Someone else had the computer, so what we copied before counts no longer.
+            "forget" => { self.copied = None; self.film = None; self.guard.over(); Ok(json!({"ok": true})) }
+            // They saw what they had copied and said yes to it.
+            "lend" => { let n = self.stamp(); if n.is_none() || n != q["number"].as_u64() { return no(NOT_OURS, "something else was copied meanwhile"); } self.know(); if self.stamp() != n { return no(NOT_OURS, "something else was copied meanwhile"); } self.guard.lend(); if let Some(l) = &mut self.last { l.title_hidden = false; for i in &mut l.items { i.hidden = false; } } Ok(json!({"ok": true})) }
+            "notices" => self.notices(q),
+            "listen" => self.listen(q),
+            "hand" => { self.film = None; self.hand(q)?; Ok(json!({"ok": true})) }
             _ => no("bad_request", "unknown cmd"),
         }
+    }
+    /// What was copied last. `own` is the number that a step of ours gave: the text is told only if it is still from that step.
+    fn clip(&mut self, q: &Value) -> Res<Value> {
+        let own = if q["own"].is_null() { None } else { let n = q["own"].as_u64(); if n.is_none() || self.copied != n || self.stamp() != n { return no(NOT_OURS, "it was not copied by the last step of the agent that copied something"); } n };
+        let before = self.stamp(); if before.is_none() { return no("no_clip", "this computer does not say whether something else was copied meanwhile"); } let r = match if q["check"] == true { Ok("-".into()) } else { self.desk.clip(false) } { Ok(t) if t.is_empty() => return no("no_clip", "nothing was copied, or it is not text"), Ok(t) => t, Err(w) if w == "secret" => return no("password", "what was copied is marked as secret"), Err(w) => return no("no_clip", w) };
+        if self.stamp() != before || own.is_some() && before != own { return no(NOT_OURS, "something else was copied just now"); } if q["check"] == true { return Ok(json!({"number": before})); } Ok(json!({"text": r, "number": before}))
+    }
+    /// Has the guard know what was copied last, if it is not from us. Read again only after another copy.
+    fn know(&mut self) {
+        let n = self.stamp(); if n.is_some() && n == self.copied { self.guard.theirs(n, None); return; } if !self.guard.unknown(n) { return; }
+        let t = self.desk.clip(true).ok(); let n = self.stamp(); self.guard.theirs(n, t.as_deref()); // Windows may count the reading itself
+    }
+    fn stamp(&mut self) -> Option<u64> { self.desk.stamp().ok().map(|s| s.0) }
+    /// A person used the mouse or keyboard after we last did.
+    fn touched(&mut self) -> bool { let since = self.desk.idle(); self.ours.is_some_and(|t| since.saturating_add(OURS) < t.elapsed()) }
+    /// What the computer plays. With `i` that is clicked first and heard to its end. `tape` records alongside other requests: true starts it, false gives what it holds.
+    fn listen(&mut self, q: &Value) -> Res<Value> {
+        let deaf = |why| Refused { code: "no_sound", why }; let ms = q["ms"].as_u64().unwrap_or(10_000).max(500);
+        match q["tape"].as_bool() { Some(true) => { self.tape = None; self.tape = Some(self.desk.ear().map_err(deaf)?); return Ok(json!({"ok": true})); } Some(false) => return self.tape.take().map(|t| t.all()).ok_or(deaf("nothing was recorded".into())), None => {} }
+        let ear = self.desk.ear().map_err(deaf)?; if q["i"].is_null() { return ear.listen(ms.min(20_000), None).map_err(deaf); }
+        self.act(&json!({"kind": "tap", "i": q["i"], "screen": q["screen"], "ms": 500}))?; ear.listen(ms.min(120_000), Some(2500)).map_err(deaf)
+    }
+    /// Record the window in front, while other requests are answered.
+    fn record(&mut self, q: &Value) -> Res<Value> {
+        let cannot = |why| Refused { code: "no_recording", why }; if q["drop"] == true { self.film = None; return Ok(json!({"ok": true})); }
+        if q["stop"] == true { let r = self.film.take().ok_or(cannot("nothing is being recorded".into()))?; let (ms, covered) = (r.since.elapsed().as_millis() as u64, r.covered); let (file, peak, mute) = r.film.end().map_err(cannot)?; let mut r = json!({"file": file, "ms": ms, "peak": peak, "covered": covered}); if let Some(m) = mute { r["no_sound"] = json!(m); } return Ok(r); }
+        self.film = None; self.look()?; let l = self.last.as_ref().unwrap(); let (a, pid) = (l.region, l.pid); let film = self.desk.film(&a, q["ms"].as_u64().unwrap_or(30_000).clamp(1000, 180_000), q["sound"] == true).map_err(cannot)?; self.film = Some(Reel { film, area: a, pid, since: Instant::now(), covered: false }); Ok(json!({"ok": true}))
+    }
+    /// Another app's window over the recorded one, such as a message, is for the owner only.
+    fn watch_film(&mut self) {
+        let Some((a, pid)) = self.film.as_ref().filter(|r| !r.covered).map(|r| (r.area, r.pid)) else { return }; let Ok(wins) = self.desk.windows() else { return };
+        if wins.iter().take_while(|w| w.pid != pid).any(|w| !empty(&cross(&w.area, &a))) { self.film.as_mut().unwrap().covered = true; }
+    }
+    /// What the allowed apps told the person, or the app of one of these messages in front.
+    fn notices(&mut self, q: &Value) -> Res<Value> {
+        if q["stop"] == true { self.desk.unheard(); return Ok(json!({"ok": true})); } if self.apps.is_empty() { self.apps = self.desk.apps(); }
+        let (apps, l) = (self.apps.clone(), q["apps"].as_array().map_or(vec![], |l| l.iter().filter_map(|a| a.as_str().map(String::from)).collect::<Vec<_>>())); let may: crate::desk::May = std::sync::Arc::new(move |from| { let a = sender(&apps, from); l.iter().any(|x| x.eq_ignore_ascii_case(&a)) });
+        let (all, others) = self.desk.notices(may.clone()).map_err(|why| Refused { code: "no_notices", why })?; let mine: Vec<_> = all.into_iter().filter(|(_, n, _)| may(&n.from)).map(|(k, n, t)| (sender(&self.apps, &n.from), k.to_string(), n, t)).collect();
+        if let Some(k) = q["open"].as_str() { let Some(n) = mine.iter().find(|n| n.1 == k) else { return no("gone", "that notification is not there any more") }; let app = n.0.clone(); self.open(&app, None)?; self.settle(3000)?; return self.reply(q); }
+        Ok(json!({"notices": mine.iter().map(|(a, k, n, t)| json!({"key": k, "app": a, "title": n.title, "text": n.text, "minutes": t.as_secs() / 60})).collect::<Vec<_>>(), "others": others}))
     }
     /// An app can be too busy to say what it shows, for example while it opens a big window. An empty list would look like an empty window, so wait for it.
     fn patient(&mut self) -> Res<()> {
@@ -162,38 +248,44 @@ impl<D: Desk> Driver<D> {
     }
     fn reply(&mut self, q: &Value) -> Res<Value> {
         self.patient()?;
-        let s = self.last.as_ref().unwrap(); let mut r = json!({"screen": show(s)});
+        let s = self.last.as_ref().unwrap(); let mut r = json!({"screen": show(s)}); if self.guard.came { r["screen"]["theirs"] = json!(true); }
         if q["shot"] == true {
-            let shown: Vec<_> = s.windows.iter().rev().map(|w| (w.area, s.ours.contains(&w.id))).collect(); let region = s.region; self.shot(&mut r, &region, Some(&shown))?;
+            let shown: Vec<_> = s.windows.iter().rev().map(|w| (w.area, s.ours.contains(&w.id))).collect(); let region = s.region; let mut dark: Vec<Area> = s.items.iter().filter(|i| i.hidden).map(|i| i.area).collect(); if s.title_hidden { dark.extend(s.windows.iter().filter(|w| s.ours.contains(&w.id)).map(|w| [w.area[0], w.area[1], w.area[2], w.area[1] + BAR])); }
+            self.shot(&mut r, &region, Some(&shown), &dark, q["most"].as_f64().unwrap_or(1280.0).clamp(320.0, 4096.0))?;
         }
         Ok(r)
     }
-    fn shot(&mut self, r: &mut Value, region: &Area, shown: Option<&[(Area, bool)]>) -> Res<()> {
-        let all = self.desk.area()?; let p = self.desk.picture().map_err(|why| Refused { code: "no_screenshot", why })?; let p = picture::cut(&p, &all, region, shown);
+    fn shot(&mut self, r: &mut Value, region: &Area, shown: Option<&[(Area, bool)]>, dark: &[Area], most: f64) -> Res<()> {
+        let all = self.desk.area()?; let p = self.desk.picture().map_err(|why| Refused { code: "no_screenshot", why })?; let shown: Option<Vec<(Area, bool)>> = shown.map(|s| s.iter().copied().chain(dark.iter().map(|a| (*a, false))).collect()); let p = picture::cut_to(&p, &all, region, shown.as_deref(), most);
         r["shot"] = json!(base64::engine::general_purpose::STANDARD.encode(picture::jpeg(&p)?)); r["shot_size"] = json!([p.width, p.height]); Ok(())
     }
     /// The whole desktop for a person who takes over. Changes nothing of what the agent has seen.
     fn whole(&mut self, shot: bool) -> Res<Value> {
-        let (mut s, all) = (self.see()?, self.desk.area()?); s.region = all; let mut r = json!({"screen": show(&s)}); if shot { self.shot(&mut r, &all, None)?; } Ok(r)
+        let (mut s, all) = (self.see()?, self.desk.area()?); s.region = all; let mut r = json!({"screen": show(&s)}); if shot { self.shot(&mut r, &all, None, &[], 1280.0)?; } Ok(r)
     }
 
     // ---- reading ----
     fn look(&mut self) -> Res<&Screen<D::Handle>> {
-        let mut s = self.see()?; s.number = match &self.last { Some(l) if l.print == s.print => l.number, _ => { self.counter += 1; self.counter } }; Ok(self.last.insert(s))
+        let mut s = self.see()?; let (hidden, _) = self.guard.look(&s.pieces(), &s.app); s.title_hidden = hidden.contains(&TITLE); for k in hidden { if let Some(i) = s.items.get_mut(k) { i.hidden = true; } } if self.guard.came { self.film = None; } s.number = match &self.last { Some(l) if l.print == s.print => l.number, _ => { self.counter += 1; self.counter } }; Ok(self.last.insert(s))
     }
     fn see(&mut self) -> Res<Screen<D::Handle>> {
         let (all, wins, front) = (self.desk.area()?, self.desk.windows()?, self.desk.front()?);
         let Some(f) = front.and_then(|f| wins.iter().position(|w| w.id == f)) else { return Ok(Screen { region: all, windows: wins, print: "nothing".into(), ..Default::default() }) };
         let f = wins[..f].iter().position(|w| PROMPTS.contains(&w.class.as_str())).unwrap_or(f); let (pid, title) = (wins[f].pid, wins[f].title.clone());
         let ours: Vec<&Win> = wins[..=f].iter().enumerate().filter(|(k, w)| *k == f || w.pid == pid).map(|(_, w)| w).collect();
+        // Its window shows the person's own talk with the agent, or whatever else they do there. It counts as nothing in front.
+        if self.starter(&wins[f]) { return Ok(Screen { region: all, windows: wins, print: "our starter".into(), ..Default::default() }); }
         let region = cross(&all, &ours.iter().fold(wins[f].area, |r, w| join(&r, &w.area))); let ours: Vec<u64> = ours.iter().map(|w| w.id).collect();
         let app = called(&self.apps, &wins[f].class);
         // An app that answers no questions is shown without a list.
         let (got, unread) = match self.desk.nodes(pid) { Ok(n) => (n, String::new()), Err(why) => (Default::default(), if why.is_empty() { "no answer".into() } else { why }) }; let (nodes, cut) = got; let (items, more) = items(&nodes, &region, &wins, pid, &ours);
         let (x, y) = (region[0], region[1]); let moved = |i: &Item<D::Handle>| Item { area: [i.area[0] - x, i.area[1] - y, i.area[2] - x, i.area[3] - y], handle: Default::default(), ..i.clone() }.all();
         let print = items.iter().fold(format!("{app}\n{title}\n{pid} {} {}", region[2] - x, region[3] - y), |p, i| p + "\n" + &moved(i));
-        Ok(Screen { number: 0, app, title, region, ours, items, cut: cut || more, windows: wins, print, unread, pid })
+        Ok(Screen { number: 0, app, title, region, ours, items, cut: cut || more, windows: wins, print, unread, pid, title_hidden: false })
     }
+
+    /// Whether this window belongs to the app that plan6 was started from.
+    fn starter(&mut self, w: &Win) -> bool { let desk = &mut self.desk; w.pid != 0 && self.hosts.get_or_insert_with(|| desk.starters()).contains(&w.pid) && !SHELLS.contains(&w.class.to_lowercase().as_str()) }
 
     // ---- waiting ----
     /// True once nothing has changed for a moment; false if that never happens within `ms`.
@@ -212,7 +304,7 @@ impl<D: Desk> Driver<D> {
     }
     /// Before a shortcut or a menu, which may save.
     fn let_it_save(&mut self) { if self.desk.kind() == "macos" { if let Some(t) = self.typed.take() { sleep(SAVES_ITSELF.saturating_sub(t.elapsed())); } } }
-    fn send(&mut self, i: Input) -> Res<()> { let r = self.desk.input(&i); self.ours = Some(Instant::now()); Ok(r?) }
+    fn send(&mut self, i: Input) -> Res<()> { if self.copied.is_some() && self.touched() { self.copied = None; } let r = self.desk.input(&i); self.ours = Some(Instant::now()); Ok(r?) }
     /// Refuse to click where another window lies: it would get the click.
     fn free(&self, at: At) -> Res<At> {
         let s = self.last.as_ref().unwrap(); if !inside(&s.region, at) { return no("off_screen", "that is outside the window"); }
@@ -233,6 +325,14 @@ impl<D: Desk> Driver<D> {
         let again = |i: Item<D::Handle>| -> Res<Item<D::Handle>> { let (dx, dy) = (now.region[0] - before.region[0], now.region[1] - before.region[1]); let k = Item { area: [i.area[0] + dx, i.area[1] + dy, i.area[2] + dx, i.area[3] + dy], ..i }.key(); now.items.iter().find(|n| n.key() == k).cloned().ok_or(Refused { code: "old_screen", why: "that element moved or is gone".into() }) };
         let want = want.map(again).transpose()?; let to = to.map(again).transpose()?; let mut typed = None;
         let place = |me: &Self| -> Res<At> { match &want { Some(i) => me.free(center(&i.area)), None => me.free((now.region[0] + number(q, "x")?, now.region[1] + number(q, "y")?)) } };
+        // On Windows a text can be promised and only made when somebody asks for it, which counts as a change. So it is asked for before.
+        let windows = self.desk.kind() == "windows"; let copies = matches!(kind, "tap" | "double" | "right" | "key" | "keys"); if copies && windows { let _ = self.desk.clip(false); } let held = if copies { self.stamp() } else { None };
+        let slow = (kind == "keys" && ["c", "x", "insert"].iter().any(|k| q["keys"].as_str().is_some_and(|t| t.rsplit('+').next() == Some(k)))) || want.as_ref().is_some_and(|i| [&i.text, &i.label, &i.id].iter().any(|t| { let t = t.to_lowercase(); t.contains("copy") || t.contains("salin") }));
+        // A step that pastes was allowed for one thing that was copied, and for no other.
+        if !q["paste"].is_null() && (held.is_none() || held != q["paste"].as_u64()) { return no(NOT_OURS, "something else was copied meanwhile"); }
+        // A step that is not a paste must not bring up what the person copied.
+        let came = self.guard.came; if copies || kind == "drag" { self.know(); } if (copies || kind == "drag") && q["paste"].is_null() { self.guard.before(now.pieces()); } else { self.guard.free(); }
+        if let Some(t) = match kind { "type" => q["text"].as_str(), "link" => q["url"].as_str(), _ => None } { self.guard.wrote(t); }
         match kind {
             "tap" => { let p = place(self)?; self.send(Input::Click(p, Button::Left, 1))?; }
             "double" => { let p = place(self)?; self.send(Input::Click(p, Button::Left, 2))?; }
@@ -257,8 +357,30 @@ impl<D: Desk> Driver<D> {
         // After a rename Thunar puts its list in a new order, but goes on telling the old names of the rows that moved, so a click would hit another file. A fresh list is right.
         let writing = |s: &Screen<D::Handle>| s.items.iter().any(|i| i.edit && i.focused); let after = self.last.as_ref().unwrap();
         if typed.is_none() && now.app == "thunar" && after.app == now.app && writing(&now) && !writing(after) && !self.person() && self.front_is()? { self.keys("ctrl+r")?; sleep(Duration::from_millis(300)); settled = self.settle(q["ms"].as_u64().unwrap_or(6000))?; }
-        let mut r = self.reply(q)?; r["changed"] = json!(self.last.as_ref().unwrap().number != number_then); r["settled"] = json!(settled);
+        let (mut copied, mut same) = (None, false); if held.is_some() {
+            // A link may have to be fetched before it can be copied.
+            let end = Instant::now() + Duration::from_millis(2000); while slow && self.stamp() == held && Instant::now() < end && !self.touched() { sleep(Duration::from_millis(50)); }
+            if let Ok((_, by)) = self.desk.stamp().map_err(|_| ()).and_then(|s| if Some(s.0) == held { Err(()) } else { Ok(s) }) {
+                // Another program that copied meanwhile is not our step. 0 is one that does not say who it is.
+                let known = by.is_some_and(|p| p != 0); self.copied = None;
+                // Where nobody says which program copied, the same text as before may be a clipboard manager that took it over from an app that closed.
+                let (may, new) = if known { (by == Some(now.pid), true) } else if windows { (false, true) } else { (true, self.desk.clip(true).is_ok_and(|t| !self.guard.was_theirs(&t))) };
+                if !self.touched() && may && new { if windows { let _ = self.desk.clip(false); } self.copied = self.stamp(); copied = self.copied; } same = may && !new;
+            }
+        }
+        let undone = self.guard.came && !came && self.undo(&now)?; let mut r = self.reply(q)?; if undone { r["screen"]["undone"] = json!(true); } if let Some(n) = copied { r["copied"] = json!(n); } if same { r["same"] = json!(true); } r["changed"] = json!(self.last.as_ref().unwrap().number != number_then); r["settled"] = json!(settled);
         if let Some(t) = typed { r["typed"] = json!(t); } Ok(r)
+    }
+    /// Takes back what a step of ours pasted, if that is certain to change nothing else: only in text boxes whose text before is known. True when they hold that again.
+    fn undo(&mut self, was: &Screen<D::Handle>) -> Res<bool> {
+        let place = |i: &Item<D::Handle>| (i.kind, i.label.clone(), i.hint.clone(), i.id.clone(), i.area); let s = self.last.as_ref().unwrap(); if s.app != was.app || self.touched() || !self.front_is()? { return Ok(false); }
+        let s = self.last.as_ref().unwrap(); let bad: Vec<_> = s.items.iter().filter(|i| i.hidden && i.edit).cloned().collect(); let mut old: Vec<_> = bad.iter().filter_map(|i| { let mut l = was.items.iter().filter(|o| o.edit && !o.password && place(o) == place(i)); l.next().filter(|_| l.next().is_none()).map(|o| (i.clone(), o.text.clone())) }).collect();
+        // A box that holds the same as before was not changed by the step: whatever undo takes back there is the person's own.
+        if old.len() != bad.len() { return Ok(false); } old.retain(|(i, t)| !same(&i.text, t)); if old.is_empty() { return Ok(false); } let back = |me: &mut Self| old.iter().all(|(i, t)| me.desk.read(&i.handle).is_ok_and(|n| same(&n, t)));
+        if old.len() == 1 && self.desk.focused(&old[0].0.handle) { self.keys(if self.desk.kind() == "macos" { "meta+z" } else { "ctrl+z" })?; for _ in 0..8 { sleep(Duration::from_millis(60)); if back(self) { break; } } }
+        // In a long text this could lose bold words and pictures, so there only when undo took more than it should.
+        if !back(self) { for (i, t) in &old { if i.kind != "TextArea" || t.is_empty() || self.desk.read(&i.handle).is_ok_and(|n| !same(&n, &i.text)) { let _ = self.desk.write(&i.handle, t); } } } let ok = back(self); self.settle(1500)?; let s = self.last.as_ref().unwrap();
+        if !ok || s.title_hidden && s.title != was.title || s.items.iter().any(|i| i.hidden && !was.items.iter().any(|o| !o.hidden && (o.kind, &o.text, &o.label, &o.hint) == (i.kind, &i.text, &i.label, &i.hint))) { return Ok(false); } self.guard.undone(); self.look()?; Ok(true)
     }
     fn keys(&mut self, k: &str) -> Res<()> { if !self.front_is()? { return no("old_screen", "another window came to the front"); } self.send(Input::Keys(k.into())) }
     /// Puts the text in the box and waits until it is there.
@@ -284,7 +406,7 @@ impl<D: Desk> Driver<D> {
     fn open(&mut self, name: &str, url: Option<&str>) -> Res<()> {
         let find = |l: &[App]| known(l, name).cloned();
         let app = match find(&self.apps) { Some(a) => Some(a), None => { self.apps = self.desk.apps(); find(&self.apps) } }; let name = app.as_ref().map_or(name.to_string(), |a| a.names[0].clone());
-        let is = |me: &Self, w: &Win| called(&me.apps, &w.class).eq_ignore_ascii_case(&name); let mut open = self.desk.windows()?; open.retain(|w| is(self, w));
+        let is = |me: &Self, w: &Win| called(&me.apps, &w.class).eq_ignore_ascii_case(&name); let mut open = self.desk.windows()?; open.retain(|w| is(self, w)); for w in &open { if self.starter(w) { return no("no_app", format!("plan6 was started from {name}, so it is never read or used")); } }
         // On a slow computer the window can take a minute. Starting the app again meanwhile would only give two of them.
         let what = format!("{name} {}", url.unwrap_or_default()); let coming = self.starting.as_ref().is_some_and(|(n, t)| *n == what && t.elapsed() < STARTS); let begun = Instant::now(); let mut again = None;
         match (open.first(), app, url) {
@@ -306,7 +428,7 @@ impl<D: Desk> Driver<D> {
     }
 
     // ---- a person's hands: the whole desktop, no checks ----
-    fn hand(&mut self, q: &Value) -> Res<()> {
+    fn hand(&mut self, q: &Value) -> Res<()> { self.copied = None; self.guard.free();
         let at = |me: &mut Self| -> Res<At> { let a = me.desk.area()?; let (x, y) = (a[0].saturating_add(number(q, "x")?), a[1].saturating_add(number(q, "y")?)); if inside(&a, (x, y)) { Ok((x, y)) } else { no("off_screen", "outside the screen") } };
         let kind = text(q, "kind")?; if kind == "keys" && text(q, "keys")?.contains("meta") { self.let_it_save(); }
         if matches!(kind, "key" | "keys" | "text") { if let Some(t) = self.clicked.take() { sleep(AFTER_CLICK.saturating_sub(t.elapsed())); } }

@@ -22,7 +22,7 @@ impl Agent<'_> {
             self.note(json!({"rule": rule, "post_id": post["id"], "fits": p}));
             if p < MAYBE { st.unfit.insert(no); continue; }
             if p < FITS || post["incomplete"] == true { unsure.push(who); continue; }
-            match deliver(&place, &post, &rule) { Ok(()) => { self.note(json!({"sent": post["id"], "to": to})); st.sent.insert(mark); sent.push(who); self.keep(st); } Err(e) => { self.note(json!({"not_sent": post["id"], "to": to, "why": e})); failed.push(who); if failed.len() == 2 { failed.push(format!("and maybe more, because of: {e}")); break; }
+            let mut plain = post.clone(); if let Some(p) = plain.as_object_mut() { for k in ["files", "not_kept"] { p.remove(k); } } match deliver(&place, &plain, &rule) { Ok(()) => { self.note(json!({"sent": post["id"], "to": to})); st.sent.insert(mark); sent.push(who); self.keep(st); } Err(e) => { self.note(json!({"not_sent": post["id"], "to": to, "why": e})); failed.push(who); if failed.len() == 2 { failed.push(format!("and maybe more, because of: {e}")); break; }
             if k + 1 == st.posts.len() { failed.push(format!("because of: {e}")); } } }
         }
         let list = |v: &[String]| v.join(", "); let mut n = format!("sent {} of {} watched posts to {to}, for \"{}\"", sent.len(), st.posts.len(), short(&rule)); if !sent.is_empty() { n += &format!(": {}", list(&sent)); }

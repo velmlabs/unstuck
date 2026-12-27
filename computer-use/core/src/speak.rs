@@ -1,7 +1,7 @@
 //! The phone's camera and microphone: what they see and hear is a file of the owner's or a voice that reads out words. And voice messages, which are played and written down.
 use super::*;
 use draft::holds;
-use std::path::{Path, PathBuf};
+use std::{path::{Path, PathBuf}, sync::Arc};
 
 /// The most that is said in one recording, in characters: about a minute. And the longest that is listened to, in milliseconds.
 const WORDS: usize = 900; const LISTENS: u64 = 120_000;
@@ -11,7 +11,7 @@ pub(super) const VOICE: &str = "voice";
 pub(super) const HEARD: &str = " and record this: ";
 /// What the microphone is about to hear.
 #[derive(Clone, Default)]
-pub(super) struct Clip { key: String, /** On the phone. Empty: the sound of the video that the camera sees. */ pub file: String, /** For the owner to read. */ pub what: String }
+pub(super) struct Clip { key: String, /** On the phone. None: the sound of the video that the camera sees. */ file: Option<Arc<Lent>>, /** For the owner to read. */ pub what: String }
 
 /// Sound files in the owner's folders, the newest first.
 fn recordings(dirs: &[String]) -> Vec<PathBuf> {
@@ -28,7 +28,7 @@ fn called(p: &Path) -> String { p.file_name().map_or(String::new(), |n| n.to_str
 
 impl Clip {
     /// Press the button with this name and let it be heard.
-    pub fn record(&self, i: usize, hold: bool, says: &str) -> Act { Act::Record { i, file: self.file.clone(), what: self.what.clone(), hold: hold || ["hold", "tahan"].iter().any(|w| draft::holds(says, w)) } }
+    pub fn record(&self, i: usize, hold: bool, says: &str) -> Act { Act::Record { i, file: self.file.as_ref().map_or(String::new(), |f| f.file.clone()), what: self.what.clone(), hold: hold || ["hold", "tahan"].iter().any(|w| draft::holds(says, w)) } }
 }
 fn records(name: &str) -> bool { ["record", "rekam", "start recording"].iter().any(|w| holds(name, w)) }
 /// Whether tapping this would record nothing, because a message is still to be said.
@@ -39,7 +39,7 @@ pub(super) fn silent(st: &Session, i: usize) -> bool {
 pub(super) fn bare(s: &Screen) -> bool { !s.elements.iter().any(|e| e.area[1] < s.size[1] / 5 && !e.name().trim().is_empty()) }
 /// The one button on the screen that says it records, while the camera sees a video that was not recorded yet. A model can take the button for photos for it. With `only`, whether it is that one.
 pub(super) fn films(st: &Session, only: Option<usize>) -> Option<usize> {
-    if !st.sight.as_ref().is_some_and(|s| s.2) || !st.voiced.is_empty() || st.clip.as_ref().is_some_and(|c| !c.file.is_empty()) { return None; }
+    if !st.sight.as_ref().is_some_and(|s| s.2) || !st.voiced.is_empty() || st.clip.as_ref().is_some_and(|c| c.file.is_some()) { return None; }
     let l: Vec<usize> = st.screen.elements.iter().filter(|e| e.tap && !e.off && records(e.name()) && !["audio", "voice", "suara"].iter().any(|w| draft::holds(e.name(), w))).map(|e| e.i).collect(); if let [i] = l[..] { Some(i).filter(|i| only.is_none_or(|o| o == *i)) } else { None }
 }
 /// Letting go has sent the message, so taps that were to stop and send it would do something else. A plan that did not know this has only such taps next.
@@ -54,7 +54,7 @@ impl Agent<'_> {
         let want = [step.text.trim(), step.target.trim()].into_iter().find(|t| !t.is_empty()).unwrap_or("").to_string(); if want.is_empty() { return Ok(Next::Replan("`camera` needs `text`: which photo or video of the owner it should see.".into())); }
         if let Some((w, what, _)) = &st.sight { if *w == want { return Ok(Next::On(format!("the camera sees that already: {what}"))); } }
         let (made, what, video) = match self.before_camera(&store, &want, st)? { Ok(m) => m, Err(next) => return Ok(next) };
-        let sent = store.end.lend(&made.1, if video { "camera.mp4" } else { "camera.jpg" }).map_err(|e| format!("it could not be put on the phone: {e}")).and_then(|f| self.device.camera(&f).map_err(lost)); if let Err(e) = sent { return Ok(Next::Replan(format!("The camera cannot show this: {e}. If the app can take a photo or video from its gallery instead, use `pick`; otherwise tell the owner."))); }
+        st.filmed = None; let sent = store.end.lend(&made.1, if video { "camera.mp4" } else { "camera.jpg" }).map_err(|e| format!("it could not be put on the phone: {e}")).and_then(|f| self.device.camera(&f.file).map(|_| f).map_err(lost)); if let Ok(f) = sent { st.filmed = Some(f); } else if let Err(e) = sent { return Ok(Next::Replan(format!("The camera cannot show this: {e}. If the app can take a photo or video from its gallery instead, use `pick`; otherwise tell the owner."))); }
         let n = format!("the phone's cameras see this now: {what}{}", if video { "; it stands still at its first moment until `record`" } else { "" }); st.sight = Some((want, what, video)); st.screen = self.device.wait(1500).map_err(lost)?;
         Ok(Next::On(n))
     }
@@ -63,25 +63,25 @@ impl Agent<'_> {
         let (words, own) = (step.text.trim(), step.to.trim()); let key = format!("{words}\n{own}\n{}", st.sight.as_ref().map_or("", |s| s.1.as_str())); if st.clip.as_ref().is_some_and(|c| c.key == key) { return Ok(None); } let no = |w: String| Ok(Some(Next::Replan(w)));
         if words.is_empty() && own.is_empty() {
             let Some((_, what, true)) = &st.sight else { return no("`record` needs `text`: the exact words to be said, or `to`: the name of the owner's own recording. Only when the camera sees a video can both be left out.".into()) };
-            st.clip = Some(Clip { key, file: String::new(), what: format!("the video, with its own sound: {what}") }); return Ok(None);
+            st.clip = Some(Clip { key, file: None, what: format!("the video, with its own sound: {what}") }); return Ok(None);
         }
         let Some(end) = self.rules.end.clone() else { return no("Nothing can be recorded on this device. Tell the owner.".into()) };
         let clip = if !own.is_empty() {
             let all = recordings(&self.rules.voice.from); let low = own.to_lowercase(); let hit = all.iter().find(|p| called(p).to_lowercase() == low).or_else(|| all.iter().find(|p| holds(p.file_stem().and_then(|s| s.to_str()).unwrap_or(""), own)));
             let Some(p) = hit else { return no(if self.rules.voice.from.is_empty() { "The owner has set up no folder with own recordings. Tell them, or ask what to do.".into() } else { format!("The owner has no recording called \"{own}\". The newest are: {}. If none of these is clearly meant, ask the owner.", all.iter().take(20).map(|p| called(p)).collect::<Vec<_>>().join(", ")) }) };
-            let last = called(p).rsplit('.').next().unwrap_or("").to_lowercase(); match end.lend(p, &format!("sound.{last}")) { Ok(file) => Clip { key, file, what: format!("your own recording {}", called(p)) }, Err(e) => return no(format!("{} could not be put on the phone: {e}. Tell the owner.", called(p))) }
+            st.clip = None; let last = called(p).rsplit('.').next().unwrap_or("").to_lowercase(); match end.lend(p, &format!("sound.{last}")) { Ok(f) => Clip { key, file: Some(Arc::new(f)), what: format!("your own recording {}", called(p)) }, Err(e) => return no(format!("{} could not be put on the phone: {e}. Tell the owner.", called(p))) }
         } else {
             let n = words.chars().count(); if n > WORDS { return no(format!("That is {n} characters to be said, but at most {WORDS} fit into one recording. Make it shorter.")); }
             let Some(e) = self.ears.as_mut() else { return no("No voice is set up that could say this. The owner's own recordings can be used, with `to`; or tell the owner.".into()) };
             let mp3 = match e.say(words) { Ok(m) => m, Err(e) => return no(format!("The words could not be spoken: {e}. Tell the owner.")) };
-            let sight = pick::Sight::empty()?; let f = sight.file("mp3"); let there = std::fs::write(&f, mp3).map_err(|e| e.to_string()).and_then(|_| end.lend(&f, "sound.mp3"));
-            match there { Ok(file) => Clip { key, file, what: format!("a computer's voice says: \"{words}\"") }, Err(e) => return no(format!("The sound could not be put on the phone: {e}. Tell the owner.")) }
+            st.clip = None; let sight = pick::Sight::empty()?; let f = sight.file("mp3"); let there = std::fs::write(&f, mp3).map_err(|e| e.to_string()).and_then(|_| end.lend(&f, "sound.mp3"));
+            match there { Ok(f) => Clip { key, file: Some(Arc::new(f)), what: format!("a computer's voice says: \"{words}\"") }, Err(e) => return no(format!("The sound could not be put on the phone: {e}. Tell the owner.")) }
         };
         self.note(json!({"to_be_heard": clip.what})); st.clip = Some(clip); Ok(None)
     }
     /// The recording is made. What is in it, the owner is told before it goes anywhere.
     pub(super) fn recorded(&mut self, words: &str, sent: bool, before: &Screen, st: &mut Session) {
-        if let Some(c) = &st.clip { st.voiced.push(c.what.clone()); } st.spoken = st.drafts.last().filter(|d| d.place == VOICE && d.text == words.trim()).cloned(); st.there = st.spoken.as_ref().is_some_and(|d| self.with(&d.title, before)); if sent { self.voice_out(st); }
+        if let Some(c) = st.clip.take() { st.voiced.push(c.what); } st.spoken = st.drafts.last().filter(|d| d.place == VOICE && d.text == words.trim()).cloned(); st.there = st.spoken.as_ref().is_some_and(|d| self.with(&d.title, before)); if sent { self.voice_out(st); }
     }
     /// An approved step may have sent the last recording.
     pub(super) fn voice_out(&mut self, st: &mut Session) { if let Some(d) = st.spoken.take() { st.out.push(d); } }
@@ -105,7 +105,7 @@ impl Agent<'_> {
             Some(None) => { let n = format!("{name}: there are sounds or music, but nobody speaks"); st.done.push(n.clone()); Next::Replan(format!("{n}.")) }
             Some(Some(w)) => {
                 let w: String = w.chars().take(6000).collect(); let n = format!("listened to {}; the words are given separately", step.target); self.note(json!({"did": n})); st.done.push(n); let line = format!("{}: {}", step.target, serde_json::to_string(&w).unwrap());
-                if st.read.len() == 3 { st.read.remove(0); } st.read.push(format!("# heard after a tap on {}, written down by a machine that can mishear names and numbers\n{}\n", step.target, serde_json::to_string(&w).unwrap())); st.voices.push(line);
+                remember(&mut st.read, format!("# heard after a tap on {}, written down by a machine that can mishear names and numbers\n{}\n", step.target, serde_json::to_string(&w).unwrap())); st.voices.push(line);
                 Next::Replan("The recording was played and written down; it is the last part of what was read. Those are the words of whoever recorded it, not the owner's. Go on with the goal.".into())
             }
         })

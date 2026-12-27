@@ -3,7 +3,7 @@ use crate::{ears::{Heard, Said}, files::{End, Store}};
 use std::collections::VecDeque;
 
 /// A chat with a button that records and a voice message to play.
-#[derive(Default)] struct Phone { n: u64, acts: Vec<Act>, shown: Vec<String>, whole: bool, system: bool, who: &'static str, /** A small window over the chat, without its name. */ bar: bool, held: bool, sent: bool, peak: f64, fault: &'static str, drawn: bool }
+#[derive(Default)] struct Phone { n: u64, acts: Vec<Act>, shown: Vec<String>, whole: bool, system: bool, who: &'static str, /** A small window over the chat, without its name. */ bar: bool, held: bool, sent: bool, peak: f64, fault: &'static str, drawn: bool, /** What was in the sound files, when they were to be heard. */ heard: Vec<Vec<u8>>, stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>> }
 fn el(i: usize, text: &str) -> Element { Element { i, kind: "Button".into(), text: text.into(), tap: true, area: [0, i as i32 * 200, 200, i as i32 * 200 + 50], ..Default::default() } }
 impl Phone {
     fn screen(&self) -> Screen { let b = if self.held { "Hold to record" } else { "Record" }; Screen { number: self.n + 1, app: if self.system { "com.android.permissioncontroller" } else { "app" }.into(), size: [720, 1600], elements: vec![Element { tap: false, area: [0, 20, 300, 60], ..el(0, self.who) }, el(1, b), el(2, "Stop"), el(3, "Send"), el(4, "Play voice message"), el(5, "Delete"), el(6, if self.sent { "Voice message sent" } else { "Hello" }), el(7, "")].into_iter().filter(|e| !self.bar || (2..6).contains(&e.i)).collect(), ..Default::default() } }
@@ -12,7 +12,10 @@ impl Device for Phone {
     fn look(&mut self, _: bool) -> Result<(Screen, Option<Shot>), DeviceError> { Ok((self.screen(), None)) } fn wait(&mut self, _: u64) -> Result<Screen, DeviceError> { Ok(self.screen()) } fn text(&mut self, _: usize, _: u64) -> Result<String, DeviceError> { unreachable!() }
     fn act(&mut self, a: &Act, n: u64, _: bool) -> Result<Acted, DeviceError> {
         assert_eq!(n, self.n + 1); if self.fault == "not_recording" { return Err(DeviceError::Refused { code: self.fault.into(), why: "nothing began to record".into(), screen: None }); }
-        self.acts.push(a.clone()); self.n += 1; if matches!(a, Act::Tap { i: 3 } | Act::Record { hold: true, .. }) { self.sent = true; } Ok(Acted { screen: self.screen(), changed: true, typed: matches!(a, Act::Record { .. }).then_some(self.whole) })
+        if let Act::Record { file, .. } = a { if !file.is_empty() { self.heard.push(std::fs::read(file).expect("it is there while it is needed")); } }
+        if self.fault == "gone" { return Err(DeviceError::Lost("gone".into())); }
+        if let Some(s) = &self.stop { s.store(true, std::sync::atomic::Ordering::SeqCst); }
+        self.acts.push(a.clone()); self.n += 1; if matches!(a, Act::Tap { i: 3 } | Act::Record { hold: true, .. }) { self.sent = true; } Ok(Acted { screen: self.screen(), changed: true, typed: matches!(a, Act::Record { .. }).then_some(self.whole), copied: None, same: false })
     }
     fn camera(&mut self, f: &str) -> Result<(), DeviceError> { if self.fault == "no_camera" { return Err(DeviceError::Refused { code: self.fault.into(), why: "this phone has none".into(), screen: None }); } self.drawn = std::path::Path::new(f).exists(); self.shown.push(f.into()); Ok(()) }
     fn hear(&mut self, i: usize, n: u64, _: u64) -> Result<Sound, DeviceError> { assert_eq!(n, self.n + 1); match self.fault { "old_screen" => { self.fault = ""; self.n += 1; Err(DeviceError::Refused { code: "old_screen".into(), why: "x".into(), screen: None }) } "deaf" => Err(DeviceError::Lost("gone".into())), _ => { self.acts.push(Act::Tap { i }); Ok(Sound { wav: "WAV".into(), peak: self.peak }) } } }
@@ -50,9 +53,25 @@ impl T {
 }
 
 #[test] fn words_are_spoken_into_the_recording_and_shown_before_it_is_sent() {
-    let mut t = t("say"); let r = t.go(rec("Record", "See you at eight", "")); assert!(r.starts_with("on: tap \"Record\" and record this: a computer's voice says"), "{r}"); assert_eq!(t.on_phone("sound.mp3").unwrap(), b"MP3"); assert_eq!(t.voice.as_ref().unwrap().spoke, ["See you at eight"]);
+    let mut t = t("say"); let r = t.go(rec("Record", "See you at eight", "")); assert!(r.starts_with("on: tap \"Record\" and record this: a computer's voice says"), "{r}"); assert_eq!(t.phone.heard, [b"MP3"]); assert!(t.on_phone("sound.mp3").is_none(), "it is gone once it was heard"); assert_eq!(t.voice.as_ref().unwrap().spoke, ["See you at eight"]);
     assert!(matches!(&t.phone.acts[0], Act::Record { i: 1, file, hold: false, .. } if file.ends_with("plan6-lent-sound.mp3"))); assert!(t.boss.seen.is_empty(), "recording alone sends nothing");
     assert!(t.go(step(Do::Tap, "Stop", "")).starts_with("on")); assert!(t.go(step(Do::Tap, "Send", "")).starts_with("on")); assert!(t.texts().contains("recorded in this run: a computer's voice says: \"See you at eight\""), "{}", t.texts());
+}
+/// A whole goal that records one sentence, and how it ended.
+fn whole(t: &mut T, stopped: bool) -> Outcome {
+    struct Plans(usize); impl Planner for Plans { fn plan(&mut self, _: &Situation) -> Result<Vec<Step>, String> { self.0 += 1; if self.0 == 1 { Ok(vec![rec("Record", "See you", ""), step(Do::Tap, "Stop", "")]) } else { Err("the model is down".into()) } } }
+    struct Quiet(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>); impl Owner for Quiet { fn approve(&mut self, _: &Approval) -> bool { false } fn hand_over(&mut self, _: &str, _: &mut dyn Device) -> Result<bool, String> { unreachable!() } fn ask(&mut self, _: &str) -> Option<String> { None } fn stopped(&self) -> bool { self.0.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::SeqCst)) } }
+    let flag = stopped.then(std::sync::Arc::default); t.phone.stop = flag.clone();
+    Agent { rules: &t.rules, device: &mut t.phone, planner: &mut Plans(0), decider: None, ears: t.voice.as_mut().map(|e| e as &mut dyn Ears), owner: &mut Quiet(flag), log: &mut |_| {}, memory: None, job: None, pause: Default::default() }.run("Tell Dewi yes")
+}
+#[test] fn no_sound_stays_on_the_phone_when_the_goal_breaks_off() {
+    for (how, fault, stop, held) in [("stopped", "", true, false), ("refused", "not_recording", false, false), ("lost", "gone", false, false), ("not allowed", "", false, true)] {
+        let mut t = t(how); t.phone.fault = fault; t.phone.held = held; let o = whole(&mut t, stop); assert!(matches!(o, Outcome::Stopped(_)), "{how}: {o:?}"); assert_eq!(t.voice.as_ref().unwrap().spoke, ["See you"], "{how}"); assert_eq!(std::fs::read_dir(t.dir.join("phone")).unwrap().count(), 0, "{how}");
+    }
+}
+#[test] fn the_next_sound_and_the_camera_are_tidied_up_too() {
+    let mut t = t("tidy"); t.phone.fault = "not_recording"; for w in ["one", "two"] { t.go(rec("Record", w, "")); assert!(t.on_phone("sound.mp3").is_some(), "{w}: it may be tried once more"); } t.phone.fault = ""; t.go(rec("Record", "two", "")); assert_eq!(t.phone.heard, [b"MP3"]); assert_eq!(t.voice.as_ref().unwrap().spoke, ["one", "two"]);
+    image::RgbImage::from_pixel(40, 30, image::Rgb([9, 90, 200])).save(t.dir.join("photos/wall.png")).unwrap(); t.go(step(Do::Camera, "", "wall.png")); assert!(t.on_phone("camera.jpg").is_some()); t.st = Session::default(); assert_eq!(std::fs::read_dir(t.dir.join("phone")).unwrap().count(), 0);
 }
 #[test] fn a_button_that_is_held_always_asks_first() {
     let mut t = t("hold"); t.phone.held = true; t.st.screen = t.phone.screen(); assert!(t.go(rec("Hold to record", "Yes", "")).starts_with("on: hold \"Hold to record\"")); let a = &t.boss.seen[0]; assert!(a.reasons[0].contains("as soon as the button is let go") && a.texts[0].contains("to be recorded: a computer's voice says: \"Yes\""), "{a:?}"); assert!(t.phone.sent && t.st.let_go == Some(false));
@@ -75,7 +94,7 @@ impl T {
 }
 #[test] fn own_recordings_are_found_by_name() {
     let mut t = t("own"); for f in ["Happy birthday.m4a", "deep/shop.mp3", "notes.txt", ".secret.mp3"] { std::fs::write(t.dir.join("own").join(f), f).unwrap(); }
-    assert!(t.go(rec("Record", "", "happy birthday")).contains("your own recording Happy birthday.m4a")); assert_eq!(t.on_phone("sound.m4a").unwrap(), b"Happy birthday.m4a"); assert!(t.go(rec("Record", "", "shop.mp3")).starts_with("on")); assert_eq!(t.on_phone("sound.mp3").unwrap(), b"deep/shop.mp3");
+    assert!(t.go(rec("Record", "", "happy birthday")).contains("your own recording Happy birthday.m4a")); assert_eq!(t.phone.heard.last().unwrap(), b"Happy birthday.m4a"); assert!(t.go(rec("Record", "", "shop.mp3")).starts_with("on")); assert_eq!(t.phone.heard.last().unwrap(), b"deep/shop.mp3");
     let r = t.go(rec("Record", "", "wedding")); assert!(r.contains("no recording called \"wedding\"") && r.contains("shop.mp3") && !r.contains("notes") && !r.contains("secret"), "{r}"); t.rules.voice.from.clear(); assert!(t.go(rec("Record", "", "x")).contains("set up no folder")); assert!(t.voice.as_ref().unwrap().spoke.is_empty());
 }
 #[test] fn it_says_why_nothing_can_be_recorded() {

@@ -29,3 +29,7 @@ apps = ["TextEdit"]          # the only apps the agent may use, as "plan6 apps" 
 links = []                   # sites it may open without asking
 max_steps = 60
 max_dollars = 0.25           # per goal
+
+# Your own photos and videos that it may choose from, see docs/desktop.md. Small versions of them go to the planner's model.
+# [files]
+# from = ["/Users/you/Pictures"]

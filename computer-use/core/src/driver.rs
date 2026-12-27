@@ -1,7 +1,7 @@
 //! Our own drivers: programs on the phone or on the desktop that talk in JSON lines.
 use crate::{appium::Appium, config::{Config, DesktopConfig, PhoneConfig, Target}, device::*, screen::{Kind, Screen, Shot}, stop};
 use serde_json::{json, Value};
-use std::{fs::File, io::{BufRead, BufReader, Read, Write}, path::Path, process::{Child, Command, Stdio}, sync::mpsc::{channel, Receiver, RecvTimeoutError}, time::{Duration, Instant}};
+use std::{fs::File, io::{BufRead, BufReader, Read, Write}, path::Path, process::{Child, Command, Stdio}, sync::{atomic::{AtomicU64, Ordering::SeqCst}, mpsc::{channel, Receiver, RecvTimeoutError}, Arc, Mutex, Weak}, time::{Duration, Instant}};
 
 /// Reach the device that the settings name, and again whenever the connection breaks.
 pub fn connect(cfg: &Config) -> Result<Box<dyn Device>, String> { let cfg = cfg.clone(); Ok(Box::new(crate::steady::Steady::new(Box::new(move || once(&cfg)))?)) }
@@ -17,7 +17,25 @@ fn once(cfg: &Config) -> Result<Box<dyn Device>, String> {
 fn patient<T>(start: &mut dyn FnMut() -> Result<T, String>, wait: Duration) -> Result<T, String> { for _ in 0..12 { match start() { Err(e) if e.contains("already registered") => std::thread::sleep(wait), r => return r } } start() }
 
 /// A connection to one of them.
-pub struct Driver { out: Box<dyn Write>, lines: Receiver<String>, child: Option<Child>, id: u64, /** Answers to questions that nobody waited for in the end. */ owed: Vec<u64>, broken: bool, kind: Kind, /** Ends the connection. The thread that reads would keep it open. */ bye: Option<Box<dyn FnOnce()>> }
+type Out = Arc<Mutex<Box<dyn Write + Send>>>;
+pub struct Driver { out: Out, eyes: Arc<Look>, /** Whether the driver knows of them. */ sees: bool, lines: Receiver<String>, child: Option<Child>, id: u64, /** Answers to questions that nobody waited for in the end. */ owed: Vec<u64>, broken: bool, kind: Kind, /** A desktop notes down notifications from the first question on. */ listens: bool, /** Ends the connection. The thread that reads would keep it open. */ bye: Option<Box<dyn FnOnce()>> }
+/// Asks for pictures between everything else. The driver answers them at once, whatever it is doing.
+struct Look { out: Weak<Mutex<Box<dyn Write + Send>>>, lines: Mutex<Receiver<String>>, n: AtomicU64 }
+/// Marks these questions and their answers. In a text on the screen its quotes would be escaped.
+const PEEK: &str = "\"peek\":";
+impl Eyes for Look {
+    fn peek(&self, fresh: bool) -> Result<Option<([i32; 2], String)>, String> {
+        let lines = self.lines.lock().unwrap(); let n = self.n.fetch_add(1, SeqCst) + 1; let gone = || "the connection is broken".to_string();
+        { let out = self.out.upgrade().ok_or_else(gone)?; let mut o = out.lock().unwrap(); o.write_all(format!("{}\n", json!({"cmd": "peek", "peek": n, "fresh": fresh})).as_bytes()).and_then(|_| o.flush()).map_err(|e| e.to_string())?; }
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let v: Value = serde_json::from_str(&lines.recv_timeout(end.saturating_duration_since(Instant::now())).map_err(|_| gone())?).map_err(|e| e.to_string())?; if v["peek"] != n { continue; }
+            if let Some(e) = v["error"].as_str() { return Err(v["why"].as_str().unwrap_or(e).into()); }
+            if v["same"] == true { return Ok(None); }
+            return Ok(Some((serde_json::from_value(v["size"].clone()).map_err(|e| e.to_string())?, v["shot"].as_str().ok_or("the driver sent no picture")?.into())));
+        }
+    }
+}
 const ON_PHONE: &str = "/data/local/tmp/plan6-driver.jar";
 const REPLY: Duration = Duration::from_secs(40);
 /// A recording may take two minutes, and the phone turns it into another form before.
@@ -56,12 +74,13 @@ impl Driver {
     fn greet(mut self) -> Result<Driver, String> {
         let h = self.line(REPLY).map_err(|e| format!("the driver did not start: {e}"))?;
         if h["ready"] != true || h["protocol"] != 1 { return Err(format!("the driver did not start: {}", h["why"].as_str().map_or_else(|| h.to_string(), String::from))); }
-        if !h["device"].is_null() { self.kind = serde_json::from_value(h["device"].clone()).map_err(|_| format!("unknown kind of device: {}", h["device"]))?; } Ok(self)
+        self.sees = h["eyes"] == true; if !h["device"].is_null() { self.kind = serde_json::from_value(h["device"].clone()).map_err(|_| format!("unknown kind of device: {}", h["device"]))?; } Ok(self)
     }
     /// Talk to a driver over any pair of streams.
-    pub fn over(input: Box<dyn Read + Send>, out: Box<dyn Write>, child: Option<Child>) -> Driver {
-        let (tx, lines) = channel(); std::thread::spawn(move || for l in BufReader::new(input).lines() { if l.map(|l| tx.send(l)).is_err() { break; } });
-        Driver { out, lines, child, id: 0, owed: vec![], broken: false, kind: Kind::Android, bye: None }
+    pub fn over(input: Box<dyn Read + Send>, out: Box<dyn Write + Send>, child: Option<Child>) -> Driver {
+        let ((tx, lines), (ptx, peeks)) = (channel(), channel()); std::thread::spawn(move || for l in BufReader::new(input).lines() { let Ok(l) = l else { break }; let _ = if l.contains(PEEK) { ptx.send(l) } else { tx.send(l) }; });
+        let out: Out = Arc::new(Mutex::new(out)); let eyes = Arc::new(Look { out: Arc::downgrade(&out), lines: Mutex::new(peeks), n: AtomicU64::new(0) });
+        Driver { out, eyes, sees: false, lines, child, id: 0, owed: vec![], broken: false, kind: Kind::Android, listens: false, bye: None }
     }
     fn line(&mut self, t: Duration) -> Result<Value, String> { let l = self.lines.recv_timeout(t).map_err(|_| "no answer".to_string())?; serde_json::from_str(&l).map_err(|_| format!("unexpected answer: {}", l.chars().take(200).collect::<String>())) }
     /// The answer to the question just asked. One that only looks is not waited for after a stop; None then.
@@ -84,7 +103,7 @@ impl Driver {
         // Nothing on the device changes by these. A long one is not worth waiting for later either, so the connection is made anew then.
         let long = matches!(q["cmd"].as_str(), Some("film" | "listen")); let looks = long || matches!(q["cmd"].as_str(), Some("look" | "wait" | "text" | "apps" | "clip")) || (q["cmd"] == "notices" && q["open"].is_null()) || (q["cmd"] == "quick" && q["set"].is_null());
         self.id += 1; q["id"] = json!(self.id);
-        let r = self.out.write_all(format!("{q}\n").as_bytes()).and_then(|_| self.out.flush()).map_err(|e| e.to_string()).and_then(|_| self.reply(if matches!(q["kind"].as_str(), Some("open" | "link")) { OPENED } else if q["kind"] == "record" || q["cmd"] == "camera" || q["cmd"] == "listen" && !q["i"].is_null() { LONG } else { REPLY }, looks)).and_then(|r| if r.as_ref().is_none_or(|r| r["id"] == self.id) { Ok(r) } else { Err("an answer to another question".into()) });
+        let r = { let mut o = self.out.lock().unwrap(); o.write_all(format!("{q}\n").as_bytes()).and_then(|_| o.flush()) }.map_err(|e| e.to_string()).and_then(|_| self.reply(if matches!(q["kind"].as_str(), Some("open" | "link")) { OPENED } else if q["kind"] == "record" || q["cmd"] == "camera" || q["cmd"] == "listen" && !q["i"].is_null() { LONG } else { REPLY }, looks)).and_then(|r| if r.as_ref().is_none_or(|r| r["id"] == self.id) { Ok(r) } else { Err("an answer to another question".into()) });
         let r = r.map_err(|e| { self.broken = true; DeviceError::Lost(e) })?; // answers could be out of step from here on
         let Some(r) = r else { self.owed.push(self.id); self.broken |= long; return Err(DeviceError::cancelled()) };
         let Some(code) = r["error"].as_str() else { return Ok(r) }; let why = r["why"].as_str().unwrap_or(code).to_string();
@@ -121,31 +140,51 @@ pub(crate) fn command(_: &str, _: &str, _: &str) -> Result<String, String> { Err
 fn through_broker(_: &Path, _: &str, _: &str) -> Result<Driver, String> { Err("this phone can only be reached from Linux; on a Mac use ./toolbox.sh plan6".into()) }
 fn screen(r: &Value, kind: Kind) -> Result<Screen, DeviceError> { serde_json::from_value(r["screen"].clone()).map(|s| Screen { kind, ..s }).map_err(|e| DeviceError::Lost(format!("unreadable screen: {e}"))) }
 fn seen(r: &Value, kind: Kind) -> Result<(Screen, Option<Shot>), DeviceError> { let s = screen(r, kind)?; let p = r["shot"].as_str().map(|j| Shot { jpeg: j.into(), size: serde_json::from_value(r["shot_size"].clone()).unwrap_or(s.size) }); Ok((s, p)) }
+impl Driver {
+    fn done(&mut self, act: &Act, number: u64, exact: bool, clip: Option<u64>) -> Result<Acted, DeviceError> {
+        let mut q = serde_json::to_value(act).map_err(|e| DeviceError::Lost(e.to_string()))?; q["cmd"] = json!("act"); q["screen"] = json!(number); q["exact"] = json!(exact); if let Some(n) = clip { q["paste"] = json!(n); }
+        let r = self.send(q)?; Ok(Acted { screen: screen(&r, self.kind)?, changed: r["changed"] == true, typed: r["typed"].as_bool().or(r["recorded"]["whole"].as_bool()), copied: r["copied"].as_u64(), same: r["same"] == true })
+    }
+}
 impl Device for Driver {
     fn kind(&self) -> Kind { self.kind }
+    fn eyes(&mut self) -> Option<Arc<dyn Eyes>> { self.sees.then(|| self.eyes.clone() as _) }
     fn look(&mut self, shot: bool) -> Result<(Screen, Option<Shot>), DeviceError> { let r = self.send(json!({"cmd": "look", "shot": shot}))?; seen(&r, self.kind) }
-    fn view(&mut self, shot: bool) -> Result<(Screen, Option<Shot>), DeviceError> { if !self.kind.desktop() { return self.look(shot); } let r = self.send(json!({"cmd": "look", "shot": shot, "whole": true}))?; seen(&r, self.kind) }
+    fn view(&mut self, shot: bool) -> Result<(Screen, Option<Shot>), DeviceError> { let r = self.send(json!({"cmd": "look", "shot": shot, "whole": true}))?; seen(&r, self.kind) }
     fn wait(&mut self, ms: u64) -> Result<Screen, DeviceError> { let r = self.send(json!({"cmd": "wait", "ms": ms}))?; screen(&r, self.kind) }
     fn text(&mut self, i: usize, number: u64) -> Result<String, DeviceError> { Ok(self.send(json!({"cmd": "text", "i": i, "screen": number}))?["text"].as_str().unwrap_or_default().into()) }
     fn act(&mut self, act: &Act, number: u64, exact: bool) -> Result<Acted, DeviceError> {
-        let mut q = serde_json::to_value(act).map_err(|e| DeviceError::Lost(e.to_string()))?; q["cmd"] = json!("act"); q["screen"] = json!(number); q["exact"] = json!(exact);
-        let r = self.send(q)?; Ok(Acted { screen: screen(&r, self.kind)?, changed: r["changed"] == true, typed: r["typed"].as_bool().or(r["recorded"]["whole"].as_bool()) })
+        self.done(act, number, exact, None)
     }
+    fn paste(&mut self, act: &Act, number: u64, exact: bool, clip: u64) -> Result<Acted, DeviceError> { self.done(act, number, exact, Some(clip)) }
+    fn ours(&mut self, own: u64) -> Result<(), DeviceError> { self.send(json!({"cmd": "clip", "own": own, "check": true})).map(|_| ()) }
+    fn lend(&mut self, number: u64) -> Result<(), DeviceError> { self.send(json!({"cmd": "lend", "number": number})).map(|_| ()) }
+    fn forget_clip(&mut self) -> Result<(), DeviceError> { self.send(json!({"cmd": "forget"})).map(|_| ()) }
     fn apps(&mut self) -> Result<Vec<String>, DeviceError> { let r = self.send(json!({"cmd": "apps"}))?; Ok(serde_json::from_value(r["apps"].clone()).unwrap_or_default()) }
-    fn notices(&mut self, apps: &[String]) -> Result<(Vec<Notice>, usize), DeviceError> { let r = self.send(json!({"cmd": "notices", "apps": apps}))?; Ok((serde_json::from_value(r["notices"].clone()).map_err(|e| DeviceError::Lost(e.to_string()))?, r["others"].as_u64().unwrap_or(0) as usize)) }
+    fn unheard(&mut self) { if std::mem::take(&mut self.listens) { let _ = self.send(json!({"cmd": "notices", "stop": true})); } }
+    fn notices(&mut self, apps: &[String]) -> Result<(Vec<Notice>, usize), DeviceError> { self.listens = self.kind.desktop(); let r = self.send(json!({"cmd": "notices", "apps": apps}))?; Ok((serde_json::from_value(r["notices"].clone()).map_err(|e| DeviceError::Lost(e.to_string()))?, r["others"].as_u64().unwrap_or(0) as usize)) }
     fn open_notice(&mut self, apps: &[String], key: &str) -> Result<Screen, DeviceError> { let r = self.send(json!({"cmd": "notices", "apps": apps, "open": key}))?; screen(&r, self.kind) }
     fn follow(&mut self, apps: Option<&[String]>) -> Result<Vec<Seen>, DeviceError> { if self.kind.desktop() { return Err(DeviceError::Refused { code: "no_follow".into(), why: "learning by watching works on phones only for now".into(), screen: None }); } let r = self.send(json!({"cmd": "follow", "apps": apps}))?; serde_json::from_value(r["seen"].clone()).map_err(|e| DeviceError::Lost(e.to_string())) }
-    fn clip(&mut self) -> Result<String, DeviceError> { let r = self.send(json!({"cmd": "clip"}))?; r["text"].as_str().map(String::from).ok_or_else(|| DeviceError::Lost("the driver sent no text".into())) }
+    fn clip(&mut self, own: Option<u64>) -> Result<Clip, DeviceError> { let mut q = json!({"cmd": "clip"}); if let Some(n) = own { q["own"] = json!(n); } let r = self.send(q)?; Ok(Clip { text: r["text"].as_str().ok_or_else(|| DeviceError::Lost("the driver sent no text".into()))?.into(), number: r["number"].as_u64().filter(|n| *n > 0).ok_or_else(|| DeviceError::Refused { code: "no_clip".into(), why: "the device does not say whether something else was copied meanwhile".into(), screen: None })? }) }
     fn quick(&mut self) -> Result<Vec<Tile>, DeviceError> { let r = self.send(json!({"cmd": "quick"}))?; serde_json::from_value(r["tiles"].clone()).map_err(|e| DeviceError::Lost(e.to_string())) }
     fn switch(&mut self, name: &str, on: bool) -> Result<(Screen, bool), DeviceError> { let r = self.send(json!({"cmd": "quick", "set": name, "on": on}))?; Ok((screen(&r, self.kind)?, r["on"].as_bool().ok_or_else(|| DeviceError::Lost("the driver did not say how the switch stands".into()))?)) }
     fn camera(&mut self, file: &str) -> Result<(), DeviceError> { self.send(json!({"cmd": "camera", "file": file})).map(|_| ()) }
     fn listen(&mut self, ms: u64) -> Result<Sound, DeviceError> { self.sound(json!({"cmd": "listen", "ms": ms})) }
     fn hear(&mut self, i: usize, number: u64, ms: u64) -> Result<Sound, DeviceError> { self.sound(json!({"cmd": "listen", "i": i, "screen": number, "ms": ms})) }
-    fn film(&mut self, ms: u64, every: u64) -> Result<Film, DeviceError> {
-        if self.kind.desktop() { let mut f = Film::default(); let start = std::time::Instant::now(); for k in 0..ms.div_ceil(every.max(1)) { if !stop::nap(Duration::from_millis(k * every).saturating_sub(start.elapsed())) { return Err(DeviceError::cancelled()); } f.shots.extend(self.look(true)?.1); } return Ok(f); }
+    fn film(&mut self, ms: u64, every: u64, sound: bool) -> Result<Film, DeviceError> {
+        if self.kind.desktop() {
+            // A desktop that cannot be heard still has pictures. It plays everything through one output, so nothing is recorded that nobody will listen to.
+            let tape = sound && self.kind != Kind::Macos && match self.send(json!({"cmd": "listen", "tape": true})) { Ok(_) => true, Err(DeviceError::Refused { .. }) => false, Err(e) => return Err(e) };
+            let mut f = Film::default(); let start = std::time::Instant::now(); for k in 0..ms.div_ceil(every.max(1)) { if !stop::nap(Duration::from_millis(k * every).saturating_sub(start.elapsed())) { return Err(DeviceError::cancelled()); } f.shots.extend(self.look(true)?.1); }
+            if tape { f.sound = self.sound(json!({"cmd": "listen", "tape": false})).ok(); } return Ok(f);
+        }
         let r = self.send(json!({"cmd": "film", "ms": ms, "every": every}))?; let shots = r["shots"].as_array().ok_or(DeviceError::Lost("the driver sent no pictures".into()))?;
         Ok(Film { shots: shots.iter().filter_map(|s| Some(Shot { jpeg: s["shot"].as_str()?.into(), size: serde_json::from_value(s["shot_size"].clone()).ok()? })).collect(), sound: r["sound"]["wav"].as_str().map(|w| Sound { wav: w.into(), peak: r["sound"]["peak"].as_f64().unwrap_or(0.0) }) })
     }
+    fn tape(&mut self, ms: u64, sound: bool) -> Result<(), DeviceError> { self.send(json!({"cmd": "tape", "ms": ms, "sound": sound})).map(|_| ()) }
+    fn taped(&mut self) -> Result<Tape, DeviceError> { let r = self.send(json!({"cmd": "tape", "stop": true}))?; Ok(Tape { file: r["file"].as_str().ok_or_else(|| DeviceError::Lost("the driver named no file".into()))?.into(), ms: r["ms"].as_u64().unwrap_or(0), mute: r["no_sound"].as_str().map(String::from), peak: r["peak"].as_f64().unwrap_or(0.0), covered: r["covered"] == true }) }
+    fn untape(&mut self) { let _ = self.send(json!({"cmd": "tape", "drop": true})); }
+    fn snap(&mut self) -> Result<(Screen, Option<Shot>), DeviceError> { let r = self.send(json!({"cmd": "look", "shot": true, "most": 4096}))?; seen(&r, self.kind) }
     fn hand(&mut self, h: &Hand) -> Result<(), DeviceError> { let mut q = serde_json::to_value(h).map_err(|e| DeviceError::Lost(e.to_string()))?; q["cmd"] = json!("hand"); self.send(q).map(|_| ()) }
 }
 impl Drop for Driver { fn drop(&mut self) { if let Some(b) = self.bye.take() { b(); }
@@ -166,15 +205,25 @@ mod tests {
         let (a, b) = UnixStream::pair().unwrap(); let mut w = b.try_clone().unwrap(); std::thread::spawn(move || for (l, ms) in BufReader::new(b).lines().zip(ms) { let Ok(l) = l else { return }; let q: Value = serde_json::from_str(&l).unwrap(); std::thread::sleep(Duration::from_millis(*ms)); let _ = writeln!(w, "{}", json!({"id": q["id"], "changed": true, "screen": {"number": q["id"], "app": "a", "size": [1, 1], "elements": []}})); });
         Driver::over(Box::new(a.try_clone().unwrap()), Box::new(a), None)
     }
+    #[test] fn a_peek_is_answered_while_something_else_is_done() {
+        let (a, b) = UnixStream::pair().unwrap(); let mut w = b.try_clone().unwrap(); writeln!(w, r#"{{"ready":true,"protocol":1,"eyes":true}}"#).unwrap();
+        std::thread::spawn(move || { let mut slow = None; for l in BufReader::new(b).lines() { let Ok(l) = l else { return }; let q: Value = serde_json::from_str(&l).unwrap(); if q["cmd"] != "peek" { slow = Some(q["id"].clone()); continue; }
+            let r = match q["peek"].as_u64().unwrap() { 1 => { assert_eq!(q["fresh"], true); json!({"shot": "AAA", "size": [7, 9]}) } 2 => json!({"same": true}), 3 => json!({"error": "no_screenshot", "why": "blocked"}), _ => { let id = slow.take(); writeln!(w, "{}", json!({"id": id, "changed": true, "screen": {"number": 5, "app": "\"peek\":", "size": [1, 1], "elements": []}})).unwrap(); json!({"same": true}) } };
+            let mut r = r; r["peek"] = q["peek"].clone(); writeln!(w, "{r}").unwrap(); } });
+        let mut d = Driver::over(Box::new(a.try_clone().unwrap()), Box::new(a), None).greet().unwrap(); let e = d.eyes().unwrap();
+        let h = std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(100)); let r = [e.peek(true), e.peek(false), e.peek(false), e.peek(false)]; (r, e) });
+        let s = d.act(&Act::Tap { i: 1 }, 1, true).unwrap().screen; assert_eq!((s.number, s.app.as_str()), (5, "\"peek\":")); let ([one, two, three, _], e) = h.join().unwrap(); assert_eq!(one.unwrap(), Some(([7, 9], "AAA".into()))); assert_eq!(two.unwrap(), None); assert_eq!(three.unwrap_err(), "blocked"); drop(d); assert!(e.peek(true).is_err());
+        assert!(fake(&[]).0.eyes().is_none(), "an older driver has none");
+    }
     #[test] fn a_stop_does_not_wait_for_a_look_but_for_what_is_being_done() {
         use std::sync::atomic::{AtomicBool, Ordering::SeqCst}; let flag = std::sync::Arc::new(AtomicBool::new(false)); let _d = stop::during(Some(stop::Stop { flag: flag.clone(), file: None })); let after = |ms| { flag.store(false, SeqCst); let f = flag.clone(); std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(ms)); f.store(true, SeqCst); }) };
         let mut d = slow(&[700, 0, 300, 5000]); let h = after(50); let t = Instant::now(); assert!(d.wait(3000).unwrap_err().is_cancelled()); assert!(t.elapsed() < Duration::from_millis(400)); h.join().unwrap(); flag.store(false, SeqCst);
         assert_eq!(d.wait(1).unwrap().number, 2, "the old answer is not taken for the new one"); let h = after(50); assert_eq!(d.act(&Act::Tap { i: 1 }, 2, true).unwrap().screen.number, 3, "an action is never cut off"); h.join().unwrap();
-        let h = after(50); let t = Instant::now(); assert!(d.film(5000, 1000).unwrap_err().is_cancelled()); assert!(t.elapsed() < Duration::from_millis(400)); h.join().unwrap(); flag.store(false, SeqCst); assert!(matches!(d.wait(1), Err(DeviceError::Lost(_))), "a new connection is quicker than the end of the film");
+        let h = after(50); let t = Instant::now(); assert!(d.film(5000, 1000, true).unwrap_err().is_cancelled()); assert!(t.elapsed() < Duration::from_millis(400)); h.join().unwrap(); flag.store(false, SeqCst); assert!(matches!(d.wait(1), Err(DeviceError::Lost(_))), "a new connection is quicker than the end of the film");
     }
     #[test] fn a_film_has_pictures_and_maybe_sound() {
         let (mut d, _rx) = fake(&[r#"{"shots":[{"shot":"QQ","shot_size":[3,4]},{}],"sound":{"wav":"UklG","peak":0.5},"id":1}"#, r#"{"shots":[],"no_sound":"too old","id":2}"#, r#"{"id":3}"#]);
-        assert_eq!(d.film(3000, 1000).unwrap(), Film { shots: vec![Shot { jpeg: "QQ".into(), size: [3, 4] }], sound: Some(Sound { wav: "UklG".into(), peak: 0.5 }) }); assert_eq!(d.film(1, 1).unwrap(), Film::default()); assert!(matches!(d.film(1, 1), Err(DeviceError::Lost(_))));
+        assert_eq!(d.film(3000, 1000, true).unwrap(), Film { shots: vec![Shot { jpeg: "QQ".into(), size: [3, 4] }], sound: Some(Sound { wav: "UklG".into(), peak: 0.5 }) }); assert_eq!(d.film(1, 1, true).unwrap(), Film::default()); assert!(matches!(d.film(1, 1, true), Err(DeviceError::Lost(_))));
     }
     #[test] fn a_recording_comes_with_its_loudness() {
         let (mut d, rx) = fake(&[r#"{"wav":"UklG","peak":0.25,"id":1}"#, r#"{"error":"no_sound","why":"too old","id":2}"#, r#"{"id":3}"#]);
@@ -192,7 +241,7 @@ mod tests {
         }
         let (mut d, rx) = fake(&[r#"{"id":1,"others":2,"notices":[{"key":"k","app":"a","title":"Hi","minutes":3}]}"#, r#"{"id":2,"screen":{"number":6,"app":"a","size":[720,1280],"elements":[]}}"#]); let apps = ["a".to_string()];
         let (l, n) = d.notices(&apps).unwrap(); assert_eq!((l[0].key.as_str(), l[0].minutes, l[0].text.as_str(), n), ("k", 3, "", 2)); assert_eq!(d.open_notice(&apps, "k").unwrap().number, 6);
-        for open in [Value::Null, json!("k")] { let q: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap(); assert_eq!((&q["cmd"], &q["apps"], &q["open"]), (&json!("notices"), &json!(["a"]), &open)); }
+        d.unheard(); assert!(!d.listens, "a phone keeps none"); for open in [Value::Null, json!("k")] { let q: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap(); assert_eq!((&q["cmd"], &q["apps"], &q["open"]), (&json!("notices"), &json!(["a"]), &open)); }
     }
     #[test] fn quick_settings_are_sent_as_the_driver_expects() {
         let (mut d, rx) = fake(&[r#"{"id":1,"tiles":[{"name":"Wi-Fi","on":true},{"name":"Alarm","on":null}]}"#, r#"{"id":2,"on":false,"screen":{"number":6,"app":"a","size":[720,1280],"elements":[]}}"#, r#"{"id":3,"screen":{"number":6,"app":"a","size":[720,1280],"elements":[]}}"#]);
@@ -215,9 +264,28 @@ mod tests {
         assert_eq!(hello(r#"{"ready":true,"protocol":1}"#).ok().unwrap().kind(), Kind::Android);
         for (l, w) in [(r#"{"ready":false,"why":"allow Accessibility"}"#, "allow Accessibility"), (r#"{"ready":true,"protocol":2}"#, "did not start"), (r#"{"ready":true,"protocol":1,"device":"toaster"}"#, "unknown kind")] { let e = hello(l).err().unwrap(); assert!(e.contains(w), "{e}"); }
     }
+    #[test] fn what_was_copied_goes_by_its_number() {
+        let (mut d, rx) = fake(&[r#"{"id":1,"changed":false,"copied":5,"screen":{"number":2}}"#, r#"{"id":2,"text":"x","number":5}"#, r#"{"id":3,"error":"not_yours","why":"w"}"#, r#"{"id":4,"ok":true}"#, r#"{"id":5,"changed":true,"screen":{"number":3}}"#, r#"{"id":6,"text":"y","number":6}"#]); let q = || serde_json::from_str::<Value>(&rx.recv().unwrap()).unwrap();
+        assert_eq!(d.act(&Act::Tap { i: 1 }, 1, false).unwrap().copied, Some(5)); assert!(q()["paste"].is_null());
+        let c = d.clip(Some(5)).unwrap(); assert_eq!((c.text.as_str(), c.number), ("x", 5)); let m = q(); assert_eq!((m["cmd"].as_str(), m["own"].as_u64()), (Some("clip"), Some(5)));
+        assert!(matches!(d.ours(5), Err(DeviceError::Refused { code, .. }) if code == "not_yours")); assert_eq!(q()["check"], true);
+        d.forget_clip().unwrap(); assert_eq!(q()["cmd"], "forget");
+        assert_eq!(d.paste(&Act::Tap { i: 1 }, 2, true, 5).unwrap().copied, None); let m = q(); assert_eq!((m["paste"].as_u64(), m["exact"].as_bool()), (Some(5), Some(true)));
+        assert_eq!(d.clip(None).unwrap().number, 6); assert!(q()["own"].is_null());
+    }
+    #[test] fn without_a_number_nothing_that_was_copied_is_used() {
+        let (mut d, rx) = fake(&[r#"{"id":1,"text":"SECRET"}"#, r#"{"id":2,"text":"SECRET","number":0}"#, r#"{"id":3,"ok":true}"#, r#"{"id":4,"changed":true,"same":true,"screen":{"number":3,"theirs":true,"undone":true}}"#, r#"{"id":5,"screen":{"number":3}}"#]);
+        for own in [None, Some(5)] { match d.clip(own) { Err(DeviceError::Refused { code, why, .. }) => assert!(code == "no_clip" && !why.contains("SECRET")), r => panic!("{:?}", r.map(|c| c.number)) } } d.lend(5).unwrap(); let q: Value = rx.iter().nth(2).map(|l| serde_json::from_str(&l).unwrap()).unwrap(); assert_eq!((q["cmd"].as_str(), q["number"].as_u64()), (Some("lend"), Some(5)));
+        let a = d.act(&Act::Tap { i: 1 }, 1, false).unwrap(); assert!(a.same && a.copied.is_none() && a.screen.theirs && a.screen.undone); assert!(!serde_json::to_string(&d.wait(1).unwrap()).unwrap().contains("theirs"));
+    }
     #[test] fn a_takeover_sees_the_whole_desktop() {
         let asks = |kind, view: bool| { let (mut d, rx) = fake(&[S]); d.kind = kind; let s = if view { d.view(false) } else { d.look(false) }.unwrap().0; assert_eq!(s.kind, kind); rx.recv().unwrap().contains("\"whole\":true") };
-        assert!(asks(Kind::Linux, true)); assert!(!asks(Kind::Linux, false)); assert!(!asks(Kind::Android, true));
+        assert!(asks(Kind::Linux, true)); assert!(!asks(Kind::Linux, false)); assert!(asks(Kind::Android, true), "with the keyboard, which the agent sees grey"); assert!(!asks(Kind::Android, false));
+    }
+    #[test] fn a_desktop_listens_only_while_it_must() {
+        let (mut d, rx) = fake(&[r#"{"id":1,"others":0,"notices":[]}"#, r#"{"id":2,"ok":true}"#, r#"{"id":3,"ok":true}"#, r#"{"id":4,"ok":true}"#]); d.kind = Kind::Linux; d.unheard(); d.notices(&[]).unwrap(); d.unheard(); d.unheard(); d.tape(1000, false).unwrap(); d.tape(1000, true).unwrap();
+        let q: Vec<Value> = (0..4).map(|_| serde_json::from_str(&rx.recv().unwrap()).unwrap()).collect(); assert_eq!((&q[0]["cmd"], &q[1]["cmd"], &q[1]["stop"]), (&json!("notices"), &json!("notices"), &json!(true))); assert_eq!((&q[2]["cmd"], &q[2]["sound"], &q[3]["sound"]), (&json!("tape"), &json!(false), &json!(true)));
+        const SHOT: &[&str] = &[r#"{"id":1,"screen":{"number":6,"app":"a","size":[10,10],"elements":[]},"shot":"QQ","shot_size":[3,4]}"#]; let (mut d, rx) = fake(SHOT); d.kind = Kind::Linux; assert!(d.film(100, 100, false).unwrap().sound.is_none()); let q: Value = serde_json::from_str(&rx.recv().unwrap()).unwrap(); assert_eq!(q["cmd"], "look", "nothing is recorded that nobody listens to");
     }
     #[test] fn desktops_are_started_by_name_or_program() {
         assert!(Driver::desktop(&DesktopConfig::Container { name: "--rm".into() }, None).err().unwrap().contains("bad desktop name")); let e = Driver::desktop(&DesktopConfig::Here { quiet: 5 }, Some("/nowhere/plan6-desktop")).err().unwrap(); assert!(e.contains("/nowhere") && e.contains("cargo build"), "{e}");

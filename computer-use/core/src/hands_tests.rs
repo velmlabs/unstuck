@@ -47,3 +47,12 @@ fn press(k: &str, text: Option<&str>, m: i32) -> Value { let mut v = json!({"t":
 #[test] fn boxes_are_described_without_their_text() {
     let f = field(&Element { text: "SECRET".into(), hint: "Email".into(), edit: true, area: [10, 100, 710, 180], ..Default::default() }); assert_eq!(f, json!({"x": 10, "y": 100, "w": 700, "h": 80, "kind": "email"})); assert_eq!(field(&Element { password: true, ..Default::default() })["kind"], "password");
 }
+
+#[test] fn letters_that_wait_go_in_one_and_all_else_keeps_its_place() {
+    let k = |key: &str, m: f64| [Event::Input(Input::Key { action: "down".into(), key: key.into(), text: (key.chars().count() == 1).then(|| key.into()), modifiers: m }), Event::Input(Input::Key { action: "up".into(), key: key.into(), text: None, modifiers: m })];
+    let tap = || Event::Input(Input::Mouse { action: "down".into(), x: 1.0, y: 1.0, button: "left".into() }); let mut row: VecDeque<Event> = VecDeque::new();
+    for w in ["a", "Shift", "B", " "] { row.extend(k(w, if w == "B" { 8.0 } else { 0.0 })); } row.push_back(tap()); row.extend(k("c", 0.0)); row.extend(k("Backspace", 0.0)); row.extend(k("d", 0.0)); row.extend(k("a", 2.0)); row.extend(k("e", 0.0)); row.extend(k("é", 0.0)); row.extend(k("f", 0.0)); row.push_back(Event::Input(Input::Text { text: "gh".into() })); row.push_back(Event::Done); row.extend(k("x", 0.0));
+    let mut out = vec![]; while let Some(e) = next(&mut row) { out.push(match e { Event::Input(Input::Text { text }) => format!("'{text}'"), Event::Input(Input::Mouse { .. }) => "tap".into(), Event::Input(Input::Key { action, key, modifiers, .. }) => { if action != "down" { continue; } format!("{key}{modifiers}") } Event::Done => "done".into(), _ => panic!() }); }
+    assert_eq!(out, ["'aB '", "tap", "'c'", "Backspace0", "'d'", "a2", "'e'", "é0", "'fgh'", "done", "'x'"]);
+    let mut row: VecDeque<Event> = (0..450).map(|_| Event::Input(Input::Text { text: "y".into() })).collect(); let mut n = vec![]; while let Some(Event::Input(Input::Text { text })) = next(&mut row) { n.push(text.len()); } assert_eq!(n, [200, 200, 50]);
+}

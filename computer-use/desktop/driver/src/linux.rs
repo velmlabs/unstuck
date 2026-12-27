@@ -1,19 +1,23 @@
 //! Linux with X11: windows, installed apps, and whether anyone is at the mouse.
 use crate::desk::*;
-use std::{collections::HashMap, path::{Path, PathBuf}, process::{Command, Stdio}, time::Duration};
-use x11rb::{connection::Connection, protocol::{Event, screensaver::ConnectionExt as _, xproto::{Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, MapState, Window, WindowClass}}, rust_connection::RustConnection};
+use std::{collections::HashMap, path::{Path, PathBuf}, process::{Command, Stdio}, time::{Duration, Instant}};
+use x11rb::{connection::Connection, protocol::{Event, screensaver::ConnectionExt as _, xfixes::{ConnectionExt as _, SelectionEventMask}, xproto::{Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, MapState, Window, WindowClass}}, rust_connection::RustConnection};
 
 pub const KIND: &str = "linux";
-pub struct System { x: RustConnection, root: Window, names: HashMap<&'static str, Atom> }
+pub struct System { x: RustConnection, root: Window, names: HashMap<&'static str, Atom>, /** Only while someone wants to know. */ notices: Option<crate::notices::Notices>, /** X11 has no number for what is copied, so every change is counted. Begins with the time: a number never comes again after a new start. */ copies: Result<u64, String>, /** The program that copied last, where the X server knows. */ by: Option<u32> }
 fn say(e: impl std::fmt::Display) -> String { e.to_string() }
 
 impl System {
-    pub fn new() -> Result<System, String> {
+    pub fn new() -> Result<System, String> { System::eyes() }
+    /// Enough to look at the desktop.
+    pub fn eyes() -> Result<System, String> {
         if std::env::var("DISPLAY").is_err() { return Err("there is no X11 desktop here (DISPLAY is not set). With Wayland, choose an Xorg session at the sign-in screen, or use a separate desktop".into()); }
         if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland") { return Err("this desktop runs on Wayland, which does not say where windows are. Choose an Xorg session at the sign-in screen, or use a separate desktop".into()); }
         let (x, n) = x11rb::connect(None).map_err(|e| format!("cannot reach the desktop: {e}"))?; let root = x.setup().roots[n].root; let mut names = HashMap::new();
         for a in ["_NET_ACTIVE_WINDOW", "_NET_WM_PID", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP", "WM_STATE", "CLIPBOARD", "TARGETS", "PLAN6_CLIP", "INCR", "x-kde-passwordManagerHint"] { names.insert(a, x.intern_atom(false, a.as_bytes()).map_err(say)?.reply().map_err(say)?.atom); }
-        Ok(System { x, root, names })
+        let began = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_micros() as u64);
+        let copies = (|| { x.xfixes_query_version(5, 0).map_err(say)?.reply().map_err(say)?; x.xfixes_select_selection_input(root, names["CLIPBOARD"], SelectionEventMask::SET_SELECTION_OWNER | SelectionEventMask::SELECTION_WINDOW_DESTROY | SelectionEventMask::SELECTION_CLIENT_CLOSE).map_err(say)?.check().map_err(say)?; Ok(began) })();
+        Ok(System { x, root, names, notices: None, copies, by: None })
     }
     fn number(&self, w: Window, name: &str) -> Option<u32> { self.x.get_property(false, w, self.names[name], AtomEnum::ANY, 0, 1).ok()?.reply().ok()?.value32()?.next() }
     fn words(&self, w: Window, name: Atom) -> Vec<u8> { self.x.get_property(false, w, name, AtomEnum::ANY, 0, 1024).ok().and_then(|c| c.reply().ok()).map(|r| r.value).unwrap_or_default() }
@@ -42,21 +46,68 @@ impl System {
         self.x.send_event(false, self.root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, m).map_err(say)?.check().map_err(say)
     }
     /// X11 keeps no copy: the app that has it is asked for it.
-    pub fn clip(&mut self) -> Result<String, String> {
-        let w = self.x.generate_id().map_err(say)?; self.x.create_window(0, w, self.root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &Default::default()).map_err(say)?;
-        let r = self.ask_clip(w, "TARGETS").and_then(|t| { let t = t.chunks_exact(4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>(); if t.contains(&self.names["x-kde-passwordManagerHint"]) { return Err("secret".into()); } if t.is_empty() { return Ok(vec![]); } self.ask_clip(w, "UTF8_STRING") });
+    pub fn clip(&mut self, all: bool) -> Result<String, String> {
+        let w = self.x.generate_id().map_err(say)?; self.x.create_window(0, w, self.root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &x11rb::protocol::xproto::CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE)).map_err(say)?;
+        let r = self.ask_clip(w, "TARGETS").and_then(|t| { let t = t.chunks_exact(4).map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]])).collect::<Vec<_>>(); if !all && t.contains(&self.names["x-kde-passwordManagerHint"]) { return Err("secret".into()); } if t.is_empty() { return Ok(vec![]); } self.ask_clip(w, "UTF8_STRING") });
         let _ = self.x.destroy_window(w); let _ = self.x.flush(); r.map(|b| String::from_utf8_lossy(&b).into_owned())
     }
-    fn ask_clip(&self, w: Window, what: &str) -> Result<Vec<u8>, String> {
+    fn event(&mut self) -> Result<Option<Event>, String> { let e = self.x.poll_for_event().map_err(say)?; if let Some(Event::XfixesSelectionNotify(s)) = &e { if let Ok(n) = &mut self.copies { *n += 1; } self.by = self.whose(s.owner); } Ok(e) }
+    /// The program behind a window, as the X server sees it. A window that only holds the clipboard does not say so itself.
+    fn whose(&self, w: Window) -> Option<u32> { use x11rb::protocol::res::{ClientIdMask, ClientIdSpec, ConnectionExt as _}; if w == x11rb::NONE { return None; } self.x.res_query_client_ids(&[ClientIdSpec { client: w, mask: ClientIdMask::LOCAL_CLIENT_PID }]).ok()?.reply().ok()?.ids.into_iter().find_map(|i| i.value.first().copied()).filter(|p| *p != 0) }
+    pub fn stamp(&mut self) -> Result<(u64, Option<u32>), String> { self.x.get_input_focus().map_err(say)?.reply().map_err(say)?; /* by now every change so far has arrived */ while self.event()?.is_some() {} let n = self.copies.clone()?;
+        // An app in a box of its own, such as a Flatpak, has another number inside than outside. So both windows are asked for in the same way.
+        let by = self.by.map(|p| match self.front().ok().flatten() { Some(f) if self.whose(f as Window) == Some(p) => self.number(f as Window, "_NET_WM_PID").unwrap_or(p), _ => p }); Ok((n, by))
+    }
+    fn ask_clip(&mut self, w: Window, what: &str) -> Result<Vec<u8>, String> {
         let to = self.names["PLAN6_CLIP"]; self.x.convert_selection(w, self.names["CLIPBOARD"], self.names[what], to, x11rb::CURRENT_TIME).map_err(say)?; self.x.flush().map_err(say)?; let end = std::time::Instant::now() + Duration::from_secs(2);
         while std::time::Instant::now() < end {
-            let Some(Event::SelectionNotify(e)) = self.x.poll_for_event().map_err(say)? else { std::thread::sleep(Duration::from_millis(5)); continue }; if e.requestor != w || e.target != self.names[what] { continue; } if e.property == x11rb::NONE { return Ok(vec![]); }
-            let p = self.x.get_property(true, w, to, AtomEnum::ANY, 0, 1 << 20).map_err(say)?.reply().map_err(say)?; if p.type_ == self.names["INCR"] || p.bytes_after > 0 { return Err("what was copied is too long".into()); } return Ok(p.value);
+            let Some(Event::SelectionNotify(e)) = self.event()? else { std::thread::sleep(Duration::from_millis(5)); continue }; if e.requestor != w || e.target != self.names[what] { continue; } if e.property == x11rb::NONE { return Ok(vec![]); }
+            let p = self.x.get_property(true, w, to, AtomEnum::ANY, 0, 1 << 20).map_err(say)?.reply().map_err(say)?; if p.bytes_after > 0 { return Err("what was copied is too long".into()); } if p.type_ != self.names["INCR"] { return Ok(p.value); }
+            // A long text comes in parts. Each is taken away before the next one comes, and an empty one ends it.
+            let (mut all, mut end) = (vec![], std::time::Instant::now() + Duration::from_secs(2)); while std::time::Instant::now() < end {
+                let Some(Event::PropertyNotify(e)) = self.event()? else { std::thread::sleep(Duration::from_millis(2)); continue }; if e.window != w || e.atom != to || e.state != x11rb::protocol::xproto::Property::NEW_VALUE { continue; }
+                let p = self.x.get_property(true, w, to, AtomEnum::ANY, 0, 1 << 20).map_err(say)?.reply().map_err(say)?; if p.value.is_empty() { return Ok(all); } all.extend(p.value); end = std::time::Instant::now() + Duration::from_secs(2); if all.len() > 10 << 20 { return Err("what was copied is too long".into()); }
+            } return Err("what was copied did not arrive whole".into());
         }
         Err("the app that has the copied text did not answer".into())
     }
     /// Counts what a viewer such as VNC sends too, so whoever watches the desktop also comes first.
+    pub fn ear(&mut self) -> Result<crate::ear::Ear, String> { recorder("parec", &["--format=s16le", "--rate=16000", "--channels=1", "--latency-msec=50", "--device=@DEFAULT_MONITOR@"]) }
+    pub fn notices(&mut self, may: crate::desk::May) -> Result<crate::desk::Told, String> { if self.notices.is_none() { self.notices = Some(crate::notices::Notices::start(may.clone())?); } Ok(self.notices.as_ref().unwrap().list(may)) }
+    pub fn unheard(&mut self) { self.notices = None; }
     pub fn idle(&mut self) -> Result<Duration, String> { Ok(Duration::from_millis(self.x.screensaver_query_info(self.root).map_err(say)?.reply().map_err(say)?.ms_since_user_input as u64)) }
+}
+/// ffmpeg records the screen. It ends its file when it is told to quit.
+struct Tape { ffmpeg: std::process::Child, file: PathBuf, mute: Option<String>, begun: Instant, most: Duration, kept: bool }
+impl System {
+    /// Everything that the desktop plays goes to one place, also a call. So there is sound only when it was asked for.
+    pub fn film(&mut self, a: &Area, ms: u64, sound: bool) -> Result<Box<dyn crate::desk::Film>, String> {
+        let file = PathBuf::from(std::env::var("HOME").unwrap_or("/tmp".into())).join("plan6-lent-tape.mp4"); let _ = std::fs::remove_file(&file); let ((w, h), at) = (((a[2] - a[0]) & !1, (a[3] - a[1]) & !1), format!("{}+{},{}", std::env::var("DISPLAY").unwrap_or(":0".into()), a[0], a[1])); if w < 16 || h < 16 { return Err("there is no window to record".into()); }
+        let most = format!("{:.1}", ms as f64 / 1000.0);
+        // The sound begins a moment after the picture. Both keep their real times, counted from now, so that they fit together.
+        let start = |sound: bool| -> Result<std::process::Child, String> {
+            let zero = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()); let mut c = Command::new("ffmpeg"); c.args(["-v", "error", "-y", "-copyts", "-thread_queue_size", "512", "-t", &most, "-f", "x11grab", "-draw_mouse", "0", "-framerate", "25", "-video_size", &format!("{w}x{h}"), "-i", &at]); if sound { c.args(["-thread_queue_size", "512", "-t", &most, "-f", "pulse", "-i", "@DEFAULT_MONITOR@", "-c:a", "aac", "-b:a", "160k"]); }
+            let mut c = c.args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "20", "-pix_fmt", "yuv420p", "-output_ts_offset", &format!("-{zero}"), "-avoid_negative_ts", "make_zero", "-movflags", "+faststart"]).arg(&file).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("recording needs the program ffmpeg: {e}"))?;
+            for _ in 0..40 { std::thread::sleep(Duration::from_millis(50)); if c.try_wait().map_err(say)?.is_some() { return Err("ffmpeg could not record".into()); } if file.exists() { break; } } Ok(c)
+        };
+        let (ffmpeg, mute) = match start(sound) { Ok(c) if !sound => (c, Some(crate::desk::NO_SOUND.into())), Ok(c) => (c, None), Err(e) if e.contains("needs") => return Err(e), Err(_) => (start(false)?, Some("no sound system answers".into())) }; Ok(Box::new(Tape { ffmpeg, file, mute, begun: Instant::now(), most: Duration::from_millis(ms), kept: false }))
+    }
+}
+impl crate::desk::Film for Tape {
+    fn end(mut self: Box<Self>) -> Result<(String, f64, Option<String>), String> {
+        use std::io::Write; if self.begun.elapsed() < self.most { if let Some(i) = self.ffmpeg.stdin.as_mut() { let _ = i.write_all(b"q").and_then(|_| i.flush()); } } let end = Instant::now() + Duration::from_secs(15);
+        while self.ffmpeg.try_wait().map_err(say)?.is_none() { if Instant::now() > end { return Err("the recording did not end".into()); } std::thread::sleep(Duration::from_millis(30)); }
+        let o = Command::new("ffmpeg").args(["-v", "info", "-i"]).arg(&self.file).args(["-af", "volumedetect", "-vn", "-f", "null", "-"]).stdin(Stdio::null()).output().map_err(say)?; let t = String::from_utf8_lossy(&o.stderr).into_owned(); if !self.file.exists() || t.contains("Invalid data") { return Err("ffmpeg wrote no recording".into()); }
+        let peak = t.split("max_volume: ").nth(1).and_then(|r| r.split(' ').next()?.parse::<f64>().ok()).map_or(0.0, |d| 10f64.powf(d / 20.0)); self.kept = true; Ok((self.file.display().to_string(), peak, self.mute.clone()))
+    }
+}
+impl Drop for Tape { fn drop(&mut self) { let _ = self.ffmpeg.kill(); let _ = self.ffmpeg.wait(); if !self.kept { let _ = std::fs::remove_file(&self.file); } } }
+/// PulseAudio's own recorder; PipeWire understands it too.
+fn recorder(name: &str, args: &[&str]) -> Result<crate::ear::Ear, String> {
+    use std::io::Read; let mut c = Command::new(name).args(args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| format!("listening needs the program {name} (on Ubuntu and Debian in the package pulseaudio-utils): {e}"))?;
+    let mut out = c.stdout.take().unwrap(); let (tx, sound) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let (mut b, mut n) = ([0u8; 3200], 0); while let Ok(k @ 1..) = out.read(&mut b[n..]) { n += k; let even = n & !1; if tx.send(b[..even].chunks(2).map(|x| i16::from_le_bytes([x[0], x[1]])).collect()).is_err() { return; } b[0] = b[even.min(3199)]; n -= even; } });
+    Ok(crate::ear::Ear { sound, stop: Some(Box::new(move || { let _ = c.kill(); let _ = c.wait(); })) })
 }
 fn program(pid: u32) -> String { std::fs::read_link(format!("/proc/{pid}/exe")).ok().and_then(|p| Some(p.file_name()?.to_string_lossy().trim_end_matches(" (deleted)").to_string())).unwrap_or_default() }
 
@@ -115,6 +166,7 @@ mod tests {
         std::fs::write(a.join("pad.desktop"), PAD.replace("Mouse Pad", "Mine")).unwrap(); std::fs::write(b.join("pad.desktop"), PAD).unwrap(); std::fs::write(b.join("other.desktop"), PAD.replace("ousepad", "other")).unwrap(); std::fs::write(b.join("x.txt"), PAD).unwrap();
         let l = listed(&[a, d.join("none"), b]); assert_eq!(l.len(), 2); assert!(l[0].names.contains(&"Mine".to_string())); let _ = std::fs::remove_dir_all(d); assert!(folders().len() > 3);
     }
+    #[test] fn a_recorder_s_bytes_become_sound() { let e = recorder("sh", &["-c", "printf 'aab'; sleep 0.1; printf 'bcc'; exec sleep 9"]).unwrap(); let mut l = vec![]; while l.len() < 3 { l.extend(e.sound.recv_timeout(Duration::from_secs(5)).unwrap()); } assert_eq!(l, [0x6161, 0x6262, 0x6363]); drop(e); assert!(recorder("no-such-recorder", &[]).err().unwrap().contains("pulseaudio-utils")); }
     #[test] fn a_program_is_known_by_its_file() { assert!(program(std::process::id()).starts_with("plan6_desktop")); assert_eq!(program(0), ""); }
     #[test] fn starting_something_that_is_not_there_says_so() { assert!(start(&App { names: vec!["x".into()], start: vec!["/nowhere/x".into()] }, None).unwrap_err().contains("x:")); assert!(start(&App::default(), None).is_err()); }
 }

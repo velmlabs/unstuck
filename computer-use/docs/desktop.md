@@ -57,7 +57,7 @@ echo $XDG_SESSION_TYPE                       # has to say x11, see below
 cd ~/Downloads
 tar xf plan6-linux.tar.gz && cd plan6-linux
 ./plan6 apps                                 # the names for rules.apps in plan6.toml
-./plan6 look screen.jpg                      # writes what is in the front window, here the terminal itself
+sleep 5; ./plan6 look screen.jpg             # click another window meanwhile: writes what is in it
 ```
 
 Settings are in its `plan6.toml`, which allows the editors Mousepad and Text Editor.
@@ -103,6 +103,28 @@ Only the window in front, with its menus and dialogs. Other windows are black in
 
 You see everything when you take over with `plan6 takeover` or [Unstuck](unstuck.md).
 
+## Photos, notifications and sound
+
+| | Separate desktop | Your own Linux desktop | Windows | Mac |
+|---|---|---|---|---|
+| Choose from your own photos and videos | with `[files]` | with `[files] from` | with `[files] from` | with `[files] from` |
+| Read notifications and react to them | yes | yes | no | no |
+| Hear what is played, and choose music | yes | only with a `[music]` block | only with a `[music]` block | no |
+| Record the screen | yes | yes, with sound only with a `[music]` block | the same | no |
+
+**Your own photos.** Name the folders that the agent may choose from, then say "attach the newest beach photo":
+
+```toml
+[files]
+from = ["/home/you/Pictures"]
+```
+
+On your own desktop the chosen file is copied to `Pictures/Plan6`, and the agent picks that copy in the app's file window. Your originals stay as they are. How it chooses is in [Post one of your own photos](agent.md#post-one-of-your-own-photos).
+
+**Notifications.** "What is new in my notifications?" and "whenever a backup fails, tell me" work as on a phone, see [agent.md](agent.md). You get only those of the apps in `rules.apps`. An app's own name in the notification has to match its name in `plan6 apps`; others are only counted. On Linux plan6 begins to listen when a goal first asks for notifications and stops when that goal ends; for `plan6 when` it listens while `plan6 chat` is open. It keeps only the messages of the allowed apps and just counts the others. `notifications = false` under `[rules]` switches all of it off. What came before it listened is known only where the notification program is dunst, as on the separate desktop; Ubuntu's own does not tell. Windows and macOS don't let a program like this one read the notifications of others.
+
+**Sound.** The agent hears what the desktop plays, never a microphone. Your own desktop plays everything through one output, so a call or another app would be recorded too. That is why it listens there only if you add a `[music]` block. Recordings of the screen have no sound either without it. On Linux it needs the program `parec`, on Ubuntu and Debian in the package `pulseaudio-utils`; the separate desktop has it already. Windows needs nothing for it. Recording the screen needs the program `ffmpeg` on both; on Windows, get it with `winget install Gyan.FFmpeg` and open a new terminal. Everything else is in [Choosing music](agent.md#choosing-music).
+
 ## When something gets in the way
 
 The agent gets back on its way as described in [agent.md](agent.md#when-something-gets-in-the-way). On a desktop also:
@@ -117,6 +139,7 @@ What it never does by itself: press what needs your approval, type a password, o
 The same as on a phone ([agent.md](agent.md)): publishing, sending, deleting, paying, installing, links to sites that are not in `rules.links`. In addition:
 
 - **Terminals and other apps that run commands** are not part of `apps = ["*"]`. If you name one, you are asked before everything the agent does in it.
+- **The app you start plan6 from**, such as Unstuck or a terminal, is never read, shown to a model or used, even if you name it in `apps`. While it is in front, the agent sees nothing there and opens the app it needs. A terminal under `tmux` or `screen` can't be told that way.
 - **Passwords, codes, and the system's own permission windows:** you do these yourself. The agent never types a password.
 
 A browser needs a special word of care: with Firefox or Chrome in the list, the agent can also type an address into the address bar, and `rules.links` does not cover that. It still asks before it sends, buys or publishes something. If that is too much, use a separate desktop whose browser is signed in to nothing you would miss.
@@ -130,7 +153,8 @@ A browser needs a special word of care: with Firefox or Chrome in the list, the 
 - On Windows, apps are found through the Start menu, those from the Store by the name you see there. `./plan6 apps` lists the names.
 - With several screens on a Mac, the agent sees the one with the window in front.
 - macOS gives pictures of the screen to one program of the same name at a time. Run one plan6 at a time.
-- Files are chosen by typing or clicking in the app's own window. There is no way around an app's window by reading files directly.
+- Files are chosen by typing or clicking in the app's own window. The agent opens no files behind an app's back; only the folders in `[files] from` are looked through for photos and videos.
+- There is no microphone or camera for the agent on desktops, and it does not use the quick settings of the system.
 
 ## Tests
 

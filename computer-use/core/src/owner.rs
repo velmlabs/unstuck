@@ -14,8 +14,8 @@ pub trait Owner {
     /// Ask the owner to do something on the device themselves. True when they say it is done, an error when the device is lost.
     fn hand_over(&mut self, why: &str, phone: &mut dyn Device) -> Result<bool, String>;
     fn ask(&mut self, question: &str) -> Option<String>;
-    /// Blocks while the owner has paused the agent. They may use the device meanwhile. An error when it is lost.
-    fn pause_point(&mut self, _: &mut dyn Device) -> Result<(), String> { Ok(()) }
+    /// Blocks while the owner has paused the agent. They may use the device meanwhile. True when it was paused, an error when it is lost.
+    fn pause_point(&mut self, _: &mut dyn Device) -> Result<bool, String> { Ok(false) }
     /// The one who gave the task has cancelled it.
     fn stopped(&self) -> bool { false }
     /// The same, for whatever waits meanwhile.
@@ -108,7 +108,7 @@ impl Owner for Files {
         let list = |t: &str, v: &[String]| if v.is_empty() { String::new() } else { format!("\n{t}\n{}\n", v.iter().map(|x| format!("  {}", x.replace('\n', "\n  "))).collect::<Vec<_>>().join("\n")) };
         let pic = a.shot.as_ref().and_then(|s| { use base64::Engine; let p = self.dir.join("ask.jpg"); put(&p, &base64::engine::general_purpose::STANDARD.decode(&s.jpeg).ok()?).ok()?; Some(format!("\nPicture of the screen: {}\n", p.display())) }).unwrap_or("\nThere is no picture of this screen.\n".into());
         // On the phone the warnings come first, so that a long text cannot push them out of sight. The whole text is there, above the buttons.
-        let (why, texts, warn) = (list("Why you are asked:", &a.reasons), list("Text on the screen:", &a.texts), list("WARNING:", &a.warnings)); let what = format!("The agent wants to {}\nin {}\n", a.action, a.app);
+        let (why, texts, warn) = (list("Why you are asked:", &a.reasons), list(if a.reasons.iter().any(|r| r == crate::run::THEIRS) { "What was copied, and other text:" } else { "Text on the screen:" }, &a.texts), list("WARNING:", &a.warnings)); let what = format!("The agent wants to {}\nin {}\n", a.action, a.app);
         let page = Page::Question { text: plain(&format!("Allow plan6 to {}?", a.action)).chars().take(200).collect(), details: plain(&format!("{what}{warn}{why}{texts}")), choices: ALLOW.map(String::from).to_vec() };
         let yes = self.question("approve", format!("{what}{why}{texts}{warn}{pic}"), page, a.shot.as_ref(), a.always.as_ref().map(|x| x.text.as_str()), None).ok().flatten().as_deref() == Some("yes");
         // Kept before the step. When that fails it is an ordinary yes, and the app hears why.
@@ -116,11 +116,11 @@ impl Owner for Files {
     }
     fn hand_over(&mut self, why: &str, phone: &mut dyn Device) -> Result<bool, String> { let page = Page::Live { reason: plain(why).chars().take(300).collect(), kind: phone.kind() }; Ok(self.question("hand_over", format!("The {} needs you: do this on it yourself.\n{why}\n", phone.kind().word()), page, None, None, Some(phone))?.as_deref() == Some("done")) }
     fn ask(&mut self, q: &str) -> Option<String> { let page = Page::Question { text: plain(q), details: String::new(), choices: vec![] }; self.question("ask", format!("The agent asks: {q}\n"), page, None, None, None).ok().flatten().filter(|a| !a.is_empty()) }
-    fn pause_point(&mut self, phone: &mut dyn Device) -> Result<(), String> {
-        let paused = |me: &Self| me.dir.join("paused").exists() && !me.stopped(); if !paused(self) { return Ok(()); }
-        let Some(mut far) = self.host.as_ref().map(|h| h.hold()) else { while paused(self) { sleep(Duration::from_millis(100)); } return Ok(()) }; let mut hands = Hands::default();
+    fn pause_point(&mut self, phone: &mut dyn Device) -> Result<bool, String> {
+        let paused = |me: &Self| me.dir.join("paused").exists() && !me.stopped(); if !paused(self) { return Ok(false); }
+        let Some(mut far) = self.host.as_ref().map(|h| h.hold()) else { while paused(self) { sleep(Duration::from_millis(100)); } return Ok(true) }; let mut hands = Hands::default();
         while paused(self) { match far.poll(Duration::from_millis(50)) { Some(Event::Input(i)) => hands.input(phone, i), _ => hands.tick(phone, &mut far) }.map_err(words)?; }
-        hands.lift(phone).map_err(words)
+        hands.lift(phone).map(|_| true).map_err(words)
     }
     fn unanswered(&self) -> bool { self.silent }
     fn stopped(&self) -> bool { Files::stop(self).came() }

@@ -216,7 +216,7 @@ impl Appium {
         // Give the app a moment to react, then wait for it to come to rest.
         let after = |e| match e { DeviceError::Refused { why, .. } => DeviceError::Lost(why), e => e };
         let end = Instant::now() + Duration::from_millis(1200); while typed.is_none() && Instant::now() < end && self.see().map_err(after)?.screen.number == number { sleep(Duration::from_millis(40)); }
-        let s = self.settle(6000).map_err(after)?; Ok(Acted { changed: s.screen.number != number, screen: s.screen, typed })
+        let s = self.settle(6000).map_err(after)?; Ok(Acted { changed: s.screen.number != number, screen: s.screen, typed, copied: None, same: false })
     }
 }
 impl Device for Appium {

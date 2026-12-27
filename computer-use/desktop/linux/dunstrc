@@ -1,0 +1,14 @@
+# Messages show for a few seconds in a corner where they cover little. The last ones are remembered.
+[global]
+    origin = bottom-right
+    offset = (8, 8)
+    width = 260
+    notification_limit = 3
+    history_length = 100
+    font = Noto Sans 9
+[urgency_low]
+    timeout = 3
+[urgency_normal]
+    timeout = 4
+[urgency_critical]
+    timeout = 8

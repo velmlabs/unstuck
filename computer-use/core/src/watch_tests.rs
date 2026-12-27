@@ -34,9 +34,9 @@ impl Device for Phone {
         let what = match a { Act::Tap { i } => name(*i), Act::Scroll { i, dir } => format!("{dir}{}", if i.is_some() { " on the picture" } else { "" }), Act::Key { key } => key.clone(), a => format!("{a:?}") };
         match what.as_str() { "more" => f.unfolded = true, "View all 2 comments" => f.open = true, "View 1 reply" => f.replies = true, "Turn sound on" => f.loud = true, "back" => { f.open = false; f.replies = false; }
             "right on the picture" => f.slide = (f.slide + 1).min(2), "down" if !f.open => { f.at = (f.at + 1).min(3); f.slide = 0; f.unfolded = false; } _ => {} }
-        f.acts.push(what); if f.screen() != before { f.n += 1; } Ok(Acted { changed: f.screen() != before, screen: f.screen(), typed: None })
+        f.acts.push(what); if f.screen() != before { f.n += 1; } Ok(Acted { changed: f.screen() != before, screen: f.screen(), typed: None, copied: None, same: false })
     }
-    fn film(&mut self, ms: u64, _: u64) -> Result<Film, DeviceError> { let mut f = self.0.borrow_mut(); f.films.push(ms); let peak = f.sounds.pop_front(); Ok(Film { shots: if ms > 5000 { vec![picture(100, 0), picture(100, 255), picture(100, 250)] } else { vec![picture(100, 0); 2] }, sound: peak.map(|peak| Sound { wav: "WAV".into(), peak }) }) }
+    fn film(&mut self, ms: u64, _: u64, _: bool) -> Result<Film, DeviceError> { let mut f = self.0.borrow_mut(); f.films.push(ms); let peak = f.sounds.pop_front(); Ok(Film { shots: if ms > 5000 { vec![picture(100, 0), picture(100, 255), picture(100, 250)] } else { vec![picture(100, 0); 2] }, sound: peak.map(|peak| Sound { wav: "WAV".into(), peak }) }) }
 }
 /// Answers "posts" and "post" from two lists and keeps what it was asked.
 #[derive(Default)] struct Eyes { spots: VecDeque<Result<Value, String>>, posts: VecDeque<Result<Value, String>>, asked: Vec<(String, usize)>, cost: f64 }
@@ -76,6 +76,8 @@ fn simple(by: &str) -> Value { json!({"author": by, "kind": "photo", "ad": false
 #[test] fn it_goes_from_post_to_post_and_stops_where_the_feed_ends() {
     let known = |a: &str| { let mut s = spot(a, json!({})); s["posts"][0]["known"] = json!(true); s }; let mut t = t(vec![spot("kopi", json!({})), spot("roti", json!({})), spot("cat", json!({})), known("cat"), known("cat"), known("cat")], vec![simple("kopi"), simple("roti"), simple("cat")]);
     let w = t.go(9); assert!(w.contains("3 posts were watched. There are no more posts"), "{w}"); assert_eq!(t.st.posts.iter().map(|p| p["number"].as_u64().unwrap()).collect::<Vec<_>>(), [1, 2, 3]); assert!(t.eyes.asked[2].0.contains("- kopi: "), "it is told what was watched"); let ids: HashSet<_> = t.st.posts.iter().map(|p| p["id"].to_string()).collect(); assert_eq!(ids.len(), 3);
+    // asked for more at the end: there are none, and that is an answer
+    t.eyes.spots = (0..4).map(|_| Ok(known("cat"))).collect(); let w = t.go(2); assert!(w.contains("all 3") && w.contains("`done`") && !w.contains("Is this a screen"), "{w}");
 }
 #[test] fn a_post_that_is_cut_off_waits_until_it_is_whole() {
     let half = || spot("kopi", json!({"whole": false})); let mut a = t(vec![half(), spot("kopi", json!({}))], vec![simple("kopi")]); a.go(1); assert_eq!(a.acts()[0], "down");

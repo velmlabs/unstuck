@@ -2,21 +2,22 @@
 """Tests the driver on a running phone.   driver/test/run.py <container> [adb-serial]   (root: it enters the phone's network)
 With a serial the driver is started over ADB; otherwise through the runtime's control socket.
 WIRE=<settings file> tests the connection named there instead, e.g. Appium (cargo build --release --example wire)."""
-import base64, json, os, select, socket, struct, subprocess, sys, tempfile, time, traceback
+import base64, json, os, re, select, socket, struct, subprocess, sys, tempfile, time, traceback
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE))); JAR = os.path.join(ROOT, "android/driver/bin/driver.jar")
 NAME, SERIAL = sys.argv[1], (sys.argv[2:] or [None])[0]
 WIRE = os.environ.get("WIRE")
 ON = "/data/local/tmp/plan6-test.jar"; CMD = f"CLASSPATH={ON} exec app_process / plan6.Driver"; APP = "org.chromium.webview_shell"; WEB = "http://127.0.0.1:8099"
 
 class Phone:
-    def __init__(self):
+    def __init__(self, shell=os.environ.get("AS") == "shell"): # as on a real phone: without the rights of root
+        cmd = f"su 2000 sh -c '{CMD}'" if shell else CMD
         if WIRE: self.p = subprocess.Popen([f"{ROOT}/target/release/examples/wire", WIRE], stdin=subprocess.PIPE, stdout=subprocess.PIPE); self.fd = self.p.stdout.fileno(); self.send = lambda b: (self.p.stdin.write(b), self.p.stdin.flush())
         elif SERIAL:
             subprocess.run(["adb", "-s", SERIAL, "push", JAR, ON], check=True, stdout=subprocess.DEVNULL)
             self.p = subprocess.Popen(["adb", "-s", SERIAL, "shell", "-T", CMD], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL); self.fd = self.p.stdout.fileno(); self.send = lambda b: (self.p.stdin.write(b), self.p.stdin.flush())
         else:
             subprocess.run(["docker", "exec", "-i", NAME, "/system/bin/sh", "-c", f"cat > {ON}"], stdin=open(JAR, "rb"), check=True)
-            self.s = socket.socket(socket.AF_UNIX); old = os.getcwd(); os.chdir(f"{ROOT}/android/runtime/run/{NAME}"); self.s.connect("ctl.sock"); os.chdir(old); self.fd = self.s.fileno(); self.send = self.s.sendall; self.send(f"@{CMD}\n".encode())
+            self.s = socket.socket(socket.AF_UNIX); old = os.getcwd(); os.chdir(f"{ROOT}/android/runtime/run/{NAME}"); self.s.connect("ctl.sock"); os.chdir(old); self.fd = self.s.fileno(); self.send = self.s.sendall; self.send(f"@{cmd}\n".encode())
         self.buf = b""; self.hello = self.line(20)
     def line(self, sec=20):
         end = time.time() + sec
@@ -106,6 +107,16 @@ def test_hands_tap_type_and_press_keys(p):
     if WIRE: return
     s = p.page("/new"); press(p, find(s, hint="Title")); assert p.look()["keyboard"]
     hand(p, "text", text="Kopi 1"); hand(p, "text", text=" ☕é"); hand(p, "text", text="x"); hand(p, "key", key="backspace"); time.sleep(0.4); assert has(p.look(), "Kopi 1 ☕é"), p.look()
+def test_hands_type_fast_and_in_order(p):
+    s = p.page("/copy"); boxes = {h: find(s, hint=h)["box"] for h in ("Own", "Link")}
+    def tap(h): l, t, r, b = boxes[h]; at = dict(x=r - 30, y=(t + b) // 2); hand(p, "down", **at); hand(p, "up", **at) # nothing waits after it
+    def key(*l): [hand(p, "key", key=k) for k in l]
+    tap("Own"); time.sleep(1); key("ctrl_a", "backspace"); t = time.time()
+    for c in "The quick brown fox jumps over 13 dogs!?": hand(p, "text", text=c)
+    assert time.time() - t < 2, time.time() - t # with ours 0.1 s, it was 5.5
+    key("backspace", "backspace", *["left"] * 4); hand(p, "text", text="lazy "); tap("Link"); key("ctrl_a"); hand(p, "text", text="one"); tap("Own"); key("line_end"); hand(p, "text", text="."); tap("Link"); key("line_end", "enter"); hand(p, "text", text=" two☕"); hand(p, "text", text="!"); time.sleep(0.5)
+    s = p.look(); e = [find(s, hint=h).get("text") for h in boxes]; assert e == ["The quick brown fox jumps over 13 lazy dogs.", "one two☕!"], e
+    s = p.page("/keys"); boxes["Own"] = find(s, hint="Own")["box"]; tap("Own"); time.sleep(1); hand(p, "text", text="Ab!"); key("left", "ctrl_a", "backspace"); hand(p, "text", text="Z"); time.sleep(0.5); t = [e.get("text", "") for e in p.look()["elements"]]; assert re.search("Held: none of [5-9]", " ".join(t)), t
 def test_hands_type_a_password_that_stays_hidden(p):
     if WIRE: return
     s = p.page("/login"); press(p, next(e for e in s["elements"] if e.get("password"))); hand(p, "text", text="s3cret-Pw"); time.sleep(0.4); s = p.ask("wait")["screen"]; assert "s3cret" not in json.dumps(s), s
@@ -139,16 +150,45 @@ def test_pull_to_refresh_goes_to_the_top_and_loads_once(p): # needs android/prac
 def notices(p, n): # a busy phone posts them late
     end = time.time() + 10
     while len((r := p.ask("notices", apps=["plan6.practice"])).get("notices", [])) != n and time.time() < end: time.sleep(0.3)
-    assert len(r.get("notices", [])) == n, r; return r
+    assert len(r.get("notices", [])) == n, (r, (t := p.look())["app"], [e.get("text") for e in t["elements"]][:8], subprocess.run([f"{ROOT}/android/runtime/ash", NAME, "cat /data/data/plan6.practice/files/events; cmd notification list"], capture_output=True, text=True).stdout[-600:]); return r
 def test_notifications_only_of_allowed_apps(p):
     if WIRE: return
     s, events = photogram(p, "notice"); p.ask("act", kind="key", key="home", screen=p.look()["number"]); r = notices(p, 1); n = r["notices"][0]; assert (n["app"], n["title"], n["text"]) == ("plan6.practice", "rudi posted a photo", "See you soon"), n
     o = p.ask("notices", apps=["com.android.settings"]); assert o["notices"] == [] and o["others"] == r["others"] + 1, o; assert p.ask("notices", apps=["com.android.settings"], open=n["key"])["error"] == "no_notice"
     r = p.ask("notices", apps=["plan6.practice"], open=n["key"]); assert r["screen"]["app"] == "plan6.practice" and any("Medan" in e.get("text", "") for e in r["screen"]["elements"]), r; assert events().count('"notification"') == 1, events()
-def test_opens_a_notification_that_is_folded_away_in_a_group(p):
+def test_opens_a_notification_that_is_folded_away_in_a_group(p): folded(p, "guest 3")
+def test_opens_a_folded_notification_without_root(p):
+    if WIRE or SERIAL: return
+    p.close(); p.__init__(shell=True)
+    try: folded(p, "guest 2") # further down than the screen shows
+    finally: p.close(); p.__init__(shell=False)
+def folded(p, who):
     if WIRE: return
     s, events = photogram(p, "notice"); subprocess.run([f"{ROOT}/android/runtime/ash", NAME, "am start -n plan6.practice/.Main --es person many"], capture_output=True); time.sleep(2); p.ask("act", kind="key", key="home", screen=p.look()["number"]); l = notices(p, 7)["notices"]
-    assert len(l) == 7 and l[-1]["title"].startswith("rudi"), l; n = next(n for n in l if n["title"].startswith("guest 3")); r = p.ask("notices", apps=["plan6.practice"], open=n["key"]); assert r.get("screen", {}).get("app") == "plan6.practice" and "error" not in r, {k: v for k, v in r.items() if k != "screen"}; assert events().count('"guest') == 1 and '"guest 3"' in events(), events()
+    assert len(l) == 7 and l[-1]["title"].startswith("rudi"), l; n = next(n for n in l if n["title"].startswith(who)); r = p.ask("notices", apps=["plan6.practice"], open=n["key"]); assert r.get("screen", {}).get("app") == "plan6.practice" and "error" not in r, {k: v for k, v in r.items() if k != "screen"}; assert events().count('"guest') == 1 and f'"{who}"' in events(), events()
+def test_notifications_are_the_same_without_root(p):
+    if WIRE or SERIAL: return
+    s, events = photogram(p, "notice"); sh = lambda c: subprocess.run([f"{ROOT}/android/runtime/ash", NAME, "su 2000 sh -c \"" + c.replace('"', '\\"') + "\""], capture_output=True, text=True).stdout
+    odd = "Line one ☕ (a=b)\nlast) line (end)"
+    try:
+        sh("cmd notification post -t 'Ana é' plain 'Halo, apa kabar?'"); sh("cmd notification post -S bigtext -t 'Long' long \"$(printf '" + odd.replace("\n", "\\n") + "')\""); sh("cmd notification post -S inbox --line 'one' --line 'two (2)' -t 'Inbox' inbox 'x'"); sh("cmd notification post -S messaging --conversation 'Trip' --message 'Ana:see you, text=no' --message 'Budi:ok' -t 'Chat' chat 'y'"); time.sleep(1.5)
+        apps = ["plan6.practice", "com.android.shell"]; strip = lambda r: sorted((n["key"], n["app"], n["title"], n["text"]) for n in r["notices"]); a = p.ask("notices", apps=apps); p.close(); p.__init__(shell=True); q = p; b = q.ask("notices", apps=apps); assert "error" not in b, b; assert strip(a) == strip(b), [x for x in zip(strip(a), strip(b)) if x[0] != x[1]]; assert [n["key"] for n in a["notices"]] == [n["key"] for n in b["notices"]] and a["others"] == b["others"], "in the same order"; assert all(abs(x["minutes"] - y["minutes"]) <= 1 for x, y in zip(a["notices"], b["notices"]))
+        t = {n["title"]: n["text"] for n in b["notices"]}; assert t["Ana é"] == "Halo, apa kabar?" and t["Long"] == odd and "two (2)" in t["Inbox"] and "Ana: see you, text=no" in str(t), t
+        o = q.ask("notices", apps=["com.android.settings"]); assert o["notices"] == [] and o["others"] == a["others"] + len(a["notices"]), o; assert q.ask("notices", apps=["com.android.settings"], open=a["notices"][0]["key"])["error"] == "no_notice"
+    finally: p.close(); p.__init__(shell=False)
+def test_the_screen_is_seen_while_something_is_done(p):
+    if WIRE: return
+    s = p.page("/tick"); p.send(b'{"id": 1, "cmd": "wait", "ms": 3000}\n'); t = time.time(); seen = []; n = 0
+    while time.time() - t < 2.5:
+        n += 1; p.send(json.dumps({"cmd": "peek", "peek": n, "fresh": n == 1}).encode() + b"\n"); r = p.line(); assert r.get("peek") == n, r.keys(); assert "error" not in r, r; seen.append(r); time.sleep(0.1)
+    assert seen[0]["size"] == s["size"] and max(seen[0]["shot_size"]) <= 1280 and base64.b64decode(seen[0]["shot"])[:3] == b"\xff\xd8\xff"; assert len({r["shot"] for r in seen if "shot" in r}) > 5, len(seen); assert p.line()["id"] == 1
+    p.page("/dead"); time.sleep(1); r = []
+    for k in range(4): p.send(json.dumps({"cmd": "peek", "peek": k, "fresh": k == 3}).encode() + b"\n"); r.append(p.line())
+    assert r[1].get("same") and r[2].get("same") and "shot" in r[3], [list(x) for x in r]; assert p.look()["app"] == APP
+def test_a_new_start_sweeps_up_what_was_left(p):
+    if WIRE or SERIAL: return
+    sh = lambda c: subprocess.run(["docker", "exec", NAME, "/system/bin/sh", "-c", c], capture_output=True, text=True).stdout; d = "/data/local/tmp"
+    sh(f"cd {d}; touch -d '2024-01-01T00:00:00' plan6-lent-sound.mp3 plan6-lent-camera.mp4 .plan6-part; touch plan6-lent-sound.m4a"); p.close(); time.sleep(1); p.__init__(); left = sh(f"ls -A {d}"); sh(f"rm {d}/plan6-lent-sound.m4a"); assert "plan6-lent-sound.mp3" not in left and "camera.mp4" not in left and ".plan6-part" not in left and "plan6-lent-sound.m4a" in left, left
 def setting(k): return subprocess.run([f"{ROOT}/android/runtime/ash", NAME, f"settings get {k}"], capture_output=True, text=True).stdout.strip() != "0"
 def test_quick_settings_are_read_on_every_page(p):
     if WIRE: return
@@ -176,12 +216,91 @@ def test_films_pictures_and_sound_together(p):
     s = p.page("/tone"); p.ask("act", kind="tap", i=find(s, text="Play tone")["i"], screen=s["number"]); time.sleep(1); t = time.time(); r = p.ask("film", ms=3000, every=1000); took = time.time() - t
     assert len(r["shots"]) == 3 and all(max(x["shot_size"]) <= 800 and base64.b64decode(x["shot"])[:3] == b"\xff\xd8\xff" for x in r["shots"]), r["shots"][0]["shot_size"]; assert 2.5 < took < 7, took
     assert len(base64.b64decode(r["sound"]["wav"])) == 44 + 3000 * 32 and r["sound"]["peak"] > 0.002, r["sound"]["peak"]; subprocess.run(["docker", "exec", NAME, "/system/bin/sh", "-c", f"kill $(pidof {APP})"], capture_output=True)
+    for _ in range(40): # until the home screen has taken its place
+        if p.look()["app"] != APP: break
+        time.sleep(0.2)
+    p.ask("wait")
+
+def test_records_the_screen_with_its_sound_at_the_same_moment(p):
+    if WIRE or SERIAL: return
+    kill = lambda: subprocess.run(["docker", "exec", NAME, "/system/bin/sh", "-c", f"kill $(pidof {APP})"], capture_output=True); kill(); time.sleep(2); speaker = lambda: re.findall(r"STREAM_MUSIC:.*?Current:.*?(\(speaker\): \d+)", subprocess.run([f"{ROOT}/android/runtime/ash", NAME, "dumpsys audio"], capture_output=True, text=True).stdout, re.S); subprocess.run([f"{ROOT}/android/runtime/ash", NAME, "cmd media_session volume --stream 3 --set 4"], capture_output=True); before = speaker(); s = p.page("/beat"); p.ask("wait"); f = "/data/local/tmp/plan6-lent-tape.mp4"; there = lambda: subprocess.run(["docker", "exec", NAME, "/system/bin/sh", "-c", "ls /data/local/tmp | grep tape"], capture_output=True, text=True).stdout.split()
+    assert p.ask("tape", stop=True)["error"] == "no_recording"; assert p.ask("tape", ms=9000).get("ok"); p.ask("act", kind="tap", i=find(s, text="Start")["i"], screen=s["number"]); time.sleep(3); h = p.ask("film", ms=3000, every=1000); assert h.get("sound", {}).get("peak", 0) > 0.05, h.get("no_sound") or h["sound"]["peak"]; r = p.ask("tape", stop=True)
+    assert r.get("file") == f and "no_sound" not in r and 6000 < r["ms"] < 10000 and r["peak"] > 0.1, r; assert there() == ["plan6-lent-tape.mp4"], there()
+    t = os.path.join(tempfile.mkdtemp(), "t.mp4"); open(t, "wb").write(subprocess.run(["docker", "exec", NAME, "/system/bin/cat", f], capture_output=True).stdout); ff = lambda *a: subprocess.run(["ffmpeg", "-v", "error", "-i", t, *a, "-"], capture_output=True, check=True).stdout
+    assert before and speaker() == before, "the speaker keeps its own volume"
+    red = ff("-vf", "fps=50,crop=200:100:260:420,scale=1:1,format=rgb24", "-f", "rawvideo"); on = [red[k * 3 + 1] < 128 for k in range(len(red) // 3)]; flashes = [k / 50 for k in range(1, len(on)) if on[k] and not on[k - 1]]
+    pcm = memoryview(ff("-ac", "1", "-ar", "8000", "-f", "s16le")).cast("h"); loud = [max(map(abs, pcm[k:k + 80])) > 2000 for k in range(0, len(pcm) - 80, 80)]; beeps = [k / 100 for k in range(5, len(loud)) if loud[k] and not any(loud[k - 5:k])]
+    off = [min(beeps, key=lambda b: abs(b - a)) - a for a in flashes]; print(f"      sound after picture, s: {[round(x, 2) for x in off]}"); assert len(flashes) >= 4 and abs(sorted(off)[len(off) // 2]) < 0.15, (flashes, beeps)
+    kill(); p.ask("tape", ms=5000); assert there(); p.ask("tape", drop=True); assert not there(), there()
+def test_a_recording_never_keeps_what_belongs_to_the_owner(p):
+    if WIRE or SERIAL: return
+    sh = lambda c: subprocess.run([f"{ROOT}/android/runtime/ash", NAME, c], capture_output=True, text=True).stdout; there = lambda: subprocess.run(["docker", "exec", NAME, "/system/bin/sh", "-c", "ls /data/local/tmp | grep tape"], capture_output=True, text=True).stdout.split(); p.page("/tick")
+    p.ask("tape", ms=20000); time.sleep(1.5); r = p.ask("tape", stop=True); assert r["covered"] is False, r
+    p.ask("tape", ms=20000); sh("cmd statusbar expand-notifications"); time.sleep(1.5); sh("cmd statusbar collapse"); time.sleep(1); r = p.ask("tape", stop=True); assert r["covered"] is True, r
+    p.ask("tape", ms=20000); assert there(); p.ask("hand", kind="key", key="Tab"); assert not there(); assert p.ask("tape", stop=True)["error"] == "no_recording", "a takeover ends it"
+    p.ask("tape", ms=20000); p.ask("forget"); assert not there()
+    s = p.look(); r = p.ask("look", shot=True, most=4096); assert r["shot_size"] == s["size"], r["shot_size"]
+def test_only_what_our_own_step_copied_is_ours(p):
+    if WIRE: return
+    p.page("/copy"); p.ask("wait"); own = lambda n: (lambda r: r.get("text") or r["error"])(p.ask("clip", own=n)); tap = lambda name, **k: p.ask("act", kind="tap", i=find(p.look(), **name)["i"], screen=p.look()["number"], **k)
+    def person(): tap(dict(hint="Own")); time.sleep(0.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
+    person(); r = p.ask("clip"); assert r.get("text") == "PIN 1234", r; theirs = r["number"]; assert own(theirs) == "not_yours"
+    r = tap(dict(text="Copy link")); assert "error" not in r and r.get("copied", 0) > theirs, r.get("error") or r.get("copied"); n = r["copied"]; assert own(n) == "https://x.y/9"; assert p.ask("clip", own=n, check=True).get("text") is None
+    t = time.time(); r = tap(dict(text="Copy link")); assert r["copied"] > n, "the same text again is another copy"; print(f"      a tap that copies took {time.time() - t:.2f} s"); assert own(n) == "not_yours"; n = r["copied"]
+    r = tap(dict(text="Other")); assert "copied" not in r and own(n) == "https://x.y/9"; assert tap(dict(text="Other"), paste=n - 1)["error"] == "not_yours"; assert "error" not in tap(dict(text="Other"), paste=n)
+    p.ask("forget"); assert own(n) == "not_yours"; r = tap(dict(text="Copy link")); person(); assert own(r["copied"]) == "not_yours"
+def test_what_the_person_copied_stays_hidden_when_a_step_brings_it_up(p):
+    if WIRE: return
+    p.page("/bring"); p.ask("wait"); p.ask("forget"); at = lambda **k: find(p.look(), **k)["i"]; tap = lambda **k: p.ask("act", kind="tap", i=at(**k), screen=p.look()["number"]); hide = lambda: p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
+    tap(hint="Own"); time.sleep(0.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); p.ask("hand", kind="key", key="right"); hide(); tap(text="Tone"); time.sleep(0.5); p.ask("wait"); n = p.ask("clip")["number"]
+    # Its own box held it before; everything that is new has to go.
+    def clean(r, undone=None):
+        s = r["screen"]; assert s.get("theirs") is True, r; l = [e for e in s["elements"] if "4711" in json.dumps(e) and e.get("hint") != "Own"]; assert not l, l
+        if undone is not None: assert s.get("undone", False) is undone, [e for e in s["elements"] if e.get("edit")]
+    before = p.ask("look", shot=True); t = time.time(); r = tap(text="Insert"); print(f"      a tap that pasted took {time.time() - t:.2f} s"); clean(r, True); assert find(r["screen"], hint="Box")["text"].strip() == "Dear", "taken back"; p.ask("forget")
+    hide(); r = tap(text="Show"); clean(r, False); shown = [e for e in r["screen"]["elements"] if e.get("text") == "(hidden: what the owner copied)"]; assert shown, r; k = shown[-1]
+    assert p.ask("text", i=k["i"], screen=r["screen"]["number"])["error"] == "theirs"; a, b = (p.ask("look", shot=True, most=4096, whole=w)["shot"] for w in (False, True)); assert differ(a, b), "grey in the picture for the agent"
+    p.ask("forget"); s = p.look(); assert not s.get("theirs") and any("hidden" in e.get("text", "") for e in s["elements"]), "the next goal does not see it either"
+    tap(text="Clear"); r = tap(text="Late"); assert not r["screen"].get("theirs"); time.sleep(3); clean({"screen": p.look()})
+    assert p.ask("lend", number=n - 1)["error"] == "not_yours"; assert p.ask("lend", number=n).get("ok"); s = p.look(); assert not s.get("theirs") and has(s, "PIN 4711 for Ana"), "after a yes it is shown"
+    p.ask("forget"); tap(text="Clear"); r = tap(text="Stuck"); clean(r)
+    # The menu of a text box, without a look at what its words say.
+    p.ask("forget"); tap(text="Clear"); s = p.look(); r = p.ask("act", kind="long", i=find(s, hint="Box")["i"], screen=s["number"]); m = [e for e in r["screen"]["elements"] if e.get("text", e.get("label")) in ("Paste", "PASTE")]
+    if m: r = p.ask("act", kind="tap", i=m[0]["i"], screen=r["screen"]["number"]); clean(r)
+    else: print("      no menu with Paste came up")
+def test_the_persons_own_box_is_never_undone(p):
+    if WIRE: return
+    p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); own = lambda: next(e for e in p.look()["elements"] if e.get("hint") == "Own" or e.get("label") == "Own")
+    # They type into their box and copy all of it. A step shows it elsewhere, while the cursor stays there.
+    tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="my own words 4711"); time.sleep(0.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); n = p.ask("clip")["number"]; assert own()["text"] == "my own words 4711" and own().get("focused"), own()
+    for _ in range(2): r = tap(text="Keep"); s = r["screen"]; assert s.get("theirs") is True and not s.get("undone"), (s.get("theirs"), s.get("undone"), [(e.get("text"), e.get("hint")) for e in s["elements"]][5:])
+    assert p.ask("lend", number=n).get("ok"); assert own()["text"] == "my own words 4711", own()
+def differ(a, b): # more than a blinking cursor
+    from PIL import Image, ImageChops; import io; a, b = (Image.open(io.BytesIO(base64.b64decode(x))).convert("L") for x in (a, b)); return sum(ImageChops.difference(a, b).histogram()[40:]) > 1500
+def test_androids_card_about_a_copied_text_goes_or_is_grey(p):
+    if WIRE: return
+    s = p.page("/copy"); masked = lambda: differ(p.ask("look", shot=True)["shot"], p.ask("look", shot=True, whole=True)["shot"]); assert "copied" in p.ask("act", kind="tap", i=find(s, text="Copy link")["i"], screen=s["number"])
+    if masked(): assert p.hello["android"] == 33, "it covers what the agent needs next, so the driver closes it"; print("      this Android's card can't be closed; it is grey"); time.sleep(7)
+    p.ask("act", kind="tap", i=find(p.look(), hint="Own")["i"], screen=p.look()["number"]); p.ask("act", kind="hide_keyboard", screen=p.look()["number"]); assert not masked()
+    for k in ("ctrl_a", "ctrl_c"): p.ask("hand", kind="key", key=k)
+    time.sleep(0.6); p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
+    if not masked(): print("      this Android shows no such card")
+def test_the_keyboard_is_neither_touched_nor_shown_to_the_agent(p):
+    if WIRE: return
+    s = p.page("/copy"); p.ask("act", kind="tap", i=find(s, hint="Own")["i"], screen=s["number"])
+    for _ in range(30):
+        s = p.look()
+        if s["keyboard"]: break
+        time.sleep(0.2)
+    if not s["keyboard"]: print("      this phone shows no keyboard"); return
+    r = p.ask("act", kind="tap", x=s["size"][0] // 2, y=s["size"][1] - 60, screen=s["number"]); assert r.get("error") == "covered", r
+    low = lambda r: base64.b64decode(r["shot"]); assert len(low(p.ask("look", shot=True))) < len(low(p.ask("look", shot=True, whole=True))) - 3000, "the keyboard is grey for the agent"
 
 POSTS = tempfile.mktemp(suffix=".json"); pid = subprocess.check_output(["docker", "inspect", "-f", "{{.State.Pid}}", NAME], text=True).strip()
 web = subprocess.Popen(["nsenter", "-t", pid, "-n", sys.executable, f"{HERE}/pages.py", POSTS]); bad = 0; p = None
 try:
     time.sleep(0.5); p = Phone()
-    for n, f in [(n, f) for n, f in list(globals().items()) if n.startswith("test_") and os.environ.get("ONLY", "") in n]:
+    for n, f in [(n, f) for n, f in list(globals().items()) if n.startswith("test_") and any(o in n for o in os.environ.get("ONLY", "").split(","))]:
         t = time.time()
         try: f(p); print(f"ok    {n[5:]} ({time.time()-t:.1f}s)", flush=True)
         except Exception as e:

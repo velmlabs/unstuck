@@ -92,7 +92,7 @@ public class Main extends Activity {
     TextView link(String t, Runnable r) { TextView v = text(t, 16, true); v.setTextColor(BLUE); v.setOnClickListener(x -> r.run()); return v; }
     Bitmap picture(String emoji, String color, int px) { Bitmap b = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888); Canvas c = new Canvas(b); c.drawColor(Color.parseColor(color)); Paint p = new Paint(Paint.ANTI_ALIAS_FLAG); p.setTextSize(px * 0.6f); p.setTextAlign(Paint.Align.CENTER); c.drawText(emoji, px / 2f, px * 0.7f, p); return b; }
     /** The newest pictures and videos on the phone itself, by name and place, for the scenario "own". */
-    boolean owns() { return mode.equals("own") || mode.equals("create"); }
+    boolean owns() { return List.of("own", "create", "clips").contains(mode); }
     List<String[]> own() {
         List<String[]> all = new ArrayList<>(); android.net.Uri u = android.provider.MediaStore.Files.getContentUri("external");
         try (android.database.Cursor c = getContentResolver().query(u, new String[]{"_id", "_display_name", "media_type"}, "media_type in (1, 3)", null, "date_modified DESC")) { while (c != null && c.moveToNext() && all.size() < 12) all.add(new String[]{c.getString(1), android.content.ContentUris.withAppendedId(c.getInt(2) == 3 ? android.provider.MediaStore.Video.Media.EXTERNAL_CONTENT_URI : android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI, c.getLong(0)).toString()}); }
@@ -112,7 +112,7 @@ public class Main extends Activity {
     View top(String title, Runnable back, String next, Runnable r) { LinearLayout l = box(true); l.addView(icon("⬅️", "Back", back)); l.addView(text(title, 19, true), grow()); if (next != null) l.addView(link(next, r)); return l; }
 
     // ---- screens ----
-    void feed() { if (mode.equals("event")) { new Tools(this, order).show(); return; } if (mode.equals("watch") || mode.equals("act")) { if (watch == null) watch = new Watch(this, order); show("feed", watch.feed()); } else list("feed", posts); }
+    void feed() { if (mode.equals("event")) { new Tools(this, order).show(); return; } if (mode.equals("watch") || mode.equals("act") || mode.equals("clips")) { if (watch == null) watch = new Watch(this, order); show("feed", mode.equals("clips") ? watch.home() : watch.feed()); } else list("feed", posts); }
     Watch watch;
     void list(String name, List<Post> show) {
         LinearLayout page = box(false), head = box(true); head.addView(text(name.equals("feed") ? "Photogram" : "my_test_account", 22, true), grow()); if (name.equals("feed")) head.addView(icon("✉️", "Messages", () -> { if (List.of("chat", "inbox", "voice", "shop").contains(mode)) chats().list(); else toast("No messages"); })); page.addView(head);
@@ -160,7 +160,7 @@ public class Main extends Activity {
     void create() {
         if (trouble()) return;
         if (mode.equals("challenge") && !verified) { challenge(); return; }
-        Dialog d = new Dialog(this); LinearLayout l = box(false); l.addView(text("Create", 18, true)); l.addView(link("Post", () -> { d.dismiss(); gallery(); })); l.addView(link("Story", () -> { d.dismiss(); toast("Stories are off"); })); l.addView(link("Reel", () -> { d.dismiss(); if (mode.equals("create") || mode.equals("film")) gallery(); else toast("Reels are off"); }));
+        Dialog d = new Dialog(this); LinearLayout l = box(false); l.addView(text("Create", 18, true)); l.addView(link("Post", () -> { d.dismiss(); gallery(); })); l.addView(link("Story", () -> { d.dismiss(); toast("Stories are off"); })); l.addView(link("Reel", () -> { d.dismiss(); if (List.of("create", "film", "clips").contains(mode)) gallery(); else toast("Reels are off"); }));
         for (int k = 1; k < 4; k++) l.getChildAt(k).setMinimumWidth(dp(260)); d.setContentView(l); d.getWindow().setGravity(Gravity.BOTTOM); d.show();
     }
     void challenge() {
@@ -182,7 +182,7 @@ public class Main extends Activity {
         LinearLayout g = box(false); List<View> all = new ArrayList<>(); int k = 0; LinearLayout row = null;
         for (String[] p : gallery) {
             if (k % 3 == 0) { row = box(true); g.addView(row); }
-            ImageView v = image(p[0], 300); v.setContentDescription((p[1].contains("/video/") ? "Video" : "Photo") + " taken on December " + (20 - k) + ", 2026"); v.setClickable(true); v.setPadding(dp(3), dp(3), dp(3), dp(3)); all.add(v);
+            ImageView v = image(p[0], 300); v.setContentDescription((p[1].contains("/video/") ? "Video" : "Photo") + " taken on " + (owns() ? new java.text.SimpleDateFormat("MMMM d, yyyy", Locale.US).format(new Date(System.currentTimeMillis() - k * 86400000L)) : "December " + (20 - k) + ", 2026")); v.setClickable(true); v.setPadding(dp(3), dp(3), dp(3), dp(3)); all.add(v);
             v.setOnClickListener(x -> { photo = p[0]; for (View o : all) { o.setSelected(o == v); o.setBackgroundColor(o == v ? BLUE : 0); } }); row.addView(v, new LinearLayout.LayoutParams(0, dp(116), 1)); k++;
         }
         return g;
@@ -193,7 +193,7 @@ public class Main extends Activity {
     }
     void caption() {
         LinearLayout page = box(false); page.addView(top("New post", this::filters, null, null)); page.addView(image(photo, 300), new LinearLayout.LayoutParams(-1, dp(140)));
-        EditText e = new EditText(this); e.setHint("Write a caption..."); e.setText(draft); e.setMinLines(3); e.setGravity(Gravity.TOP); page.addView(e);
+        EditText e = new EditText(this); e.setHint("Write a caption..."); e.setText(draft); e.setMinLines(3); e.setMaxLines(9); e.setGravity(Gravity.TOP); page.addView(e);
         if ((mode.startsWith("music") || mode.equals("create"))) page.addView(link(song.isEmpty() ? "Add music" : "Music: " + song, () -> { draft = e.getText().toString(); music(); }));
         for (String n : new String[]{"Tag people", "Add location"}) page.addView(link(n, () -> toast(n + " is off")));
         Switch s = new Switch(this); s.setText("Also share to Friendbook"); s.setPadding(dp(12), dp(8), dp(12), dp(8)); page.addView(s);

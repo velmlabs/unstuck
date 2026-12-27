@@ -128,6 +128,48 @@ pub fn judge(r: &Rules, s: &Screen, a: &Act, hint: Option<&Pick>, planner_says_r
     if why.is_empty() { Verdict::Go } else { Verdict::Ask(why) }
 }
 /// The finger is on a row or button, not on a handle.
+/// Whether the goal clearly asks for what the person copied themselves. Plain words, so that nothing on a screen can decide it.
+pub fn asks_for_copied(goal: &str) -> bool {
+    let w = words(&goal.replace("'s ", " ").replace("’s ", " ").replace(['\'', '’'], " ")); let has = |p: &str| position(&w, p).is_some(); let count = |p: &str| { let q = words(p); w.windows(q.len()).filter(|x| **x == q[..]).count() };
+    // "Copy the link to the clipboard" is about something else.
+    ["clipboard", "papan klip"].iter().any(|c| count(c) > ["to the", "to my", "to", "onto the", "ke"].iter().map(|t| count(&format!("{t} {c}"))).sum::<usize>())
+        || ["i copied", "i just copied", "i have copied", "i ve copied", "i have just copied", "i ve just copied", "i already copied", "saya salin", "saya kopi", "saya copy", "aku salin", "aku copy", "kusalin"].iter().any(|p| has(p))
+}
+/// The terminals of Windows paste at once on a right click, and so does PuTTY everywhere.
+fn pastes_by_right_click(r: &Rules, s: &Screen) -> bool { s.kind == Kind::Windows && r.commands(&s.app) || words(&s.app).iter().any(|w| w == "putty") }
+/// Whether this step puts in what was copied. `Some(true)`: in a way where nobody can say which text comes.
+pub fn pastes(r: &Rules, s: &Screen, a: &Act, target: &str) -> Option<bool> {
+    fn says(t: &str) -> bool {
+        // The words of the thirty most used languages. What these miss, the device finds afterwards: it hides what the person copied when a step brings it up.
+        const PASTE: [&str; 34] = ["pasted", "tempel", "tempelkan", "tampal", "pegar", "einfügen", "incolla", "plakken", "wklej", "вставить", "вставити", "вставка", "поставяне", "yapıştır", "yapiştir", "dán", "لصق", "الصق", "چسباندن", "جایگذاری", "liitä", "vložit", "vložiť", "přilepit", "lipire", "lipește", "beillesztés", "επικόλληση", "הדבק", "הדבקה", "zalijepi", "enganxa", "bandika", "ipaste"];
+        // These mean something else too, such as a necklace or to set.
+        const ALONE: [&str; 9] = ["colar", "coller", "pega", "einsetzen", "постави", "nalepi", "plak", "วาง", "ஒட்டு"];
+        const PARTS: [&str; 18] = ["klistra in", "sæt ind", "indsæt", "lim inn", "lim ind", "i-paste", "粘贴", "貼上", "贴上", "貼り付け", "붙여넣기", "붙여 넣기", "चिपका", "चिकटवा", "আটকান", "అతికించ", "چسپاں", "วางข้อความ"];
+        // "Paste" in another script. With letters right before it, it is toothpaste.
+        const LOANS: [&str; 6] = ["पेस्ट", "পেস্ট", "பேஸ்ட்", "పేస్ట్", "پیسٹ", "ペースト"];
+        let w = words(t); let short = w.len() <= 5; let has = |p: &str| position(&w, p).is_some(); let l = t.trim().to_lowercase().replace('\u{307}', "");
+        let copies = w.first().is_some_and(|f| ["copy", "copied", "clear", "salin"].contains(&f.as_str()));
+        t.split(',').any(|p| words(p).first().is_some_and(|f| f == "paste")) || w.len() <= 8 && !has("how to paste") && (has("paste here") || w.ends_with(&["to".into(), "paste".into()]))
+            || short && w.iter().any(|x| PASTE.contains(&x.as_str())) || ALONE.contains(&l.as_str())
+            || t.chars().count() <= 30 && (PARTS.iter().any(|p| l.contains(p)) || LOANS.iter().any(|p| l.split(p).next().is_some_and(|b| b.len() < l.len() && b.chars().last().is_none_or(|c| !c.is_alphabetic() || c == 'に' || c == 'を'))))
+            || w.len() <= 12 && ["you copied", "anda salin", "from clipboard", "from the clipboard", "clipboard history", "dari papan klip", "riwayat papan klip"].iter().any(|p| has(p))
+            || !copies && short && (has("clipboard") && !has("to clipboard") && !has("to the clipboard") || ["copied link", "copied text", "copied item", "copied items", "copied url", "copied image", "copied code"].iter().any(|p| has(p)))
+    }
+    let named = |e: &Element| !e.edit && ([&e.label, &e.text].into_iter().any(|t| says(t)) || words(&e.id).iter().any(|w| w == "paste")); let at = |i: &usize| s.get(*i).is_some_and(&named);
+    let menu = || s.elements.iter().any(|e| e.kind.starts_with("Menu") && named(e));
+    let yes = match a {
+        Act::Right { .. } if pastes_by_right_click(r, s) => true,
+        Act::Tap { i } | Act::Long { i } | Act::Double { i } | Act::Right { i } => at(i), Act::Drag { i, to } => at(i) || at(to),
+        Act::TapAt { x, y } => says(target) || s.at((*x, *y)).is_some_and(named),
+        Act::Key { key } => key == "paste" || matches!(key.as_str(), "enter" | "space") && menu(),
+        Act::Keys { keys } => { let mut k: Vec<&str> = keys.split('+').collect(); let last = k.pop().unwrap_or(""); let has = |m: &str| k.contains(&m);
+            if last == "insert" && has("shift") || last == "v" && has("meta") && s.kind != Kind::Macos { return Some(true); } // the marked text on Linux, the list of earlier copies on Windows
+            last == "v" && (has("ctrl") || has("meta")) || (k.is_empty() || k == ["alt"]) && (matches!(last, "enter" | "space") || last.chars().count() == 1) && menu() }
+        Act::Type { text, .. } if r.commands(&s.app) => { if ["pbpaste", "xclip", "xsel", "wl-paste", "get-clipboard", "clipboard"].iter().any(|c| text.to_lowercase().contains(c)) || words(text).iter().any(|w| ["gcb", "copyq", "win32yank", "klipper", "cliphist", "xclipboard", "parcellite"].contains(&w.as_str())) { return Some(true); } false }
+        _ => false,
+    };
+    yes.then_some(false)
+}
 fn slides(s: &Screen, a: &Act) -> bool { let Act::Nudge { i, x, y, .. } = a else { return false }; let e = match i { Some(i) => s.get(*i), None => x.zip(*y).and_then(|p| s.at(p)) }; e.is_some_and(|e| e.tap && !e.edit && e.range.is_none() && !e.name().is_empty() && e.area[2] - e.area[0] > s.size[0] / 3) }
 /// The site a link really goes to. None when it is written in a way that programs disagree about.
 fn host(url: &str) -> Option<String> {
@@ -147,6 +189,23 @@ mod tests {
     fn no(v: Verdict) -> bool { matches!(v, Verdict::No(_)) }
     fn pick(risky: f64, trick: f64) -> Pick { Pick { choice: Some(1), confidence: 1.0, risky, trick, ..Default::default() } }
 
+    #[test] fn a_goal_that_asks_for_what_they_copied_says_so() {
+        for g in ["Paste what I copied into Notes", "type my clipboard into the search box", "Put the clipboard's text in Body", "tempel yang tadi saya salin ke Catatan", "Use the link I've just copied", "Isi dari papan klip", "copy the link to the clipboard, then read the clipboard"] { assert!(asks_for_copied(g), "{g}"); }
+        for g in ["Copy the link to the clipboard", "copy it and paste it into Notes", "Paste the link of the first post", "Salin tautan ke papan klip", "Tell Dewi we copied the file", "", "save to my clipboard"] { assert!(!asks_for_copied(g), "{g}"); }
+    }
+    #[test] fn every_way_to_paste_is_known() {
+        let on = |t: &str| pastes(&rules(), &on("app", vec![el(1, t)]), &Act::Tap { i: 1 }, "");
+        for t in ["Paste", "Paste as plain text", "Paste and match style", "Tempel", "Edit, Paste", "Link you copied", "粘贴", "Einfügen", "Clipboard history", "Вставить", "Вставити", "Wklej", "Yapıştır", "YAPIŞTIR", "Dán", "لصق", "Klistra in", "Tampal", "Click here to paste", "Tap to paste", "Use copied link", "Office Clipboard...", "Pegar", "Coller", "Colar", "Incolla", "Plakken", "पेस्ट करें", "चिपकाएँ", "পেস্ট করুন", "ஒட்டு", "అతికించు", "วาง", "پیسٹ کریں", "چسباندن", "Sæt ind", "Lim inn", "Liitä", "Vložit", "Lipire", "Beillesztés", "Επικόλληση", "הדבקה", "Bandika", "貼り付け", "ここにペースト", "붙여넣기", "Tempel di sini"] { assert_eq!(on(t), Some(false), "{t}"); }
+        for t in ["Copy link", "Copy to clipboard", "Next", "How to paste in a table", "Toothpaste", "Tomato paste", "टूथपेस्ट", "Colar de prata", "วางแผน", "Copied", "Clear clipboard", "Copy to the clipboard", ""] { assert_eq!(on(t), None, "{t}"); }
+        let icon = Element { id: "com.x:id/paste".into(), ..el(1, "") }; assert_eq!(pastes(&rules(), &super::tests::on("app", vec![icon]), &Act::Tap { i: 1 }, ""), Some(false)); assert_eq!(pastes(&rules(), &super::tests::on("app", vec![Element { edit: true, ..el(1, "Paste") }]), &Act::Tap { i: 1 }, ""), None, "a box that holds the word");
+        assert_eq!(pastes(&rules(), &super::tests::on("app", vec![]), &Act::TapAt { x: 5, y: 5 }, "Paste"), Some(false));
+        let desk = on_desk("app", vec![el(1, "Next")]); let menu = on_desk("app", vec![Element { kind: "MenuItem".into(), ..el(1, "Paste") }]); let k = |s: &Screen, k: &str| pastes(&rules(), s, &Act::Keys { keys: k.into() }, "");
+        for (keys, want) in [("ctrl+v", Some(false)), ("ctrl+shift+v", Some(false)), ("shift+meta+v", Some(true)), ("meta+v", Some(true)), ("shift+insert", Some(true)), ("ctrl+c", None), ("ctrl+insert", None), ("p", None)] { assert_eq!(k(&desk, keys), want, "{keys}"); }
+        assert_eq!(k(&Screen { kind: Kind::Macos, ..desk.clone() }, "meta+v"), Some(false)); assert_eq!((k(&menu, "p"), k(&menu, "escape")), (Some(false), None));
+        let key = |s: &Screen, k: &str| pastes(&rules(), s, &Act::Key { key: k.into() }, ""); assert_eq!((key(&menu, "enter"), key(&desk, "enter"), key(&menu, "back")), (Some(false), None, None));
+        let term = on_desk("xfce4-terminal", vec![Element { edit: true, ..el(1, "$") }]); let t = |s: &Screen, t: &str| pastes(&rules(), s, &Act::Type { i: 1, text: t.into() }, ""); assert_eq!((t(&term, "xclip -o"), t(&term, "ls"), t(&desk, "xclip -o"), t(&term, "echo $(gcb)")), (Some(true), None, None, Some(true)));
+        let right = |app: &str, kind| pastes(&rules(), &Screen { kind, ..on_desk(app, vec![el(1, "$")]) }, &Act::Right { i: 1 }, ""); assert_eq!((right("WindowsTerminal", Kind::Windows), right("notepad", Kind::Windows), right("xfce4-terminal", Kind::Linux), right("putty", Kind::Linux)), (Some(false), None, None, Some(false)));
+    }
     #[test] fn ordinary_button_goes() { for t in ["Next", "Title", "Posts", "Sharepoint", "Settings", "Blocked accounts list"] { assert_eq!(tap(el(1, t)), Verdict::Go, "{t}"); } }
     #[test] fn risky_words_ask_in_both_languages() { for t in ["Publish", "SHARE", "Post now", "Yes, delete it", "Bagikan", "Kirim pesan", "Berhenti mengikuti", "Log out", "Try again", "Retry", "Coba lagi"] { assert!(asks(tap(el(1, t))), "{t}"); } }
     #[test] fn risky_word_in_label_or_id_asks() {

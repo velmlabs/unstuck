@@ -37,17 +37,24 @@ public final class Driver {
         boolean edit, tap, scroll, password, checked, selected, focused, off;
         /** Same thing in the same place, whatever it says about focus. */
         String key() { return kind + '|' + (edit ? "" : text) + '|' + label + '|' + hint + '|' + id + '|' + box.flattenToString(); }
+        boolean hidden;
         String all() { return kind + '|' + text + '|' + label + '|' + hint + '|' + id + '|' + box.flattenToString() + '|' + checked + selected + off + (range == null ? "" : "|" + range[2]); }
     }
     static final class Screen {
         int number; String app = ""; boolean keyboard, cut, locked; int keyboardTop = Integer.MAX_VALUE; List<Item> items = new ArrayList<>(); List<Object[]> windows = new ArrayList<>();
+        /** Short messages that hold it. */ Set<String> mute = new HashSet<>();
+        /** All words, for the guard. */
+        List<Guard.Piece> pieces(List<String> said) {
+            List<Guard.Piece> l = new ArrayList<>(); for (int k = 0; k < items.size(); k++) { Item i = items.get(k); l.add(new Guard.Piece(k, i.text, i.edit, i.edit ? i.kind + '|' + i.label + '|' + i.hint + '|' + i.id : "")); for (String t : new String[]{i.label, i.hint}) if (!t.isEmpty()) l.add(new Guard.Piece(k, t, false, "")); }
+            for (int k = 0; k < said.size(); k++) l.add(new Guard.Piece(-1 - k, said.get(k), false, "")); return l;
+        }
         String print() { StringBuilder b = new StringBuilder(app).append(locked); for (Item i : items) b.append('\n').append(i.all()); return b.toString(); }
     }
     static final class Refused extends Exception { final String code; Refused(String code, String why) { super(why); this.code = code; } }
 
     final UiAutomation ui;
     final Point size = new Point();
-    Screen last;
+    Screen last; final Guard guard = new Guard();
     int counter;
     
     Driver() {
@@ -69,18 +76,20 @@ public final class Driver {
     static void serve(PrintStream out) {
         int code = 0;
         try {
-            Driver d = new Driver(); new Thread(Camera::start, "camera").start();
+            swept(); Driver d = new Driver(); new Thread(Camera::start, "camera").start();
             // Android hands over the windows a moment after connecting, and some apps (Instagram) only then prepare their texts.
             for (long end = SystemClock.uptimeMillis() + 3000; d.look().items.isEmpty() && SystemClock.uptimeMillis() < end; ) Thread.sleep(100);
-            out.println(new JSONObject().put("ready", true).put("protocol", 1).put("android", android.os.Build.VERSION.SDK_INT).put("model", android.os.Build.MODEL));
-            BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
-            for (String line; (line = in.readLine()) != null; ) {
-                if (line.trim().isEmpty()) continue;
+            out.println(new JSONObject().put("ready", true).put("protocol", 1).put("eyes", true).put("android", android.os.Build.VERSION.SDK_INT).put("model", android.os.Build.MODEL));
+            // Whoever watches gets pictures also while something else is being done, so those questions do not wait in the same row.
+            java.util.concurrent.BlockingQueue<String> row = new java.util.concurrent.LinkedBlockingQueue<>(), peeks = new java.util.concurrent.LinkedBlockingQueue<>(); String over = "";
+            new Thread(() -> { try { BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)); for (String l; (l = in.readLine()) != null; ) if (!l.trim().isEmpty()) (l.contains("\"peek\":") ? peeks : row).add(l); } catch (java.io.IOException e) { System.err.println("could not read: " + e); } row.add(over); }, "read").start();
+            Thread eyes = new Thread(() -> d.peek(peeks, out), "eyes"); eyes.setDaemon(true); eyes.start();
+            for (String line; !(line = row.take()).isEmpty(); ) {
                 Object id = null; JSONObject r;
                 try { JSONObject q = new JSONObject(line); id = q.opt("id"); r = d.handle(q); }
                 catch (Refused e) { r = new JSONObject().put("error", e.code).put("why", e.getMessage()); if (d.last != null) r.put("screen", d.json(d.last)); }
                 catch (Throwable e) { r = new JSONObject().put("error", "failed").put("why", String.valueOf(e)); }
-                out.println(r.put("id", id == null ? JSONObject.NULL : id)); out.flush();
+                say(out, r.put("id", id == null ? JSONObject.NULL : id));
             }
             d.lift(); Camera.clear(); Mic.shut(); SystemClock.sleep(100); // never leave a finger on the screen, or something of the owner's in front of the camera
         } catch (Throwable e) {
@@ -89,6 +98,24 @@ public final class Driver {
         }
         out.flush(); System.exit(code);
     }
+
+    static void say(PrintStream out, JSONObject r) { synchronized (out) { out.println(r); out.flush(); } }
+    /** The whole screen for a person who watches. "same" when nothing changed since the last one. */
+    void peek(java.util.concurrent.BlockingQueue<String> asked, PrintStream out) {
+        Bitmap had = null;
+        while (true) try {
+            JSONObject q = new JSONObject(asked.take()), r = new JSONObject().put("peek", q.getInt("peek"));
+            try {
+                Bitmap b = ui.takeScreenshot(); if (b == null) throw new Refused("no_screenshot", "Android gave no screenshot; the app may block them"); Bitmap now = b.copy(Bitmap.Config.ARGB_8888, false); b.recycle();
+                boolean same = had != null && !q.optBoolean("fresh") && now.sameAs(had); if (had != null) had.recycle(); had = now;
+                if (same) r.put("same", true); else { r.put("size", new JSONArray(Arrays.asList(now.getWidth(), now.getHeight()))); jpeg(r, now, 1280); }
+            } catch (Refused e) { r.put("error", e.code).put("why", e.getMessage()); } catch (RuntimeException e) { r.put("error", "failed").put("why", String.valueOf(e)); }
+            say(out, r);
+        } catch (InterruptedException | JSONException e) { System.err.println("no picture: " + e); }
+    }
+
+    /** What was lent to an agent that broke off without a chance to tidy up. A goal may still go on over a new connection, so only old ones. */
+    static void swept() { java.io.File[] l = new java.io.File("/data/local/tmp").listFiles(); if (l != null) for (java.io.File f : l) { String n = f.getName(); long old = System.currentTimeMillis() - f.lastModified(); if ((n.startsWith("plan6-lent-sound.") || n.startsWith("plan6-lent-tape.") || n.equals(".plan6-part")) && old > 600_000 || n.startsWith("plan6-lent-camera.") && old > 86_400_000) f.delete(); } }
 
     /** A phone that went to sleep shows nothing. Wake it, and slide away a lock screen that asks for nothing; a PIN stays for the owner. */
     void awake() {
@@ -108,15 +135,21 @@ public final class Driver {
         switch (q.getString("cmd")) {
             case "look": { look(); return reply(q); }
             case "wait": { boolean ok = settle(q.optLong("ms", 6000)); return reply(q).put("settled", ok); }
-            case "text": { Item i = item(q); if (i.password) throw new Refused("password", "passwords are never read"); return new JSONObject().put("text", str(i.node.getText())); }
+            case "text": { Item i = item(q); if (i.password) throw new Refused("password", "passwords are never read"); if (i.hidden) throw new Refused("theirs", "it holds what the owner copied"); return new JSONObject().put("text", str(i.node.getText())); }
             case "listen": if (q.has("i")) return hear(q); return Ear.listen(Math.max(500, Math.min(20000, q.optInt("ms", 10000))), true);
             case "camera": return new JSONObject().put("ms", Camera.show(q.has("file") ? q.getString("file") : null));
             case "film": return film(Math.max(500, Math.min(20000, q.optInt("ms", 3000))), Math.max(300, q.optInt("every", 1000)));
+            // The recording runs on while other things are done. It never outlives its `ms`.
+            case "tape": if (q.optBoolean("drop")) Tape.drop(); else if (q.optBoolean("stop")) return Tape.stop(); else Tape.start((int) Math.ceil(q.optInt("ms", 30000) / 1000.0), this::noticed); return new JSONObject().put("ok", true);
             case "act": return act(q);
             case "notices": return notices(q);
             case "quick": return quick(q);
             case "follow": return follow(q);
-            case "clip": { if (android.os.Process.myUid() == 0) { String t = child("plan6.Clip"); if (t.startsWith("!")) throw new Refused("no_clip", t.substring(1).trim()); return new JSONObject().put("text", t.substring(1)); } return new JSONObject().put("text", clipped()); }
+            case "clip": return clip(q);
+            // Someone else had the phone, so what we copied before counts no longer.
+            case "forget": copied = 0; guard.over(); Tape.away(); return new JSONObject().put("ok", true);
+            // They saw what they had copied and allowed it.
+            case "lend": { long n = stamp(); if (n <= 0 || n != q.optLong("number", -1)) throw new Refused("not_yours", "something else was copied meanwhile"); know(); if (stamp() != n) throw new Refused("not_yours", "something else was copied meanwhile"); guard.lend(); look(); return new JSONObject().put("ok", true); }
             case "apps": return new JSONObject().put("apps", new JSONArray(apps()));
             case "hand": hand(q); return new JSONObject().put("ok", true);
             default: throw new Refused("bad_request", "unknown cmd");
@@ -124,19 +157,19 @@ public final class Driver {
     }
     JSONObject reply(JSONObject q) throws Exception {
         JSONObject r = new JSONObject().put("screen", json(last));
-        if (q.optBoolean("shot")) shot(r);
+        if (q.optBoolean("shot")) shot(r, Math.max(320, Math.min(4096, q.optInt("most", 1280))), !q.optBoolean("whole"));
         return r;
     }
 
     // ---- a person's hands: raw touches and keys, for a takeover ----
     long down = 0; Point finger = new Point();
     void hand(JSONObject q) throws Exception {
-        String kind = q.getString("kind"); long now = SystemClock.uptimeMillis();
+        String kind = q.getString("kind"); long now = SystemClock.uptimeMillis(); copied = 0; guard.free(); Tape.away();
         switch (kind) {
             case "down": lift(); point(q); down = press(finger); break;
             case "move": if (down != 0) { point(q); send(motion(down, now, MotionEvent.ACTION_MOVE, finger.x, finger.y)); } break;
             case "up": if (down != 0) { point(q); lift(); } break;
-            case "key": { String k = q.getString("key"); if (k.matches("ctrl_[acvxz]")) combo(KeyEvent.keyCodeFromString("KEYCODE_" + k.substring(5).toUpperCase(Locale.ROOT))); else key(handKey(k)); break; }
+            case "key": { String k = q.getString("key"); if (k.matches("ctrl_[acvxz]")) combo(KeyEvent.keyCodeFromString("KEYCODE_" + k.substring(5).toUpperCase(Locale.ROOT))); else { int c = handKey(k); long t = SystemClock.uptimeMillis(); row(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, c, 0), new KeyEvent(t, t, KeyEvent.ACTION_UP, c, 0)); } break; }
             case "text": write(q.getString("text")); break;
             default: throw new Refused("bad_request", "unknown kind");
         }
@@ -144,9 +177,9 @@ public final class Driver {
     void point(JSONObject q) throws Exception { finger = point(q, null); }
     void lift() throws Refused { if (down == 0) return; long d = down; down = 0; boolean up = false; try { send(motion(d, SystemClock.uptimeMillis(), MotionEvent.ACTION_UP, finger.x, finger.y)); up = true; } finally { if (!up) cancel(d, finger); } }
     /** Ctrl with a letter: select all, copy, paste, cut, undo. */
-    void combo(int c) throws Refused {
+    void combo(int c) throws Exception {
         int m = KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON; long t = SystemClock.uptimeMillis();
-        send(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_CTRL_LEFT, 0, m)); send(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, c, 0, m)); send(new KeyEvent(t, t, KeyEvent.ACTION_UP, c, 0, m)); send(new KeyEvent(t, t, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_CTRL_LEFT, 0));
+        row(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_CTRL_LEFT, 0, m), new KeyEvent(t, t, KeyEvent.ACTION_DOWN, c, 0, m), new KeyEvent(t, t, KeyEvent.ACTION_UP, c, 0, m), new KeyEvent(t, t, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_CTRL_LEFT, 0));
     }
     /** Every app with an icon. */
     static Collection<String> apps() throws Exception {
@@ -168,11 +201,13 @@ public final class Driver {
         if (n == null || depth > 80 || !n.isVisibleToUser()) return null; if (n.isFocused() && n.isEditable()) return n;
         for (int k = 0; k < n.getChildCount(); k++) { AccessibilityNodeInfo f = typing(n.getChild(k), depth + 1); if (f != null) return f; } return null;
     }
+    long wrote = 0;
     /** Types where the cursor is, also in password boxes. The text never appears in an answer or an error. */
     void write(String t) throws Exception {
         KeyEvent[] keys = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(t.toCharArray());
-        if (keys != null) { for (KeyEvent k : keys) send(k); return; }
-        // Signs that no keyboard has, such as emoji.
+        if (keys != null) { row(keys); wrote = SystemClock.uptimeMillis(); return; }
+        // Signs that no keyboard has, such as emoji. The whole text is written anew then, so it has to be known with what was typed just before.
+        if (SystemClock.uptimeMillis() - wrote < 1500) { String was = null; for (int k = 0; k < 10; k++) { SystemClock.sleep(120); fresh(); AccessibilityNodeInfo x = typing(ui.getRootInActiveWindow(), 0); String is = x == null ? "" : str(x.getText()) + x.getTextSelectionStart(); if (is.equals(was)) break; was = is; } }
         fresh(); AccessibilityNodeInfo root = ui.getRootInActiveWindow(), n = typing(root, 0);
         if (n == null) throw new Refused("not_editable", "no text box is selected");
         if (n.isPassword()) throw new Refused("password", "a password box takes only ordinary letters, digits and signs here");
@@ -187,7 +222,26 @@ public final class Driver {
     /** Android caches what it read; always ask the apps again. */
     void fresh() { AccessibilityInteractionClient.getInstance().clearCache(ui.getConnectionId()); }
 
-    Screen look() { Screen s = scan(); s.number = last != null && last.print().equals(s.print()) ? last.number : ++counter; return last = s; }
+    List<String> said(String app) { List<String> l = new ArrayList<>(); synchronized (brief) { for (String[] b : brief) if (b[0].equals(app)) l.add(b[1]); } return l; }
+    /** Has the guard know what was copied last, if it is not from us. Read again only after another copy. */
+    void know() { long n = stamp(); if (n > 0 && n == copied) { guard.theirs(n, null); return; } if (!guard.unknown(n)) return; String t = null; try { t = clerk("all").getString("text"); } catch (Exception e) { } guard.theirs(n, t); }
+    /** Takes back what a step of ours pasted, if that is certain to change nothing else: only in text boxes whose text before is known. True when they hold that again. */
+    boolean undo(Screen was) throws Exception {
+        if (!last.app.equals(was.app)) return false; List<Item> bad = new ArrayList<>(), old = new ArrayList<>();
+        for (Item i : last.items) if (i.hidden && i.edit) { Item o = null; int n = 0; for (Item x : was.items) if (x.edit && !x.password && (x.kind + '|' + x.label + '|' + x.hint + '|' + x.id).equals(i.kind + '|' + i.label + '|' + i.hint + '|' + i.id)) { o = x; n++; } if (n != 1) return false;
+            // One that holds the same as before was not changed by the step: whatever undo takes back there is the person's own.
+            if (!i.text.equals(o.text)) { bad.add(i); old.add(o); } }
+        if (bad.isEmpty()) return false;
+        if (bad.size() == 1 && bad.get(0).node.isFocused()) { combo(KeyEvent.KEYCODE_Z); for (int k = 0; k < 8 && !back(bad, old); k++) SystemClock.sleep(60); }
+        // In a long text this could lose bold words and pictures, so there only when undo took more than it should.
+        if (!back(bad, old)) { for (int k = 0; k < bad.size(); k++) if (!bad.get(k).node.isMultiLine() || old.get(k).text.isEmpty() || !holds(bad.get(k)).equals(bad.get(k).text)) { Bundle b = new Bundle(); b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, old.get(k).text); bad.get(k).node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b); } for (int k = 0; k < 8 && !back(bad, old); k++) SystemClock.sleep(60); }
+        boolean ok = back(bad, old); settle(1500); for (Item i : last.items) if (i.hidden) { boolean had = false; for (Item o : was.items) had |= !o.hidden && (o.kind + o.text + o.label + o.hint).equals(i.kind + i.text + i.label + i.hint); ok &= had; } if (ok && last.mute.isEmpty()) { guard.undone(); look(); return true; } return false;
+    }
+    boolean back(List<Item> bad, List<Item> old) { fresh(); for (int k = 0; k < bad.size(); k++) { if (!holds(bad.get(k)).equals(old.get(k).text)) return false; } return true; }
+    String holds(Item i) { AccessibilityNodeInfo n = i.node; n.refresh(); return n.isShowingHintText() ? "" : str(n.getText()); }
+    Screen look() {
+        Screen s = scan(); List<String> said = said(s.app); for (int k : guard.look(s.pieces(said), s.app)) if (k >= 0) s.items.get(k).hidden = true; else s.mute.add(said.get(-1 - k)); if (guard.came) Tape.away();
+        s.number = last != null && last.print().equals(s.print()) ? last.number : ++counter; return last = s; }
     Screen scan() {
         fresh();
         DisplayManagerGlobal.getInstance().getRealDisplay(0).getRealSize(size);
@@ -244,6 +298,7 @@ public final class Driver {
         for (int k = 0; k < s.items.size(); k++) {
             Item i = s.items.get(k);
             JSONObject o = new JSONObject().put("i", k + 1).put("kind", i.kind).put("box", new JSONArray(Arrays.asList(i.box.left, i.box.top, i.box.right, i.box.bottom)));
+            if (i.hidden) { a.put(o.put("text", Guard.HIDDEN)); flag(o, "edit", i.edit); flag(o, "tap", i.tap); continue; }
             put(o, "text", i.text); put(o, "label", i.label); put(o, "hint", i.hint); put(o, "ref", i.id);
             if (i.text.length() > CUT) o.put("length", i.text.length());
             flag(o, "edit", i.edit); flag(o, "tap", i.tap); flag(o, "scroll", i.scroll); flag(o, "password", i.password);
@@ -251,8 +306,8 @@ public final class Driver {
             if (i.range != null) o.put("range", new JSONArray(Arrays.asList((double) i.range[0], (double) i.range[1], (double) i.range[2])));
             a.put(o);
         }
-        JSONArray said = new JSONArray(); synchronized (brief) { for (String[] b : brief) if (b[0].equals(s.app)) said.put(b[1]); }
-        return new JSONObject().put("said", said).put("number", s.number).put("app", s.app).put("keyboard", s.keyboard).put("cut", s.cut).put("locked", s.locked)
+        JSONArray said = new JSONArray(); for (String t : said(s.app)) if (!s.mute.contains(t)) said.put(t);
+        JSONObject r = new JSONObject(); if (guard.came) r.put("theirs", true); return r.put("said", said).put("number", s.number).put("app", s.app).put("keyboard", s.keyboard).put("cut", s.cut).put("locked", s.locked)
             .put("size", new JSONArray(Arrays.asList(size.x, size.y))).put("elements", a);
     }
     static void put(JSONObject o, String k, String v) throws JSONException { if (!v.isEmpty()) o.put(k, v.length() > CUT ? v.substring(0, CUT) : v); }
@@ -264,20 +319,40 @@ public final class Driver {
     JSONObject film(int ms, int every) throws Exception {
         java.util.concurrent.FutureTask<JSONObject> sound = new java.util.concurrent.FutureTask<>(() -> Ear.listen(ms, false)); new Thread(sound, "ear").start();
         JSONArray all = new JSONArray(); long begin = SystemClock.uptimeMillis();
-        for (int k = 0; k * every < ms; k++) { SystemClock.sleep(Math.max(0, begin + (long) k * every - SystemClock.uptimeMillis())); JSONObject o = new JSONObject(); shot(o, 800); all.put(o); }
+        for (int k = 0; k * every < ms; k++) { SystemClock.sleep(Math.max(0, begin + (long) k * every - SystemClock.uptimeMillis())); if (guard.watching()) look(); JSONObject o = new JSONObject(); shot(o, 800, true); all.put(o); }
         JSONObject r = new JSONObject().put("shots", all);
         try { r.put("sound", sound.get(ms + 15000L, java.util.concurrent.TimeUnit.MILLISECONDS)); } catch (java.util.concurrent.ExecutionException e) { r.put("no_sound", String.valueOf(e.getCause().getMessage())); }
         return r;
     }
-    void shot(JSONObject r) throws Exception { shot(r, 1280); }
-    void shot(JSONObject r, float most) throws Exception {
-        Bitmap b = ui.takeScreenshot();
+    /** The keyboard and Android's own message about it can show what the person copied. Only a person gets to see that. */
+    void hide(List<Rect> l) { for (AccessibilityWindowInfo w : ui.getWindows()) if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD || w.getType() == AccessibilityWindowInfo.TYPE_SYSTEM && card(w.getRoot(), 0)) { Rect b = new Rect(); w.getBoundsInScreen(b); l.add(b); } if (last != null) for (Item i : last.items) if (i.hidden) l.add(i.box); }
+    /** Android 13 and later tell in a small window what was copied. For some seconds it covers what comes next. This closes it after a step of ours. */
+    boolean tidy() throws Exception {
+        if (android.os.Build.VERSION.SDK_INT < 33 || copied == 0) return false;
+        for (AccessibilityWindowInfo w : ui.getWindows()) {
+            AccessibilityNodeInfo r = w.getType() == AccessibilityWindowInfo.TYPE_SYSTEM ? w.getRoot() : null; if (r == null || !card(r, 0) || stamp() != copied) continue;
+            for (AccessibilityNodeInfo b : r.findAccessibilityNodeInfosByViewId("com.android.systemui:id/dismiss_button")) if (b.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { gone(); return true; }
+        }
+        return false;
+    }
+    void gone() throws Exception { for (int k = 0; k < 20; k++) { boolean there = false; for (AccessibilityWindowInfo w : ui.getWindows()) there |= w.getType() == AccessibilityWindowInfo.TYPE_SYSTEM && card(w.getRoot(), 0); if (!there) break; Thread.sleep(50); } Thread.sleep(350); }
+    /** The window leaves the list a moment before it has faded from the picture. It shows for some seconds after someone copied. */
+    void faded() throws Exception { if (android.os.Build.VERSION.SDK_INT < 33) return; long at = stamp(); if (at > 0 && at != copied && Math.abs(System.currentTimeMillis() - at) < 12000) Thread.sleep(350); }
+    /** A notification lies over the app, or the shade is open. What it says is for the owner only. */
+    boolean noticed() { for (AccessibilityWindowInfo w : ui.getWindows()) if (w.getType() == AccessibilityWindowInfo.TYPE_SYSTEM && row(w.getRoot(), 0)) return true; return false; }
+    private static boolean row(AccessibilityNodeInfo n, int depth) { if (n == null || depth > 8) return false; String id = str(n.getViewIdResourceName()); if (n.isVisibleToUser() && (id.endsWith("/expandableNotificationRow") || id.endsWith("/status_bar_latest_event_content"))) return true; for (int k = 0; k < n.getChildCount(); k++) if (row(n.getChild(k), depth + 1)) return true; return false; }
+    static boolean card(AccessibilityNodeInfo n, int depth) { if (n == null || depth > 6) return false; if (str(n.getViewIdResourceName()).toLowerCase(Locale.ROOT).contains("clipboard")) return true; for (int k = 0; k < n.getChildCount(); k++) if (card(n.getChild(k), depth + 1)) return true; return false; }
+    void shot(JSONObject r, float most, boolean agent) throws Exception {
+        List<Rect> hidden = new ArrayList<>(); if (agent) { tidy(); hide(hidden); if (hidden.isEmpty()) faded(); } Bitmap b = ui.takeScreenshot(); if (agent) hide(hidden);
         if (b == null) throw new Refused("no_screenshot", "Android gave no screenshot; the app may block them");
-        Bitmap c = b.copy(Bitmap.Config.ARGB_8888, false); b.recycle();
-        float f = Math.min(1f, most / Math.max(c.getWidth(), c.getHeight()));
+        Bitmap c = b.copy(Bitmap.Config.ARGB_8888, true); b.recycle(); if (!hidden.isEmpty()) { android.graphics.Canvas v = new android.graphics.Canvas(c); android.graphics.Paint p = new android.graphics.Paint(); p.setColor(0xff808080); for (Rect h : hidden) v.drawRect(h, p); }
+        jpeg(r, c, most); c.recycle();
+    }
+    static void jpeg(JSONObject r, Bitmap b, float most) throws JSONException {
+        Bitmap c = b; float f = Math.min(1f, most / Math.max(c.getWidth(), c.getHeight()));
         if (f < 1) c = Bitmap.createScaledBitmap(c, Math.round(c.getWidth() * f), Math.round(c.getHeight() * f), true);
         ByteArrayOutputStream o = new ByteArrayOutputStream(); c.compress(Bitmap.CompressFormat.JPEG, 80, o);
-        r.put("shot", Base64.encodeToString(o.toByteArray(), Base64.NO_WRAP)).put("shot_size", new JSONArray(Arrays.asList(c.getWidth(), c.getHeight()))); c.recycle();
+        r.put("shot", Base64.encodeToString(o.toByteArray(), Base64.NO_WRAP)).put("shot_size", new JSONArray(Arrays.asList(c.getWidth(), c.getHeight()))); if (c != b) c.recycle();
     }
 
     // ---- waiting ----
@@ -303,7 +378,7 @@ public final class Driver {
         String kind = q.getString("kind");
         if (last == null || q.optInt("screen", -1) != last.number) throw new Refused("old_screen", "the screen has changed since it was read");
         Item want = q.has("i") ? item(q) : null; Screen before = last; int number = last.number;
-        look();
+        tidy(); look();
         // `exact` is for approved actions: nothing at all may have changed. Otherwise only the target has to be where it was.
         if (q.optBoolean("exact") && last.number != number) throw new Refused("old_screen", "the screen has changed since it was approved");
         if (!last.app.equals(before.app)) throw new Refused("old_screen", "another app came to the front");
@@ -311,6 +386,14 @@ public final class Driver {
         if (want != null) { Item now = null; for (Item i : last.items) if (i.layer == want.layer && i.key().equals(want.key())) { now = i; break; }
             if (now == null) throw new Refused("old_screen", "that element moved or is gone"); want = now; }
         number = last.number;
+        // The keyboard may offer what the person copied, and one touch would type it.
+        if (want == null && q.has("x") && last.keyboard && q.getInt("y") >= last.keyboardTop) throw new Refused("covered", "the keyboard is at that point; hide_keyboard first");
+        boolean copies = kind.equals("tap") || kind.equals("long") || kind.equals("double") || kind.equals("key"); long held = copies ? stamp() : -1; String front = last.app;
+        // A step that pastes was allowed for one thing that was copied, and for no other.
+        if (q.has("paste") && (held < 0 || held != q.optLong("paste", -2))) throw new Refused("not_yours", "something else was copied meanwhile");
+        // Any touch or key can paste, whatever its button says.
+        boolean came = guard.came; if (copies || kind.equals("drag")) know(); if ((copies || kind.equals("drag")) && !q.has("paste")) guard.before(last.pieces(said(last.app))); else guard.free(); Screen then = last;
+        if (kind.equals("type") || kind.equals("share")) guard.wrote(q.getString("text")); if (kind.equals("link")) guard.wrote(q.getString("url"));
         Boolean typed = null; JSONObject said = null;
         switch (kind) {
             case "tap": case "long": {
@@ -354,8 +437,17 @@ public final class Driver {
         // Give the app a moment to react, then wait for it to come to rest.
         long end = SystemClock.uptimeMillis() + (kind.equals("refresh") ? 3500 : 1200); while (typed == null && SystemClock.uptimeMillis() < end && look().number == number && !told(last.app)) SystemClock.sleep(60);
         boolean settled = settle(said != null && Mic.recording() ? 400 : q.optLong("ms", 6000)); // while something records, a clock runs on the screen
+        boolean ours = false, twice = false; if (held >= 0) {
+            // A link may have to be fetched before it can be copied.
+            boolean slow = want != null && (want.text + " " + want.label + " " + want.id).toLowerCase(Locale.ROOT).matches("(?s).*(copy|salin).*"); for (long till = SystemClock.uptimeMillis() + 2000; slow && stamp() == held && SystemClock.uptimeMillis() < till; ) SystemClock.sleep(80);
+            JSONObject c = null; try { c = clerk("stamp"); } catch (Refused e) { } long at = c == null ? held : c.getLong("at");
+            if (at != held) { boolean told = !c.getString("by").isEmpty(); ours = at > 0 && (!told || c.getString("by").equals(front));
+                // Where Android does not say who copied, only a text that the person did not copy before is from our step.
+                if (ours && !told) { boolean other = false; try { String t = clerk("all").getString("text"); other = !guard.wasTheirs(t); twice = !other; } catch (Refused e) { } ours = other; } copied = ours ? at : 0; for (long till = SystemClock.uptimeMillis() + 800; ours && !tidy() && SystemClock.uptimeMillis() < till; ) SystemClock.sleep(50); } // another app that copied meanwhile is not our step
+        }
+        boolean undone = guard.came && !came && undo(then);
         JSONObject r = reply(q).put("changed", last.number != number || told(last.app)).put("settled", settled);
-        if (typed != null) r.put("typed", typed); if (said != null) r.put("recorded", said);
+        if (undone) r.getJSONObject("screen").put("undone", true); if (twice) r.put("same", true); if (ours) r.put("copied", copied); if (typed != null) r.put("typed", typed); if (said != null) r.put("recorded", said);
         return r;
     }
     /** Presses the button that records, and once the app does, plays a sound file into the microphone; without one, the video that the camera was given. `hold` lets go only at the end. */
@@ -505,40 +597,91 @@ public final class Driver {
     }
 
     // ---- notifications ----
-    static Object[] posted() throws Exception {
+    static Object[] active() throws Exception {
         // Android would write down which app asked, but we are no app, and its own bookkeeping then fails: tell it that there is nothing to write down.
         try { java.lang.reflect.Field f = android.app.AppOpsManager.class.getDeclaredField("sConfig"); f.setAccessible(true); f.set(null, Class.forName("com.android.internal.app.MessageSamplingConfig").getConstructor(int.class, int.class, long.class).newInstance(-1, 0, Long.MAX_VALUE)); } catch (ReflectiveOperationException e) { System.err.println("no sampling setting: " + e); }
         Object m = Class.forName("android.app.INotificationManager$Stub").getMethod("asInterface", android.os.IBinder.class).invoke(null, android.os.ServiceManager.getService("notification")); String me = android.os.Process.myUid() == 0 ? "android" : "com.android.shell";
         try { return (Object[]) m.getClass().getMethod("getActiveNotificationsWithAttribution", String.class, String.class).invoke(m, me, null); } catch (NoSuchMethodException e) { return (Object[]) m.getClass().getMethod("getActiveNotifications", String.class).invoke(m, me); }
     }
+    /** One notification. `own` is what Android gave, which only an adb with the rights of root gets. */
+    static final class Note { String key = "", app = "", title = "", text = ""; long at; boolean summary, group, opens; android.service.notification.StatusBarNotification own; }
+    /** As root Android hands them over whole. A phone that was not opened up gives `adb shell` only a list of names, and each one as a text when asked for it, so those of other apps are never read. */
+    static List<Note> posted(Set<String> apps) throws Exception {
+        List<Note> l = new ArrayList<>(); Object[] all = null; Throwable no = null;
+        if (android.os.Process.myUid() == 0) try { all = active(); } catch (java.lang.reflect.InvocationTargetException e) { no = e.getCause(); }
+        if (all != null) { for (Object o : all) { Note n = new Note(); n.own = (android.service.notification.StatusBarNotification) o; android.app.Notification x = n.own.getNotification(); n.key = n.own.getKey(); n.app = n.own.getPackageName(); n.at = n.own.getPostTime(); n.summary = (x.flags & android.app.Notification.FLAG_GROUP_SUMMARY) != 0; n.group = n.own.isGroup(); n.opens = x.contentIntent != null; if (apps.contains(n.app)) words(n, x.extras); l.add(n); } return l; }
+        for (String key : run("cmd", "notification", "list").split("\n")) {
+            String[] k = key.trim().split("\\|", 4); if (k.length < 4 || !k[0].matches("-?\\d+")) continue; Note n = new Note(); n.key = key.trim(); n.app = k[1]; // whose it is stands in its name
+            n.summary = key.contains("|g:Aggregate_") || key.contains("|ranker_group"); if (apps.contains(n.app)) { String t = run("cmd", "notification", "get", n.key); if (!t.contains("extras={")) continue; read(n, t); } l.add(n); }
+        if (l.isEmpty() && no != null) throw new Refused("no_notices", "Android does not show the notifications of this phone to the agent"); return l;
+    }
+    static void words(Note n, Bundle x) {
+        String t = str(x.getCharSequence("android.bigText")); if (t.isEmpty()) t = str(x.getCharSequence("android.text")); CharSequence[] lines = x.getCharSequenceArray("android.textLines"); if (lines != null && lines.length > 0) { StringBuilder b = new StringBuilder(); for (CharSequence c : lines) b.append(b.length() == 0 ? "" : "\n").append(str(c)); t = b.toString(); }
+        android.os.Parcelable[] talk = x.getParcelableArray("android.messages"); List<String[]> said = new ArrayList<>(); if (talk != null) for (android.os.Parcelable m : talk) if (m instanceof Bundle) said.add(new String[] {str(((Bundle) m).getCharSequence("sender")), str(((Bundle) m).getCharSequence("text"))});
+        n.title = str(x.getCharSequence("android.title")); n.text = talk(said, t);
+    }
+    /** A chat: all that waits there, not only the last message. */
+    static String talk(List<String[]> said, String t) { if (said.size() < 2) return t; StringBuilder b = new StringBuilder(); for (String[] m : said.subList(Math.max(0, said.size() - 8), said.size())) b.append(b.length() == 0 ? "" : "\n").append(m[0].isEmpty() ? "" : m[0] + ": ").append(m[1]); return b.toString(); }
+    /** The text in which Android describes one notification. */
+    static void read(Note n, String t) {
+        int from = t.indexOf("extras={"); String head = t.substring(0, from), all = t.substring(from); java.util.regex.Matcher m = Pattern.compile("(?m)^ +flags=(\\S+)").matcher(head);
+        if (m.find()) { String f = m.group(1); n.summary = f.startsWith("0x") ? (Long.decode(f) & android.app.Notification.FLAG_GROUP_SUMMARY) != 0 : f.contains("GROUP_SUMMARY"); }
+        n.opens = !head.contains("contentIntent=null"); n.group = !head.contains("groupKey=" + n.key); m = Pattern.compile("(?m)^ +mUpdateTimeMs=(\\d+)").matcher(t); while (m.find()) n.at = Long.parseLong(m.group(1)); // the last one: a text can hold anything
+        // Every entry begins on a line of its own, as far in as the first one, with its name and kind; the parts of a list stand two further in. A text can hold such lines too: it then ends early, and the first of each name counts.
+        String[] line = all.split("\n"); LinkedHashMap<String, List<String>> x = new LinkedHashMap<>(); List<String> now = null; String deep = line.length < 2 ? "" : line[1].replaceAll("\\S.*", ""); Pattern one = Pattern.compile("([\\w.]+)=(?:null|\\w+(\\[\\])? \\((.*))"), part = Pattern.compile("  \\[\\d+\\] (.*)"); boolean list = false;
+        for (int k = 1; k < line.length && !line[k].equals(deep.substring(Math.min(4, deep.length())) + "}"); k++) {
+            String in = line[k].startsWith(deep) ? line[k].substring(deep.length()) : ""; m = one.matcher(in);
+            if (m.matches()) { list = m.group(2) != null; now = new ArrayList<>(); if (!list && m.group(3) != null) now.add(m.group(3)); if (!x.containsKey(m.group(1))) x.put(m.group(1), now); continue; }
+            m = part.matcher(in); if (list && m.matches()) now.add(m.group(1)); else if (now != null && !now.isEmpty()) now.set(now.size() - 1, now.get(now.size() - 1) + "\n" + line[k]);
+        }
+        n.title = word(x, "android.title"); String text = word(x, "android.bigText"); if (text.isEmpty()) text = word(x, "android.text");
+        List<String> lines = x.get("android.textLines"), talk = x.get("android.messages"); if (lines != null && !lines.isEmpty()) text = String.join("\n", lines); List<String[]> said = new ArrayList<>();
+        if (talk != null) for (String b : talk) said.add(new String[] {part(b, "sender"), part(b, "text")}); n.text = talk(said, text);
+    }
+    static String word(Map<String, List<String>> x, String name) { List<String> l = x.get(name); String t = l == null || l.isEmpty() ? "" : l.get(0); return t.endsWith(")") ? t.substring(0, t.length() - 1) : t; }
+    static String part(String bundle, String name) { java.util.regex.Matcher m = Pattern.compile("(?s)(?:\\[\\{|, )" + name + "=(.*?)(?=, (?!" + name + "=)(?:text|time|sender|sender_person|type|uri|extras|remote_input_history)=|\\}\\]$)").matcher(bundle); return m.find() && !m.group(1).equals("null") ? m.group(1) : ""; }
     /** What waits in the notifications, the newest first. Only of the apps in "apps"; of the others only how many there are. With "open", that one is opened. */
     JSONObject notices(JSONObject q) throws Exception {
-        Set<String> apps = new HashSet<>(); JSONArray a = q.getJSONArray("apps"); for (int k = 0; k < a.length(); k++) apps.add(a.getString(k)); Object[] all;
-        try { all = posted(); } catch (java.lang.reflect.InvocationTargetException e) { throw new Refused("no_notices", "Android does not show its notifications to this connection: " + e.getCause()); }
-        List<android.service.notification.StatusBarNotification> l = new ArrayList<>(); int others = 0;
-        for (Object o : all) { android.service.notification.StatusBarNotification n = (android.service.notification.StatusBarNotification) o; if ((n.getNotification().flags & android.app.Notification.FLAG_GROUP_SUMMARY) != 0 && all.length > 1 && members(all, n) > 0) continue; if (apps.contains(n.getPackageName())) l.add(n); else others++; }
-        l.sort((x, y) -> Long.compare(y.getPostTime(), x.getPostTime())); String open = q.optString("open");
+        Set<String> apps = new HashSet<>(); JSONArray a = q.getJSONArray("apps"); for (int k = 0; k < a.length(); k++) apps.add(a.getString(k)); List<Note> all = posted(apps), l = new ArrayList<>(); int others = 0;
+        for (Note n : all) { if (n.summary && all.size() > 1 && members(all, n) > 0) continue; if (apps.contains(n.app)) l.add(n); else others++; }
+        l.sort((x, y) -> Long.compare(y.at, x.at)); String open = q.optString("open");
         if (!open.isEmpty()) {
-            for (android.service.notification.StatusBarNotification n : l) if (n.getKey().equals(open)) { if (n.getNotification().contentIntent == null) throw new Refused("no_notice", "that notification opens nothing"); look(); int was = last.number; show(n);
+            for (Note n : l) if (n.key.equals(open)) { if (!n.opens) throw new Refused("no_notice", "that notification opens nothing"); look(); int was = last.number; if (n.own != null) show(n); else reach(n, all);
                 long end = SystemClock.uptimeMillis() + 4000; while (SystemClock.uptimeMillis() < end && (look().number == was || !apps.contains(last.app))) SystemClock.sleep(80); settle(6000); return new JSONObject().put("screen", json(last)); }
             throw new Refused("no_notice", "that notification is gone");
         }
         JSONArray r = new JSONArray(); long now = System.currentTimeMillis();
-        for (android.service.notification.StatusBarNotification n : l) { if (r.length() == 40) break; Bundle x = n.getNotification().extras; String t = str(x.getCharSequence("android.bigText")); if (t.isEmpty()) t = str(x.getCharSequence("android.text")); CharSequence[] lines = x.getCharSequenceArray("android.textLines"); if (lines != null && lines.length > 0) { StringBuilder b = new StringBuilder(); for (CharSequence c : lines) b.append(b.length() == 0 ? "" : "\n").append(str(c)); t = b.toString(); }
-            android.os.Parcelable[] talk = x.getParcelableArray("android.messages"); // a chat: all that waits there, not only the last message
-            if (talk != null && talk.length > 1) { StringBuilder b = new StringBuilder(); for (int k = Math.max(0, talk.length - 8); k < talk.length; k++) if (talk[k] instanceof Bundle) { Bundle g = (Bundle) talk[k]; String who = str(g.getCharSequence("sender")); b.append(b.length() == 0 ? "" : "\n").append(who.isEmpty() ? "" : who + ": ").append(str(g.getCharSequence("text"))); } if (b.length() > 0) t = b.toString(); }
-            r.put(new JSONObject().put("key", n.getKey()).put("app", n.getPackageName()).put("title", str(x.getCharSequence("android.title"))).put("text", t.length() > CUT ? t.substring(0, CUT) : t).put("minutes", Math.max(0, now - n.getPostTime()) / 60000)); }
+        for (Note n : l) { if (r.length() == 40) break; r.put(new JSONObject().put("key", n.key).put("app", n.app).put("title", n.title).put("text", n.text.length() > CUT ? n.text.substring(0, CUT) : n.text).put("minutes", Math.max(0, now - n.at) / 60000)); }
         return new JSONObject().put("notices", r).put("others", others);
     }
-    static String clipped() throws Exception { android.content.ClipData c = clip(); if (c == null || c.getItemCount() == 0) throw new Refused("no_clip", "nothing was copied on the phone"); if (c.getDescription().getExtras() != null && c.getDescription().getExtras().getBoolean("android.content.extra.IS_SENSITIVE")) throw new Refused("password", "what was copied is marked as secret"); android.content.ClipData.Item i = c.getItemAt(0); String t = i.getText() != null ? str(i.getText()) : i.getUri() != null ? i.getUri().toString() : ""; if (t.isEmpty()) throw new Refused("no_clip", "what was copied is not text"); return t; }
-    /** Runs another of our programs and returns what it says. */
-    static String child(String name) throws Exception {
-        ProcessBuilder b = new ProcessBuilder("app_process", "/", name); b.environment().put("CLASSPATH", System.getenv("CLASSPATH")); b.redirectError(new java.io.File("/dev/null")); Process p = b.start(); p.getOutputStream().close(); byte[] o = p.getInputStream().readAllBytes(); p.waitFor(); String t = new String(o, StandardCharsets.UTF_8); if (t.isEmpty()) throw new Refused("no_clip", "Android did not say what was copied"); return t;
+    static String clipped(boolean all) throws Exception { android.content.ClipData c = (android.content.ClipData) clipboard("getPrimaryClip"); if (c == null || c.getItemCount() == 0) throw new Refused("no_clip", "nothing was copied on the phone"); if (!all && c.getDescription().getExtras() != null && c.getDescription().getExtras().getBoolean("android.content.extra.IS_SENSITIVE")) throw new Refused("password", "what was copied is marked as secret"); android.content.ClipData.Item i = c.getItemAt(0); String t = i.getText() != null ? str(i.getText()) : i.getUri() != null ? i.getUri().toString() : ""; if (t.isEmpty()) throw new Refused("no_clip", "what was copied is not text"); return t; }
+    /** The time of what our own last step copied: Android's own mark, another one for each copy, also of the same text. 0 when there is none. */
+    long copied = 0; Process clerk; BufferedReader says;
+    /** What was copied last. `own` is the number that a step of ours gave: the text is told only if it is still from that step. `check` only asks whether it is. */
+    JSONObject clip(JSONObject q) throws Exception {
+        boolean mine = q.has("own"); long own = mine ? q.optLong("own", -1) : 0; if (mine && (own <= 0 || own != copied || own != stamp())) throw new Refused("not_yours", "it was not copied by the last step of the agent that copied something");
+        long before = stamp(); if (before <= 0) throw new Refused("no_clip", "Android does not say when something was copied"); if (q.optBoolean("check")) return new JSONObject().put("number", before); String t = clerk("text").getString("text");
+        if (stamp() != before || mine && before != own) throw new Refused("not_yours", "something else was copied just now"); return new JSONObject().put("text", t).put("number", before);
+    }
+    /** -1 when Android does not say. */
+    long stamp() { try { return clerk("stamp").getLong("at"); } catch (Exception e) { return -1; } }
+    JSONObject clerk(String ask) throws Exception {
+        JSONObject r; if (android.os.Process.myUid() != 0) r = Clip.answer(ask); else {
+            String l = null; for (int go = 0; go < 2 && l == null; go++) {
+                if (clerk == null) { ProcessBuilder b = new ProcessBuilder("app_process", "/", "plan6.Clip"); b.environment().put("CLASSPATH", System.getenv("CLASSPATH")); b.redirectError(new java.io.File("/dev/null")); clerk = b.start(); says = new BufferedReader(new InputStreamReader(clerk.getInputStream(), StandardCharsets.UTF_8)); }
+                try { clerk.getOutputStream().write((ask + "\n").getBytes("UTF-8")); clerk.getOutputStream().flush(); l = says.readLine(); } catch (java.io.IOException e) { } if (l == null) { clerk.destroy(); clerk = null; }
+            }
+            if (l == null) throw new Refused("no_clip", "Android did not say what was copied"); r = new JSONObject(l); }
+        if (r.has("error")) throw new Refused(r.getString("error"), r.getString("why")); return r;
+    }
+    /** When something was copied last, and by which app where Android tells (12 and later). */
+    static JSONObject stamped() throws Exception {
+        android.content.ClipDescription d = (android.content.ClipDescription) clipboard("getPrimaryClipDescription"); String by = null; if (d != null) try { by = (String) clipboard("getPrimaryClipSource"); } catch (Exception e) { } return new JSONObject().put("at", d == null ? 0 : d.getTimestamp()).put("by", by == null ? "" : by);
     }
     /** What was copied last. Its shape differs between the versions of Android, so the arguments are matched by their kind. */
-    static android.content.ClipData clip() throws Exception {
+    static Object clipboard(String ask) throws Exception {
         Object c = Class.forName("android.content.IClipboard$Stub").getMethod("asInterface", android.os.IBinder.class).invoke(null, android.os.ServiceManager.getService("clipboard"));
-        for (java.lang.reflect.Method m : c.getClass().getMethods()) if (m.getName().equals("getPrimaryClip")) { Class<?>[] t = m.getParameterTypes(); Object[] a = new Object[t.length]; int ints = 0; for (int k = 0; k < t.length; k++) a[k] = t[k] == int.class ? (Object) 0 : k == 0 ? "com.android.shell" : null; return (android.content.ClipData) m.invoke(c, a); }
+        for (java.lang.reflect.Method m : c.getClass().getMethods()) if (m.getName().equals(ask)) { Class<?>[] t = m.getParameterTypes(); Object[] a = new Object[t.length]; for (int k = 0; k < t.length; k++) a[k] = t[k] == int.class ? (Object) 0 : k == 0 ? "com.android.shell" : null; return m.invoke(c, a); }
         throw new Refused("no_clip", "this Android does not tell what was copied");
     }
     // ---- what a person does ----
@@ -618,19 +761,35 @@ public final class Driver {
         String near(Screen s) { Item b = null; double d = 1e9; for (Item i : s.items) { if (name(i).isEmpty() || i.scroll) continue; double q = Math.hypot(i.box.exactCenterX() - x, i.box.exactCenterY() - y); if (q < d) { d = q; b = i; } } return b == null ? "" : name(b).length() > 60 ? name(b).substring(0, 60) : name(b); }
     }
     /** How many others are in the group that this one stands for. */
-    static int members(Object[] all, android.service.notification.StatusBarNotification s) { int n = 0; for (Object o : all) { android.service.notification.StatusBarNotification x = (android.service.notification.StatusBarNotification) o; if (x != s && x.getPackageName().equals(s.getPackageName()) && (x.getNotification().flags & android.app.Notification.FLAG_GROUP_SUMMARY) == 0) n++; } return n; }
+    static int members(List<Note> all, Note s) { int n = 0; for (Note x : all) if (x != s && x.app.equals(s.app) && !x.summary) n++; return n; }
     /** Swipe down from the top edge and tap its title, as a person does: a tap on its header only folds it. In a group that is folded up the tap would open the group, so open it without. */
-    void show(android.service.notification.StatusBarNotification n) throws Exception {
-        String title = str(n.getNotification().extras.getCharSequence("android.title")), text = str(n.getNotification().extras.getCharSequence("android.text")); if (!n.isGroup()) touch(new Point(size.x / 4, 1), new Point(size.x / 4, size.y * 3 / 4), 300);
-        for (long end = SystemClock.uptimeMillis() + 3500; !n.isGroup() && SystemClock.uptimeMillis() < end; SystemClock.sleep(100)) { fresh(); for (AccessibilityWindowInfo w : ui.getWindows()) { AccessibilityNodeInfo root = w.getRoot(); if (root == null || !str(root.getPackageName()).equals("com.android.systemui")) continue;
+    void show(Note n) throws Exception {
+        String title = n.title, text = n.text; if (!n.group) touch(new Point(size.x / 4, 1), new Point(size.x / 4, size.y * 3 / 4), 300);
+        for (long end = SystemClock.uptimeMillis() + 3500; !n.group && SystemClock.uptimeMillis() < end; SystemClock.sleep(100)) { fresh(); for (AccessibilityWindowInfo w : ui.getWindows()) { AccessibilityNodeInfo root = w.getRoot(); if (root == null || !str(root.getPackageName()).equals("com.android.systemui")) continue;
             for (AccessibilityNodeInfo s : root.findAccessibilityNodeInfosByViewId("com.android.systemui:id/notification_stack_scroller")) { AccessibilityNodeInfo row = null; int fits = 0; for (int k = 0; k < s.getChildCount(); k++) { AccessibilityNodeInfo c = s.getChild(k); if (c != null && c.isVisibleToUser() && says(c, title, 0) != null && says(c, text, 0) != null) { row = says(c, title, 0); fits++; } }
                 if (fits != 1 || title.isEmpty()) continue; Rect r = new Rect(), was = new Rect(); row.getBoundsInScreen(r);
                 while (!r.equals(was) && SystemClock.uptimeMillis() < end) { SystemClock.sleep(200); was.set(r); if (!row.refresh()) break; row.getBoundsInScreen(r); } // it still slides
                 if (!r.equals(was) || !r.intersect(0, 0, size.x, size.y)) continue; Point p = new Point(r.centerX(), r.centerY()); touch(p, p, 60);
-                for (long e2 = SystemClock.uptimeMillis() + 2500; SystemClock.uptimeMillis() < e2; SystemClock.sleep(80)) if (look().app.equals(n.getPackageName())) break;
+                for (long e2 = SystemClock.uptimeMillis() + 2500; SystemClock.uptimeMillis() < e2; SystemClock.sleep(80)) if (look().app.equals(n.app)) break;
                 return; } } } // tapped: never a second time, whatever came of it
-        run("cmd", "statusbar", "collapse"); send(n.getNotification().contentIntent); SystemClock.sleep(500);
-        if (!look().app.equals(n.getPackageName())) act(new JSONObject().put("kind", "open").put("app", n.getPackageName()).put("screen", last.number)); // Android can keep it in the background
+        run("cmd", "statusbar", "collapse"); send(n.own.getNotification().contentIntent); SystemClock.sleep(500);
+        if (!look().app.equals(n.app)) act(new JSONObject().put("kind", "open").put("app", n.app).put("screen", last.number)); // Android can keep it in the background
+    }
+    /** The same without the rights of root: open the notifications, unfold its group, go down to it and tap its title. */
+    void reach(Note n, List<Note> all) throws Exception {
+        Set<String> own = new HashSet<>(); for (Note x : all) if (x.app.equals(n.app) && !x.title.isEmpty()) own.add(x.title); String text = n.text.isEmpty() || n.text.contains("\n") ? "" : n.text; if (n.title.isEmpty()) throw new Refused("no_notice", "that notification has no title to find it by");
+        run("cmd", "statusbar", "expand-notifications"); int down = 0; Rect was = new Rect(); long end = SystemClock.uptimeMillis() + 12000;
+        look: for (SystemClock.sleep(500); SystemClock.uptimeMillis() < end; SystemClock.sleep(200)) { fresh(); AccessibilityNodeInfo hit = null, list = null; int fits = 0;
+            for (AccessibilityNodeInfo s : system()) { if (named(s, "notification_stack_scroller")) list = s; if (!named(s, "expandableNotificationRow")) continue;
+                List<AccessibilityNodeInfo> in = new ArrayList<>(); walk(s, 0, in); boolean group = false; for (AccessibilityNodeInfo x : in) group |= named(x, "notification_children_container");
+                if (group) { boolean ours = false; for (AccessibilityNodeInfo x : in) ours |= own.contains(str(x.getText())); if (ours && s.getActionList().contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_EXPAND) && s.performAction(AccessibilityNodeInfo.ACTION_EXPAND)) { SystemClock.sleep(500); was.setEmpty(); continue look; } continue; }
+                AccessibilityNodeInfo t = s.isVisibleToUser() ? says(s, n.title, 0) : null; if (t != null && t.isVisibleToUser() && says(s, text, 0) != null) { hit = t; fits++; } }
+            if (fits > 1) break; // one of them may belong to another app
+            if (hit == null) { if (list == null || was.isEmpty() && down == 0 && end - SystemClock.uptimeMillis() > 11000) continue; if (++down > 12) break; Rect r = new Rect(); list.getBoundsInScreen(r); touch(new Point(r.centerX(), r.top + r.height() * 3 / 4), new Point(r.centerX(), r.top + r.height() * 2 / 5), 300); SystemClock.sleep(300); continue; }
+            Rect r = new Rect(); hit.getBoundsInScreen(r); if (!r.equals(was) || r.height() < 12) { was.set(r); continue; } // it still slides
+            Point p = new Point(r.centerX(), r.centerY()); touch(p, p, 60); for (long e2 = SystemClock.uptimeMillis() + 3000; SystemClock.uptimeMillis() < e2; SystemClock.sleep(80)) if (look().app.equals(n.app)) break; return; // tapped: never a second time, whatever came of it
+        }
+        run("cmd", "statusbar", "collapse"); throw new Refused("no_notice", "it could not be told apart or found in the opened notifications");
     }
     /** PendingIntent.send() needs to be in an app from Android 14 on, the call below it does not. Its first arguments differ between versions. */
     static void send(android.app.PendingIntent p) throws Exception {
@@ -711,6 +870,15 @@ public final class Driver {
     void cancel(long t, Point p) { ui.injectInputEvent(motion(t, SystemClock.uptimeMillis(), MotionEvent.ACTION_CANCEL, p.x, p.y), false); }
     static MotionEvent motion(long down, long now, int action, float x, float y) { MotionEvent e = MotionEvent.obtain(down, now, action, x, y, 0); e.setSource(InputDevice.SOURCE_TOUCHSCREEN); return e; }
     void key(int c) throws Refused { long t = SystemClock.uptimeMillis(); send(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, c, 0)); send(new KeyEvent(t, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, c, 0)); }
+    /** Keys one after the other, straight to Android's input service, which keeps their order by itself. The usual way, `send`, lets the window manager settle around every one of them, about 70 ms each time. Only the last is waited for. */
+    void row(KeyEvent... keys) throws Exception {
+        if (service == null) { Class<?> c; try { c = Class.forName("android.hardware.input.InputManagerGlobal"); } catch (ClassNotFoundException e) { c = Class.forName("android.hardware.input.InputManager"); } service = c.getMethod("getInstance").invoke(null); inject = c.getMethod("injectInputEvent", android.view.InputEvent.class, int.class); }
+        Map<Integer, KeyEvent> held = new LinkedHashMap<>(); int k = 0;
+        try { for (; k < keys.length; k++) { KeyEvent e = keys[k]; if (!(Boolean) inject.invoke(service, e, k == keys.length - 1 ? 2 : 0)) throw new Refused("input_refused", "Android did not accept the key"); if (e.getAction() == KeyEvent.ACTION_DOWN) held.put(e.getKeyCode(), e); else held.remove(e.getKeyCode()); } }
+        finally { if (k < keys.length) for (KeyEvent e : held.values()) inject.invoke(service, KeyEvent.changeAction(e, KeyEvent.ACTION_UP), 0); } // none stays pressed
+    }
+    java.lang.reflect.Method inject;
+    Object service;
     void send(android.view.InputEvent e) throws Refused { if (!ui.injectInputEvent(e, true)) throw new Refused("input_refused", "Android did not accept the touch or key"); }
 
     void start(String... more) throws Exception {

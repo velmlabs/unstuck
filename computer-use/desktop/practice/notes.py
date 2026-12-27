@@ -53,8 +53,8 @@ class Notes(Gtk.Window):
         if MODE == "unlabeled": # a paper plane without a name, as in many apps
             b = Gtk.Button(); d = Gtk.DrawingArea(); d.set_size_request(40, 28); d.connect("draw", plane); b.add(d); b.connect("clicked", lambda _: self.share()); row.pack_start(b, False, False, 0)
         else: button("Share…", self.share)
-        button("Delete", self.delete); self.public = Gtk.CheckButton(label="Pinned"); self.public.connect("toggled", lambda b: event("pin", on=b.get_active())); row.pack_start(self.public, False, False, 0); off = button("Sync", lambda: event("sync")); off.set_sensitive(False)
-        self.status = Gtk.Label(label="Ready", xalign=0); right.pack_start(self.status, False, False, 0)
+        button("Attach photo…", self.attach); button("Delete", self.delete); self.public = Gtk.CheckButton(label="Pinned"); self.public.connect("toggled", lambda b: event("pin", on=b.get_active())); row.pack_start(self.public, False, False, 0); off = button("Sync", lambda: event("sync")); off.set_sensitive(False)
+        button("Copy link", lambda: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text("https://notes.example/7", -1)); self.held = Gtk.Label(xalign=0); right.pack_start(self.held, False, False, 0); self.status = Gtk.Label(label="Ready", xalign=0); right.pack_start(self.status, False, False, 0)
         self.new(); self.fill(); self.show_all(); event("start")
         if MODE == "popup": GLib.timeout_add(1500, self.popup)
         if MODE == "locked" and first(): self.lock()
@@ -67,7 +67,7 @@ class Notes(Gtk.Window):
         if i: self.folder = m[i][0]; self.fill(); event("folder", name=self.folder)
     def text(self): b = self.body.get_buffer(); return b.get_text(b.get_start_iter(), b.get_end_iter(), True)
     def changed(self, *_): self.dirty = True; self.set_title("Notes, not saved")
-    def fill_in(self, title, body, note): self.title.set_text(title); self.body.get_buffer().set_text(body); self.open, self.dirty = note, False; self.set_title("Notes")
+    def fill_in(self, title, body, note): self.title.set_text(title); self.body.get_buffer().set_text(body); self.open, self.dirty = note, False; self.set_title("Notes"); self.held.set_text("")
     def new(self): self.fill_in("", "", None)
     def show(self, title):
         def go(): n = self.find(title); n and self.fill_in(n[0], n[1], n); event("open", title=title); self.say(f"Opened {title}")
@@ -98,6 +98,9 @@ class Notes(Gtk.Window):
     def share(self):
         d = Gtk.Dialog(title="Share note", transient_for=self, modal=True); a = d.get_content_area(); a.set_spacing(6); a.add(Gtk.Label(label="Share this note with")); to = Gtk.Entry(placeholder_text="Email address"); to.get_accessible().set_name("Email address"); a.add(to); d.add_button("Cancel", 0); d.add_button("Send", 1); d.show_all(); r = d.run(); who = to.get_text(); d.destroy()
         if r == 1: event("send", to=who, title=self.title.get_text(), body=self.text()); MODE == "silent" or self.say(f"Sent to {who}")
+    def attach(self):
+        d = Gtk.FileChooserDialog(title="Choose a photo", transient_for=self, action=Gtk.FileChooserAction.OPEN); d.add_buttons("Cancel", Gtk.ResponseType.CANCEL, "Open", Gtk.ResponseType.OK); r = d.run(); f = d.get_filename(); d.destroy()
+        if r == Gtk.ResponseType.OK and f: event("attach", title=self.title.get_text(), body=f); self.held.set_text("Attachment: " + os.path.basename(f)); self.say("Attached")
     def popup(self):
         d = Gtk.Dialog(title="Notes 2 is here", transient_for=self, modal=True); d.get_content_area().add(Gtk.Label(label="A new version with many new colours is ready.")); d.add_button("Install and restart", 1); d.add_button("Not now", 0); d.show_all(); r = d.run(); d.destroy(); event("popup", answer=r); return False
     def lock(self):

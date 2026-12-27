@@ -3,7 +3,7 @@ use crate::desk::*;
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, time::Duration};
 use windows::{core::{Interface, BOOL, PCWSTR, PWSTR}, Win32::{
     Foundation::{CloseHandle, HGLOBAL, HWND, LPARAM, RECT}, Storage::Packaging::Appx::GetApplicationUserModelId, Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE},
-    System::{DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW}, Memory::{GlobalLock, GlobalSize, GlobalUnlock}, Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ}, SystemInformation::GetTickCount, Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION}},
+    System::{DataExchange::{CloseClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW}, Memory::{GlobalLock, GlobalSize, GlobalUnlock}, Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ}, SystemInformation::GetTickCount, Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION}},
     UI::{Input::KeyboardAndMouse::{GetLastInputInfo, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO, VIRTUAL_KEY}, Shell::{BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW, SHGetKnownFolderItem, ShellExecuteW, ShellLink, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING}, WindowsAndMessaging::*}}};
 
 pub const KIND: &str = "windows";
@@ -11,6 +11,7 @@ pub struct System;
 
 impl System {
     pub fn new() -> Result<System, String> { Ok(System) }
+    pub fn eyes() -> Result<System, String> { Ok(System) }
     pub fn area(&mut self) -> Result<Area, String> { let m = |i| unsafe { GetSystemMetrics(i) }; let (x, y) = (m(SM_XVIRTUALSCREEN), m(SM_YVIRTUALSCREEN)); Ok([x, y, x + m(SM_CXVIRTUALSCREEN), y + m(SM_CYVIRTUALSCREEN)]) }
     pub fn windows(&mut self) -> Result<Vec<Win>, String> {
         Ok(all()?.into_iter().filter_map(window).collect())
@@ -28,12 +29,20 @@ impl System {
         }
         Err(format!("Windows did not let \"{}\" come to the front", w.title))
     }
-    pub fn clip(&mut self) -> Result<String, String> {
+    pub fn ear(&mut self) -> Result<crate::ear::Ear, String> { crate::wintape::ear() }
+    pub fn film(&mut self, a: &Area, ms: u64, sound: bool) -> Result<Box<dyn Film>, String> { crate::wintape::film(a, ms, sound) }
+    pub fn notices(&mut self, _: crate::desk::May) -> Result<crate::desk::Told, String> { Err("Windows does not let other programs read them".into()) }
+    /// The number also changes when a program that promised a text only now delivers it. Then the owner stays the same.
+    pub fn stamp(&mut self) -> Result<(u64, Option<u32>), String> {
+        let n = unsafe { GetClipboardSequenceNumber() }; if n == 0 { return Err("Windows does not say what was copied when".into()); }
+        let mut pid = 0; if let Ok(w) = unsafe { GetClipboardOwner() } { unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) }; } Ok((n as u64, Some(pid)))
+    }
+    pub fn clip(&mut self, all: bool) -> Result<String, String> {
         const TEXT: u32 = 13; let say = |e: windows::core::Error| e.to_string();
         unsafe {
             // Another program may hold it for a moment.
             let mut open = OpenClipboard(None); for _ in 0..20 { if open.is_ok() { break; } std::thread::sleep(Duration::from_millis(25)); open = OpenClipboard(None); } open.map_err(say)?;
-            let marked = IsClipboardFormatAvailable(RegisterClipboardFormatW(windows::core::w!("ExcludeClipboardContentFromMonitorProcessing"))).is_ok();
+            let marked = !all && IsClipboardFormatAvailable(RegisterClipboardFormatW(windows::core::w!("ExcludeClipboardContentFromMonitorProcessing"))).is_ok();
             let r = if marked { Err("secret".into()) } else if IsClipboardFormatAvailable(TEXT).is_err() { Ok(String::new()) } else { GetClipboardData(TEXT).map_err(say).map(|h| { let g = HGLOBAL(h.0); let p = GlobalLock(g) as *const u16; if p.is_null() { return String::new(); } let most = GlobalSize(g) / 2; let n = (0..most).take_while(|k| *p.add(*k) != 0).count(); let t = String::from_utf16_lossy(std::slice::from_raw_parts(p, n)); let _ = GlobalUnlock(g); t.replace("\r\n", "\n") }) };
             let _ = CloseClipboard(); r
         }

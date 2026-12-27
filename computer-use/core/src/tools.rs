@@ -40,7 +40,8 @@ impl DeviceTools<'_> {
         self.files.fresh(); let (planner, mut decider) = (self.models)(matches!(job, Job::Run(_)))?; let mut planner = planner.unwrap_or(Box::new(NoPlanner)); let mut ears = if matches!(job, Job::Run(_)) { Omni::of(self.cfg)? } else { None }; let mut memory = if matches!(job, Job::Run(_)) { Memory::of(self.cfg)? } else { None };
         if self.state.phone.is_none() { let lock = self.files.lock()?; self.state.session.forget_screen(); self.state.phone = Some(((self.connect)()?, lock)); }
         let (phone, st) = (&mut self.state.phone.as_mut().unwrap().0, &mut self.state.session);
-        let mut agent = Agent { rules: &self.cfg.rules, device: phone.as_mut(), planner: planner.as_mut(), decider: decider.as_mut().map(|d| d.as_mut() as &mut dyn Decider), ears: ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.files, log: &mut self.log, memory: memory.as_mut(), job: None, pause: Duration::from_secs(1) };
+        let mut rules = self.cfg.rules.clone(); rules.for_others();
+        let mut agent = Agent { rules: &rules, device: phone.as_mut(), planner: planner.as_mut(), decider: decider.as_mut().map(|d| d.as_mut() as &mut dyn Decider), ears: ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.files, log: &mut self.log, memory: memory.as_mut(), job: None, pause: Duration::from_secs(1) };
         let r = match job {
             Job::Look(picture) => agent.look(st, picture).map(|(s, shot)| { let mut o = vec![text(show(&s) + &shot.as_ref().map_or(String::new(), |p| format!("\nThe picture is {} x {} pixels.", p.size[0], p.size[1])))]; if let Some(p) = shot { o.push(json!({"type": "image", "data": p.jpeg, "mimeType": "image/jpeg"})); } o }),
             // What was done must be told even when the screen after it cannot be read.
@@ -56,7 +57,7 @@ impl Tools for DeviceTools<'_> {
     fn about(&self) -> String { let k = self.cfg.kind(); mcp::about(match k { Kind::Android => "an Android phone", Kind::Linux => "a Linux desktop", Kind::Macos => "a Mac", Kind::Windows => "a Windows desktop" }, k.word()) }
     fn list(&self) -> Value {
         let s = |d: &str| json!({"type": "string", "description": d}); let n = |d: &str| json!({"type": "integer", "description": d});
-        let apps = self.cfg.rules.apps.join(", "); let kind = self.cfg.kind(); let (it, desk) = (kind.word(), kind.desktop()); let (can, how) = actions(kind);
+        let apps = self.cfg.rules.apps.join(", "); let kind = self.cfg.kind(); let (it, desk) = (kind.word(), kind.desktop()); let (can, how) = offered(kind, self.cfg.rules.notifications);
         let mut l = vec![
             json!({"name": "look", "title": format!("Look at the {it}"), "description": if desk { "What the front window shows, with its open menus and dialogs: numbered elements and a picture." } else { "What is on the phone's screen: numbered elements and a picture." }, "annotations": {"readOnlyHint": true, "openWorldHint": true},
                 "inputSchema": {"type": "object", "additionalProperties": false, "properties": {"picture": {"type": "boolean", "description": "false for the list only, which is faster. Default true."}}}}),
@@ -88,9 +89,9 @@ mod tests {
         fn look(&mut self, shot: bool) -> Result<(Screen, Option<Shot>), DeviceError> { Ok((scr(), shot.then(|| Shot { jpeg: "abc".into(), size: [50, 100] }))) }
         fn wait(&mut self, _: u64) -> Result<Screen, DeviceError> { if self.0.borrow().lost { Err(DeviceError::Lost("gone".into())) } else { Ok(scr()) } }
         fn text(&mut self, _: usize, _: u64) -> Result<String, DeviceError> { Ok(String::new()) }
-        fn act(&mut self, _: &Act, _: u64, _: bool) -> Result<Acted, DeviceError> { self.0.borrow_mut().taps += 1; Ok(Acted { screen: scr(), changed: true, typed: None }) }
+        fn act(&mut self, _: &Act, _: u64, _: bool) -> Result<Acted, DeviceError> { self.0.borrow_mut().taps += 1; Ok(Acted { screen: scr(), changed: true, typed: None, copied: None, same: false }) }
     }
-    struct Plan; impl Planner for Plan { fn plan(&mut self, s: &Situation) -> Result<Vec<Step>, String> { Ok(if s.goal == "easy" { vec![Step { what: Do::Done, ..Default::default() }] } else { vec![Step { what: Do::GiveUp, text: "no such post".into(), ..Default::default() }] }) } }
+    struct Plan; impl Planner for Plan { fn plan(&mut self, s: &Situation) -> Result<Vec<Step>, String> { Ok(if s.goal == "keeps?" { vec![Step { what: Do::Done, text: if s.keep { "may keep" } else { "keeps nothing" }.into(), ..Default::default() }] } else if s.goal == "easy" { vec![Step { what: Do::Done, ..Default::default() }] } else { vec![Step { what: Do::GiveUp, text: "no such post".into(), ..Default::default() }] }) } }
     fn with(name: &str, goals: bool, f: impl FnOnce(&mut DeviceTools, Rc<RefCell<P>>)) {
         let dir = std::env::temp_dir().join(format!("plan6-tools-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir);
         let mut cfg = Config::parse(include_str!("../../plan6.example.toml")).unwrap(); cfg.rules.apps = vec!["app".into()]; let p = Rc::new(RefCell::new(P::default())); let q = p.clone();
@@ -105,6 +106,7 @@ mod tests {
         for bad in [json!({"do": "tap", "element": 1}), json!({"do": "tap", "screen": 7, "element": 9}), json!({"do": "fly"}), json!({"do": "done"}), json!({"screen": 7}), json!([1]), json!("x")] { assert!(t.call("act", bad.clone()).unwrap().is_err(), "{bad}"); } assert_eq!(p.borrow().taps, 1); }) }
     #[test] fn goals_need_a_planner() { with("goal", false, |t, _| { assert_eq!(t.list().as_array().unwrap().len(), 2); assert!(t.call("run", json!({"goal": "x"})).is_none()); assert!(t.call("rm", json!({})).is_none()); });
         with("goal2", true, |t, _| { assert_eq!(t.list().as_array().unwrap().len(), 3); assert!(t.call("run", json!({"goal": "x"})).unwrap().unwrap_err().contains("no such post")); assert!(t.call("run", json!({})).unwrap().is_err()); let r = t.call("run", json!({"goal": "easy"})).unwrap().unwrap(); assert_eq!(r[0]["text"], "Done: the goal is reached"); }) }
+    #[test] fn a_goal_from_outside_keeps_nothing() { with("keeps", true, |t, _| { let r = t.call("run", json!({"goal": "keeps?"})).unwrap().unwrap(); assert!(r[0]["text"].as_str().unwrap().ends_with("keeps nothing"), "{r:?}"); }) }
     #[test] fn a_lost_phone_is_connected_again() { with("lost", false, |t, p| { t.call("look", Value::Null); p.borrow_mut().lost = true; assert!(t.call("look", Value::Null).unwrap().unwrap_err().contains("lost the connection")); p.borrow_mut().lost = false; assert!(t.call("act", json!({"do": "tap", "screen": 7, "element": 1})).unwrap().is_err(), "old numbers are void"); assert!(t.call("look", Value::Null).unwrap().is_ok()); assert_eq!(p.borrow().starts, 2); }) }
     #[test] fn only_one_agent_gets_the_phone() { with("one", false, |t, p| { let other = Files::new(&t.files.dir, 1.0).unwrap(); let l = other.lock().unwrap(); assert!(t.call("look", Value::Null).unwrap().unwrap_err().contains("already")); drop(l); assert!(t.call("look", Value::Null).unwrap().is_ok()); assert_eq!(p.borrow().starts, 1); }) }
     #[test] fn a_cancelled_goal_does_not_wait_for_the_model() { with("stop2", true, |t, p| {

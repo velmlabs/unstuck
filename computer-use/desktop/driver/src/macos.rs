@@ -35,22 +35,28 @@ fn main(raw: &[Raw], pid: u32) -> Option<u64> {
     let mut l = raw.iter().filter(|w| w.pid == pid && w.alpha > 0.0 && w.area[3] - w.area[1] > 40 && (0..100).contains(&w.layer)); let first = l.next()?; let a = first.area;
     if a[3] - a[1] > 120 { return Some(first.id); } l.find(|w| (w.area[0], w.area[2]) == (a[0], a[2]) && w.area[1] <= a[3] && w.area[3] > a[3] + 120).or(Some(first)).map(|w| w.id)
 }
-/// Asks the clipboard, which only speaks Objective-C.
-fn clipboard() -> Result<String, String> {
+/// Asks the clipboard, which only speaks Objective-C: how often it was changed, and with `read` what it holds.
+fn clipboard(read: bool, all: bool) -> Result<(u64, Result<String, String>), String> {
     #[link(name = "AppKit", kind = "framework")] unsafe extern "C" {}
     #[link(name = "objc")] unsafe extern "C" { fn objc_getClass(name: *const i8) -> *const c_void; fn sel_registerName(name: *const i8) -> *const c_void; fn objc_msgSend(); fn objc_autoreleasePoolPush() -> *mut c_void; fn objc_autoreleasePoolPop(p: *mut c_void); }
     type Ask = unsafe extern "C" fn(*const c_void, *const c_void) -> *const c_void; type With = unsafe extern "C" fn(*const c_void, *const c_void, *const c_void) -> *const c_void;
     unsafe {
         let (ask, with): (Ask, With) = (std::mem::transmute::<unsafe extern "C" fn(), Ask>(objc_msgSend), std::mem::transmute::<unsafe extern "C" fn(), With>(objc_msgSend)); let pool = objc_autoreleasePoolPush(); let sel = |s: &std::ffi::CStr| sel_registerName(s.as_ptr().cast());
-        let board = ask(objc_getClass(c"NSPasteboard".as_ptr().cast()), sel(c"generalPasteboard")); let kinds = if board.is_null() { std::ptr::null() } else { ask(board, sel(c"types")) };
+        let board = ask(objc_getClass(c"NSPasteboard".as_ptr().cast()), sel(c"generalPasteboard")); if board.is_null() { objc_autoreleasePoolPop(pool); return Err("macOS gave no clipboard".into()); }
+        let count = std::mem::transmute::<unsafe extern "C" fn(), unsafe extern "C" fn(*const c_void, *const c_void) -> isize>(objc_msgSend)(board, sel(c"changeCount")) as u64; if !read { objc_autoreleasePoolPop(pool); return Ok((count, Ok(String::new()))); }
+        let kinds = ask(board, sel(c"types"));
         let kinds: Vec<String> = if kinds.is_null() { vec![] } else { CFArray::<CFString>::wrap_under_get_rule(kinds as CFArrayRef).iter().map(|k| k.to_string()).collect() };
-        let r = if kinds.iter().any(|k| k == "org.nspasteboard.ConcealedType") { Err("secret".into()) } else if !kinds.iter().any(|k| k == "public.utf8-plain-text") { Ok(String::new()) } else {
+        let r = if !all && kinds.iter().any(|k| k == "org.nspasteboard.ConcealedType") { Err("secret".into()) } else if !kinds.iter().any(|k| k == "public.utf8-plain-text") { Ok(String::new()) } else {
             let kind = CFString::from_static_string("public.utf8-plain-text"); let t = with(board, sel(c"stringForType:"), kind.as_concrete_TypeRef().cast()); Ok(if t.is_null() { String::new() } else { CFString::wrap_under_get_rule(t as CFStringRef).to_string() }) };
-        objc_autoreleasePoolPop(pool); r
+        objc_autoreleasePoolPop(pool); Ok((count, r))
     }
 }
 impl System {
-    pub fn clip(&mut self) -> Result<String, String> { clipboard() }
+    pub fn ear(&mut self) -> Result<crate::ear::Ear, String> { Err("the sound of a Mac cannot be heard yet".into()) }
+    pub fn notices(&mut self, _: crate::desk::May) -> Result<crate::desk::Told, String> { Err("a Mac does not let other programs read them".into()) }
+    pub fn clip(&mut self, all: bool) -> Result<String, String> { clipboard(true, all)?.1 }
+    pub fn stamp(&mut self) -> Result<(u64, Option<u32>), String> { Ok((clipboard(false, false)?.0, None)) }
+    pub fn eyes() -> Result<System, String> { Ok(System { bar: None }) }
     pub fn new() -> Result<System, String> {
         let (control, screen) = unsafe { (AXIsProcessTrusted(), CGPreflightScreenCaptureAccess()) }; if control && screen { return Ok(System { bar: None }); }
         // Asking puts the app that started us in the lists of the settings, switched off.

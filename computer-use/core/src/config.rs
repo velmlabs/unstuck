@@ -3,7 +3,7 @@ use serde::Deserialize;
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Config { /** Folder for approvals, pictures and logs. */ #[serde(default = "runs")] pub runs: String, /** Our program for the phone or the desktop, when it is not where it is built. */ pub driver: Option<String>, pub phone: Option<PhoneConfig>, pub desktop: Option<DesktopConfig>, /** What the main device is for, when there are others. */ #[serde(default)] pub main: String, /** Other devices, by the name that the owner calls them. */ #[serde(default)] pub devices: std::collections::BTreeMap<String, DeviceConfig>, /** The one of `devices` that is used now. Empty for the main one. */ #[serde(skip)] pub on: String, /** Folders to keep the same here and on the device. */ pub files: Option<FilesConfig>, /** Places that watched posts may be sent to. */ #[serde(default)] pub send: std::collections::BTreeMap<String, SendConfig>, pub planner: ModelConfig, pub decider: Option<JevConfig>, /** Sends questions, approvals and the live phone to the owner's own device. */ pub unstuck: Option<UnstuckConfig>, /** How the agent listens to music. */ pub music: Option<MusicConfig>, /** How it writes posts. */ #[serde(default)] pub content: ContentConfig, #[serde(default)] pub chat: ChatConfig, /** The one that the owner talks to. */ #[serde(default)] pub assistant: AssistantConfig, /** Speaking and own recordings. */ #[serde(default)] pub voice: VoiceConfig, #[serde(default)] pub memory: MemoryConfig, pub rules: Rules }
+pub struct Config { /** Folder for approvals, pictures and logs. */ #[serde(default = "runs")] pub runs: String, /** Our program for the phone or the desktop, when it is not where it is built. */ pub driver: Option<String>, pub phone: Option<PhoneConfig>, pub desktop: Option<DesktopConfig>, /** What the main device is for, when there are others. */ #[serde(default)] pub main: String, /** Other devices, by the name that the owner calls them. */ #[serde(default)] pub devices: std::collections::BTreeMap<String, DeviceConfig>, /** The one of `devices` that is used now. Empty for the main one. */ #[serde(skip)] pub on: String, /** Folders to keep the same here and on the device. */ pub files: Option<FilesConfig>, /** Pictures and recordings of the screen. */ #[serde(default)] pub keep: KeepConfig, /** Places that watched posts may be sent to. */ #[serde(default)] pub send: std::collections::BTreeMap<String, SendConfig>, pub planner: ModelConfig, pub decider: Option<JevConfig>, /** Sends questions, approvals and the live phone to the owner's own device. */ pub unstuck: Option<UnstuckConfig>, /** How the agent listens to music. */ pub music: Option<MusicConfig>, /** How it writes posts. */ #[serde(default)] pub content: ContentConfig, #[serde(default)] pub chat: ChatConfig, /** The one that the owner talks to. */ #[serde(default)] pub assistant: AssistantConfig, /** Speaking and own recordings. */ #[serde(default)] pub voice: VoiceConfig, #[serde(default)] pub memory: MemoryConfig, pub rules: Rules }
 /// Unstuck Cloud, or a relay of your own.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +71,10 @@ fn limit_name() -> String { "max_tokens".into() }
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JevConfig { pub url: String, pub model: String, pub key_env: String, pub price_in: f64, /** Send pictures too, to find things whose name does not help. */ #[serde(default = "yes")] pub images: bool }
+/// Where pictures and recordings that the agent makes of the screen are kept on this computer. Without `folder`: "kept" in the folder with the logs.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KeepConfig { pub folder: Option<String>, /** Keep nothing. */ pub off: bool, /** Also for goals that other agents give. Without it only for the owner's own. */ pub for_others: bool }
 /// Folders that are kept the same on this computer and on the phone or the separate desktop.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -175,10 +179,12 @@ pub struct Rules {
     pub challenge: Vec<String>,
     /// How sure the decision model must be.
     pub sure: f64,
+    /// The agent may read the notifications of the allowed apps.
+    pub notifications: bool,
     pub max_steps: usize, pub max_plans: usize, pub max_dollars: f64,
     pub approval_minutes: u64,
     /// Where watched posts may be sent, by name. Filled from the [send.…] blocks.
-    #[serde(skip)] pub store: Option<crate::files::Store>,
+    #[serde(skip)] pub store: Option<crate::files::Store>, /** Where pictures and recordings of the screen go. */ #[serde(skip)] pub keep: Option<crate::files::Keep>,
     #[serde(skip)] pub content: ContentConfig, #[serde(skip)] pub chat: ChatConfig, #[serde(skip)] pub voice: VoiceConfig,
     /// Where files for the camera and the microphone go. None when there is neither.
     #[serde(skip)] pub end: Option<crate::files::End>,
@@ -203,7 +209,7 @@ impl Default for Rules {
             commands: l("terminal,console,konsole,xterm,uxterm,terminator,tilix,kitty,alacritty,ghostty,wezterm,foot,iterm,iterm2,warp,powershell,pwsh,cmd,conhost,openconsole,script editor,automator,regedit,mmc,taskmgr,run,xfrun4,xfce4-appfinder,krunner"),
             keys: l("ctrl+a,ctrl+c,ctrl+x,ctrl+z,ctrl+y,ctrl+shift+z,ctrl+f,ctrl+g,ctrl+l,ctrl+n,ctrl+o,ctrl+s,ctrl+t,ctrl+b,ctrl+i,ctrl+u,ctrl+tab,ctrl+shift+tab,ctrl+home,ctrl+end,ctrl+left,ctrl+right,ctrl+up,ctrl+down,tab,shift+tab,escape,up,down,left,right,shift+up,shift+down,shift+left,shift+right,home,end,shift+home,shift+end,page_up,page_down"),
             challenge: l("captcha,security code,verification code,enter the code,confirm it's you,confirm you're human,not a robot,unusual activity,suspicious login,two-factor,face verification,verify your face,scan your face,position your face,video selfie,verify your identity,identity verification,liveness check,verifikasi wajah,pindai wajah,posisikan wajah,selfie dengan ktp,verifikasi identitas,kode verifikasi,kode keamanan,masukkan kode,aktivitas mencurigakan"),
-            sure: 0.8, max_steps: 60, max_plans: 20, max_dollars: 0.5, approval_minutes: 10, store: None, content: Default::default(), chat: Default::default(), voice: Default::default(), end: None, permits: None, from: None, send: Default::default(), on: String::new(),
+            sure: 0.8, notifications: true, max_steps: 60, max_plans: 20, max_dollars: 0.5, approval_minutes: 10, store: None, keep: None, content: Default::default(), chat: Default::default(), voice: Default::default(), end: None, permits: None, from: None, send: Default::default(), on: String::new(),
         }
     }
 }
@@ -224,8 +230,8 @@ impl Config {
         let d = self.devices.get(name).ok_or_else(|| format!("there is no device \"{name}\"; the settings have: {}", [MAIN].into_iter().chain(self.devices.keys().map(|k| k.as_str())).collect::<Vec<_>>().join(", ")))?; let mut c = self.clone();
         (c.phone, c.desktop, c.on, c.rules.on) = (d.phone.clone(), d.desktop.clone(), name.into(), name.into()); (c.rules.end, c.rules.store) = (None, None); if let Some(a) = &d.apps { c.rules.apps = a.clone(); }
         // What this kind of device cannot do is left out, not an error.
-        if !c.sounds() { c.music = None; }
-        if matches!(c.phone, Some(PhoneConfig::Appium { .. })) || matches!(c.desktop, Some(DesktopConfig::Here { .. })) { c.files = None; }
+        if !c.hears() { c.music = None; }
+        if matches!(c.phone, Some(PhoneConfig::Appium { .. })) || c.here() && c.files.as_ref().is_some_and(|f| f.from.is_empty()) { c.files = None; }
         c.settle()
     }
     /// The settings for one of the devices, by its name.
@@ -234,6 +240,8 @@ impl Config {
     pub fn aim<'a>(&self, goal: &'a str) -> Result<(Config, &'a str), String> {
         match (self.devices.is_empty(), aimed(goal)) { (false, Some((n, rest))) => Ok((self.device(n)?, rest)), _ => Ok((self.clone(), goal)) }
     }
+    /// The agent works on this computer's own desktop.
+    pub fn here(&self) -> bool { matches!(self.desktop, Some(DesktopConfig::Here { .. })) }
     fn settle(mut self) -> Result<Config, String> {
         let c = &mut self;
         if let Some(u) = &c.unstuck { let local = ["ws://127.0.0.1", "ws://localhost"].iter().any(|p| u.relay.strip_prefix(p).is_some_and(|r| r.is_empty() || r.starts_with([':', '/']))); if !u.relay.starts_with("wss://") && !local { return Err("unstuck.relay must start with wss://".into()); } }
@@ -241,14 +249,15 @@ impl Config {
         if let Some(m) = &c.music {
             if !(3..=20).contains(&m.seconds) { return Err("music.seconds must be from 3 to 20".into()); }
             if !(0.0..=1.0).contains(&m.fits) { return Err("music.fits must be from 0 to 1".into()); }
-            if !m.off && !c.sounds() { return Err("[music] works only on an Android phone with our own driver so far, not on desktops or through Appium: remove that block".into()); }
+            if !m.off && !c.hears() { return Err("[music] works on an Android phone with our own driver and on Linux and Windows desktops so far, not on a Mac or through Appium: remove that block".into()); }
         }
         for (n, p) in &c.send { if n.trim() != n || n.is_empty() { return Err("a [send.…] block needs a name".into()); }
         if !p.url.starts_with("https://") && !p.local() { return Err(format!("send.{n}.url must start with https://")); }
         if p.key_in_body && p.key_env.is_empty() { return Err(format!("send.{n}.key_in_body needs key_env")); } }
         c.rules.send = c.send.clone(); c.rules.content = c.content.clone(); c.rules.chat = c.chat.clone(); c.rules.voice = c.voice.clone();
         if let Some(d) = c.voice.from.iter().find(|d| d.is_empty() || d.starts_with('~')) { return Err(format!("voice.from: write the whole path instead of \"{d}\"")); }
-        if c.sounds() { c.rules.end = crate::files::End::of(c); }
+        if let Some(d) = c.keep.folder.iter().find(|d| d.is_empty() || d.starts_with('~')) { return Err(format!("keep.folder: write the whole path instead of \"{d}\"")); }
+        c.rules.keep = c.kept(); if c.sounds() { c.rules.end = crate::files::End::of(c); }
         if c.assistant.hours()?.is_some() && c.unstuck.is_none() { return Err("assistant.phone needs an [unstuck] block".into()); }
         if !(1..=240).contains(&c.chat.minutes) { return Err("chat.minutes must be from 1 to 240".into()); }
         if let Some(f) = &c.files {
@@ -256,20 +265,26 @@ impl Config {
             if !(1..=500).contains(&f.newest) { return Err("files.newest must be from 1 to 500".into()); }
             if !f.from.is_empty() && !c.planner.images { return Err("files.from needs a planner that sees pictures (images = true)".into()); }
             // The folders that are the same on both sides are the owner's own too.
-            let from: Vec<String> = f.from.iter().cloned().chain(f.folders.iter().map(|n| format!("{}/{n}", f.folder.trim_end_matches('/')))).collect();
+            let from: Vec<String> = f.from.iter().cloned().chain(f.folders.iter().filter(|_| !c.here()).map(|n| format!("{}/{n}", f.folder.trim_end_matches('/')))).collect();
             if let (true, Some(end)) = (c.planner.images, crate::files::End::of(c)) { c.rules.store = Some(crate::files::Store { from, newest: f.newest, max: f.max_mb * 1_000_000, end }); }
             for n in &f.folders { if n.is_empty() || n == "Android" || n.starts_with("Android/") || n.split('/').any(|p| p.is_empty() || p.starts_with('.') || p.chars().any(|c| c.is_control() || c == '\\' || c == ':')) { return Err(format!("files.folders: \"{n}\" is not a folder that can be kept the same")); } }
-            if matches!(c.phone, Some(PhoneConfig::Appium { .. })) || matches!(c.desktop, Some(DesktopConfig::Here { .. })) { return Err("[files] works with a phone container, a phone over ADB and a separate Linux desktop. This computer's own desktop has its files already".into()); }
+            if matches!(c.phone, Some(PhoneConfig::Appium { .. })) { return Err("[files] works with a phone container, a phone over ADB and desktops, not through Appium".into()); }
+            if c.here() && f.from.is_empty() { return Err("[files] on this computer's own desktop needs `from`: the folders with your photos. Nothing has to be copied there".into()); }
         }
         if c.rules.apps.is_empty() { return Err("rules.apps is empty: list the apps the agent may use".into()); }
         Ok(self)
     }
     pub fn target(&self) -> Target<'_> { match (&self.phone, &self.desktop) { (Some(p), _) => Target::Phone(p), (_, Some(d)) => Target::Desktop(d), _ => unreachable!("parse() has seen to it") } }
+    /// Where pictures and recordings of the screen go.
+    /// On the owner's own desktop a recording would hold what every program plays, such as a call. So there it has sound only when they let the agent listen.
+    pub fn kept(&self) -> Option<crate::files::Keep> { (!self.keep.off).then(|| crate::files::Keep { dir: self.keep.folder.as_ref().map_or_else(|| std::path::Path::new(&self.runs).join("kept"), Into::into), end: crate::files::End::of(self), sound: !self.here() || self.music.as_ref().is_some_and(|m| !m.off), others: self.keep.for_others }) }
     /// Only our own driver on a phone can record sound so far.
     fn sounds(&self) -> bool { matches!(self.phone, Some(PhoneConfig::Container { .. } | PhoneConfig::Adb { .. })) }
+    /// What it plays can be heard.
+    fn hears(&self) -> bool { self.sounds() || self.desktop.is_some() && self.kind() != crate::screen::Kind::Macos }
     /// How to listen. Without a [music] block only when the planner is at Cloudflare too, because then the screen goes there already.
     pub fn ears(&self) -> Option<MusicConfig> {
-        if !self.sounds() { return None; }
+        if !self.hears() || self.here() && self.music.is_none() { return None; } // on the owner's own desktop other things may be heard, such as a call
         let same = self.planner.url.strip_prefix("https://api.cloudflare.com/").and_then(|u| u.split_once("/ai/")).map(|(account, _)| (format!("https://api.cloudflare.com/{account}{EARS}"), self.planner.key_env.clone()));
         let mut m = match &self.music { Some(m) if m.off => return None, Some(m) => m.clone(), None => { same.as_ref()?; MusicConfig::default() } };
         let (url, key) = same.unwrap_or((format!("https://api.cloudflare.com/client/v4/accounts/{{CLOUDFLARE_ACCOUNT_ID}}{EARS}"), "CLOUDFLARE_API_TOKEN".into())); if m.url.is_empty() { m.url = url; }
@@ -284,6 +299,13 @@ pub const SHADE: &str = "com.android.systemui";
 /// Windows calls the same program "notepad" or "Notepad", depending on how it was started. Android's names have dots, and there capitals make another app.
 fn same_app(a: &str, b: &str) -> bool { a == b || (!b.contains('.') && a.eq_ignore_ascii_case(b)) }
 impl Rules {
+    /// The notifications of the allowed apps: these apps, what they told, and how many others there are.
+    #[allow(clippy::type_complexity)]
+    pub fn notices(&self, d: &mut dyn crate::device::Device) -> Result<(Vec<String>, Vec<crate::device::Notice>, usize), crate::device::DeviceError> {
+        let apps = if self.everything() { d.apps()?.into_iter().filter(|a| self.allows(a)).collect() } else { self.apps.clone() }; let (l, others) = d.notices(&apps)?; Ok((apps, l.into_iter().filter(|n| self.allows(&n.app)).collect(), others))
+    }
+    /// For a goal that is not the owner's own.
+    pub fn for_others(&mut self) { if self.keep.as_ref().is_some_and(|k| !k.others) { self.keep = None; } }
     /// Whether the agent may use this app. "*" stands for all of them, but two kinds have to be named: Android's notifications, because they show messages and codes from everywhere, and apps that run commands.
     pub fn allows(&self, app: &str) -> bool { !app.is_empty() && self.apps.iter().any(|a| same_app(a, app) || (a == "*" && app != SHADE && !self.commands(app))) }
     /// "gnome-terminal-server", "WindowsTerminal" and "Terminal" are all a "terminal".
@@ -297,6 +319,10 @@ impl Rules {
 mod tests {
     use super::*;
     const ONE: &str = include_str!("../../plan6.example.toml");
+    #[test] fn pictures_of_the_screen_go_into_a_folder_of_their_own() {
+        let with = |t: &str| Config::parse(&format!("{ONE}\n{t}")); let k = with("").unwrap().rules.keep.unwrap(); assert_eq!(k.dir, std::path::Path::new("runs/kept")); assert!(matches!(k.end, Some(crate::files::End::Phone(_))));
+        assert_eq!(with("[keep]\nfolder = \"/p/q\"").unwrap().rules.keep.unwrap().dir, std::path::Path::new("/p/q")); assert!(with("[keep]\noff = true").unwrap().rules.keep.is_none()); assert!(with("[keep]\nfolder = \"~/x\"").unwrap_err().contains("whole path"));
+    }
     #[test] fn several_devices() {
         let with = |d: &str| Config::parse(&format!("{ONE}\n{d}")); let two = "[devices.shop]\nphone = { connect = \"container\", name = \"phone2\" }\nabout = \"the shop\"\napps = [\"com.shop\"]\n[devices.old-pc]\ndesktop = { connect = \"here\" }";
         let c = with(two).unwrap(); assert!(c.on.is_empty() && c.rules.place("x") == "x"); let (s, goal) = c.aim("On shop: post it: now").unwrap(); assert_eq!((s.on.as_str(), goal, s.rules.apps.as_slice(), s.rules.place("x").as_str()), ("shop", "post it: now", &["com.shop".to_string()][..], "x, on the device \"shop\""));
@@ -311,7 +337,13 @@ mod tests {
         let with = |c: &str, m: &str| Config::parse(&format!("{c}\n[music]\n{m}")); let m = with(&other, "theme = \"calm\"\nfits = 0.5").unwrap().ears().unwrap(); assert_eq!((m.theme.as_str(), m.fits), ("calm", 0.5)); assert!(m.url.ends_with(EARS) && m.key_env == "CLOUDFLARE_API_TOKEN");
         let m = with(&ONE.replace("CLOUDFLARE_API_TOKEN", "MY_KEY"), "theme = \"calm\"").unwrap().ears().unwrap(); assert_eq!((m.key_env.as_str(), m.theme.as_str()), ("MY_KEY", "calm"), "a theme alone keeps the planner's key");
         assert!(with(ONE, "off = true").unwrap().ears().is_none()); for bad in ["seconds = 60", "seconds = 1", "fits = 7", "them = \"x\""] { assert!(with(ONE, bad).is_err(), "{bad}"); }
-        let desk = include_str!("../../plan6.linux.example.toml"); assert!(Config::parse(desk).unwrap().ears().is_none()); assert!(with(desk, "theme = \"calm\"").unwrap_err().contains("[music]")); assert!(with(desk, "off = true").is_ok());
+        let desk = include_str!("../../plan6.linux.example.toml"); assert!(Config::parse(desk).unwrap().ears().is_none()); // on the owner's own desktop only when they ask for it, and only where it can be done
+        let own = with(desk, "theme = \"calm\""); if !cfg!(target_os = "macos") { assert_eq!(own.unwrap().ears().unwrap().theme, "calm"); } else { assert!(own.unwrap_err().contains("[music]")); } let apart = Config::parse(include_str!("../../plan6.desktop.example.toml")).unwrap(); assert!(apart.ears().is_some() && apart.rules.end.is_none()); assert!(with(desk, "off = true").is_ok());
+    }
+    #[test] fn recordings_and_notifications_follow_the_settings() {
+        let c = Config::parse(ONE).unwrap(); let k = c.rules.keep.as_ref().unwrap(); assert!(c.rules.notifications && k.sound && !k.others, "a phone of the agent's own"); let mut r = c.rules.clone(); r.for_others(); assert!(r.keep.is_none());
+        let c = Config::parse(&format!("{ONE}\n[keep]\nfor_others = true")).unwrap(); let mut r = c.rules; r.for_others(); assert!(r.keep.is_some()); assert!(!Config::parse(&ONE.replace("max_steps = 60", "notifications = false\nmax_steps = 60")).unwrap().rules.notifications);
+        let desk = include_str!("../../plan6.linux.example.toml"); let sound = |more: &str| Config::parse(&format!("{desk}\n{more}")).unwrap().rules.keep.unwrap().sound; assert!(!sound("")); assert!(!sound("[music]\noff = true")); if !cfg!(target_os = "macos") { assert!(sound("[music]\ntheme = \"calm\"")); } assert!(Config::parse(include_str!("../../plan6.desktop.example.toml")).unwrap().rules.keep.unwrap().sound, "the separate desktop plays only what the agent does");
     }
     #[test] fn the_example_works() { let c = Config::parse(ONE).unwrap(); assert_eq!(c.planner.api, Api::Openai); assert_eq!(c.kind(), crate::screen::Kind::Android); assert!(c.decider.is_some()); assert!(c.rules.risky.contains(&"publish".to_string()), "word lists keep their defaults"); }
     #[test] fn the_hours_of_the_chat_are_checked() {
@@ -353,7 +385,9 @@ mod tests {
         let with = |r: &str| Config::parse(&format!("{ONE}\n[files]\n{r}")); let f = with("").unwrap().files.unwrap(); assert_eq!((f.folder.as_str(), f.folders, f.max_mb), ("shared", vec!["Plan6".to_string()], 500)); assert!(with("folders = [\"DCIM/Camera\", \"Download\"]").is_ok());
         for n in ["", "..", "a/../b", "/x", "Android", "Android/data", ".x", "a:b"] { assert!(with(&format!("folders = [\"{n}\"]")).is_err(), "{n}"); }
         assert_eq!(with("").unwrap().rules.store.unwrap().from.len(), with("").unwrap().files.unwrap().folders.len(), "the synced folders can be chosen from"); let s = with("from = [\"/p/q\"]").unwrap().rules.store.unwrap(); assert!(s.from.len() > 1); assert_eq!((s.from[0].as_str(), s.newest, s.max), ("/p/q", 100, 500_000_000)); for r in ["from = [\"~/x\"]", "from = [\"\"]", "from = [\"/x\"]\nnewest = 0"] { assert!(with(r).is_err(), "{r}"); }
-        assert!(Config::parse(&format!("{}\n[files]", include_str!("../../plan6.linux.example.toml"))).is_err());
+        let own = |r: &str| Config::parse(&format!("{}\n[files]\n{r}", include_str!("../../plan6.linux.example.toml"))); assert!(own("").unwrap_err().contains("needs `from`")); let c = own("from = [\"/p\"]").unwrap(); let s = c.rules.store.as_ref().unwrap(); assert_eq!(s.from, ["/p"]); assert!(matches!(s.end, crate::files::End::Here(_)) && c.here());
+        assert!(crate::files::sync(&c, std::path::Path::new("/nowhere")).unwrap_err().contains("nothing has to be copied"));
+        let m = Config::parse(&format!("{ONE}\n[files]\nfrom = [\"/p\"]\n[devices.pc]\ndesktop = {{ connect = \"here\" }}\n")).unwrap(); assert!(m.device("pc").is_ok_and(|d| d.rules.store.is_some_and(|s| s.from == ["/p"])));
     }
     #[test] fn the_voice_and_where_its_files_go() {
         let of = |phone: &str, more: &str| Config::parse(&format!("[phone]\n{phone}\n[planner]\napi = \"openai\"\nurl = \"https://m/v1\"\nmodel = \"m\"\nkey_env = \"K\"\nprice_in = 1\nprice_out = 1\n[rules]\napps = [\"a\"]\n{more}")); let own = "connect = \"container\"\nname = \"x\"";

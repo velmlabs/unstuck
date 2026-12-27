@@ -28,6 +28,19 @@ final class Watch {
         if (feed != null) { if (feed.getParent() != null) ((ViewGroup) feed.getParent()).removeView(feed); return feed; }
         feed = new ScrollView(m); LinearLayout l = m.box(false); feed.addView(l); for (Item i : items) l.addView(card(i)); return feed;
     }
+    /** The feed with stories and a button for making a post. */
+    View home() {
+        LinearLayout p = m.box(false), h = m.box(true), s = m.box(true); h.addView(m.text("Photogram", 20, true), m.grow()); h.addView(m.icon("➕", "Create", m::create)); p.addView(h);
+        s.addView(m.icon("🔴", "Story of kopi_senja", () -> story(0))); s.addView(m.icon("🟢", "Story of dewi, close friends", () -> story(3))); p.addView(s);
+        if (!m.bar.isEmpty()) p.addView(m.text(m.bar, 15, false)); for (Main.Post o : m.posts) if (o.mine) p.addView(m.text(o.who + "  " + o.text + "\nJust now", 14, false)); p.addView(feed(), new LinearLayout.LayoutParams(-1, 0, 1)); return p;
+    }
+    /** Three stories of a shop and one for close friends. Each stays for a few seconds, then the next one comes; after the last one the feed is back. */
+    static final String[][] STORIES = {{"kopi_senja", "2 h", "LATTE\nRp 18.000", "4000"}, {"kopi_senja", "2 h", "only until Sunday\ncode SENJA20", "5000"}, {"kopi_senja", "1 h", "20% OFF\nall beans", "6000"}, {"dewi", "Close friends · 3 h", "my secret\nnoodle place", "5000"}};
+    void story(int k) {
+        String[] s = STORIES[k]; m.log("story", String.valueOf(k)); LinearLayout p = m.box(false); p.setBackgroundColor(0xff000000); TextView h = m.text(s[0] + "  " + s[1], 16, true); h.setTextColor(0xffffffff); p.addView(h); ImageView v = new ImageView(m); v.setContentDescription("Story"); v.setScaleType(ImageView.ScaleType.FIT_XY); p.addView(v, new LinearLayout.LayoutParams(-1, 0, 1)); m.show("story", p);
+        if (k == 2 && !loud) { loud = true; speak(); } long t0 = System.currentTimeMillis(), long_ = Long.parseLong(s[3]);
+        m.later.post(new Runnable() { public void run() { long t = System.currentTimeMillis() - t0; if (!m.screen.equals("story")) { loud = false; return; } if (t < long_) { v.setImageBitmap(card(s[2], k == 2 ? 6 : k, (int) (t / 10 % 400))); m.later.postDelayed(this, 150); return; } loud = false; if (k == 0 || k == 1) story(k + 1); else m.feed(); } });
+    }
     View card(Item i) {
         LinearLayout c = m.box(false), h = m.box(true), who = m.box(false); who.addView(m.text(i.who, 16, true)); if (i.ad) who.addView(m.text("Sponsored", 12, false)); h.addView(who, m.grow()); h.addView(m.link("Follow", () -> m.log("follow", i.who))); c.addView(h);
         FrameLayout f = new FrameLayout(m); ImageView v = new ImageView(m); f.addView(v, new FrameLayout.LayoutParams(-1, -1)); TextView n = m.text("", 13, true); n.setBackgroundColor(0xccffffff); c.addView(f, new LinearLayout.LayoutParams(-1, m.dp(260)));

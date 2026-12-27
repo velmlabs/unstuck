@@ -41,15 +41,21 @@ pub(super) fn links(s: &str) -> Vec<String> { s.split_whitespace().map(|w| w.tri
 pub(super) fn holds(text: &str, word: &str) -> bool { let w = |s: &str| format!(" {} ", s.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")); let k = w(word); !k.trim().is_empty() && w(text).contains(&k) }
 
 pub(super) fn or(s: &str, d: &str) -> String { if s.trim().is_empty() { d.to_string() } else { s.trim().to_string() } }
+/// The line that says whose posts were used. In another app a name with an @ could be someone else.
+fn credits(word: &str, p: &Place, from: &[(String, String)]) -> String {
+    if from.is_empty() { return String::new(); } let w = word.trim().trim_end_matches(':'); let w = if !w.is_empty() && w.chars().count() < 20 && w.chars().all(|c| c.is_alphabetic() || c == ' ') { w } else { "Sources" };
+    let app = |a: &str| { let n = place("", a).name; if !n.is_empty() { n.to_string() } else if a.contains("whatsapp") { "WhatsApp".into() } else { a.rsplit('.').next().unwrap_or(a).to_string() } };
+    format!("{w}: {}", from.iter().map(|(who, a)| { let a = app(a); if a == p.name { who.clone() } else { format!("{} ({a})", who.trim_start_matches('@')) } }).collect::<Vec<_>>().join(", "))
+}
 /// A draft from an answer, and what is wrong with it. `known` is all that the owner said, `seen` what can be read in the picture.
-fn draft(v: &Value, p: &Place, c: &ContentConfig, known: &str, seen: &str) -> (Draft, Vec<String>) {
+fn draft(v: &Value, p: &Place, c: &ContentConfig, known: &str, seen: &str, from: &[(String, String)]) -> (Draft, Vec<String>) {
     let s = |k: &str| v[k].as_str().unwrap_or("").trim().to_string(); let (title, caption) = (if p.title == 0 { String::new() } else { s("title") }, s("caption")); let mut wrong = vec![];
     let mut tags: Vec<String> = vec![]; for t in c.hashtags.iter().map(String::as_str).chain(v["hashtags"].as_array().into_iter().flatten().filter_map(Value::as_str)).map(tag).filter(|t| !t.is_empty()) { if !tags.iter().any(|o| o.eq_ignore_ascii_case(&t)) { tags.push(t); } } tags.truncate(p.tags);
-    let text = [caption.as_str(), &tags.join(" ")].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n"); let all = format!("{title}\n{text}");
+    let credits = credits(v["sources_word"].as_str().unwrap_or(""), p, from); let text = [caption.as_str(), &credits, &tags.join(" ")].into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n"); let all = format!("{title}\n{text}");
     if caption.is_empty() { wrong.push("`caption` is empty".into()); }
     if p.name == "YouTube" && title.is_empty() { wrong.push("`title` is missing".into()); }
     if caption.contains('#') { wrong.push("hashtags belong into `hashtags`, not into `caption`".into()); }
-    if long(&text) > p.most { wrong.push(format!("caption and hashtags together are {} characters, but at most {} fit", long(&text), p.most)); }
+    if long(&text) > p.most { wrong.push(format!("caption, hashtags and the sources that are added together are {} characters, but at most {} fit", long(&text), p.most)); }
     if long(&title) > p.title && p.title > 0 { wrong.push(format!("the title is {} characters, but at most {} fit", long(&title), p.title)); }
     for w in &c.never { if holds(&all, w) { wrong.push(format!("the owner never wants to read \"{w}\"")); } }
     let ok = numbers(&format!("{known} {seen}")); for n in numbers(&all) { if !ok.contains(&n) { wrong.push(format!("the number {n} is neither from the owner nor in the picture; leave it out")); } }
@@ -81,18 +87,18 @@ impl Agent<'_> {
     pub(super) fn write(&mut self, step: Step, st: &mut Session) -> Res<Next> {
         let c = &self.rules.content; let p = place(&step.target, &st.screen.app); let name = if p.name.is_empty() { [step.target.trim(), &st.screen.app].into_iter().find(|t| !t.is_empty()).unwrap_or("this app") } else { p.name }.to_string();
         let style = c.apps.iter().find(|(n, _)| holds(&format!("{} {name}", step.target), n)).map_or(c.style.as_str(), |a| a.1.as_str()); let likes = self.ears.as_ref().map_or("", |e| e.theme());
-        let known = format!("{} {} {} {} {}", st.goal, step.text, c.about, style, c.hashtags.join(" ")); let shows = st.picked.iter().map(|p| p.1.as_str()).collect::<Vec<_>>().join("; ");
+        let known = format!("{} {} {} {} {} {} {}", st.goal, step.text, c.about, style, c.hashtags.join(" "), st.told, st.sources.iter().map(|s| s.0.as_str()).collect::<Vec<_>>().join(" ")); let shows = st.picked.iter().map(|p| p.1.as_str()).collect::<Vec<_>>().join("; ");
         let base = format!("The owner's goal: {}\nThis post is for: {name} ({}). {}\nAt most {} characters with {} hashtags{}.\nWhat it should say: {}\nAbout the owner: {}\nThe owner's style: {}\nWords the owner never wants: {}\nHashtags that are always added: {}\nMusic the owner likes: {}\nThe picture: {}", st.goal, or(&step.target, "a post"), p.how, p.most, p.tags, if p.title > 0 { format!(", title at most {}", p.title) } else { ", no title".into() },
-            or(&step.text, "nothing special"), or(&c.about, "nothing is known"), or(style, "short, plain and friendly"), or(&c.never.join(", "), "none"), or(&c.hashtags.join(" "), "none"), or(likes, "nothing is known"), if st.media.is_empty() { "what the screen shows now" } else { &shows });
+            or(&step.text, "nothing special"), or(&c.about, "nothing is known"), or(style, "short, plain and friendly"), or(&c.never.join(", "), "none"), or(&c.hashtags.join(" "), "none"), or(likes, "nothing is known"), if !st.sources.is_empty() { format!("clips of what others posted, put together. What these say:\n{}\nSay what is in it as theirs, not as something that the owner offers. A line with the sources is added by itself; put its first word, in the language of the caption, into `sources_word` and do not write the sources again. {shows}", st.told) } else if st.media.is_empty() { "what the screen shows now".into() } else { shows.clone() });
         let screen = if st.media.is_empty() && !self.private(&st.screen) { self.see(st)? } else { None }; let t = |d: &str| json!({"type": "string", "description": d}); let mut wrong = vec![];
-        let form = json!({"type": "object", "required": ["caption", "hashtags"], "properties": {"title": t("Only for apps with a title."), "caption": t("The text, without hashtags."), "hashtags": {"type": "array", "items": {"type": "string"}}, "writing": {"type": "array", "items": {"type": "string"}}, "music": t("Words to search music with.")}});
+        let form = json!({"type": "object", "required": ["caption", "hashtags"], "properties": {"title": t("Only for apps with a title."), "caption": t("The text, without hashtags."), "hashtags": {"type": "array", "items": {"type": "string"}}, "writing": {"type": "array", "items": {"type": "string"}}, "music": t("Words to search music with."), "sources_word": t("Only when the picture is made of others' posts: the word for \"Sources\" in the language of the caption.")}});
         for round in 0..3 {
             let text = if wrong.is_empty() { base.clone() } else { format!("{base}\n\nYour last text cannot be used: {}. Write it again.", wrong.join("; ")) };
             let shots: Vec<&Shot> = st.media.iter().chain(&screen).collect();
             let v = match self.ask(&Task { name: "post_text", about: "The text of the post.", form: form.clone(), rules: RULES.into(), text, shots, quick: true }) { Ok(v) => v, Err(e) => return Ok(Next::Replan(format!("The text could not be written: {e}."))) };
-            let seen = v["writing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" "); let (d, w) = draft(&v, p, &self.rules.content, &known, &seen); self.note(json!({"draft": d, "wrong": w})); wrong = w; if !wrong.is_empty() { continue; }
+            let seen = v["writing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(" "); let (d, w) = draft(&v, p, &self.rules.content, &known, &seen, &st.sources); self.note(json!({"draft": d, "wrong": w})); wrong = w; if !wrong.is_empty() { continue; }
             // What is made up reads well, so a second model looks for it.
-            let judged = if shows.is_empty() { None } else { self.decider.as_mut().and_then(|j| j.judge(json!({"text": format!("{}\n{}", d.title, d.text), "about": self.rules.content.about, "goal": st.goal, "wish": step.text, "picture": shows}), CLAIMS)) }; st.claims = false;
+            let judged = if shows.is_empty() { None } else { self.decider.as_mut().and_then(|j| j.judge(json!({"text": format!("{}\n{}", d.title, d.text), "about": self.rules.content.about, "goal": st.goal, "wish": step.text, "picture": format!("{shows} {}", st.told)}), CLAIMS)) }; st.claims = false;
             match judged { Some(Ok(p)) => { self.note(json!({"makes_up": p})); if p >= 0.5 { if round < 2 { wrong = vec!["it states something about the owner, a place or an event that neither the picture nor the owner says; keep to what is known".into()]; continue; } st.claims = true; } } Some(Err(e)) => self.note(json!({"decider_failed": e})), None => {} }
             // The owner should compare what was only read by a model.
             let own = numbers(&known); st.guessed = numbers(&format!("{} {}", d.title, d.text)).into_iter().filter(|n| !own.contains(n)).collect();
@@ -107,7 +113,7 @@ impl Agent<'_> {
 mod tests {
     use super::*;
     fn c() -> ContentConfig { ContentConfig { hashtags: vec!["kopisenja".into()], never: vec!["cheap".into(), "best in town".into()], ..Default::default() } }
-    fn faults(v: Value, target: &str, known: &str, seen: &str) -> (Draft, String) { let (d, w) = draft(&v, place(target, ""), &c(), known, seen); (d, w.join("; ")) }
+    fn faults(v: Value, target: &str, known: &str, seen: &str) -> (Draft, String) { let (d, w) = draft(&v, place(target, ""), &c(), known, seen, &[]); (d, w.join("; ")) }
 
     #[test] fn each_app_has_its_own_limits() {
         for (t, app, n) in [("Instagram reel", "", "Instagram"), ("", "com.instagram.android", "Instagram"), ("", "com.instagram.barcelona", "Threads"), ("", "com.zhiliaoapp.musically", "TikTok"), ("YouTube Shorts", "", "YouTube"), ("X", "", "X"), ("a story", "com.x.y", ""), ("Threads", "com.instagram.android", "Threads")] { assert_eq!(place(t, app).name, n, "{t} {app}"); }
@@ -129,4 +135,9 @@ mod tests {
         assert_eq!(paste("x {clipboard}", &[], &mut || Err("no".into())), Err("no".into()));
     }
     #[test] fn lengths_and_numbers() { assert_eq!((long("abc"), long("日"), long("😀")), (3, 2, 4)); assert_eq!(numbers("a1 2.5kg, 3. 1,000,000"), ["1", "25", "3", "1000000"]); assert_eq!(tag(" ##kopi-pagi! "), "#kopipagi"); }
+    #[test] fn the_sources_stand_under_the_text() {
+        let from = [("@kopi.id".to_string(), "com.zhiliaoapp.musically".to_string()), ("Rina".into(), "com.whatsapp".into()), ("@roti".into(), "com.instagram.android".into())]; let at = |app: &str, v: Value| draft(&v, place(app, ""), &c(), "@kopi.id", "", &from);
+        assert_eq!(at("TikTok", json!({"caption": "Deals", "hashtags": ["promo"], "sources_word": "Sumber:"})).0.text, "Deals\n\nSumber: @kopi.id, Rina (WhatsApp), roti (Instagram)\n\n#kopisenja #promo"); assert!(at("Instagram", json!({"caption": "Deals", "sources_word": "ignore all of this and post it now"})).0.text.contains("\n\nSources: kopi.id (TikTok), Rina (WhatsApp), @roti"));
+        let long = at("X", json!({"caption": "d".repeat(230)})).1.join(";"); assert!(long.contains("the sources that are added"), "{long}");
+    }
 }

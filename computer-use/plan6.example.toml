@@ -84,6 +84,7 @@ price_in = 0.042
 [rules]
 apps = ["org.chromium.webview_shell"]   # the only apps the agent may use; ["*"] is the whole phone
 links = []                              # sites it may open without asking
+# notifications = false                 # never read notifications
 max_steps = 60
 max_dollars = 0.25                      # per goal
 
@@ -93,6 +94,12 @@ max_dollars = 0.25                      # per goal
 # about = "my list of offers"
 # key_env = "SHEET_KEY"
 # key_in_body = true
+
+# Pictures and recordings of the screen that a goal asks for. They go into runs/kept unless you say otherwise.
+# [keep]
+# folder = "/data/plan6-kept"
+# off = true               # keep nothing
+# for_others = true        # also for goals that other agents give; without it only for your own
 
 # Folders to keep the same here and on the phone, see "Files" in docs/agent.md.
 # [files]

@@ -34,7 +34,7 @@ The program ends by itself when its input closes. After `quit` it takes at most 
 | `activity` | `at`, `text` | One line of what happens; `at` is milliseconds since 1970 |
 | `result` | `ok`, `confirmed`, `cancelled`, `text`, `seconds`, `dollars` | The end of a goal. `ok` without `confirmed`: the agent thinks it is done but did not see it; say so |
 | `apps` | `apps`: `name`, `allowed`, `commands` | Answer to `apps`. `commands`: it can run commands, so everything in it needs a yes |
-| `picture` | `n`, `w`, `h`, `jpeg` | The live picture. `w` and `h` are the size of the device's screen, which can be more than the JPEG has |
+| `picture` | `n`, `w`, `h`, `jpeg` | The live picture. `w` and `h` are the size of the device's screen, which can be more than the JPEG has. One comes whenever the screen changed, about 0.3 s later, also while a model thinks, a step is being done or a question is open. An unchanged screen is sent again every 5 s. Through Appium, pictures come only when the agent looks itself |
 | `fields`, `focus` | as in Unstuck's viewer | Where text boxes are and which one has the cursor, never what is in them. For the keyboard on a touch screen |
 | `error` | `error`, `detail` | `busy`, `bad_message`, `too_late` (that question is no longer open), `device`, `models` (such as a missing key), `failed` |
 
@@ -120,7 +120,13 @@ The work plan, message types, a stand-in for plan6 and a recorded conversation a
 - **Only the app can say "always".** A phone that answers through `[unstuck]` still has "Allow once" and "No".
 - **Where permissions are:** `permits.json` in the `runs` folder, and `permitted.jsonl` next to it, which lists every use. Keep both when the person deletes logs; everything else there except `paused` may go while plan6 is not running. Each device has its own `runs` folder and so its own permissions. If `permits.json` can't be read, everything is asked.
 - **The computer's own desktop:** the approval window comes to the front of the app the agent uses. That is fine: after the answer plan6 waits until the mouse is left alone, brings the app back, and does it only if nothing there has changed. If something has, it asks again. Close the window after the answer so that it doesn't cover the app. Don't put Unstuck Desktop itself in `rules.apps`.
-- **Live picture:** offer it for phones and separate desktops. For the desktop the person sits at it would show itself.
+- **Live picture:** offer it for phones and separate desktops. For the desktop the person sits at it would show itself. Switched off, no pictures are taken for it.
+- **Typing in a takeover:** send every key as it is pressed; there is no need to collect them. Letters that wait are put in together, and taps, enter, backspace and arrows keep their place between them.
+- **What the person copied is never given to a goal.** `{clipboard}` and pasting work only for what the agent's own step copied during the goal. If the person's own goal (without `from`) clearly asks for what they copied, they get one `approve_request` with the exact text in `details` and without `always`. A goal with `from` never gets it and nobody is asked. If a step brings it up without anyone knowing before, the driver hides it: a goal with `from` ends with a `result` that says so without the text, and the person's own goal asks in the same way, also when it never mentioned the clipboard. A yes is for exactly the text in `details`. After a pause or a takeover, what was copied before no longer counts. The live picture is for the person and is not covered. [How plan6 knows who copied](agent.md#copy-from-one-place-to-another).
+- **A goal with `from` keeps nothing.** No pictures, recordings, saved posts or compiled videos, unless the settings say `for_others = true` under `[keep]`. The same holds over MCP.
+- **Results name a kept file, never its folder.** You know the folder: it is `folder` under `[keep]`, else `kept` in the folder `runs`.
+- **Notifications** on desktops are read only on Linux, only those of allowed apps, and only from the moment a goal asks for them until it ends. `notifications = false` under `[rules]` switches this off.
+- **Recordings on the person's own desktop have no sound** unless there is a `[music]` block.
 
 ## How long a stop takes
 

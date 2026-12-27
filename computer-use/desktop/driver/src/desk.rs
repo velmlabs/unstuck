@@ -14,6 +14,16 @@ pub fn space(a: &Area) -> i64 { if empty(a) { 0 } else { (a[2] - a[0]) as i64 * 
 /// A window on the screen, whoever it belongs to.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Win { pub id: u64, pub pid: u32, pub area: Area, pub title: String, /** What its app calls itself, as `App::names` may hold it. */ pub class: String }
+/// What an app told the person in a small message at the edge of the screen. `from` holds what the app calls itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Note { pub from: Vec<String>, pub title: String, pub text: String }
+/// Why a recording that was not to have sound has none.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub const NO_SOUND: &str = "it would hold what every program on this desktop plays, so it needs a [music] block in the settings";
+/// Messages with their number and age, and how many came from other apps.
+pub type Told = (Vec<(u64, Note, Duration)>, usize);
+/// Whether a message may be kept, by the names of its app.
+pub type May = std::sync::Arc<dyn Fn(&[String]) -> bool + Send + Sync>;
 /// Something an app shows, in the order the app lists it.
 #[derive(Clone, Debug, Default)]
 pub struct Node<H> {
@@ -34,6 +44,8 @@ pub struct Image { pub width: usize, pub height: usize, pub rgba: Vec<u8> }
 /// In the order the app lists them, and whether there was more than could be read.
 pub type Nodes<H> = (Vec<Node<H>>, bool);
 
+/// A recording that goes on. Dropped, it leaves nothing behind.
+pub trait Film { /** End it: the file, the loudest moment from 0 to 1, and why it has no sound. */ fn end(self: Box<Self>) -> Result<(String, f64, Option<String>), String>; }
 pub trait Desk {
     type Handle: Clone + Default;
     /// Why it cannot work here, such as a permission that is missing.
@@ -45,6 +57,8 @@ pub trait Desk {
     fn windows(&mut self) -> Result<Vec<Win>, String>;
     /// The window that gets the keys.
     fn front(&mut self) -> Result<Option<u64>, String>;
+    /// The programs that started us, one after the other.
+    fn starters(&mut self) -> Vec<u32> { crate::starter::parents() }
     /// What an app shows, in all its windows.
     fn nodes(&mut self, pid: u32) -> Result<Nodes<Self::Handle>, String>;
     fn read(&mut self, h: &Self::Handle) -> Result<String, String>;
@@ -55,8 +69,19 @@ pub trait Desk {
     fn apps(&mut self) -> Vec<App>;
     fn start(&mut self, app: &App, url: Option<&str>) -> Result<(), String>;
     fn raise(&mut self, w: &Win) -> Result<(), String>;
-    /// The text that was copied last. An error says why there is none; "secret" when an app marked it so.
-    fn clip(&mut self) -> Result<String, String>;
+    /// The text that was copied last. An error says why there is none; "secret" when an app marked it so, unless `all`: that is only for the guard and never leaves this program.
+    fn clip(&mut self, all: bool) -> Result<String, String>;
+    /// A number that changes with every copy, also of the same text, and where the system says so the program that copied.
+    fn stamp(&mut self) -> Result<(u64, Option<u32>), String>;
+    /// Listens to what this computer plays.
+    fn ear(&mut self) -> Result<crate::ear::Ear, String>;
+    /// Records this part of the desktop, with what the computer plays, for at most so long.
+    fn film(&mut self, _: &Area, _ms: u64, _sound: bool) -> Result<Box<dyn Film>, String> { Err("recording the screen works on Linux, Windows and phones so far".into()) }
+    /// The messages of apps, the newest first: a number, what it says, and how long ago.
+    /// Begins to listen when it is asked for the first time. Only what `may` allows is kept, by the names that the message gives for its app; the rest is counted.
+    fn notices(&mut self, may: May) -> Result<Told, String>;
+    /// Stop listening, and forget them all.
+    fn unheard(&mut self) {}
     /// Since anyone, a person or this program, last used the mouse or keyboard.
     fn idle(&mut self) -> Duration;
 }

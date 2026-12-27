@@ -29,3 +29,11 @@ apps = ["mousepad", "texteditor"]   # texteditor is Ubuntu's own; the only apps 
 links = []                   # sites it may open without asking
 max_steps = 60
 max_dollars = 0.25           # per goal
+
+# Your own photos and videos that it may choose from, see docs/desktop.md. Small versions of them go to the planner's model.
+# [files]
+# from = ["/home/you/Pictures"]
+
+# Lets it hear everything this computer plays, for choosing music. Needs the package pulseaudio-utils.
+# [music]
+# theme = "calm, warm coffee-shop music without singing"

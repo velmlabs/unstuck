@@ -13,11 +13,12 @@ RUN touch desktop/driver/src/main.rs && cargo build --release --locked -p plan6-
 
 FROM ${BASE}
 ARG APPS="firefox-esr thunar mousepad"
-RUN apk add --no-cache bash xvfb xvfb-run xauth xkeyboard-config openbox dbus dbus-x11 at-spi2-core x11vnc xset xprop libxkbcommon font-noto font-noto-emoji adwaita-icon-theme tini ${APPS} && adduser -D -u 1000 owner && rm -f /usr/share/applications/x11vnc.desktop
+RUN apk add --no-cache bash xvfb xvfb-run xauth xkeyboard-config openbox dbus dbus-x11 at-spi2-core x11vnc xset xprop libxkbcommon font-noto font-noto-emoji adwaita-icon-theme tini pulseaudio pulseaudio-utils ffmpeg dunst ${APPS} && adduser -D -u 1000 owner && rm -f /usr/share/applications/x11vnc.desktop /usr/share/applications/*dunst*.desktop
 COPY --from=build /src/target/release/plan6-desktop /usr/local/bin/plan6-desktop
 COPY desktop/linux/inside/ /usr/local/bin/
 # lists instead of icons in the file manager: apps can say what is in a list
 COPY desktop/linux/thunar.xml /etc/xdg/xfce4/xfconf/xfce-perchannel-xml/thunar.xml
+COPY desktop/linux/dunstrc /etc/xdg/dunst/dunstrc
 COPY desktop/linux/firefox/ /tmp/firefox/
 RUN for d in /usr/lib/firefox-esr /usr/lib/firefox; do if [ -d $d ]; then mkdir -p $d/distribution $d/browser/defaults/preferences; cp /tmp/firefox/policies.json $d/distribution/; cp /tmp/firefox/plan6.js $d/browser/defaults/preferences/; fi; done; rm -r /tmp/firefox
 USER owner

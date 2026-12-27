@@ -27,6 +27,8 @@ pub trait Far {
     /// Whether anyone looks at the pictures, and can take another one.
     fn watched(&self) -> bool;
     fn ready(&self) -> bool;
+    /// The pictures come from elsewhere already.
+    fn painted(&self) -> bool { false }
     fn picture(&mut self, size: [i32; 2], jpeg: &[u8]);
     fn show(&mut self, v: Value);
     /// `status` is one of Unstuck's: resolved, answered, cancelled, timed_out.

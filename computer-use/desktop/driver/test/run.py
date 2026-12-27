@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests the desktop driver with a real app on a Linux desktop of its own that nobody sees.   desktop/driver/test/run.py [part of a test's name]
 Needs Xvfb, openbox, dbus, at-spi2-core and python3-gi; build first: cargo build --release"""
-import base64, json, os, select, shutil, subprocess, sys, tempfile, time, traceback
+import base64, glob, json, os, select, shutil, subprocess, sys, tempfile, time, traceback
 HERE = os.path.dirname(os.path.abspath(__file__)); ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE))); PRACTICE = f"{ROOT}/desktop/practice"; BIN = os.environ.get("DRIVER", f"{ROOT}/target/release/plan6-desktop")
 if "PLAN6_TEST" not in os.environ: # the tests are shared out over three desktops
     def desktop(k):
@@ -65,7 +65,7 @@ def pixels(b64):
     """(width, height, is it black at x, y)"""
     f = f"{D}/p.jpg"; open(f, "wb").write(base64.b64decode(b64)); o = subprocess.run(["convert", f, "rgb:-"], stdout=subprocess.PIPE, check=True).stdout; w, h = map(int, subprocess.run(["identify", "-format", "%w %h", f], stdout=subprocess.PIPE).stdout.split()); return w, h, lambda x, y: max(o[(y * w + x) * 3:][:3]) < 25
 
-def test_hello(d): assert d.hello == {"ready": True, "protocol": 1, "device": "linux"}, d.hello
+def test_hello(d): assert d.hello == {"ready": True, "protocol": 1, "eyes": True, "device": "linux"}, d.hello
 def test_without_a_desktop_it_says_why(d):
     for env, w in (({"DISPLAY": ""}, "DISPLAY"), ({"XDG_SESSION_TYPE": "wayland"}, "Wayland"), ({"DISPLAY": ":9999"}, "cannot reach")):
         e = {**os.environ, **env}; e = {k: v for k, v in e.items() if v}; p = subprocess.run([BIN], env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE); h = json.loads(p.stdout); assert not h["ready"] and w in h["why"] and p.returncode == 1, h
@@ -87,6 +87,27 @@ def test_clicks_and_ticks(d): start(d=d); r = d.on("tap", "Pinned"); assert r["c
 def test_menus_belong_to_the_window(d):
     s = start(d=d); assert "Quit" not in names(s); r = d.on("tap", "File", shot=True); s = r["screen"]; assert {"New note", "Save", "Quit"} <= set(names(s)), names(s); assert s["app"] == "notes"
     d.on("tap", "New note", s); assert "Quit" not in names(d.look())
+PY = next(p for p in ["/usr/bin/python3", *sorted(glob.glob("/usr/bin/python3.[0-9]*[0-9]"))] if subprocess.run([p, "-c", "import gi"], stderr=subprocess.DEVNULL).returncode == 0)
+def person(t, wait=0, times=1): # another program copies this
+    p = subprocess.Popen([PY, "-c", "import gi,sys,time;gi.require_version('Gtk','3.0');from gi.repository import Gtk,Gdk;c=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD);print('in',flush=True);time.sleep(float(sys.argv[2]));c.set_text(sys.argv[1]*int(sys.argv[3]),-1);print('ok',flush=True);Gtk.main()", t, str(wait), str(times)], stdout=subprocess.PIPE); assert p.stdout.readline() == b"in\n"
+    if not wait: assert p.stdout.readline() == b"ok\n"; time.sleep(0.2)
+    return p
+def test_only_what_our_own_step_copied_is_ours(d):
+    start(d=d)
+    ours = lambda n, **k: d.ask("clip", own=n, **k); L = "https://notes.example/7"; p = person("PIN 1234"); c = d.ask("clip"); assert c["text"] == "PIN 1234", c; r = ours(c["number"]); assert r["error"] == "not_yours" and "PIN" not in json.dumps(r), r
+    assert "copied" not in d.on("tap", "Pinned"); r = d.on("tap", "Copy link"); n = r["copied"]; assert ours(n)["text"] == L and "text" not in ours(n, check=True)
+    m = d.on("tap", "Copy link")["copied"]; assert m != n and ours(n)["error"] == "not_yours" and ours(m)["text"] == L, "the same text again has another number"; p.kill()
+    d.on("tap", "Title"); r = d.act("keys", keys="ctrl+v", paste=n); assert r["error"] == "not_yours", r; assert find(d.look(), "Title").get("text", "") == ""; r = d.act("keys", keys="ctrl+v", paste=m); assert find(r["screen"], "Title")["text"] == L, r
+    r = d.act("keys", keys="ctrl+a"); assert "copied" not in r, "marking is not copying"; assert d.act("keys", keys="ctrl+x")["copied"] != m
+    m = d.on("tap", "Copy link")["copied"]; p = person("PIN 1234"); assert ours(m)["error"] == "not_yours"; p.kill()
+    m = d.on("tap", "Copy link")["copied"]; assert d.ask("forget")["ok"] and ours(m)["error"] == "not_yours"; m = d.on("tap", "Copy link")["copied"]; d.hand("move", x=300, y=300); assert ours(m)["error"] == "not_yours", "someone took over"
+def test_what_a_clipboard_manager_takes_over_is_not_ours(d):
+    start(d=d); a = person("PIN 1234"); n = d.ask("clip")["number"]; b = person("PIN 1234", 0.1); r = d.on("tap", "Pinned"); m = d.ask("clip")["number"]; print(f"      taken over {'during' if m != n else 'after'} the click"); assert "copied" not in r and d.ask("clip", own=m)["error"] == "not_yours", r; a.kill(); b.kill()
+def test_a_long_text_is_read_whole(d): start(d=d); t = "line of text\n"; p = person(t, times=60000); t *= 60000; r = d.ask("clip"); assert r.get("text") == t, r.get("error") or len(r["text"]); p.kill()
+def test_what_the_person_copied_stays_hidden_when_a_step_pastes_it(d):
+    start(d=d); p = person("the PIN is 4711"); n = d.ask("clip")["number"]; d.on("type", "Title", text="Dear Ana"); d.on("tap", "Title"); t = time.time(); r = d.act("keys", keys="ctrl+v"); print(f"      a paste that was taken back took {time.time() - t:.2f} s")
+    assert r["screen"]["theirs"] and r["screen"].get("undone") is True and "4711" not in json.dumps(r), r; assert find(r["screen"], "Title")["text"] == "Dear Ana"; assert "4711" not in json.dumps(d.look()); d.ask("forget"); assert "theirs" not in d.look()
+    r = d.act("keys", keys="ctrl+v", paste=n); assert "4711" in json.dumps(r) and "theirs" not in r["screen"], "a paste that was allowed is shown"; p.kill()
 def test_shortcuts(d): start(d=d); d.on("type", "Title", text="By key"); r = d.act("keys", keys="ctrl+s"); assert "error" not in r, r; assert event("save")["title"] == "By key"; r = d.act("keys", keys="hyper+x"); assert r["error"] == "failed", r
 def test_enter(d): start(d=d); d.on("tap", "Share…"); d.on("type", "Email address", text="a@example.com"); d.on("tap", "Email address"); r = d.act("key", key="enter"); assert "error" not in r, r
 def test_double_click_opens(d): start(d=d); d.on("tap", "Meeting"); assert not [e for e in events() if e["do"] == "open"]; time.sleep(0.6); r = d.on("double", "Trip to Bandung"); assert event("open")["title"] == "Trip to Bandung"; assert find(r["screen"], "Title")["text"] == "Trip to Bandung"
@@ -110,6 +131,26 @@ def test_points(d): s = start(d=d); b = find(s, "Pinned")["box"]; r = d.act("tap
 def drag(d, a, b): d.hand("down", x=a[0], y=a[1], button="left"); [d.hand("move", x=a[0] + (b[0] - a[0]) * k // 8, y=a[1] + (b[1] - a[1]) * k // 8) for k in range(1, 9)]; d.hand("up", x=b[0], y=b[1]); time.sleep(0.3)
 def corner(d):
     w = d.look(whole=True); s = d.look(); a, b = find(w, "Save")["box"], find(s, "Save")["box"]; return a[0] - b[0], a[1] - b[1]
+def test_the_desktop_is_seen_while_something_is_done(d):
+    s = start(d=d); d.send(b'{"id": 1, "cmd": "wait", "ms": 2000}\n'); d.send(b'{"cmd": "peek", "peek": 1, "fresh": true}\n'); r = d.line(); assert r.get("peek") == 1 and base64.b64decode(r["shot"])[:3] == b"\xff\xd8\xff", list(r); assert r["size"] == d_size(d), r["size"]; assert d.ask("look")["screen"]["app"] == s["app"]
+def test_only_the_window_is_recorded(d):
+    if sys.platform != "linux": return
+    s = start(d=d); assert d.ask("tape", ms=30000).get("ok"); time.sleep(2); d.act("tap", s, i=find(s, "Pinned")["i"]); r = d.ask("tape", stop=True); assert 2000 < r["ms"] < 12000 and r["covered"] is False, r; assert os.path.exists(r["file"]), r
+    i = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name,width,height,duration", "-of", "csv=p=0", r["file"]], capture_output=True, text=True).stdout.split(); v = i[0].split(","); assert v[0] == "h264" and [int(v[1]), int(v[2])] == [x & ~1 for x in s["size"]] and float(v[3]) > 1.5, i; assert "music" in r["no_sound"] and len(i) == 1, (r, i); os.remove(r["file"])
+    assert d.ask("tape", ms=30000, sound=True).get("ok"); time.sleep(1.5); r = d.ask("tape", stop=True); i = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", r["file"]], capture_output=True, text=True).stdout.split(); assert ("no_sound" in r) == (len(i) == 1) and "music" not in r.get("no_sound", ""), (r, i); os.remove(r["file"])
+    d.ask("tape", ms=30000); d.ask("tape", drop=True); assert not os.path.exists(r["file"]); assert d.ask("tape", stop=True)["error"] == "no_recording"
+def test_notifications_are_noted_only_while_someone_asks(d):
+    if sys.platform != "linux": return
+    def tell(app, title): subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.Notifications", "--object-path", "/org/freedesktop/Notifications", "--method", "org.freedesktop.Notifications.Notify", app, "0", "", title, "text", "[]", "{}", "5000"], capture_output=True); time.sleep(0.4)
+    py = next(p for p in sorted(glob.glob("/usr/bin/python3*[0-9]")) if not subprocess.run([p, "-c", "import gi"], capture_output=True).returncode); taker = subprocess.Popen([py, "-c", """from gi.repository import Gio, GLib # someone has to take them
+a = "".join(f'<arg type="{t}" direction="in"/>' for t in ("s", "u", "s", "s", "s", "as", "a{sv}", "i")); x = Gio.DBusNodeInfo.new_for_xml(f'<node><interface name="org.freedesktop.Notifications"><method name="Notify">{a}<arg type="u" direction="out"/></method></interface></node>').interfaces[0]
+Gio.bus_own_name(Gio.BusType.SESSION, "org.freedesktop.Notifications", 0, lambda c, n: c.register_object("/org/freedesktop/Notifications", x, lambda *a: a[-1].return_value(GLib.Variant("(u)", (1,))), None, None), None, None); GLib.MainLoop().run()"""]); time.sleep(1)
+    threads = lambda: len(os.listdir(f"/proc/{d.p.pid}/task")); ask = lambda **k: d.ask("notices", apps=["notes"], **k); d.ask("apps"); before = threads()
+    tell("notes", "too early"); r = ask(); assert r["notices"] == [] and r["others"] == 0, r; assert threads() > before
+    tell("notes", "Rina wrote"); tell("bank", "code 1234"); r = ask(); assert [n["title"] for n in r["notices"]] == ["Rina wrote"] and r["others"] == 1 and "1234" not in json.dumps(r), r
+    r = d.ask("notices", apps=["notes", "bank"]); assert [n["title"] for n in r["notices"]] == ["Rina wrote"], "what was not allowed was never kept"
+    assert ask(stop=True).get("ok"); time.sleep(0.5); assert threads() <= before, (threads(), before); tell("notes", "in between"); r = ask(); taker.kill(); assert r["notices"] == [] and r["others"] == 0, r
+def d_size(d): assert d.line()["id"] == 1; return d.look(whole=True)["size"]
 def test_a_moved_window_is_followed(d):
     s = start(d=d); x, y = corner(d); drag(d, (x + 200, y + 8), (x + 260, y + 68)); assert corner(d) == (x + 60, y + 60), (corner(d), x, y); assert d.look()["number"] == s["number"], "what it shows is the same"; r = d.act("tap", s, i=find(s, "Pinned")["i"], exact=True); assert "error" not in r, r; event("pin")
 def test_other_windows_stay_unseen(d):
@@ -140,6 +181,22 @@ def test_a_held_button_is_let_go_at_the_end(d):
     start(d=d); a = Driver(); b = find(a.look(whole=True), "Pinned")["box"]; a.hand("down", x=b[0] + 9, y=b[1] + 9, button="left"); assert not [e for e in events() if e["do"] == "pin"]; a.close(); event("pin")
 def test_an_app_that_hangs(d):
     s = start(d=d); os.kill(running["notes"].pid, 19); t = time.time(); r = d.ask("look"); os.kill(running["notes"].pid, 18); assert "error" not in r and r["screen"]["unread"] and time.time() - t < 20, (r, time.time() - t); time.sleep(0.5); assert "Save" in names(d.look())
+def test_the_app_that_started_us_is_not_read(d):
+    # A window with a talk in it, which starts the driver over a shell, as Unstuck or a terminal does.
+    global BIN; old = BIN; py = next(p for p in sorted(glob.glob("/usr/bin/python3*[0-9]")) if not subprocess.run([p, "-c", "import gi"], capture_output=True).returncode); host = f"{D}/host"
+    open(host, "w").write(f"""#!{py}
+import gi, subprocess, sys, threading; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk, GLib
+w = Gtk.Window(title="Secret talk"); w.add(Gtk.Button(label="Approve the payment")); w.set_default_size(500, 300); w.show_all()
+p = subprocess.Popen(["/bin/sh", "-c", '"$@"; exit', "sh", {old!r}, *sys.argv[1:]]); threading.Thread(target=lambda: (p.wait(), GLib.idle_add(Gtk.main_quit)), daemon=True).start(); Gtk.main()
+"""); os.chmod(host, 0o755); start(d=d); BIN = host
+    try: e = Driver()
+    finally: BIN = old
+    try:
+        end = time.time() + 15
+        while d.look()["title"] != "Secret talk": assert time.time() < end, d.look(); time.sleep(0.1)
+        assert "Approve the payment" in names(d.look()), "another driver does see it"; r = e.ask("look", shot=True); s = r["screen"]; assert s["app"] == "" and not s["elements"] and "Secret" not in json.dumps(s), s; assert r["shot"] != d.ask("look", shot=True)["shot"]
+        assert e.act("keys", s, keys="ctrl+s")["error"] == "old_screen"; assert e.act("open", s, app="notes")["screen"]["app"] == "notes" and "Save" in names(e.look())
+    finally: e.close()
 def test_a_window_that_closes(d): start(d=d); stop("notes"); s = d.look(); assert s["app"] == "" and not s["elements"], s; r = d.ask("look", shot=True); assert pixels(r["shot"])[2](5, 5)
 
 d = Driver(); assert d.hello["ready"], d.hello; bad = 0; t0 = time.time()

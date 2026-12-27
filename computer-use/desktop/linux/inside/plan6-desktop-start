@@ -15,6 +15,9 @@ mkdir -p ~/.config/openbox; { echo '<openbox_menu><menu id="root-menu" label="Ap
     grep -q '^NoDisplay=true\|^Terminal=true' "$f" && continue; n=$(sed -n '/^Name=/{s///p;q}' "$f" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/"/\&quot;/g'); c=$(sed -n '/^Exec=/{s///p;q}' "$f" | sed 's/ %[a-zA-Z]//g; s/&/\&amp;/g; s/</\&lt;/g')
     echo "<item label=\"$n\"><action name=\"Execute\"><command>$c</command></action></item>"; done; echo '</menu></openbox_menu>'; } > ~/.config/openbox/menu.xml
 openbox >/tmp/run/openbox.log 2>&1 &
+# sound goes nowhere but can be listened to; messages of apps show for a moment and are remembered. The desktop goes on without them.
+{ pulseaudio -n --exit-idle-time=-1 --log-level=error -L module-native-protocol-unix -L "module-null-sink sink_name=plan6 sink_properties=device.description=plan6" >/tmp/run/pulse.log 2>&1 || true; sleep infinity; } &
+{ dunst -conf /etc/xdg/dunst/dunstrc >/tmp/run/dunst.log 2>&1 || true; sleep infinity; } &
 xset s off 2>/dev/null || true
 export -p | grep -E ' (DISPLAY|XDG_[A-Z_]*|DBUS_SESSION_BUS_ADDRESS|GTK_MODULES|NO_AT_BRIDGE|GNOME_ACCESSIBILITY|QT_LINUX_ACCESSIBILITY_ALWAYS_ON|ACCESSIBILITY_ENABLED)=' > /tmp/run/env.new; mv /tmp/run/env.new /tmp/run/env
 wait -n

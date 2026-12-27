@@ -1,8 +1,8 @@
 //! A person's hands on the device from elsewhere: their touches, clicks and keys go in, pictures come out. The whole device, not only the agent's apps.
-use crate::{device::{Hand, Device, DeviceError}, screen::{Element, Kind}, unstuck::{Far, Input}};
+use crate::{device::{Hand, Device, DeviceError}, screen::{Element, Kind}, unstuck::{Event, Far, Input}};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::time::{Duration, Instant};
+use std::{collections::VecDeque, time::{Duration, Instant}};
 
 /// Fingers stay down this long after the last bit of scrolling, so that the next bit goes on with the same movement.
 pub const REST: Duration = Duration::from_millis(140);
@@ -91,8 +91,8 @@ impl Hands {
     pub fn tick(&mut self, phone: &mut dyn Device, to: &mut dyn Far) -> Res {
         if self.finger.as_ref().and_then(|f| f.scroll).is_some_and(|t| t.elapsed() >= REST) { self.lift(phone)?; }
         if !to.watched() { self.picture.clear(); self.fields = Value::Null; self.looked = None; return Ok(()); }
-        if !to.ready() || self.looked.is_some_and(|t| t.elapsed() < Duration::from_millis(80)) { return Ok(()); }
-        let (s, shot) = match phone.view(true) { Err(DeviceError::Refused { .. }) => phone.view(false)?, r => r? }; self.size = s.size; self.looked = Some(Instant::now());
+        let painted = to.painted(); if !painted && !to.ready() || self.looked.is_some_and(|t| t.elapsed() < Duration::from_millis(if painted { 250 } else { 80 })) { return Ok(()); }
+        let (s, shot) = if painted { (phone.view(false)?.0, None) } else { match phone.view(true) { Err(DeviceError::Refused { .. }) => phone.view(false)?, r => r? } }; self.size = s.size; self.looked = Some(Instant::now());
         if let Some(p) = shot.filter(|p| p.jpeg != self.picture || self.shown.is_none_or(|t| t.elapsed() > Duration::from_secs(5))) {
             if let Ok(j) = base64::engine::general_purpose::STANDARD.decode(&p.jpeg) { to.picture(s.size, &j); } self.picture = p.jpeg; self.shown = self.looked;
         }
@@ -100,6 +100,20 @@ impl Hands {
         let f = s.elements.iter().find(|e| e.edit && e.focused).map_or(Value::Null, field);
         if self.tell_focus || f != self.focus { self.tell_focus = false; to.show(if f.is_null() { json!({"t": "focus", "kind": null}) } else { json!({"t": "focus", "kind": f["kind"], "field": f}) }); self.focus = f; }
         Ok(())
+    }
+}
+/// What waits in the row, the next first. Letters that wait together are typed in one go. Only plain ones: a sign that no keyboard has is entered in another way, and would take the letters around it along.
+pub fn next(row: &mut VecDeque<Event>) -> Option<Event> {
+    let first = row.pop_front()?; let Some(mut all) = letters(&first).filter(|t| !t.is_empty()).map(String::from) else { return Some(first) };
+    while all.len() < 200 { match row.front().and_then(letters) { Some(t) => all += t, None => break } row.pop_front(); }
+    Some(Event::Input(Input::Text { text: all }))
+}
+/// Of a key that writes something, what it writes. Letting go of a key does nothing here, nor does shift alone.
+fn letters(e: &Event) -> Option<&str> {
+    let plain = |t: &str| t.chars().all(|c| matches!(c, ' '..='~')); let Event::Input(i) = e else { return None };
+    match i {
+        Input::Text { text } => Some(text.as_str()).filter(|t| plain(t)), Input::Key { action, .. } if action != "down" => Some(""), Input::Key { key, .. } if key == "Shift" => Some(""),
+        Input::Key { key, text: Some(t), modifiers, .. } if key.chars().count() == 1 && *modifiers as i64 & 7 == 0 && !t.is_empty() => Some(t.as_str()).filter(|t| plain(t)), _ => None,
     }
 }
 /// Where a text box is and which keyboard it needs. Never what it holds.

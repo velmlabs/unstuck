@@ -3,19 +3,22 @@ use crate::{config::UnstuckConfig, device::{Act, Hand}, models::{stop_tests::{se
 use std::{cell::RefCell, io::PipeWriter, net::TcpListener, rc::Rc, sync::mpsc::{channel, Receiver, Sender}};
 
 /// A phone with a button that needs a yes, and a picture that is never the same twice.
-#[derive(Default)] struct Phone { /** What the second button says, if not "Publish", and the app. */ label: String, app: String, acts: usize, hands: Vec<String>, views: u64, lost: bool, starts: usize, sent: bool, no_apps: bool }
+#[derive(Default)] struct Phone { /** What the second button says, if not "Publish", and the app. */ label: String, app: String, acts: usize, hands: Vec<String>, views: u64, lost: bool, starts: usize, sent: bool, no_apps: bool, /** Has eyes of its own. */ eyes: bool, /** What it shows, for them. */ shows: u64, peeks: u64, shots: u64 }
 type P = Arc<Mutex<Phone>>;
 struct Fake(P);
 impl Fake { fn screen(&self) -> Screen { let e = |i: usize, t: &str| Element { i, kind: "Button".into(), text: t.into(), tap: true, area: [0, i as i32 * 50, 100, i as i32 * 50 + 40], ..Default::default() }; let (sent, label, app) = { let p = self.0.lock().unwrap(); let or = |s: &str, d: &str| if s.is_empty() { d.to_string() } else { s.into() }; (p.sent, or(&p.label, "Publish"), or(&p.app, "app")) }; Screen { number: 7 + sent as u64, app, size: [100, 200], elements: if sent { vec![e(1, "Sent")] } else { vec![e(1, "Next"), e(2, &label)] }, ..Default::default() } } }
 impl Device for Fake {
     fn look(&mut self, shot: bool) -> Result<(Screen, Option<Shot>), DeviceError> { Ok((self.screen(), shot.then(|| Shot { jpeg: "TE9PSw==".into(), size: [50, 100] }))) }
-    fn view(&mut self, _: bool) -> Result<(Screen, Option<Shot>), DeviceError> { use base64::Engine; { let mut p = self.0.lock().unwrap(); if p.lost { return Err(DeviceError::Lost("cable".into())); } p.views += 1; } let n = self.0.lock().unwrap().views; Ok((self.screen(), Some(Shot { jpeg: base64::engine::general_purpose::STANDARD.encode(format!("VIEW{n}")), size: [50, 100] }))) }
+    fn eyes(&mut self) -> Option<Arc<dyn Eyes>> { self.0.lock().unwrap().eyes.then(|| Arc::new(FakeEyes(self.0.clone(), Mutex::new(u64::MAX))) as _) }
+    fn view(&mut self, shot: bool) -> Result<(Screen, Option<Shot>), DeviceError> { use base64::Engine; { let mut p = self.0.lock().unwrap(); if p.lost { return Err(DeviceError::Lost("cable".into())); } p.views += 1; p.shots += shot as u64; } let n = self.0.lock().unwrap().views; Ok((self.screen(), Some(Shot { jpeg: base64::engine::general_purpose::STANDARD.encode(format!("VIEW{n}")), size: [50, 100] }))) }
     fn wait(&mut self, _: u64) -> Result<Screen, DeviceError> { if self.0.lock().unwrap().lost { Err(DeviceError::Lost("cable".into())) } else { Ok(self.screen()) } }
     fn text(&mut self, _: usize, _: u64) -> Result<String, DeviceError> { Ok("all".into()) }
-    fn act(&mut self, a: &Act, _: u64, _: bool) -> Result<Acted, DeviceError> { { let mut p = self.0.lock().unwrap(); p.acts += 1; p.sent |= *a == Act::Tap { i: 2 }; } Ok(Acted { screen: self.screen(), changed: true, typed: None }) }
+    fn act(&mut self, a: &Act, _: u64, _: bool) -> Result<Acted, DeviceError> { { let mut p = self.0.lock().unwrap(); p.acts += 1; p.sent |= *a == Act::Tap { i: 2 }; } Ok(Acted { screen: self.screen(), changed: true, typed: None, copied: None, same: false }) }
     fn apps(&mut self) -> Result<Vec<String>, DeviceError> { let p = self.0.lock().unwrap(); if p.lost { Err(DeviceError::Lost("cable".into())) } else if p.no_apps { Err(DeviceError::Refused { code: "x".into(), why: "no list".into(), screen: None }) } else { Ok(vec!["app".into(), "bank".into()]) } }
     fn hand(&mut self, h: &Hand) -> Result<(), DeviceError> { self.0.lock().unwrap().hands.push(match h { Hand::Text { text } => text.clone(), h => format!("{h:?}").split(' ').next().unwrap().into() }); Ok(()) }
 }
+struct FakeEyes(P, Mutex<u64>);
+impl Eyes for FakeEyes { fn peek(&self, fresh: bool) -> Result<Option<([i32; 2], String)>, String> { let mut p = self.0.lock().unwrap(); if p.lost { return Err("cable".into()); } p.peeks += 1; let mut had = self.1.lock().unwrap(); if !fresh && *had == p.shows { return Ok(None); } *had = p.shows; Ok(Some(([100, 200], format!("SHOWS{}", p.shows)))) } }
 struct Plan;
 static ASKED: Mutex<Vec<String>> = Mutex::new(vec![]);
 impl Planner for Plan {
@@ -23,7 +26,8 @@ impl Planner for Plan {
     fn answer(&mut self, t: &crate::models::Task) -> Result<Value, String> { assert!(t.rules.contains("standing `permission`")); ASKED.lock().unwrap().push(t.text.clone()); Ok(json!({"fits": "yes"})) }
     fn plan(&mut self, s: &Situation) -> Result<Vec<Step>, String> {
         let st = |what, element, text: &str| Step { what, element, text: text.into(), target: text.into(), ..Default::default() };
-        Ok(match s.goal { "save" if s.why.contains("start") => vec![Step { risky: true, ..st(Do::Tap, Some(2), "") }, st(Do::Done, None, "saved")], "save" => vec![st(Do::Done, None, "saved")], "saves" => vec![Step { risky: true, ..st(Do::Tap, Some(2), "") }, st(Do::Wait, None, "")], "publish" if s.why.contains("start") => vec![st(Do::Tap, Some(2), "Publish"), st(Do::Done, None, "posted")], "ask" if s.why.contains("start") => vec![st(Do::Ask, None, "Which colour?"), st(Do::GiveUp, None, "")], "ask" => vec![st(Do::GiveUp, None, "asked")], "forever" => { sleep(Duration::from_millis(20)); vec![st(Do::Wait, None, "")] } "slow" => { THINKING.store(true, SeqCst); sleep(Duration::from_secs(30)); vec![] } "done" | "publish" => vec![st(Do::Done, None, "all \u{1b}good")], _ => vec![st(Do::GiveUp, None, "cannot")] })
+        if s.goal == "think" { sleep(Duration::from_millis(1500)); }
+        Ok(match s.goal { "save" if s.why.contains("start") => vec![Step { risky: true, ..st(Do::Tap, Some(2), "") }, st(Do::Done, None, "saved")], "save" => vec![st(Do::Done, None, "saved")], "saves" => vec![Step { risky: true, ..st(Do::Tap, Some(2), "") }, st(Do::Wait, None, "")], "publish" if s.why.contains("start") => vec![st(Do::Tap, Some(2), "Publish"), st(Do::Done, None, "posted")], "ask" if s.why.contains("start") => vec![st(Do::Ask, None, "Which colour?"), st(Do::GiveUp, None, "")], "ask" => vec![st(Do::GiveUp, None, "asked")], "forever" => { sleep(Duration::from_millis(20)); vec![st(Do::Wait, None, "")] } "slow" => { THINKING.store(true, SeqCst); sleep(Duration::from_secs(30)); vec![] } "keeps?" => vec![st(Do::Done, None, if s.keep { "may keep" } else { "keeps nothing" })], "done" | "publish" => vec![st(Do::Done, None, "all \u{1b}good")], _ => vec![st(Do::GiveUp, None, "cannot")] })
     }
     fn spent(&self) -> f64 { 0.01234 }
 }
@@ -42,9 +46,9 @@ impl App {
     fn phone(&self) -> MutexGuard<'_, Phone> { self.phone.lock().unwrap() }
     fn quiet(&self, ms: u64) -> Vec<Value> { sleep(Duration::from_millis(ms)); self.from.try_iter().collect() }
 }
-#[derive(Default)] struct Setup { /** Where the planning and the decision model are. */ planner: Option<String>, decider: Option<String>, lost: bool, no_model: bool, unstuck: Option<String> }
+#[derive(Default)] struct Setup { eyes: bool, /** Where the planning and the decision model are. */ planner: Option<String>, decider: Option<String>, lost: bool, no_model: bool, unstuck: Option<String> }
 fn start(name: &str, s: Setup) -> App {
-    let dir = std::env::temp_dir().join(format!("plan6-host-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); let phone: P = Arc::new(Mutex::new(Phone { lost: s.lost, ..Default::default() }));
+    let dir = std::env::temp_dir().join(format!("plan6-host-{name}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&dir); let phone: P = Arc::new(Mutex::new(Phone { lost: s.lost, eyes: s.eyes, ..Default::default() }));
     let ((r, w), (tx, rx), (otx, over), (ktx, killed)) = (std::io::pipe().unwrap(), channel(), channel(), channel()); let (d, p) = (dir.clone(), phone.clone());
     spawn(move || {
         let mut cfg = Config::parse(include_str!("../../plan6.example.toml")).unwrap(); cfg.rules.apps = vec!["app".into()]; let mut files = Files::new(&d, 0.5).unwrap(); let kept = Rc::new(RefCell::new(vec![])); let k = kept.clone();
@@ -94,6 +98,22 @@ fn texts(v: &[Value]) -> Vec<&str> { v.iter().filter(|v| v["t"] == "activity").m
     let mut a = on("watch"); assert!(a.quiet(300).is_empty()); assert_eq!(a.phone().views, 0); a.say(json!({"t": "watch", "on": true})); let p = a.t("picture"); assert_eq!((&p["n"], &p["w"], &p["h"], &p["jpeg"]), (&json!(1), &json!(100), &json!(200), &json!("VklFVzE=")));
     let n = a.quiet(700).iter().filter(|v| v["t"] == "picture").count(); assert_eq!(n, 2, "three on their way, no more"); a.say(json!({"t": "drawn", "n": 99})); assert_eq!(a.t("picture")["n"], 4); a.quiet(1500); a.t("picture"); // a lost receipt
     a.say(json!({"t": "goal", "goal": "forever"})); a.state("agent"); let k = a.t("picture")["n"].clone(); a.say(json!({"t": "drawn", "n": k})); a.t("picture"); a.say(json!({"t": "stop_agent"})); a.t("result"); a.say(json!({"t": "watch", "on": false})); a.get("off", |v| v["watching"] == false); a.quiet(150); assert!(a.quiet(300).is_empty());
+}
+/// The next picture must show what the phone shows now, and soon.
+fn follows(a: &mut App, what: &str) { let k = { let mut p = a.phone(); p.shows += 1; p.shows }; let t = Instant::now(); let v = a.get(what, |v| v["t"] == "picture" && v["jpeg"] == format!("SHOWS{k}")); assert!(t.elapsed() < Duration::from_millis(700), "{what}: {:?}", t.elapsed()); a.say(json!({"t": "drawn", "n": v["n"]})); }
+#[test] fn pictures_follow_the_screen_whatever_the_agent_waits_for() {
+    let mut a = start("follow", Setup { eyes: true, ..Default::default() }); a.state("ready"); assert!(a.quiet(300).iter().all(|v| v["t"] != "picture")); assert_eq!(a.phone().peeks, 0, "nobody watches");
+    a.say(json!({"t": "watch", "on": true})); assert_eq!(a.t("picture")["jpeg"], "SHOWS0"); follows(&mut a, "at rest");
+    a.say(json!({"t": "goal", "goal": "think"})); a.state("agent"); for _ in 0..3 { follows(&mut a, "a model thinks"); } a.t("result");
+    a.say(json!({"t": "goal", "goal": "publish"})); let q = a.t("approve_request"); for _ in 0..3 { follows(&mut a, "a question is open"); } a.say(json!({"t": "approve", "id": q["id"], "decision": "deny"})); a.t("result");
+    a.say(json!({"t": "takeover"})); let q = a.t("needs_you"); follows(&mut a, "taken over"); a.say(json!({"t": "needs_you_answer", "id": q["id"], "outcome": "done"})); a.state("ready");
+    assert_eq!(a.phone().shots, 0, "no picture is taken twice"); a.say(json!({"t": "watch", "on": false})); a.quiet(300); let n = a.phone().peeks; a.phone().shows += 1; assert!(a.quiet(400).iter().all(|v| v["t"] != "picture")); assert_eq!(a.phone().peeks, n);
+}
+#[test] fn eyes_wait_for_whoever_draws_and_begin_anew() {
+    let mut a = start("ahead", Setup { eyes: true, ..Default::default() }); a.state("ready"); a.say(json!({"t": "watch", "on": true})); let mut n = 0;
+    for _ in 0..8 { a.phone().shows += 1; n += a.quiet(110).iter().filter(|v| v["t"] == "picture").count(); } assert_eq!(n, 3, "three on their way, no more"); a.say(json!({"t": "drawn", "n": 3})); assert_eq!(a.t("picture")["jpeg"], "SHOWS8", "the last one still comes");
+    a.say(json!({"t": "watch", "on": false})); a.quiet(200); a.say(json!({"t": "watch", "on": true})); assert_eq!(a.t("picture")["jpeg"], "SHOWS8", "whoever starts to watch sees it, changed or not");
+    a.phone().lost = true; a.error("device"); a.quiet(300); a.phone().lost = false; a.say(json!({"t": "goal", "goal": "done"})); a.t("result"); follows(&mut a, "after a break");
 }
 #[test] fn boxes_are_told_to_whoever_watches() { let mut a = on("fields"); a.say(json!({"t": "watch", "on": true})); assert_eq!(a.t("fields")["fields"], json!([])); }
 #[test] fn apps_with_what_is_allowed() { let mut a = on("apps"); a.say(json!({"t": "apps"})); assert_eq!(a.t("apps")["apps"], json!([{"name": "app", "allowed": true, "commands": false}, {"name": "bank", "allowed": false, "commands": false}])); a.phone().no_apps = true; a.say(json!({"t": "apps"})); assert_eq!(a.error("failed"), "no list"); a.phone().lost = true; a.say(json!({"t": "apps"})); assert_eq!(a.error("device"), "cable"); a.state("offline"); }
@@ -187,6 +207,7 @@ fn permits(a: &mut App) -> Value { a.say(json!({"t": "permits"})); a.t("permits"
     let mut a = labelled("most", "Save"); a.say(json!({"t": "goal", "goal": "save"})); let q = a.t("approve_request"); for m in [json!(0), json!(201), json!(-1), json!(1.5), json!("5"), json!([])] { a.say(json!({"t": "approve", "id": q["id"], "decision": "always", "most": m})); a.error("bad_message"); } a.say(json!({"t": "approve", "id": "other", "decision": "always"})); a.error("too_late");
     a.say(json!({"t": "approve", "id": q["id"], "decision": "always", "most": 200})); a.t("result"); assert_eq!(permits(&mut a)[0]["most"], 200);
 }
+#[test] fn a_goal_of_another_agent_keeps_nothing() { let mut a = on("keeps"); for (from, says) in [(Value::Null, "may keep"), (json!("agent-1"), "keeps nothing"), (Value::Null, "may keep")] { a.say(json!({"t": "goal", "goal": "keeps?", "from": from})); assert_eq!(a.t("result")["text"], says, "{from}"); } }
 #[test] fn a_wrong_from_starts_nothing() { let mut a = on("from"); for f in [json!(""), json!("x".repeat(65)), json!(5)] { a.say(json!({"t": "goal", "goal": "done", "from": f})); a.error("bad_message"); } a.say(json!({"t": "permits_forget", "from": ""})); a.error("bad_message"); assert!(!a.quiet(150).iter().any(|v| v["t"] == "result")); a.say(json!({"t": "goal", "goal": "done", "from": "é".repeat(64)})); assert_eq!(a.t("result")["ok"], true); a.say(json!({"t": "goal", "goal": "done", "from": null})); assert_eq!(a.t("result")["ok"], true); }
 #[test] fn the_same_button_elsewhere_is_asked() {
     let mut a = labelled("else", "Save"); assert!(save(&mut a, Some("x"), json!({"decision": "always"}))); for label in ["Save all", "save", "Save?"] { a.phone().label = label.into(); assert!(save(&mut a, Some("x"), json!({"decision": "once"})), "{label}"); }

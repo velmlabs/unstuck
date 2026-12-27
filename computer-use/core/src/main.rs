@@ -1,4 +1,4 @@
-use plan6::{assistant::{self, Assistant, News}, device::{Device, DeviceError, Notice}, learn::{self, Lessons}, permit::Permits, react::{Eyes, React}, driver::connect, ears::{Ears, Omni}, config::*, host, job::Job, mcp, memory::Memory, models::*, owner::{self, Files}, run::{Agent, Outcome}, schedule::Schedule, tools::{DeviceTools, State}};
+use plan6::{assistant::{self, Assistant, News}, device::{Device, DeviceError, Notice}, learn::{self, Lessons}, permit::Permits, react::{Eyes, React, NO_NOTICES}, driver::connect, ears::{Ears, Omni}, config::*, host, job::Job, mcp, memory::Memory, models::*, owner::{self, Files}, run::{Agent, Outcome}, schedule::Schedule, tools::{DeviceTools, State}};
 use std::{fs::OpenOptions, io::Write, path::Path, process::ExitCode, sync::{Arc, Mutex}, time::Duration};
 
 const HELP: &str = "plan6 [--config plan6.toml] [--on <device>] <command>
@@ -50,10 +50,11 @@ struct Look<'a> { cfg: &'a Config, all: Vec<Eye>, lock: Option<std::fs::File>, f
 struct Eye { cfg: Config, phone: Option<(Box<dyn Device>, Option<std::fs::File>)>, bad: Option<(String, std::time::Instant)> }
 impl Eye {
     fn look(&mut self) -> Result<Vec<Notice>, String> {
+        if !self.cfg.rules.notifications { return Err(NO_NOTICES.into()); }
         if let Some((w, t)) = &self.bad { if t.elapsed() < Duration::from_secs(60) { return Err(w.clone()); } }
-        let r = (|| { if self.phone.is_none() { let l = alone(&self.cfg)?; self.phone = Some((connect(&self.cfg)?, l)); }
-            let (l, _) = self.phone.as_mut().unwrap().0.notices(&self.cfg.rules.apps).map_err(|e| match e { DeviceError::Lost(w) | DeviceError::Refused { why: w, .. } => w })?; let on = if self.cfg.on.is_empty() && !self.cfg.devices.is_empty() { MAIN } else { &self.cfg.on };
-            Ok(l.into_iter().filter(|n| self.cfg.rules.allows(&n.app)).map(|n| Notice { on: on.into(), ..n }).collect()) })();
+        let r = (|| { if self.phone.is_none() { let l = alone(&self.cfg)?; self.phone = Some((connect(&self.cfg)?, l)); } else if let Some((_, l @ None)) = &mut self.phone { *l = alone(&self.cfg)?; }
+            let (_, l, _) = self.cfg.rules.notices(self.phone.as_mut().unwrap().0.as_mut()).map_err(|e| match e { DeviceError::Lost(w) | DeviceError::Refused { why: w, .. } => w })?; let on = if self.cfg.on.is_empty() && !self.cfg.devices.is_empty() { MAIN } else { &self.cfg.on };
+            Ok(l.into_iter().map(|n| Notice { on: on.into(), ..n }).collect()) })();
         self.bad = r.as_ref().err().map(|e: &String| (e.clone(), std::time::Instant::now())); if r.is_err() { self.phone = None; } r
     }
 }
@@ -64,7 +65,9 @@ impl Eyes for Look<'_> {
         if self.lock.is_none() { self.lock = Some(self.files.lock()?); }
         let r: Vec<_> = self.all.iter_mut().map(|e| e.look()).collect(); if r.iter().all(|r| r.is_err()) { return Err(r.into_iter().filter_map(|r| r.err()).collect::<Vec<_>>().join("; ")); } Ok(r.into_iter().flatten().flatten().collect())
     }
-    fn close(&mut self) { for e in &mut self.all { e.phone = None; } self.lock = None; }
+    /// A desktop is listened to all the time: what an app said there while a goal was worked on could not be read afterwards.
+    fn close(&mut self) { for e in &mut self.all { if e.cfg.kind().desktop() { if let Some((_, l)) = &mut e.phone { *l = None; } } else { e.phone = None; } } self.lock = None; }
+    fn end(&mut self) { self.close(); for e in &mut self.all { e.phone = None; } }
     fn devices(&self) -> Vec<String> { if self.cfg.devices.is_empty() { vec![] } else { [MAIN.to_string()].into_iter().chain(self.cfg.devices.keys().cloned()).collect() } }
     fn on(&self) -> Vec<String> { self.all.iter().filter(|e| e.phone.is_some()).map(|e| if e.cfg.on.is_empty() { MAIN.into() } else { e.cfg.on.clone() }).collect() }
     fn trouble(&self) -> Option<String> { let l: Vec<String> = self.all.iter().filter_map(|e| Some(format!("{}: {}", if e.cfg.on.is_empty() { MAIN } else { &e.cfg.on }, e.bad.as_ref()?.0))).collect(); (!l.is_empty()).then(|| l.join("; ")) }
@@ -83,7 +86,7 @@ fn go() -> Result<ExitCode, String> {
     let args: Vec<&str> = a.iter().map(|s| s.as_str()).collect(); if !matches!(args[..], ["chat"] | ["stop"] | ["run", _] | ["continue"] | ["continue", _] | ["unfinished"] | ["unfinished", "forget", _] | ["mcp"] | ["host"] | ["apps"] | ["owner"] | ["look"] | ["look", _] | ["takeover"] | ["pause"] | ["resume"] | ["files"] | ["schedule"] | ["schedule", "run"] | ["schedule", "add", _, _] | ["schedule", "remove", _] | ["learn"] | ["learn", _] | ["learn", "remove", _] | ["permit"] | ["permit", "add", _] | ["permit", "add", _, _] | ["permit", "remove", _] | ["when"] | ["when", "add", _, _] | ["when", "remove", _] | ["memory"] | ["memory", "forget", _]) { println!("{HELP}"); return Ok(ExitCode::from(2)); }
     let mut cfg = Config::parse(&std::fs::read_to_string(&file).map_err(|e| format!("{file}: {e}"))?).map_err(|e| format!("{file}: {e}"))?;
     // With a folder of its own, so that several devices can work at the same time.
-    if !on.is_empty() && on != MAIN { cfg = cfg.device(&on)?; cfg.runs = Path::new(&cfg.runs).join(&on).to_string_lossy().into(); cfg.devices.clear(); }
+    if !on.is_empty() && on != MAIN { cfg = cfg.device(&on)?; cfg.runs = Path::new(&cfg.runs).join(&on).to_string_lossy().into(); cfg.devices.clear(); cfg.rules.keep = cfg.kept(); }
     let runs = cfg.runs.clone(); let dir = Path::new(&runs); let mut files = Files::new(dir, cfg.rules.approval_minutes as f64).map_err(|e| format!("{}: {e}", cfg.runs))?; let io = |e: std::io::Error| e.to_string();
     if let Some(u) = cfg.unstuck.as_ref().filter(|_| matches!(args[..], ["run", _] | ["continue", ..] | ["learn", _] | ["mcp"] | ["host"] | ["takeover"] | ["chat"])) { files.unstuck = Some((u.clone(), key(&u.key_env)?)); }
     if matches!(args[..], ["run", _] | ["continue", ..] | ["host"] | ["chat"]) { for p in cfg.send.values().filter(|p| !p.key_env.is_empty()) { key(&p.key_env)?; } }
@@ -102,7 +105,7 @@ fn go() -> Result<ExitCode, String> {
             return Ok(match learn::teach(name, phone.as_mut(), &mut planner, &mut files, &cfg.rules, dir, &mut |v| { println!("{}", owner::plain(&write(v).to_string())); }) { Ok(t) => { println!("Done: {}", owner::plain(&t)); ExitCode::SUCCESS } Err(e) => { println!("Stopped: {}", owner::plain(&e)); ExitCode::FAILURE } });
         }
         ["permit", ..] => { let p = Permits::new(dir); println!("{}", owner::plain(&match args[1..] { ["add", t] => p.add(t, Permits::most("")?)?, ["add", t, n] => p.add(t, Permits::most(n)?)?, ["remove", n] => p.remove(n)?, _ => p.list()? })); }
-        ["when", ..] => { let r = React::new(dir); println!("{}", owner::plain(&match args[1..] { ["add", when, goal] => r.add(when, goal)?, ["remove", n] => r.remove(n)?, _ => r.list()? })); }
+        ["when", ..] => { let r = React::new(dir); println!("{}", owner::plain(&match args[1..] { ["add", when, goal] => { if !cfg.rules.notifications { return Err(NO_NOTICES.into()); } r.add(when, goal)? }, ["remove", n] => r.remove(n)?, _ => r.list()? })); }
         ["pause"] => { std::fs::write(dir.join("paused"), "").map_err(io)?; println!("paused: the agent stops before its next step"); }
         ["resume"] => { let _ = std::fs::remove_file(dir.join("paused")); println!("resumed"); }
         ["chat"] => {
@@ -110,9 +113,9 @@ fn go() -> Result<ExitCode, String> {
             if let Some(d) = &cfg.decider { key(&d.key_env)?; } let mut planner = Chat::new(cfg.planner.clone(), key(&cfg.planner.key_env)?); let me = std::env::current_exe().map_err(io)?; let (tx, rx) = std::sync::mpsc::channel(); let board = Arc::new(Mutex::new(assistant::Board::default()));
             let halt = Arc::new(std::sync::atomic::AtomicBool::new(false)); let (keys, h) = (tx.clone(), halt.clone()); std::thread::spawn(move || { for l in std::io::stdin().lines().map_while(Result::ok) { if assistant::stops(&l) { h.store(true, std::sync::atomic::Ordering::SeqCst); }
             if keys.send(News::Typed(l)).is_err() { return; } } let _ = keys.send(News::Closed); });
-            let (b, d, f, cfg2, on2) = (board.clone(), dir.to_path_buf(), file.clone(), cfg.clone(), on.clone()); let all: Vec<Config> = [MAIN].into_iter().chain(cfg.devices.keys().map(|k| k.as_str())).map(|n| cfg.device(n)).collect::<Result<Vec<_>, _>>()?.into_iter().filter(|c| c.devices.is_empty() || !c.kind().desktop()).collect(); std::thread::spawn(move || assistant::toil(&d, &b, &|args| { let mut c = std::process::Command::new(&me); c.args(["--config", &f]).args(also(&on2)).args(args); c }, &mut Look { cfg: &cfg2, all: all.into_iter().map(|cfg| Eye { cfg, phone: None, bad: None }).collect(), lock: None, files: Files::new(&d, 1.0).expect("it worked before"), decider: None }, &tx));
+            let (b, d, f, cfg2, on2) = (board.clone(), dir.to_path_buf(), file.clone(), cfg.clone(), on.clone()); let all: Vec<Config> = [MAIN].into_iter().chain(cfg.devices.keys().map(|k| k.as_str())).map(|n| cfg.device(n)).collect::<Result<Vec<_>, _>>()?.into_iter().filter(|c| c.devices.is_empty() || matches!(c.kind(), plan6::screen::Kind::Android | plan6::screen::Kind::Linux)).collect(); std::thread::spawn(move || assistant::toil(&d, &b, &|args| { let mut c = std::process::Command::new(&me); c.args(["--config", &f]).args(also(&on2)).args(args); c }, &mut Look { cfg: &cfg2, all: all.into_iter().map(|cfg| Eye { cfg, phone: None, bad: None }).collect(), lock: None, files: Files::new(&d, 1.0).expect("it worked before"), decider: None }, &tx));
             let far = files.unstuck.is_some(); let open: Option<assistant::Open> = far.then(|| Box::new(|p| files.page(p, Duration::from_secs(3600))) as _); let mut out = std::io::stdout();
-            let mut a = Assistant::new(dir, assistant::about(&cfg), &mut planner, board, &mut out, open, cfg.assistant.hours()?)?; a.halt = halt; a.devices = cfg.devices.keys().cloned().collect(); a.serve(&rx);
+            let mut a = Assistant::new(dir, assistant::about(&cfg), &mut planner, board, &mut out, open, cfg.assistant.hours()?)?; a.halt = halt; a.blind = !cfg.rules.notifications; a.devices = cfg.devices.keys().cloned().collect(); a.serve(&rx);
         }
         ["takeover"] => {
             let _lock = files.lock()?; let mut phone = connect(&cfg)?; use owner::Owner;
@@ -140,7 +143,7 @@ fn go() -> Result<ExitCode, String> {
             let _lock = files.lock()?;
             // The goal "continue" does the same, so that it can be scheduled.
             let mut job = if args[0] == "run" && !args[1].trim().eq_ignore_ascii_case("continue") { Job::new(dir, args[1]) } else { let Some(j) = Job::find(dir, args.get(1).copied().filter(|_| args[0] == "continue"))? else { println!("Done: nothing is unfinished."); return Ok(ExitCode::SUCCESS); }; println!("Going on with: {}", owner::plain(&j.goal)); j }; let goal = job.goal.clone(); let (cfg, goal) = cfg.aim(&goal)?; let _own = alone(&cfg)?; let mut planner = Chat::new(cfg.planner.clone(), key(&cfg.planner.key_env)?); let mut jev = match &cfg.decider { Some(d) => Some(Jev::new(d.clone(), key(&d.key_env)?)), None => None };
-            let share = || if cfg.files.is_some() { match plan6::files::sync(&cfg, dir) { Ok(r) => if r != Default::default() { for l in r.lines() { println!("files: {}", owner::plain(&l)); } }, Err(e) => println!("files: could not be copied: {}", owner::plain(&e)) } };
+            let share = || if cfg.files.is_some() && !cfg.here() { match plan6::files::sync(&cfg, dir) { Ok(r) => if r != Default::default() { for l in r.lines() { println!("files: {}", owner::plain(&l)); } }, Err(e) => println!("files: could not be copied: {}", owner::plain(&e)) } };
             let mut ears = Omni::of(&cfg)?; let mut memory = Memory::of(&cfg)?; let mut phone = connect(&cfg)?; share(); let start = std::time::Instant::now();
             let (name, mut write) = journal(dir)?; let mut note = |v: serde_json::Value| { let v = write(v); println!("{}", owner::plain(&v.to_string())); };
             let o = Agent { rules: &cfg.rules, device: phone.as_mut(), planner: &mut planner, decider: jev.as_mut().map(|j| j as &mut dyn Decider), ears: ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut files, log: &mut note, memory: memory.as_mut(), job: Some(&mut job), pause: Duration::from_secs(1) }.run(goal);

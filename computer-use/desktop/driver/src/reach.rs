@@ -56,6 +56,10 @@ impl Here {
     pub fn new() -> Here { Here { sim: None, system: None, asked: vec![] } }
     fn system(&mut self) -> Result<&mut system::System, String> { self.system.as_mut().ok_or("not ready".into()) }
 }
+/// Pictures of the whole desktop, for a thread of its own.
+pub fn eyes() -> impl FnMut() -> Result<(Area, Image), String> {
+    let mut h = Here::new(); move || { if h.system.is_none() { h.system = Some(system::System::eyes()?); } let a = h.area()?; Ok((a, h.picture()?)) }
+}
 impl Desk for Here {
     type Handle = Option<Element>;
     fn check(&mut self) -> Result<(), String> {
@@ -105,7 +109,12 @@ impl Desk for Here {
         let near = |e: &&Element| (e.name.as_deref() == Some(w.title.as_str()), e.bounds.map_or(i64::MIN, |b| -((b.x - w.area[0]).abs() as i64 + (b.y - w.area[1]).abs() as i64)));
         let l = Its::by_pid(w.pid, Duration::from_millis(500)).map_err(say)?.children().map_err(say)?; l.iter().filter(|e| matches!(e.role, Role::Window | Role::Dialog)).max_by_key(near).ok_or("that window is gone")?.activate().map_err(say)
     }
-    fn clip(&mut self) -> Result<String, String> { self.system()?.clip() }
+    fn clip(&mut self, all: bool) -> Result<String, String> { self.system()?.clip(all) }
+    fn stamp(&mut self) -> Result<(u64, Option<u32>), String> { self.system()?.stamp() }
+    fn ear(&mut self) -> Result<crate::ear::Ear, String> { self.system()?.ear() }
+    #[cfg(not(target_os = "macos"))] fn film(&mut self, a: &Area, ms: u64, sound: bool) -> Result<Box<dyn Film>, String> { self.system()?.film(a, ms, sound) }
+    fn notices(&mut self, may: May) -> Result<Told, String> { self.system()?.notices(may) }
+    #[cfg(target_os = "linux")] fn unheard(&mut self) { if let Some(s) = self.system.as_mut() { s.unheard(); } }
     fn idle(&mut self) -> Duration { self.system.as_mut().and_then(|s| s.idle().ok()).unwrap_or(Duration::MAX) }
 }
 /// The same element as it is now.

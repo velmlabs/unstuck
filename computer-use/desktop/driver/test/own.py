@@ -46,6 +46,19 @@ def test_refuses_passwords(d): assert d.act("type", "Secret", text="x")["error"]
 def test_ticks(d): r = d.ok("tap", "Pinned"); assert event("pin")["on"]; assert find(d.until(lambda s: find(s, "Pinned").get("checked")), "Pinned")["checked"]
 def test_menus(d): d.ok("tap", "File"); s = d.until(lambda s: "Delete note" in names(s)); d.ok("tap", "Delete note", s); event("delete")
 def test_shortcuts(d): d.ok("type", "Title", text="By key"); d.ok("keys", keys=f"{MAIN}+s"); assert event("save")["title"] == "By key"
+def person(t): subprocess.run(["pbcopy"] if MAC else ["clip"], input=t.encode(), check=True); time.sleep(0.5) # copies like the owner does
+def test_what_the_person_copied_stays_hidden(d):
+    person("the PIN is 4711"); r = d.ask("clip"); n = r["number"]; r = d.ask("clip", own=n); assert r["error"] == "not_yours" and "4711" not in json.dumps(r), r
+    d.ok("type", "Title", text="Dear Ana"); d.ok("tap", "Title"); r = d.act("keys", keys=f"{MAIN}+v"); assert "4711" not in json.dumps(r) and r["screen"].get("theirs"), r; print("      undone:", r["screen"].get("undone")); s = d.look(); assert "4711" not in json.dumps(s), s
+    d.ask("forget"); d.ok("type", "Title", text="Hello"); r = d.act("keys", keys=f"{MAIN}+v", paste=n); assert "4711" in json.dumps(d.look()), r
+def test_what_a_step_copied_is_ours(d):
+    person("the PIN is 4711"); d.ok("type", "Title", text="Number 12"); d.ok("tap", "Title"); d.ok("keys", keys=f"{MAIN}+a"); r = d.ok("keys", keys=f"{MAIN}+c"); assert r.get("copied"), {k: v for k, v in r.items() if k != "screen"}; r = d.ask("clip", own=r["copied"]); assert r.get("text") == "Number 12", r
+    person("the PIN is 4711"); r = d.ask("clip", own=1); assert r["error"] == "not_yours" and "4711" not in json.dumps(r), r
+def test_records_the_window(d):
+    if MAC or not shutil.which("ffmpeg"): print("      not here"); return
+    for sound in (False, True):
+        r = d.ask("tape", ms=30000, sound=sound); assert r.get("ok"), r; time.sleep(2); r = d.ask("tape", stop=True); assert r["ms"] > 1500 and not r["covered"], r; i = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0", r["file"]], capture_output=True, text=True).stdout.split(); print("     ", i, r.get("no_sound")); os.remove(r["file"])
+        assert i[0] == "h264" and (len(i) == 2) == ("no_sound" not in r) and (sound or "music" in r["no_sound"]), (i, r)
 def test_double_and_right_click(d): d.ok("double", "Meeting"); assert event("open")["title"] == "Meeting"; d.ok("right", "Shopping"); s = d.until(lambda s: "Duplicate" in names(s)); d.ok("tap", "Duplicate", s); assert event("duplicate")["title"] == "Shopping"
 def test_scrolls(d): s = d.look(); d.ok("scroll", s=s, i=find(s, "Shopping")["i"], dir="down"); d.until(lambda s: "Shopping" not in names(s) and any("Old note" in (n or "") for n in names(s)))
 def test_old_numbers(d): s = d.look(); d.ok("type", "Title", text="new"); assert d.act("tap", "Save", s)["error"] == "old_screen"

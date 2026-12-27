@@ -4,9 +4,11 @@ use crate::desk::{cross, empty, Area, Image};
 /// Models shrink large pictures without saying so, which moves every coordinate. So send one that fits all of them, with its size.
 const LONGEST: f64 = 1280.0;
 /// `region` of the desktop, whose area is `desk`. Only what lies in `shown` is there, the rest is black: a list of areas from the bottom to the top, each shown or not. None shows everything.
-pub fn cut(p: &Image, desk: &Area, region: &Area, shown: Option<&[(Area, bool)]>) -> Image {
+pub fn cut(p: &Image, desk: &Area, region: &Area, shown: Option<&[(Area, bool)]>) -> Image { cut_to(p, desk, region, shown, LONGEST) }
+/// The same, with the longest side at most `most`.
+pub fn cut_to(p: &Image, desk: &Area, region: &Area, shown: Option<&[(Area, bool)]>, most: f64) -> Image {
     let (dw, dh) = ((desk[2] - desk[0]).max(1) as f64, (desk[3] - desk[1]).max(1) as f64); let (sx, sy) = (p.width as f64 / dw, p.height as f64 / dh);
-    let (w, h) = ((region[2] - region[0]).max(1) as f64, (region[3] - region[1]).max(1) as f64); let f = (LONGEST / w.max(h)).min(1.0); let (tw, th) = ((w * f).round().max(1.0) as usize, (h * f).round().max(1.0) as usize);
+    let (w, h) = ((region[2] - region[0]).max(1) as f64, (region[3] - region[1]).max(1) as f64); let f = (most / w.max(h)).min(if most > LONGEST { sx.max(sy).max(1.0) } else { 1.0 }); let (tw, th) = ((w * f).round().max(1.0) as usize, (h * f).round().max(1.0) as usize);
     let mut seen = vec![shown.is_none(); tw * th];
     for (a, on) in shown.unwrap_or_default() {
         let a = cross(a, region); if empty(&a) { continue; }

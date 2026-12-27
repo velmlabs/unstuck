@@ -1,4 +1,5 @@
 use super::*;
+use super::clip::NOT_COPIED;
 use crate::ears::Heard;
 use std::{cell::RefCell, collections::VecDeque, rc::Rc};
 
@@ -11,13 +12,17 @@ struct App { page: String, title: String, body: String, posts: Vec<(String, Stri
     /// What to do wrong: "lost" loses the connection on Publish, "silent" posts without changing the screen, "ignored" does nothing on Publish, "moves" changes the screen while the owner decides, "drops" loses typed text, "doubts" keeps it but says it did not
     fault: &'static str, keyboard: bool, /** A desktop, and how often a person is still at its mouse. */ desk: bool, busy: usize,
     /// What each recording brings: how loud it is, or why there is none.
-    sounds: VecDeque<Result<f64, DeviceError>> }
+    sounds: VecDeque<Result<f64, DeviceError>>,
+    /// What the clipboard holds and its number, the number of what the agent's own step copied, and what the button "Copy link" copies. A person copies `later` during the next pause, takeover or question.
+    clip: (String, u64), /** A step put it in, and whether that was undone; the device hides it. */ brought: Option<bool>, /** Which numbers were allowed. */ lent: Vec<u64>, ours: u64, link: &'static str, later: Option<&'static str>, /** The owner paused it once. */ held: bool }
+impl App { /** Someone copies this. */ fn copies(&mut self, t: &str) { self.clip = (t.into(), self.clip.1 + 1); } }
 #[derive(Clone)]
 struct Fake(Rc<RefCell<App>>);
 impl App {
     fn screen(&mut self) -> Screen {
         let e = match self.page.as_str() {
-            "form" => vec![field(1, "Title", &self.title), field(2, "Body", &self.body), b(3, "Publish"), b(4, "Next")],
+            "form" if self.link.is_empty() => vec![field(1, "Title", &self.title), field(2, "Body", &self.body), b(3, "Publish"), b(4, "Next")],
+            "form" => vec![field(1, "Title", &self.title), field(2, "Body", &self.body), b(3, "Publish"), b(4, "Next"), b(6, "Copy link"), Element { kind: "MenuItem".into(), ..b(7, "Paste") }],
             "editor" => vec![Element { kind: "TextArea".into(), hint: "page".into(), ..field(1, "page", &self.title) }, b(4, "New tab")],
             "long" => vec![b(1, &format!("row {}", self.body.len())), b(2, if self.body.len() == 5 { "About" } else { "other" })],
             "feed" => { let w = if self.fault == "small" { 90 } else { 700 }; let mut v = vec![Element { scroll: true, area: [0, 0, 720, 1200], ..b(1, "list") }, b(3, &format!("row {}", self.body.len()))]; if self.body.len() >= 3 { v.push(Element { area: [0, 200, w, 260], ..b(2, "About") }); } v }
@@ -39,7 +44,7 @@ impl App {
         let app = match self.page.as_str() { "home" => "launcher", "frozen" => "", "bank" => "bank", "shade" => "com.android.systemui", "system" | "notify" | "photos" => "com.android.permissioncontroller", _ => "app" };
         let mut e = e; if self.fault == "titled" && self.page == "form" { e.push(Element { tap: false, area: [0, 10, 300, 60], ..b(9, "dewi") }); }
         let mut s = Screen { kind: if self.desk { Kind::Linux } else { Kind::Android }, title: if self.desk { "SECRET title".into() } else { String::new() }, number: 0, app: app.into(), keyboard: self.keyboard, size: [720, 1280], elements: e, locked: self.fault == "locked", ..Default::default() };
-        let p = format!("{s:?}"); if p != self.last { self.n += 1; self.last = p; } s.number = self.n; s
+        if let Some(u) = self.brought { s.theirs = true; s.undone = u; } let p = format!("{s:?}"); if p != self.last { self.n += 1; self.last = p; } s.number = self.n; s
     }
 }
 impl Device for Fake {
@@ -55,7 +60,8 @@ impl Device for Fake {
     fn open_notice(&mut self, _: &[String], key: &str) -> Result<Screen, DeviceError> { let mut a = self.0.borrow_mut(); a.title = key.into(); if a.fault == "cut" { a.page = "form".into(); return Err(DeviceError::Lost("gone".into())); } a.page = if a.fault == "elsewhere" { "bank" } else { "form" }.into(); Ok(a.screen()) }
     fn quick(&mut self) -> Result<Vec<Tile>, DeviceError> { let a = self.0.borrow(); if a.fault == "deaf" { return Err(DeviceError::Refused { code: "no_quick".into(), why: "no".into(), screen: None }); } Ok([("Wi-Fi", Some(a.title != "Wi-Fi false")), ("Battery Saver", Some(false)), ("Battery Share", Some(false)), ("Alarm", None)].map(|(n, on)| Tile { name: n.into(), on }).to_vec()) }
     fn switch(&mut self, name: &str, on: bool) -> Result<(Screen, bool), DeviceError> { let mut a = self.0.borrow_mut(); a.title = format!("{name} {on}"); if a.fault == "cut" { return Err(DeviceError::Lost("gone".into())); } let is = if a.fault == "stuck" { !on } else { on }; Ok((a.screen(), is)) }
-    fn clip(&mut self) -> Result<String, DeviceError> { if self.0.borrow().fault == "deaf" { return Err(DeviceError::Refused { code: "no_clip".into(), why: "nothing was copied".into(), screen: None }); } Ok("https://x.y/{copied}".into()) }
+    fn clip(&mut self, own: Option<u64>) -> Result<Clip, DeviceError> { if self.0.borrow().fault == "deaf" { return Err(DeviceError::Refused { code: "no_clip".into(), why: "nothing was copied".into(), screen: None }); }
+    if let Some(n) = own { self.ours(n)?; } let a = self.0.borrow(); Ok(Clip { text: a.clip.0.clone(), number: a.clip.1 }) }
     fn text(&mut self, i: usize, _: u64) -> Result<String, DeviceError> { let a = self.0.borrow(); if a.page == "story, all" { return Ok(STORY.into()); } Ok(if i == 1 { a.title.clone() } else { a.body.clone() }) }
     fn act(&mut self, act: &Act, number: u64, exact: bool) -> Result<Acted, DeviceError> {
         let mut a = self.0.borrow_mut(); let before = a.screen();
@@ -87,13 +93,22 @@ impl Device for Fake {
             Act::HideKeyboard => a.keyboard = false,
             Act::Tap { i: 3 } if a.page == "form" && a.fault == "menu" => { a.fault = ""; return Err(DeviceError::Lost("gone".into())); }
             Act::Tap { i: 3 } if a.page == "form" && a.fault != "ignored" => { let p = (a.title.clone(), a.body.clone()); a.posts.push(p); if a.fault == "lost" { return Err(DeviceError::Lost("gone".into())); }
-                if a.fault == "brief" { a.title.clear(); a.body.clear(); let mut s = a.screen(); s.said = vec!["Posted".into()]; return Ok(Acted { changed: true, screen: s, typed }); }
+                if a.fault == "brief" { a.title.clear(); a.body.clear(); let mut s = a.screen(); s.said = vec!["Posted".into()]; return Ok(Acted { changed: true, screen: s, typed, copied: None, same: false }); }
                 if a.fault != "silent" { a.page = "list".into(); } }
+            Act::Tap { i: 6 } if a.fault == "again" => { let s = a.screen(); return Ok(Acted { changed: false, screen: s, typed, copied: None, same: true }); }
+            Act::Tap { i: 4 } if a.fault.starts_with("sneaks") => a.brought = Some(a.fault == "sneaks, undone"),
+            Act::Tap { i: 6 } => { let l = a.link; a.copies(l); a.ours = a.clip.1; let n = a.ours; let s = a.screen(); return Ok(Acted { changed: false, screen: s, typed, copied: Some(n), same: false }); }
+            Act::Tap { i: 7 } | Act::Keys { .. } => { let t = a.clip.0.clone(); a.body += &t; }
             _ => {}
         }
-        let s = a.screen(); Ok(Acted { changed: s.number != number, screen: s, typed })
+        let s = a.screen(); Ok(Acted { changed: s.number != number, screen: s, typed, copied: None, same: false })
     }
+    fn paste(&mut self, act: &Act, number: u64, exact: bool, clip: u64) -> Result<Acted, DeviceError> { if self.0.borrow().clip.1 != clip { return Err(not_ours()); } self.act(act, number, exact) }
+    fn forget_clip(&mut self) -> Result<(), DeviceError> { let mut a = self.0.borrow_mut(); a.ours = 0; a.brought = None; Ok(()) }
+    fn lend(&mut self, n: u64) -> Result<(), DeviceError> { let mut a = self.0.borrow_mut(); if a.clip.1 != n { return Err(not_ours()); } a.lent.push(n); a.brought = None; Ok(()) }
+    fn ours(&mut self, n: u64) -> Result<(), DeviceError> { let a = self.0.borrow(); if n == a.ours && n == a.clip.1 { Ok(()) } else { Err(not_ours()) } }
 }
+fn not_ours() -> DeviceError { DeviceError::Refused { code: "not_yours".into(), why: "not yours".into(), screen: None } }
 /// Hands out plans in order and keeps what it was told.
 #[derive(Default)] struct Plans { next: VecDeque<Vec<Step>>, why: Vec<String>, cost: f64, /** Errors to give first. */ down: Vec<&'static str>, /** The notes it writes. */ notes: VecDeque<serde_json::Value>, wrote: Vec<String>, knew: Vec<String> }
 impl Planner for Plans { fn plan(&mut self, s: &Situation) -> Result<Vec<Step>, String> {
@@ -103,12 +118,12 @@ impl Planner for Plans { fn plan(&mut self, s: &Situation) -> Result<Vec<Step>, 
     self.why.push(format!("{} | {}", s.why, s.done.join("; "))); self.cost += 0.01; self.next.pop_front().ok_or("no more plans".into()) } fn spent(&self) -> f64 { self.cost }
     fn answer(&mut self, t: &Task) -> Result<serde_json::Value, String> { self.wrote.push(t.text.clone()); self.notes.pop_front().ok_or("down".into()) } }
 /// Picks the element whose name is the target.
-struct Picks { confidence: f64, trick: f64, fail: bool, found: Result<Found, String>, asked: usize, close: Option<(usize, f64)>, /** What the picture says about any fact. */ picture: Option<Result<f64, String>>, /** Answers to `judge`, then None. */ says: VecDeque<f64>, asks: Vec<serde_json::Value>, /** The same for "is it too early?", then no. */ early: VecDeque<f64>, held: Vec<serde_json::Value> }
+struct Picks { confidence: f64, trick: f64, fail: bool, found: Result<Found, String>, asked: usize, close: Option<(usize, f64)>, /** What the picture says about any fact. */ picture: Option<Result<f64, String>>, /** Answers to `judge`, then None. */ says: VecDeque<f64>, asks: Vec<serde_json::Value>, /** The same for "is it too early?", then no. */ early: VecDeque<f64>, held: Vec<serde_json::Value>, /** What was checked. */ facts: Vec<String> }
 impl Decider for Picks {
     fn pick(&mut self, _: &str, step: &Step, s: &Screen, from: &[usize]) -> Result<Pick, String> { if self.fail { return Err("down".into()); } Ok(Pick { choice: s.elements.iter().find(|e| from.contains(&e.i) && (e.hint == step.target || e.text == step.target)).map(|e| e.i), confidence: self.confidence, trick: self.trick, close: self.close.filter(|c| s.get(c.0).is_some()), ..Default::default() }) }
     fn find(&mut self, _: &Step, _: &Screen, _: &[usize], _: &Shot) -> Result<Found, String> { self.asked += 1; self.found.clone() }
     fn judge(&mut self, state: serde_json::Value, _: &str) -> Option<Result<f64, String>> { if !state["next step"].is_null() { self.held.push(state); return Some(Ok(self.early.pop_front().unwrap_or(0.0))); } self.asks.push(state); self.says.pop_front().map(Ok) }
-    fn check(&mut self, fact: &str, s: &Screen, shot: Option<&Shot>) -> Result<f64, String> { if let (Some(r), Some(_)) = (&self.picture, shot) { return r.clone(); } let fact = fact.strip_prefix("This can be seen: ").unwrap_or(fact); Ok(if s.elements.iter().any(|e| e.text == fact) { 1.0 } else { 0.0 }) }
+    fn check(&mut self, fact: &str, s: &Screen, shot: Option<&Shot>) -> Result<f64, String> { self.facts.push(fact.into()); if let (Some(r), Some(_)) = (&self.picture, shot) { return r.clone(); } let fact = fact.strip_prefix("This can be seen: ").unwrap_or(fact); Ok(if s.elements.iter().any(|e| e.text == fact) { 1.0 } else { 0.0 }) }
 }
 /// Gives its scores in order. `asked` holds the themes.
 struct Fan { theme: String, scores: VecDeque<Result<f64, String>>, asked: Vec<String> }
@@ -118,11 +133,13 @@ impl Ears for Fan {
 }
 struct Boss { app: Fake, yes: bool, seen: Vec<Approval>, handed: usize, quit: bool }
 impl Owner for Boss {
-    fn approve(&mut self, a: &Approval) -> bool { self.seen.push(a.clone()); let mut p = self.app.0.borrow_mut(); if p.fault == "moves" { p.fault = ""; p.body = "changed by someone".into(); }
+    fn approve(&mut self, a: &Approval) -> bool { self.seen.push(a.clone()); let mut p = self.app.0.borrow_mut(); if let Some(t) = p.later.take() { p.copies(t); }
+    if p.fault == "moves" { p.fault = ""; p.body = "changed by someone".into(); }
         // the owner answers in a window of the same desktop, which is then in front
         if p.fault.starts_with("elsewhere") { p.page = "bank".into(); if p.fault == "elsewhere, moves" { p.body = "changed by someone".into(); } p.fault = ""; }
         if p.fault == "cancel" { self.quit = true; } self.yes }
-    fn hand_over(&mut self, _: &str, _: &mut dyn Device) -> Result<bool, String> { self.handed += 1; if self.quit { return Ok(false); } let mut p = self.app.0.borrow_mut(); if p.fault == "locked" { p.fault = ""; return Ok(true); }
+    fn pause_point(&mut self, _: &mut dyn Device) -> Result<bool, String> { let mut p = self.app.0.borrow_mut(); if !p.held { return Ok(false); } p.held = false; if let Some(t) = p.later.take() { p.copies(t); } Ok(true) }
+    fn hand_over(&mut self, _: &str, _: &mut dyn Device) -> Result<bool, String> { self.handed += 1; { let mut p = self.app.0.borrow_mut(); if let Some(t) = p.later.take() { p.copies(t); } } if self.quit { return Ok(false); } let mut p = self.app.0.borrow_mut(); if p.fault == "locked" { p.fault = ""; return Ok(true); }
         if p.fault != "stuck" { p.page = "form".into(); } Ok(true) }
     fn ask(&mut self, _: &str) -> Option<String> { Some("blue".into()) }
     fn stopped(&self) -> bool { self.quit }
@@ -130,16 +147,16 @@ impl Owner for Boss {
 fn step(what: Do, target: &str, text: &str) -> Step { Step { what, target: target.into(), text: text.into(), ..Default::default() } }
 fn open() -> Step { Step { what: Do::Open, app: "app".into(), ..Default::default() } }
 fn post() -> Vec<Step> { vec![open(), step(Do::Type, "Title", "Kopi"), step(Do::Type, "Body", "Halo"), step(Do::Tap, "Publish", ""), step(Do::Check, "Kopi", ""), step(Do::Done, "", "posted")] }
-struct T { memory: Option<Memory>, app: Fake, plans: Plans, picks: Option<Picks>, ears: Option<Fan>, boss: Boss, rules: Rules, log: Vec<serde_json::Value> }
+struct T { goal: &'static str, memory: Option<Memory>, app: Fake, plans: Plans, picks: Option<Picks>, ears: Option<Fan>, boss: Boss, rules: Rules, log: Vec<serde_json::Value> }
 fn t(page: &str, plans: Vec<Vec<Step>>) -> T {
     let app = Fake(Rc::new(RefCell::new(App { page: page.into(), ..Default::default() })));
-    T { memory: None, boss: Boss { app: app.clone(), yes: true, seen: vec![], handed: 0, quit: false }, app, plans: Plans { next: plans.into(), ..Default::default() }, picks: Some(Picks { confidence: 0.99, trick: 0.0, fail: false, found: Ok(Found::Nothing), asked: 0, close: None, picture: None, says: VecDeque::new(), asks: vec![], early: VecDeque::new(), held: vec![] }), ears: None, rules: Rules { apps: vec!["app".into()], ..Default::default() }, log: vec![] }
+    T { goal: "post it", memory: None, boss: Boss { app: app.clone(), yes: true, seen: vec![], handed: 0, quit: false }, app, plans: Plans { next: plans.into(), ..Default::default() }, picks: Some(Picks { confidence: 0.99, trick: 0.0, fail: false, found: Ok(Found::Nothing), asked: 0, close: None, picture: None, says: VecDeque::new(), asks: vec![], early: VecDeque::new(), held: vec![], facts: vec![] }), ears: None, rules: Rules { apps: vec!["app".into()], ..Default::default() }, log: vec![] }
 }
 impl T {
     fn quit(mut self) -> Self { self.boss.quit = true; self }
     fn agent<R>(&mut self, f: impl FnOnce(&mut Agent) -> R) -> R { let mut phone = self.app.clone(); let log = &mut self.log; f(&mut Agent { rules: &self.rules, device: &mut phone, planner: &mut self.plans, decider: self.picks.as_mut().map(|p| p as &mut dyn Decider), ears: self.ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.boss, log: &mut |v| log.push(v), memory: self.memory.as_mut(), job: None, pause: Default::default() }) }
     fn go(&mut self) -> Outcome { self.part(None) }
-    fn part(&mut self, job: Option<&mut Job>) -> Outcome { let mut phone = self.app.clone(); let log = &mut self.log; Agent { rules: &self.rules, device: &mut phone, planner: &mut self.plans, decider: self.picks.as_mut().map(|p| p as &mut dyn Decider), ears: self.ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.boss, log: &mut |v| log.push(v), memory: self.memory.as_mut(), job, pause: Default::default() }.run("post it") }
+    fn part(&mut self, job: Option<&mut Job>) -> Outcome { let mut phone = self.app.clone(); let log = &mut self.log; Agent { rules: &self.rules, device: &mut phone, planner: &mut self.plans, decider: self.picks.as_mut().map(|p| p as &mut dyn Decider), ears: self.ears.as_mut().map(|e| e as &mut dyn Ears), owner: &mut self.boss, log: &mut |v| log.push(v), memory: self.memory.as_mut(), job, pause: Default::default() }.run(self.goal) }
     fn posts(&self) -> usize { self.app.0.borrow().posts.len() }
     fn fault(mut self, f: &'static str) -> Self { self.app.0.borrow_mut().fault = f; self.boss.yes = true; self }
 }
@@ -472,6 +489,10 @@ fn keys(k: &str) -> Step { Step { what: Do::Keys, keys: k.into(), ..Default::def
 #[test] fn an_answer_given_elsewhere_does_not_count_for_a_changed_window() {
     let mut t = desk("home", vec![post()]).fault("elsewhere, moves"); t.go(); assert!(t.boss.seen.len() > 1 || t.posts() == 0); let mut t = self::t("home", vec![post()]).fault("elsewhere"); t.go(); assert_eq!(t.boss.seen.len(), 2, "a phone has no other window to answer in");
 }
+#[test] fn notifications_can_be_switched_off() {
+    let mut a = t("home", vec![vec![step(Do::Notifications, "", "")]]); a.rules.notifications = false; a.go(); assert!(a.plans.why[1].contains("switched off") && !a.plans.why[1].contains("Ana"), "{:?}", a.plans.why); assert!(!a.log.iter().any(|v| v["notifications"].is_number()));
+    let mut t = t("form", vec![]); t.rules.notifications = false; let mut st = Session::default(); let s = t.agent(|a| { a.look(&mut st, false).unwrap(); a.one(&mut st, step(Do::Notifications, "", ""), None).unwrap() }); assert!(!s.contains("Ana") && s.contains("switched off"), "another agent's step too: {s}");
+}
 #[test] fn desktop_steps_become_desktop_actions() {
     let on = |d, target: &str| step(d, target, ""); let mut drag = on(Do::Drag, "Publish"); drag.to = "Next".into();
     let mut t = desk("form", vec![vec![on(Do::Double, "Next"), on(Do::Right, "Next"), on(Do::Hover, "Next"), keys("ctrl+a"), step(Do::Done, "", "posted")]]); t.go();
@@ -515,7 +536,7 @@ fn keys(k: &str) -> Step { Step { what: Do::Keys, keys: k.into(), ..Default::def
     let e = t.agent(|a| a.one(&mut st, Step { direction: "in".into(), ..step(Do::Swipe, "Next", "") }, None)).unwrap_err(); assert!(e.contains("direction"), "{e}");
 }
 #[test] fn each_kind_of_device_has_its_own_steps() {
-    for (d, desktop) in [(Do::Long, true), (Do::Back, true), (Do::Home, true), (Do::Share, true), (Do::Swipe, true), (Do::Zoom, true), (Do::Rotate, true), (Do::QuickSettings, true), (Do::Refresh, true), (Do::Notifications, true), (Do::Right, false), (Do::Hover, false), (Do::Keys, false)] {
+    for (d, desktop) in [(Do::Long, true), (Do::Back, true), (Do::Home, true), (Do::Share, true), (Do::Swipe, true), (Do::Zoom, true), (Do::Rotate, true), (Do::QuickSettings, true), (Do::Refresh, true), (Do::Right, false), (Do::Hover, false), (Do::Keys, false)] {
         let s = Step { keys: "ctrl+a".into(), direction: "left".into(), app: "app".into(), ..step(d, "Next", "x") }; let mut t = t("form", vec![vec![s]]); t.app.0.borrow_mut().desk = desktop; t.go(); assert!(t.plans.why[1].contains("There is no"), "{d:?} {:?}", t.plans.why); assert!(t.app.0.borrow().acts.is_empty(), "{d:?}");
     }
 }
@@ -668,7 +689,7 @@ impl Device for Chat {
     fn text(&mut self, _: usize, _: u64) -> Result<String, DeviceError> { Ok(self.typed.clone()) }
     fn act(&mut self, act: &Act, n: u64, _: bool) -> Result<Acted, DeviceError> {
         let mut typed = None; match act { Act::Type { text, .. } => { self.typed = text.clone(); typed = Some(true); } Act::Tap { i: 3 } => { let t = std::mem::take(&mut self.typed); if self.fault != "unsent" { self.lines.push((true, t)); } self.looks = 0; self.coming = self.says.pop_front().unwrap_or_default().into(); } _ => {} }
-        let s = self.screen(); Ok(Acted { changed: s.number != n, screen: s, typed })
+        let s = self.screen(); Ok(Acted { changed: s.number != n, screen: s, typed, copied: None, same: false })
     }
 }
 fn chat(says: Vec<Vec<&'static str>>) -> Chat { Chat { who: "Dewi S.", lines: vec![(false, "see you soon".into())], typed: String::new(), says: says.into(), coming: VecDeque::new(), looks: 0, late: 4, n: 0, last: String::new(), fault: "" } }
@@ -748,9 +769,9 @@ fn permitted(name: &str, says: &[f64], most: usize) -> (T, permit::Permits) {
     for p in ["0", "-3", "101", "x", ""] { assert_eq!(percent(p), None, "{p}"); } let mut d = t("tune", vec![vec![s(Do::Set, 1, "5", "")], vec![step(Do::GiveUp, "", "end")]]); d.app.0.borrow_mut().desk = true; d.go(); assert!(d.app.0.borrow().acts.is_empty());
 }
 #[test] fn a_text_is_copied_word_for_word() {
-    let mut a = t("form", vec![vec![step(Do::Copy, "Title", ""), step(Do::Type, "Body", "At: {copied1} {clipboard}"), step(Do::GiveUp, "", "end")]]); a.app.0.borrow_mut().title = "Jl. Kopi 7, gate \u{201c}B\u{201d}".into(); a.go();
-    assert_eq!(a.app.0.borrow().body, "At: Jl. Kopi 7, gate \u{201c}B\u{201d} https://x.y/{copied}", "what is put in is not filled again: {:?}", a.log); assert_eq!(a.app.0.borrow().acts.len(), 1);
-    let mut b = t("form", vec![vec![step(Do::Type, "Body", "{copied}")], vec![step(Do::Type, "Body", "{clipboard}")], vec![step(Do::GiveUp, "", "end")]]).fault("deaf"); b.go(); assert!(b.app.0.borrow().acts.is_empty()); assert!(b.plans.why[1].contains("Plan `copy`") && b.plans.why[2].contains("nothing was copied"), "{:?}", b.plans.why);
+    let mut a = t("form", vec![vec![step(Do::Copy, "Title", ""), step(Do::Tap, "Copy link", ""), step(Do::Type, "Body", "At: {copied1} {clipboard}"), step(Do::GiveUp, "", "end")]]); a.app.0.borrow_mut().link = "https://x.y/{copied}"; a.app.0.borrow_mut().title = "Jl. Kopi 7, gate \u{201c}B\u{201d}".into(); a.go();
+    assert_eq!(a.app.0.borrow().body, "At: Jl. Kopi 7, gate \u{201c}B\u{201d} https://x.y/{copied}", "what is put in is not filled again: {:?}", a.log); assert_eq!(a.app.0.borrow().acts.len(), 2);
+    let mut b = t("form", vec![vec![step(Do::Type, "Body", "{copied}")], vec![step(Do::Type, "Body", "{clipboard}")], vec![step(Do::GiveUp, "", "end")]]).fault("deaf"); b.go(); assert!(b.app.0.borrow().acts.is_empty()); assert!(b.plans.why[1].contains("Plan `copy`") && b.plans.why[2].contains(NOT_COPIED), "{:?}", b.plans.why);
     let mut c = t("login", vec![vec![Step { element: Some(1), ..step(Do::Copy, "Password", "") }], vec![step(Do::GiveUp, "", "end")]]); c.go(); assert!(!format!("{:?}", c.log).contains("copied {copied1}"));
 }
 #[test] fn what_did_not_open_is_not_looked_for_further_down() {
@@ -780,4 +801,103 @@ fn permitted(name: &str, says: &[f64], most: usize) -> (T, permit::Permits) {
     let go = |name: &str, f: &dyn Fn(&mut T)| { let (mut t, p) = permitted(name, &[], 5); p.remove("1").unwrap(); t.app.0.borrow_mut().fault = "titled"; t.rules.from = Some("agent".into()); f(&mut t); t.go(); assert!(!t.boss.seen.is_empty(), "{:?}", t.log); t.boss.seen[0].always.clone() };
     let a = go("offer", &|_| ()).unwrap(); assert!(a.text.contains("with \"dewi\" at the top, only with exactly this text: ") && a.text.contains("Kopi") && a.text.contains("Halo"), "{}", a.text); assert_eq!((a.from.as_deref(), a.exact.to.as_str()), (Some("agent"), "dewi"));
     assert_eq!(go("offer-money", &|t| t.plans.next[0][2].text = "Only $5".into()), None); assert_eq!(go("offer-link", &|t| t.plans.next[0][2].text = "see www.x.id".into()), None); assert_eq!(go("offer-mcp", &|t| t.rules.permits = None), None, "other agents' goals always ask");
+}
+#[test] fn on_a_desktop_the_app_of_a_notification_comes_to_the_front() {
+    let mut t = desk("home", vec![vec![step(Do::Notifications, "", "")], vec![step(Do::Notifications, "Ana liked", ""), step(Do::Done, "", "ok")], vec![step(Do::Done, "", "ok")]]); t.go(); assert!(t.plans.why[1].contains("The notifications, the newest first"), "{:?}", t.plans.why); assert!(t.log.iter().any(|v| v["did"].as_str().is_some_and(|d| d.starts_with("brought ") && d.contains("Ana liked"))), "{:?}", t.log);
+}
+#[test] fn a_number_in_a_later_step_says_which_of_several_is_meant() {
+    let s = Screen { elements: ["Play Blue Door", "Play Night Train", "Use"].iter().enumerate().map(|(k, n)| Element { i: k + 1, text: n.to_string(), tap: true, ..Default::default() }).collect(), ..Default::default() }; let f = |t: &str, i| super::stood_for(t, i, &s);
+    assert_eq!(f("Play", 2).as_deref(), Some("Play Night Train")); assert_eq!(f("", 3).as_deref(), Some("Use")); assert_eq!(f("Use", 3), None, "clear already"); assert_eq!(f("the second play button", 2), None, "said in other words"); assert_eq!(f("Use", 1), None, "a number that does not fit the words"); assert_eq!(f("Play", 9), None);
+}
+#[test] fn many_short_texts_are_remembered_and_long_ones_make_room() {
+    let mut l = vec![]; for i in 0..9 { super::remember(&mut l, format!("invoice {i}")); } super::remember(&mut l, "invoice 2".into()); assert_eq!(l.len(), 9); assert_eq!(l[8], "invoice 2", "read again, kept once");
+    for i in 0..4 { super::remember(&mut l, format!("{i}{}", "x".repeat(12_000))); } assert_eq!(l.len(), 3); assert!(l[0].starts_with('1')); super::remember(&mut l, "y".repeat(50_000)); assert_eq!(l.len(), 1);
+}
+
+// ---- what the person copied is theirs ----
+const SECRET: &str = "SECRET 4711";
+fn clips(plans: Vec<Vec<Step>>) -> T { let mut l = plans; l.push(vec![step(Do::GiveUp, "", "end")]); l.push(vec![step(Do::GiveUp, "", "end")]); let t = t("form", l); { let mut a = t.app.0.borrow_mut(); a.link = "https://x.y/7"; a.copies(SECRET); } t }
+/// Nothing that a model, a log or the caller gets holds it, and it was not put in anywhere.
+fn unseen(t: &T, o: &Outcome) { let p = t.picks.as_ref().unwrap(); let all = format!("{o:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}", t.log, t.plans.why, t.plans.wrote, t.plans.knew, p.asks, p.held, t.app.0.borrow().acts); assert!(!all.contains("SECRET") && !all.contains("4711"), "{all}"); let a = t.app.0.borrow(); assert!(!format!("{} {} {:?}", a.title, a.body, a.posts).contains("SECRET")); }
+fn fill() -> Step { step(Do::Type, "Body", "{clipboard}") }
+fn share() -> Step { Step { app: "app".into(), ..step(Do::Share, "", "see {clipboard}") } }
+
+#[test] fn what_was_copied_before_the_goal_is_never_given() {
+    for s in [fill(), share(), step(Do::Tap, "Paste", ""), step(Do::Double, "Paste", ""), step(Do::Long, "Paste", "")] { for from in [None, Some("other")] {
+        let mut t = clips(vec![vec![s.clone()]]); t.rules.from = from.map(String::from); let o = t.go(); unseen(&t, &o); assert!(t.boss.seen.is_empty(), "nobody was asked: {:?}", t.boss.seen); assert!(t.plans.why[1].starts_with("Nothing was copied in this task. Use the button that copies it first."), "{:?}", t.plans.why); assert!(t.app.0.borrow().acts.is_empty());
+    } }
+    for k in ["ctrl+v", "ctrl+shift+v", "shift+insert", "meta+v"] { let mut t = clips(vec![vec![Step { keys: k.into(), ..step(Do::Keys, "", "") }]]); t.app.0.borrow_mut().desk = true; let o = t.go(); unseen(&t, &o); assert!(t.boss.seen.is_empty() && t.app.0.borrow().acts.is_empty(), "{k}"); assert!(t.plans.why[1].contains(NOT_COPIED), "{k}"); }
+}
+#[test] fn what_the_agents_own_button_copied_is_given() {
+    for from in [None, Some("other")] { for before in [SECRET, "https://x.y/7"] {
+        let mut t = clips(vec![vec![step(Do::Tap, "Copy link", ""), fill()]]); t.rules.from = from.map(String::from); t.app.0.borrow_mut().copies(before); t.go(); assert_eq!(t.app.0.borrow().body, "https://x.y/7", "{:?}", t.plans.why); assert!(t.boss.seen.is_empty());
+    } }
+    let mut t = clips(vec![vec![step(Do::Tap, "Copy link", ""), step(Do::Tap, "Paste", "")]]); t.go(); assert_eq!(t.app.0.borrow().body, "https://x.y/7", "its own may be pasted from a menu too"); assert!(t.boss.seen.is_empty());
+}
+#[test] fn both_models_know_which_text_was_the_copied_one() {
+    let mut t = clips(vec![vec![step(Do::Tap, "Copy link", ""), fill(), step(Do::Check, "https://x.y/7", ""), step(Do::Check, "Body holds the copied link", "")]]); t.picks.as_mut().unwrap().confidence = 0.99; t.go();
+    let c = &t.picks.as_ref().unwrap().facts; assert!(c.iter().any(|c| c == "Body holds the copied link (the copied text is \"https://x.y/7\")") && c.iter().any(|c| c == "https://x.y/7"), "{c:?}"); 
+    let mut t = clips(vec![]); t.app.0.borrow_mut().ours = 1; let d = t.agent(|g| { let mut st = Session { ours: Some(1), ..Default::default() }; g.put_in(&fill(), &mut st).unwrap().unwrap(); st.done }); assert_eq!(d, [format!("used what was copied: \"{SECRET}\"")]);
+}
+#[test] fn a_step_that_brings_up_what_they_copied_ends_the_goal_or_asks() {
+    let next = || step(Do::Tap, "Next", "");
+    for fault in ["sneaks", "sneaks, undone"] {
+        // A goal of another agent never asks and ends at once.
+        let mut t = clips(vec![vec![next(), step(Do::Done, "", "ok")]]).fault(fault); t.rules.from = Some("other".into()); let o = t.go(); assert!(stopped(&o, "what the owner had copied themselves") && stopped(&o, if fault == "sneaks" { "may still be there" } else { "was taken back" }), "{o:?}"); unseen(&t, &o); assert!(t.boss.seen.is_empty()); assert_eq!((t.plans.why.len(), t.app.0.borrow().lent.len()), (1, 0));
+        // Their own goal shows exactly what it is, also when it never asked for it.
+        let mut t = clips(vec![vec![next()], vec![next()]]).fault(fault); t.go(); assert_eq!(t.boss.seen.len(), 1, "a yes counts for this text: {:?}", t.log); assert_eq!(t.boss.seen[0].texts, [SECRET]); assert_eq!(t.app.0.borrow().lent[0], 1); assert!(t.plans.why[1].contains("The owner then allowed it") && !format!("{:?}{:?}", t.plans.why, t.log).contains("4711")); assert_eq!(t.plans.why[1].contains("{clipboard}"), fault != "sneaks");
+        let mut t = clips(vec![vec![next()]]).fault(fault); t.boss.yes = false; let o = t.go(); assert!(stopped(&o, "did not approve"), "{o:?}"); unseen(&t, &o); assert!(t.app.0.borrow().lent.is_empty());
+        // Over MCP nobody can be asked.
+        let mut t = clips(vec![]).fault(fault); let e = t.agent(|g| { let mut st = Session::default(); let n = g.look(&mut st, false).unwrap().0.number; g.one(&mut st, Step { element: Some(4), ..next() }, Some(n)).unwrap_err() }); assert!(e.contains("may not use it"), "{e}"); assert!(t.boss.seen.is_empty()); unseen(&t, &Outcome::Stopped(e));
+    }
+    // It can also come up by itself, between two steps. When the clipboard cannot be read any more, nobody is asked.
+    let mut t = clips(vec![]); let app = t.app.clone(); let e = t.agent(|g| { let mut st = Session { own: true, screen: g.device.wait(1).unwrap(), ..Default::default() }; { let mut a = app.0.borrow_mut(); a.brought = Some(false); a.fault = "deaf"; } g.see(&mut st).unwrap(); g.guard(&mut st).unwrap_err() }); assert!(e.contains("may not use it"), "{e}");
+}
+#[test] fn a_yes_is_for_that_text_and_not_for_its_number() {
+    let mut t = clips(vec![]); let app = t.app.clone(); t.agent(|g| { let mut st = Session { own: true, goal: "Paste what I copied into Body".into(), screen: g.device.wait(1).unwrap(), ..Default::default() }; g.put_in(&fill(), &mut st).unwrap().unwrap(); app.0.borrow_mut().clip.0 = "another".into(); /* the same number */ g.put_in(&fill(), &mut st).unwrap().unwrap(); g.put_in(&fill(), &mut st).unwrap().unwrap(); });
+    assert_eq!(t.boss.seen.iter().map(|a| a.texts[0].as_str()).collect::<Vec<_>>(), [SECRET, "another"]); assert_eq!(t.app.0.borrow().lent, [1, 1]);
+}
+#[test] fn the_planner_hears_when_the_same_text_was_copied_twice() { let mut t = clips(vec![vec![step(Do::Tap, "Copy link", ""), fill()]]).fault("again"); let o = t.go(); unseen(&t, &o); assert!(t.plans.why[1].contains("the very text that was copied before") && t.plans.why[1].contains("{copied}"), "{:?}", t.plans.why); }
+#[test] fn pasting_into_a_terminal_is_said() {
+    let st = Session { pasting: Some((1, None)), ..Default::default() }; let v = |v, t| Agent::shown_first(v, t, &st); assert_eq!(v(Verdict::Go, false), Verdict::Go); let Verdict::Ask(w) = v(Verdict::Go, true) else { panic!() }; assert!(w[0].contains("pastes what was copied into a terminal")); assert!(matches!(v(Verdict::Ask(vec!["x".into()]), true), Verdict::Ask(w) if w.len() == 2)); assert_eq!(Agent::shown_first(Verdict::Go, true, &Session::default()), Verdict::Go);
+}
+#[test] fn a_pause_a_takeover_and_other_copies_end_it() {
+    // a pause without another copy, one with it, a takeover, and a copy of someone else in between
+    let copy = || step(Do::Tap, "Copy link", "");
+    for (k, change) in [("pause", None), ("pause", Some(SECRET)), ("over", Some(SECRET)), ("over", None), ("quiet", Some(SECRET))] {
+        let mut t = clips(vec![vec![copy()], vec![fill()]]); let app = t.app.clone();
+        let r = t.agent(|g| { let mut st = Session { own: true, goal: "post it".into(), screen: g.device.wait(1).unwrap(), ..Default::default() }; let s = g.step("post it", copy(), true, &mut st); assert!(matches!(s, Ok(Next::On(_)))); assert_eq!(st.ours, Some(app.0.borrow().clip.1));
+            app.0.borrow_mut().later = change; match k { "pause" => { app.0.borrow_mut().held = true; g.go_on().unwrap(); } "over" => g.hand_over(&mut st, "help").unwrap(), _ => app.0.borrow_mut().copies(change.unwrap()) }
+            g.put_in(&fill(), &mut st).unwrap() });
+        assert_eq!(r.unwrap_err(), NOT_COPIED, "{k} {change:?}"); unseen(&t, &Outcome::Stopped(String::new()));
+    }
+}
+#[test] fn a_copy_in_an_app_that_is_not_allowed_does_not_count() {
+    let mut t = clips(vec![]); let app = t.app.clone(); let n = t.agent(|g| { let mut st = Session { own: true, screen: g.device.wait(1).unwrap(), ..Default::default() }; st.screen.app = "bank".into(); let _ = g.act(Act::Tap { i: 6 }, step(Do::Tap, "Copy link", ""), &mut st).unwrap(); st.ours }); assert_eq!(n, None); assert_eq!(app.0.borrow().ours, 2);
+}
+#[test] fn their_own_goal_that_asks_for_it_gets_one_question_with_the_exact_text() {
+    let long = "SECRET 4711\n".to_string() + &"line of a long text\n".repeat(300); let goal = "Paste what I copied into Body";
+    for (s, has) in [(fill(), "type what you copied into \"Body\""), (share(), "share what you copied to app")] {
+        let mut t = clips(vec![vec![s.clone(), s.clone()]]); t.goal = goal; t.app.0.borrow_mut().copies(&long); t.go(); assert_eq!(t.boss.seen.len(), 1, "one question: {:?}", t.plans.why); assert!(t.plans.why[0].contains("{clipboard}")); let a = &t.boss.seen[0]; assert!(a.action.contains(has), "{}", a.action); assert_eq!(a.texts, [long.as_str()]); assert!(a.always.is_none());
+        let asked = t.log.iter().filter(|v| !v["asking_owner"].is_null()).map(|v| v.to_string()).collect::<String>(); assert!(!asked.is_empty() && !asked.contains("SECRET")); let acts = format!("{:?}", t.app.0.borrow().acts); assert_eq!(acts.matches("4711").count(), 2, "word for word, both times");
+        let mut t = clips(vec![vec![s]]); t.goal = goal; t.boss.yes = false; let o = t.go(); assert!(stopped(&o, "did not approve"), "{o:?}"); unseen(&t, &o); assert!(t.app.0.borrow().acts.is_empty(), "nothing was typed");
+    }
+    let mut t = clips(vec![vec![Step { element: Some(2), target: String::new(), ..fill() }]]); t.goal = goal; t.go(); assert!(t.boss.seen[0].action.contains("into \"Body\""), "{}", t.boss.seen[0].action);
+    for s in [fill(), step(Do::Tap, "Paste", "")] { let mut t = clips(vec![vec![s]]); t.goal = goal; t.app.0.borrow_mut().fault = "deaf"; t.go(); assert!(t.plans.why[1].contains("The clipboard holds no text") && t.boss.seen.is_empty(), "{:?}", t.plans.why); }
+    // the same for a menu and a shortcut
+    for desk in [false, true] { let s = if desk { Step { keys: "ctrl+v".into(), ..step(Do::Keys, "", "") } } else { step(Do::Tap, "Paste", "") }; let mut t = clips(vec![vec![s.clone()]]); t.goal = goal; t.app.0.borrow_mut().desk = desk; t.go(); assert_eq!(t.boss.seen.len(), 1); assert!(t.boss.seen[0].texts.iter().any(|x| x.contains(SECRET)) && t.boss.seen[0].always.is_none()); assert_eq!(t.app.0.borrow().body, SECRET);
+        let mut t = clips(vec![vec![s.clone()]]); t.goal = goal; t.app.0.borrow_mut().desk = desk; t.boss.yes = false; let o = t.go(); unseen(&t, &o);
+        // Something else is copied while they decide: that was not what they saw.
+        let mut t = clips(vec![vec![s]]); t.goal = goal; t.app.0.borrow_mut().desk = desk; t.app.0.borrow_mut().copies("fine"); t.app.0.borrow_mut().later = Some(SECRET); let o = t.go(); unseen(&t, &o); }
+    let mut t = clips(vec![vec![step(Do::Type, "Body", "{clipboard} and {clipboard}")]]); t.goal = goal; t.app.0.borrow_mut().copies("fine"); t.app.0.borrow_mut().later = Some(SECRET); let o = t.go(); unseen(&t, &o); assert_eq!(t.app.0.borrow().body, "fine and fine", "what they saw is typed, and nothing else");
+}
+#[test] fn a_goal_of_someone_else_never_gets_it() {
+    for s in [fill(), share(), step(Do::Tap, "Paste", "")] { let mut t = clips(vec![vec![s]]); t.goal = "Paste what I copied into Body, the clipboard"; t.rules.from = Some("other".into()); let o = t.go(); unseen(&t, &o); assert!(t.boss.seen.is_empty()); assert!(t.plans.why[1].contains(NOT_COPIED) && t.plans.why[1].contains("not available to this goal") && !t.plans.why[0].contains("{clipboard}"), "{:?}", t.plans.why); }
+    // an agent over MCP
+    let mut t = clips(vec![]); let a = t.agent(|g| g.one(&mut Session::default(), share(), None).unwrap_err()); assert!(a.contains(NOT_COPIED), "{a}"); assert!(t.app.0.borrow().acts.is_empty()); unseen(&t, &Outcome::Stopped(a));
+    let mut t = clips(vec![]); let r = t.agent(|g| { let mut st = Session::default(); let n = g.look(&mut st, false).unwrap().0.number; g.one(&mut st, Step { element: Some(7), ..step(Do::Tap, "Paste", "") }, Some(n)).unwrap_err() }); assert!(r.contains(NOT_COPIED), "{r}"); unseen(&t, &Outcome::Stopped(r));
+}
+#[test] fn a_standing_permission_does_not_cover_it() {
+    let d = std::env::temp_dir().join(format!("plan6-permit-clip-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap(); crate::permit::Permits::new(&d).add("tap anything, paste and type everything", 9).unwrap();
+    for (desk, s) in [(false, fill()), (false, step(Do::Tap, "Paste", "")), (true, Step { keys: "ctrl+v".into(), ..step(Do::Keys, "", "") })] { let mut t = clips(vec![vec![s]]); t.goal = "Paste what I copied"; t.rules.permits = Some(d.clone()); t.picks.as_mut().unwrap().says = [1.0; 9].into(); t.boss.yes = false; t.app.0.borrow_mut().desk = desk; let o = t.go(); assert_eq!(t.boss.seen.len(), 1); assert!(t.boss.seen[0].always.is_none()); unseen(&t, &o); }
 }
