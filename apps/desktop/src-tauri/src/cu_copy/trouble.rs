@@ -13,7 +13,9 @@ const COMPUTER_FULL: &str =
     "This computer's disk is full: less than 100 MB is free. Make space on it and try once more.";
 const STOOD_STILL: &str = "Nothing moved for 5 minutes, so copying was ended. What has arrived stays. The next copy may compare all files first, which takes longer.";
 const CUT: &str = "A file from the phone did not arrive whole here. The next copy brings it once more, with \"(phone)\" in its name.";
-const CUT_THERE: &str = "A file on the phone is not whole, although it looks so. That happens when the phone was full. Restart the phone and copy once more; the file here stays.";
+const NO_SIGN: &str = "The phone did not say for 30 minutes whether the copy goes on, so it was ended. What has arrived stays. The next copy may compare all files first, which takes longer.";
+/// Of a file that only the memory of the phone still has all of, not its disk, or that has holes. After its name.
+pub(super) const DOUBTFUL: &str = "the phone may not have all of it. Restart the phone. If this comes back, delete or move the file on the phone";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Trouble {
@@ -27,8 +29,8 @@ pub enum Trouble {
     StoodStill,
     /// A file here is shorter than on the phone.
     Cut,
-    /// Only the memory of the phone still has all of a file, not its disk.
-    CutThere,
+    /// Nor did the phone say whether it goes on.
+    NoSign,
 }
 
 impl Trouble {
@@ -42,7 +44,7 @@ impl Trouble {
             Self::ComputerFull => COMPUTER_FULL,
             Self::StoodStill => STOOD_STILL,
             Self::Cut => CUT,
-            Self::CutThere => CUT_THERE,
+            Self::NoSign => NO_SIGN,
         }
     }
 }
@@ -91,7 +93,8 @@ pub(crate) fn trouble(said: &str) -> Option<Trouble> {
 
 /// The file that was left out, and why, unless the program says that in plain words of its own.
 pub(crate) fn odd_reason(said: &str) -> Option<(&str, &str)> {
-    const PLAIN: [&str; 5] = [
+    const PLAIN: [&str; 6] = [
+        DOUBTFUL,
         "its name does not work on every system",
         "there is a link or folder in its place here",
         "it did not arrive whole, or changed meanwhile",

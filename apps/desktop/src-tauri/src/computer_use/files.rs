@@ -165,8 +165,9 @@ impl CuReports {
     }
 }
 
-/// `copied` is what a copy did, or why it failed, and nothing while it goes on.
-fn event(copied: Option<&Result<Copied, String>>) -> Value {
+/// `copied` is what a copy did, or why it failed, and nothing while it goes on. `may_return`: files that were deleted on
+/// one side may come back once.
+fn event(copied: Option<&Result<Copied, String>>, may_return: bool) -> Value {
     let (state, detail) = match copied {
         None => ("copying", ""),
         Some(Ok(_)) => ("done", ""),
@@ -180,12 +181,12 @@ fn event(copied: Option<&Result<Copied, String>>) -> Value {
         skipped,
     } = copied.and_then(|c| c.as_ref().ok()).unwrap_or(&nothing);
     json!({ "t": "files", "state": state, "at": now_ms(), "to_phone": to_phone, "from_phone": from_phone,
-        "kept_both": kept_both, "skipped": skipped, "detail": detail })
+        "kept_both": kept_both, "skipped": skipped, "detail": detail, "may_return": may_return })
 }
 
 /// Takes back the last word about the copies: it is about a folder that is not shared any more.
 fn no_files() -> Value {
-    let mut ev = event(None);
+    let mut ev = event(None, false);
     ev["state"] = json!("none");
     ev
 }
@@ -237,7 +238,7 @@ impl Folders {
     /// Copies the shared folder if there is one, and tells the windows. No name and no path goes into the log.
     fn copy(&self, reports: &CuReports, turn: &Turn) {
         let say = |copied: Option<&Result<Copied, String>>| {
-            let ev = event(copied);
+            let ev = event(copied, turn.has_forgotten());
             reports.say_files(&ev);
             self.files.tell(&ev);
         };
@@ -724,7 +725,7 @@ pub(crate) mod tests {
         assert_eq!(
             copied,
             json!({ "t": "files", "state": "done", "at": 0, "to_phone": 1, "from_phone": 0, "kept_both": 0,
-                "skipped": ["Unstuck/b: it could not be copied"], "detail": "" })
+                "skipped": ["Unstuck/b: it could not be copied"], "detail": "", "may_return": false })
         );
         assert_eq!(rig.wait_state("agent")["goal"], "models");
         rig.wait("result");
@@ -1277,7 +1278,7 @@ pub(crate) mod tests {
             Trouble::ComputerFull,
             Trouble::StoodStill,
             Trouble::Cut,
-            Trouble::CutThere,
+            Trouble::NoSign,
         ] {
             // It must be true, and helps nobody without a way out.
             assert!(!why.text().contains("The rest is copied"));

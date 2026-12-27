@@ -24,6 +24,7 @@ const files = (state: string, more: Args = {}) => ({
   to_phone: 0,
   from_phone: 0,
   kept_both: 0,
+  may_return: false,
   skipped: [],
   detail: '',
   ...more,
@@ -181,6 +182,7 @@ async function write(selector: string, value: string) {
 const NAME = 'input[aria-label="Folder on the phone"]';
 const COPIES = 'Files are copied before and after each goal. Nothing is deleted. Up to 500 MB each.';
 const READERS = 'Every app on the phone that may read its storage can read these files.';
+const MAY_RETURN = 'Files you deleted on one side may come back once.';
 const QUESTION =
   'The agent may choose photos and videos from your media folders. When a goal needs one, small versions of the newest 100, with their names and dates, are sent to Cloudflare. So are larger versions of those that could fit, and of a video several moments. The name, the date and a description of what is chosen are sent to Cloudflare and TypeSafe. If there are no photos or videos, the path of the folder is sent to Cloudflare. Your files are only read. Cloudflare and TypeSafe are the model services by default; Settings shows yours.';
 
@@ -188,6 +190,8 @@ describe('Storage of a phone', () => {
   it('says in the guide what is sent, in the same words', () => {
     const guide = readFileSync('../../docs/computer-use.md', 'utf8');
     expect(guide).toContain(QUESTION);
+    expect(guide).toContain('the phone may not have all of it');
+    expect(guide).toContain('may come back once');
   });
 
   it('is there for a phone, with both parts off, and not for this computer', async () => {
@@ -331,6 +335,11 @@ describe('Storage of a phone', () => {
     }
     await app.emit(files('done', { at, kept_both: 1 }));
     expect(sharedPart().textContent).toContain('1 file had changed on both sides. Both versions were kept.');
+    expect(container.textContent).not.toContain(MAY_RETURN);
+    await app.emit(files('failed', { at, may_return: true }));
+    expect(sharedPart().textContent).toContain(MAY_RETURN);
+    await app.emit(files('done', { at, may_return: true }));
+    expect(sharedPart().textContent).toContain(MAY_RETURN);
     await app.emit(files('done', { at, kept_both: 2 }));
     expect(sharedPart().textContent).toContain('2 files had changed on both sides. Both versions were kept.');
     // The app can be open for days.
@@ -817,6 +826,7 @@ describe('Events about files', () => {
       files('done', { to_phone: null }),
       files('done', { from_phone: null }),
       files('done', { kept_both: null }),
+      files('done', { may_return: 'yes' }),
       files('done', { skipped: [1] }),
       files('done', { skipped: 'x' }),
       files('failed', { detail: null }),

@@ -32,6 +32,8 @@ export interface FilesState {
   from_phone: number;
   /** Files that had changed on both sides. */
   kept_both: number;
+  /** Files that were deleted on one side may come back, since it was forgotten that they were there. */
+  may_return: boolean;
   /** Which files were left out, and why. After 100 of them the last one is "and N more". */
   skipped: string[];
   /** Why it failed. Can hold a path, so it is only for the person. */
@@ -241,7 +243,8 @@ function isFilesEvent(v: unknown): v is CuFilesEvent {
     [e.at, e.to_phone, e.from_phone, e.kept_both].every((n) => typeof n === 'number') &&
     Array.isArray(e.skipped) &&
     e.skipped.every((name) => typeof name === 'string') &&
-    typeof e.detail === 'string'
+    typeof e.detail === 'string' &&
+    typeof e.may_return === 'boolean'
   );
 }
 
