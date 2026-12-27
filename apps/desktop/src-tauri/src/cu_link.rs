@@ -1081,7 +1081,7 @@ pub(crate) mod tests {
                 &json!({ "t": "cu_open", "sessionId": session, "deviceId": device, "kind": kind, "name": "x" }),
             );
         }
-        // As when the drive of the folder is not connected.
+        // No text of an engine that did not start leaves either, whatever is in it.
         engines.not_started(&app, DEVICE, "Phone", "/secret-folder is not there");
         sidecar_said(
             &app,

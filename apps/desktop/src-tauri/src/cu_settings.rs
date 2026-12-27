@@ -19,6 +19,8 @@ use crate::secrets::{is_model_key_name, SecretsState, MODEL_KEY_NAME_RULE};
 use crate::sidecar::QUIT_TIMEOUT;
 
 const SETTINGS_FILE: &str = "computer-use.json";
+/// In the folder of each engine.
+const ENGINE_FILE: &str = "plan6.toml";
 /// Counts the texts on the page that say what is sent to the model services, for this computer and for phones. Make it
 /// one more when something new is sent: everybody is then asked once more before the next goal.
 pub(crate) const CONSENT_VERSION: u64 = 2;
@@ -331,7 +333,6 @@ pub(crate) enum Target<'a> {
 
 /// Writes `copy.toml`, for the program that copies the shared folder, and returns where it is. `None` when nothing is
 /// shared.
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing copies yet"))]
 pub(crate) fn write_copy_settings(
     settings: &CuSettings,
     engine_dir: &Path,
@@ -360,6 +361,34 @@ pub(crate) fn write_copy_settings(
     Ok(Some(file))
 }
 
+/// The media folders in the `plan6.toml` of a device. `None` when it cannot be read.
+pub(crate) fn engine_media(engine_dir: &Path) -> Option<Vec<PathBuf>> {
+    let raw = std::fs::read_to_string(engine_dir.join(ENGINE_FILE)).ok()?;
+    let read: toml::Table = raw.parse().ok()?;
+    let Some(files) = read.get("files") else {
+        return Some(Vec::new());
+    };
+    let from = files.get("from")?.as_array()?.iter();
+    from.map(|folder| folder.as_str().map(PathBuf::from))
+        .collect()
+}
+
+/// For `work` that writes `plan6.toml` for an engine that then may not be started again. When it fails, the file is put
+/// back, so that it says what the engine that goes on has read.
+pub(crate) fn or_put_back<T>(
+    engine_dir: &Path,
+    work: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let file = engine_dir.join(ENGINE_FILE);
+    let before = std::fs::read(&file).ok();
+    work().inspect_err(|_| {
+        let _ = match before {
+            Some(before) => std::fs::write(&file, before),
+            None => std::fs::remove_file(&file),
+        };
+    })
+}
+
 /// Writes `plan6.toml` in the folder of a device and returns where it is.
 pub(crate) fn write_engine_settings(
     settings: &CuSettings,
@@ -374,7 +403,7 @@ pub(crate) fn write_engine_settings(
         newest: Some(NEWEST),
         ..EngineFiles::default()
     });
-    let file = engine_dir.join("plan6.toml");
+    let file = engine_dir.join(ENGINE_FILE);
     write_settings(&file, settings, &runs_dir(engine_dir), target, files)?;
     Ok(file)
 }

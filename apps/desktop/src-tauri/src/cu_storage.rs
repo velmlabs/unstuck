@@ -72,22 +72,34 @@ impl Deref for Checked {
 }
 
 impl Storage {
-    /// Checks all folders that are in use. Makes none, and says which one is gone. Not for the main thread.
-    pub fn check(&self, places: &Places) -> Result<Checked, String> {
-        let mut checked = self.clone();
-        if let Some(shared) = checked.shared.as_mut().filter(|shared| shared.on) {
-            check_phone_folder(&shared.on_phone)?;
-            shared.parent = check_there(&shared.parent, places)?;
-            // The engine is told the parent and the name, so what is in between may lead nowhere else.
-            let here = shared.here();
-            if parts_here(&check_folder(&here, places)?) != parts_here(&here) {
-                return Err(MOVED.into());
-            }
+    /// The shared folder, for the copy; nothing while it is off. `others` are those of the other phones. Not for the main
+    /// thread.
+    pub fn check_shared(&self, places: &Places, others: &[Shared]) -> Result<Checked, String> {
+        let Some(mut shared) = self.shared.clone().filter(|shared| shared.on) else {
+            return Ok(Checked::default());
+        };
+        check_phone_folder(&shared.on_phone)?;
+        shared.parent = check_there(&shared.parent, places)?;
+        // The engine is told the parent and the name, so what is in between may lead nowhere else.
+        let here = shared.here();
+        if parts_here(&check_folder(&here, places)?) != parts_here(&here) {
+            return Err(MOVED.into());
         }
-        for folder in &mut checked.media {
-            *folder = check_there(folder, places)?;
-        }
-        Ok(Checked(checked))
+        check_not_shared_twice(&shared, others)?;
+        Ok(Checked(Storage {
+            shared: Some(shared),
+            media: Vec::new(),
+        }))
+    }
+
+    /// The media folders that can be used now. The others are left out, so that one drive that is not connected does not
+    /// stop the agent: `check_there` says what is wrong with them. Not for the main thread.
+    pub fn usable_media(&self, places: &Places) -> Checked {
+        let media = self.media.iter();
+        Checked(Storage {
+            shared: None,
+            media: media.flat_map(|f| check_there(f, places)).collect(),
+        })
     }
 }
 
@@ -104,7 +116,7 @@ pub fn make_default(shared: &Shared, places: &Places) -> Result<(), String> {
 }
 
 /// `check_folder` for one that has to be there.
-fn check_there(folder: &Path, places: &Places) -> Result<PathBuf, String> {
+pub fn check_there(folder: &Path, places: &Places) -> Result<PathBuf, String> {
     match fs::metadata(folder) {
         Err(e) if e.kind() != ErrorKind::PermissionDenied => Err(format!(
             "The folder {} is not there. Is its drive connected?",
@@ -406,7 +418,8 @@ pub fn cloud_of(folder: &Path, places: &Places) -> Option<String> {
 
 /// Never the name of the account, which is part of some of the folders' names. On paths from `parts`.
 fn cloud_name(folder: &[String], home: &[String], system: System) -> Option<&'static str> {
-    let names = folder.strip_prefix(home).unwrap_or_default();
+    let in_home = folder.strip_prefix(home);
+    let names = in_home.unwrap_or_default();
     let at = |level: usize| names.get(level).map_or("", String::as_str);
     if system == System::Mac && at(0) == "library" {
         return match at(1) {
@@ -420,9 +433,12 @@ fn cloud_name(folder: &[String], home: &[String], system: System) -> Option<&'st
             _ => None,
         };
     }
-    // The first part can be a server with the name of what it shares.
-    let (drive, names) = folder.split_first()?;
-    let share = drive.rsplit('\\').next();
+    // What is above the home folder says nothing, such as the name of the person. Elsewhere the first part can be a
+    // server with the name of what it shares.
+    let (share, names) = match in_home {
+        Some(names) => (None, names),
+        None => (folder[0].rsplit('\\').next(), &folder[1..]),
+    };
     let mut names = share.into_iter().chain(names.iter().map(String::as_str));
     names.find_map(|name| match without_capitals(name).as_str() {
         "dropbox" => Some("Dropbox"),
@@ -1232,6 +1248,15 @@ mod tests {
         }
         let elsewhere = named("/mnt/Dropbox/x", "/home/me", System::Linux);
         assert_eq!(elsewhere, Some("Dropbox"));
+        // The name of a person says nothing.
+        for (folder, name) in [
+            ("/home/dropbox", None),
+            ("/home/dropbox/Pictures", None),
+            ("/home/dropbox/OneDrive/x", Some("OneDrive")),
+            ("/mnt/Dropbox/x", Some("Dropbox")),
+        ] {
+            assert_eq!(named(folder, "/home/dropbox", System::Linux), name);
+        }
         let not_a_mac = "/home/me/Library/CloudStorage/x";
         assert_eq!(named(not_a_mac, "/home/me", System::Linux), None);
     }
@@ -1876,9 +1901,24 @@ mod tests {
         format!("The folder {folder} is not there. Is its drive connected?")
     }
 
-    fn checked(computer: &Computer, storage: &Storage) -> Result<Storage, String> {
-        let checked = storage.check(&computer.places);
-        checked.map(|checked| Storage::clone(&checked))
+    fn sharing(computer: &Computer, shared: &Shared) -> Result<Option<Shared>, String> {
+        let storage = Storage {
+            shared: Some(shared.clone()),
+            media: vec!["/not looked at".into()],
+        };
+        let checked = storage.check_shared(&computer.places, &[])?;
+        assert!(checked.media.is_empty());
+        Ok(checked.shared.clone())
+    }
+
+    fn usable(computer: &Computer, media: &[&Path]) -> Vec<PathBuf> {
+        let storage = Storage {
+            shared: Some(shared(Path::new("/not looked at"), "x")),
+            media: media.iter().map(|folder| folder.to_path_buf()).collect(),
+        };
+        let checked = storage.usable_media(&computer.places);
+        assert!(checked.shared.is_none());
+        checked.media.clone()
     }
 
     #[test]
@@ -1886,16 +1926,14 @@ mod tests {
         let computer = Computer::new("missing");
         let there = computer.home("Pictures");
         let missing = computer.root.join("drive/Photos");
-        let sharing = Storage {
-            shared: Some(shared(&missing, "Unstuck")),
-            media: vec![there.clone()],
-        };
-        assert_eq!(checked(&computer, &sharing), Err(gone(&missing)));
-        let choosing = Storage {
-            shared: None,
-            media: vec![there.clone(), missing.clone()],
-        };
-        assert_eq!(checked(&computer, &choosing), Err(gone(&missing)));
+        let chosen = shared(&missing, "Unstuck");
+        assert_eq!(sharing(&computer, &chosen), Err(gone(&missing)));
+        assert_eq!(
+            usable(&computer, &[&missing, &there]),
+            std::slice::from_ref(&there)
+        );
+        let said = check_there(&missing, &computer.places);
+        assert_eq!(said, Err(gone(&missing)));
         // Chosen by the person, so turning it on does not make it either.
         assert_eq!(
             make_default(&shared(&missing, "x"), &computer.places),
@@ -1904,38 +1942,30 @@ mod tests {
         assert!(!computer.root.join("drive").exists());
 
         // The engine makes the one inside.
-        let fine = Storage {
-            shared: Some(shared(&there, "DCIM/Camera")),
-            media: vec![],
-        };
-        assert_eq!(checked(&computer, &fine), Ok(fine));
+        let fine = shared(&there, "DCIM/Camera");
+        assert_eq!(sharing(&computer, &fine), Ok(Some(fine)));
         assert!(!there.join("DCIM").exists());
         // While it is off it is not used.
-        let mut off = shared(&missing, "Unstuck");
-        off.on = false;
-        let off = Storage {
-            shared: Some(off),
-            media: vec![],
+        let off = Shared {
+            on: false,
+            ..chosen
         };
-        assert_eq!(checked(&computer, &off), Ok(off));
+        assert_eq!(sharing(&computer, &off), Ok(None));
     }
 
     #[test]
     fn the_folder_that_is_offered_first_is_made_when_sharing_is_turned_on() {
         let computer = Computer::new("first");
         let offered = default_shared(&computer.places.home, "Pixel 7");
-        let on = Storage {
-            shared: Some(Shared {
-                on: true,
-                ..offered.clone()
-            }),
-            media: vec![],
+        let on = Shared {
+            on: true,
+            ..offered.clone()
         };
-        assert_eq!(checked(&computer, &on), Err(gone(&offered.parent)));
+        assert_eq!(sharing(&computer, &on), Err(gone(&offered.parent)));
         assert!(!offered.parent.exists());
         make_default(&offered, &computer.places).unwrap();
         assert!(offered.parent.is_dir());
-        assert_eq!(checked(&computer, &on), Ok(on));
+        assert_eq!(sharing(&computer, &on), Ok(Some(on)));
         // Again does no harm.
         make_default(&offered, &computer.places).unwrap();
     }
@@ -1956,28 +1986,48 @@ mod tests {
     fn every_folder_in_use_is_checked() {
         let computer = Computer::new("every");
         let (pictures, ssh) = (computer.home("Pictures"), computer.home(".ssh"));
-        let of = |shared: Option<Shared>, media: &[&PathBuf]| Storage {
-            shared,
-            media: media.iter().map(|folder| folder.to_path_buf()).collect(),
-        };
-        let keys = Err(KEYS.to_string());
-        let none = of(None, &[]);
-        assert_eq!(checked(&computer, &none), Ok(none));
-        let second = of(None, &[&pictures, &ssh]);
-        assert_eq!(checked(&computer, &second), keys);
-        let hidden = of(Some(shared(&ssh, "Unstuck")), &[]);
-        assert_eq!(checked(&computer, &hidden), keys);
-        let home = of(Some(shared(&computer.places.home, "Unstuck")), &[]);
-        assert_eq!(checked(&computer, &home), Err(HOLDS_MORE.into()));
-        // As a changed file could have it.
-        for name in ["Android", "../../.ssh", ""] {
-            let odd = of(Some(shared(&pictures, name)), &[]);
-            assert_eq!(checked(&computer, &odd), Err(PHONE_FOLDER.into()));
-        }
         let file = pictures.join("cat.jpg");
         fs::write(&file, "cat").unwrap();
-        let file = of(None, &[&file]);
-        assert_eq!(checked(&computer, &file), Err(NO_FOLDER.into()));
+        assert_eq!(usable(&computer, &[]), Vec::<PathBuf>::new());
+        let media: [&Path; 4] = [&ssh, &pictures, &file, &computer.places.home];
+        assert_eq!(usable(&computer, &media), std::slice::from_ref(&pictures));
+        for (parent, on_phone, error) in [
+            (&ssh, "Unstuck", KEYS),
+            (&computer.places.home, "Unstuck", HOLDS_MORE),
+            (&file, "Unstuck", NO_FOLDER),
+            // As a changed file could have it.
+            (&pictures, "Android", PHONE_FOLDER),
+            (&pictures, "../../.ssh", PHONE_FOLDER),
+            (&pictures, "", PHONE_FOLDER),
+        ] {
+            let checked = sharing(&computer, &shared(parent, on_phone));
+            assert_eq!(checked, Err(error.into()));
+        }
+    }
+
+    #[test]
+    fn a_folder_that_another_phone_has_by_now_is_not_shared() {
+        let computer = Computer::new("both");
+        let storage = Storage {
+            shared: Some(shared(&computer.home("Pictures"), "Unstuck")),
+            media: vec![],
+        };
+        let check = |other: &Shared| {
+            let checked = storage.check_shared(&computer.places, std::slice::from_ref(other));
+            checked.map(|_| ())
+        };
+        let elsewhere = shared(&computer.home("elsewhere"), "Unstuck");
+        assert_eq!(check(&elsewhere), Ok(()));
+        #[cfg(unix)]
+        {
+            fs::remove_dir(&elsewhere.parent).unwrap();
+            let pictures = computer.places.home.join("Pictures");
+            std::os::unix::fs::symlink(pictures, &elsewhere.parent).unwrap();
+            assert_eq!(check(&elsewhere), Err(TWICE.into()));
+        }
+        let mut same = storage.shared.clone().unwrap();
+        same.on = false;
+        assert_eq!(check(&same), Err(TWICE.into()));
     }
 
     #[cfg(unix)]
@@ -1988,24 +2038,22 @@ mod tests {
         let (real, ssh) = (computer.home("real"), computer.home(".ssh"));
         let link = computer.places.home.join("link");
         symlink(&real, &link).unwrap();
-        let storage = |parent: &Path, media: &Path| Storage {
-            shared: Some(shared(parent, "a/b")),
-            media: vec![media.to_path_buf()],
-        };
-        let used = checked(&computer, &storage(&link, &link));
-        assert_eq!(used, Ok(storage(&real, &real)));
+        assert_eq!(usable(&computer, &[&link]), std::slice::from_ref(&real));
+        let used = sharing(&computer, &shared(&link, "a/b"));
+        assert_eq!(used, Ok(Some(shared(&real, "a/b"))));
 
         // The folder with the name on the phone is a link itself. The engine is told only the one that holds it.
         let elsewhere = computer.home("elsewhere");
         for (target, error) in [(&ssh, KEYS), (&elsewhere, MOVED)] {
             symlink(target, real.join("a")).unwrap();
-            let used = checked(&computer, &storage(&real, &elsewhere));
+            let used = sharing(&computer, &shared(&real, "a/b"));
             assert_eq!(used, Err(error.into()));
             fs::remove_file(real.join("a")).unwrap();
         }
         // Its drive is not connected.
         fs::remove_dir(&real).unwrap();
-        let used = checked(&computer, &storage(&elsewhere, &link));
-        assert_eq!(used, Err(gone(&link)));
+        assert_eq!(usable(&computer, &[&link, &elsewhere]), [elsewhere]);
+        let said = check_there(&link, &computer.places);
+        assert_eq!(said, Err(gone(&link)));
     }
 }

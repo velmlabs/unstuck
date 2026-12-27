@@ -19,9 +19,12 @@ export interface CuDevice {
 
 export interface CuStorage {
   /** `here` is the full path of the folder that is the same as `on_phone`. */
-  shared: { on: boolean; here: string; on_phone: string; cloud: string | null } | null;
-  /** `cloud` is the name of the service that keeps the folder in step with its servers. */
-  media: { folder: string; cloud: string | null }[];
+  shared: { on: boolean; here: string; on_phone: string; cloud: string | null; problem: string | null } | null;
+  /**
+   * `cloud` is the name of the service that keeps the folder in step with its servers. `problem` says why the folder is
+   * not used now, such as when its drive is not connected.
+   */
+  media: { folder: string; cloud: string | null; problem: string | null }[];
 }
 
 /** The serial is only for `addPhone`: a phone that is added already comes without it. */

@@ -15,11 +15,11 @@ use crate::adb::{self, PhoneState};
 use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
 use crate::cu_link;
 use crate::cu_settings::{
-    self, alone_in_background, change_in_app, data_dir, engine_dir, find_file, installed_program,
-    keep_aside, no_goal, not_restarted, text, write_engine_settings, CuSettings, Target,
-    CONSENT_VERSION, NO_PROGRAM,
+    self, alone_in_background, change_in_app, data_dir, engine_dir, engine_media, find_file,
+    installed_program, keep_aside, no_goal, not_restarted, or_put_back, text, write_copy_settings,
+    write_engine_settings, CuSettings, Target, CONSENT_VERSION, NO_PROGRAM,
 };
-use crate::cu_storage::{cloud_of, Places, Storage};
+use crate::cu_storage::{check_there, cloud_of, Checked, Places, Shared, Storage};
 use crate::devices::clean_name;
 use crate::secrets::SecretsState;
 use crate::settings::write_atomic;
@@ -102,8 +102,35 @@ pub struct StorageView {
     pub media: Vec<MediaView>,
 }
 
+/// The folders of each phone, by its id.
+type Folders = Vec<(String, Storage)>;
+
+/// The shared folder of a phone, checked for the copy.
+fn shared_of(folders: &Folders, id: &str, places: &Places) -> Result<Checked, String> {
+    let (mine, others): (Vec<_>, Vec<_>) = folders.iter().partition(|(phone, _)| phone == id);
+    let others = others
+        .iter()
+        .filter_map(|(_, storage)| storage.shared.clone());
+    let others: Vec<Shared> = others.collect();
+    let (_, storage) = mine.first().ok_or(NO_DEVICE)?;
+    storage.check_shared(places, &others)
+}
+
+/// In the order of `folders`. A disk that does not answer can hold this up for long.
+fn look_at(folders: &Folders, places: &Places) -> Vec<StorageView> {
+    let views = folders.iter();
+    let views = views.map(|(id, storage)| {
+        StorageView::new(storage, places, || shared_of(folders, id, places).err())
+    });
+    views.collect()
+}
+
 impl StorageView {
-    fn new(storage: &Storage, places: &Places) -> Self {
+    fn new(
+        storage: &Storage,
+        places: &Places,
+        shared_problem: impl FnOnce() -> Option<String>,
+    ) -> Self {
         let text = |folder: &Path| folder.to_string_lossy().into_owned();
         Self {
             shared: storage.shared.as_ref().map(|shared| SharedView {
@@ -111,6 +138,7 @@ impl StorageView {
                 here: text(&shared.here()),
                 on_phone: shared.on_phone.clone(),
                 cloud: cloud_of(&shared.here(), places),
+                problem: shared_problem(),
             }),
             media: storage
                 .media
@@ -118,6 +146,7 @@ impl StorageView {
                 .map(|folder| MediaView {
                     folder: text(folder),
                     cloud: cloud_of(folder, places),
+                    problem: check_there(folder, places).err(),
                 })
                 .collect(),
         }
@@ -132,12 +161,16 @@ pub struct SharedView {
     pub on_phone: String,
     /// The service that keeps it in step with its servers.
     pub cloud: Option<String>,
+    /// Why it is not copied now, while it is on.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MediaView {
     pub folder: String,
     pub cloud: Option<String>,
+    /// Why the agent cannot choose from it now.
+    pub problem: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -188,7 +221,14 @@ impl Phones {
             complete: consent.is_some() && phones.is_some(),
         };
         for phone in phones.into_iter().flatten() {
-            match Phone::deserialize(phone) {
+            let read = Phone::deserialize(phone).or_else(|_| {
+                // Only the folders may be damaged. Without them the phone still works.
+                list.complete = false;
+                let mut phone = phone.clone();
+                phone.as_object_mut().and_then(|p| p.remove("storage"));
+                Phone::deserialize(phone)
+            });
+            match read {
                 Ok(phone)
                     if is_phone_id(&phone.settings.id)
                         && adb::is_serial(&phone.serial)
@@ -210,6 +250,12 @@ impl Phones {
         let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         write_atomic(&data_dir.join(PHONES_FILE), &raw)
             .map_err(|e| format!("The list of phones could not be saved: {e}"))
+    }
+
+    fn folders(&self) -> Folders {
+        let phones = self.phones.iter();
+        let folders = phones.map(|p| (p.settings.id.clone(), p.storage.clone()));
+        folders.collect()
     }
 
     fn has_agreed(&self) -> bool {
@@ -252,7 +298,7 @@ fn with_models(phone: &DeviceSettings, data_dir: &Path) -> CuSettings {
     }
 }
 
-fn places<R: Runtime>(app: &AppHandle<R>) -> Result<Places, String> {
+pub(crate) fn places<R: Runtime>(app: &AppHandle<R>) -> Result<Places, String> {
     Ok(Places {
         // Without one no folder is allowed, and phones without folders still work.
         home: app.path().home_dir().unwrap_or_default(),
@@ -260,16 +306,21 @@ fn places<R: Runtime>(app: &AppHandle<R>) -> Result<Places, String> {
     })
 }
 
-/// Before every goal and every copy: a folder can have become a link, or its drive may be gone. Not for the main
-/// thread. The answer can hold a path, so it is for the person only.
-#[cfg_attr(not(test), expect(dead_code, reason = "nothing copies yet"))]
-pub(crate) fn recheck(places: &Places, id: &str) -> Result<(), String> {
+/// Whether other media folders can be used now than those the engine of a phone has read, such as after a drive was
+/// connected, or when one has become a link to keys. Then its engine has to be started again before a goal, with
+/// `prepare_again`. Not for the main thread: a disk that does not answer can hold this up.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "nothing asks before a goal yet")
+)]
+pub(crate) fn media_changed(places: &Places, id: &str) -> Result<bool, String> {
     if id == HERE {
-        return Ok(());
+        return Ok(false);
     }
     let list = Phones::load(&places.app_data)?;
-    list.get(id).ok_or(NO_DEVICE)?.storage.check(places)?;
-    Ok(())
+    let usable = list.get(id).ok_or(NO_DEVICE)?.storage.usable_media(places);
+    let read = engine_media(&engine_dir(&places.app_data, id));
+    Ok(read.as_ref() != Some(&usable.media))
 }
 
 /// What a phone needs on this computer.
@@ -344,11 +395,6 @@ fn phone_spawn(
     keys: impl FnOnce() -> Vec<(String, String)>,
 ) -> Result<CuSpawn, String> {
     let data_dir = &places.app_data;
-    // The shared folder is for the copy. The agent can work without it, such as when its drive is not connected.
-    let media = Storage {
-        shared: None,
-        media: phone.storage.media.clone(),
-    };
     let file = write_engine_settings(
         &with_models(&phone.settings, data_dir),
         &engine_dir(data_dir, &phone.settings.id),
@@ -356,8 +402,43 @@ fn phone_spawn(
             serial: &phone.serial,
             driver: &tools.driver,
         },
-        &media.check(places)?,
+        &phone.storage.usable_media(places),
     )?;
+    spawn(phone, &file, "host", tools, path, keys())
+}
+
+/// Writes `copy.toml` and says how to start the program that copies the shared folder. `None` when nothing is shared.
+/// The error can hold a path, so it is for the person only.
+fn copy_spawn(
+    phones: &Phones,
+    id: &str,
+    places: &Places,
+    tools: Tools,
+    path: Option<OsString>,
+) -> Result<Option<CuSpawn>, String> {
+    let phone = phones.get(id).ok_or(NO_DEVICE)?;
+    let file = write_copy_settings(
+        &with_models(&phone.settings, &places.app_data),
+        &engine_dir(&places.app_data, id),
+        &Target::Phone {
+            serial: &phone.serial,
+            driver: &tools.driver,
+        },
+        &shared_of(&phones.folders(), id, places)?,
+    )?;
+    // It asks no model, so it gets no keys.
+    file.map(|file| spawn(phone, &file, "files", tools, path, vec![]))
+        .transpose()
+}
+
+fn spawn(
+    phone: &Phone,
+    file: &Path,
+    command: &str,
+    tools: Tools,
+    path: Option<OsString>,
+    env: Vec<(String, String)>,
+) -> Result<CuSpawn, String> {
     // The engine calls `adb` by its name.
     let folder = tools.adb.parent().map(PathBuf::from);
     let path = path.unwrap_or_default();
@@ -365,17 +446,15 @@ fn phone_spawn(
         .map_err(|_| "The folder of adb has a name that cannot be used.")?;
     Ok(CuSpawn {
         program: tools.program,
-        args: vec!["--config".into(), text(&file)?.into(), "host".into()],
-        env: keys(),
+        args: vec!["--config".into(), text(file)?.into(), command.into()],
+        env,
         path: Some(path),
         serial: Some(phone.serial.clone()),
     })
 }
 
-/// All devices, this computer first.
-fn list(places: &Places) -> Result<Vec<Device>, String> {
-    let data_dir = &places.app_data;
-    let here = cu_settings::load(data_dir);
+/// All devices, this computer first. `views` is from `look_at`.
+fn list(here: CuSettings, phones: Phones, views: Vec<StorageView>) -> Vec<Device> {
     let here = Device {
         kind: Kind::Here,
         settings: DeviceSettings {
@@ -388,13 +467,13 @@ fn list(places: &Places) -> Result<Vec<Device>, String> {
         },
         storage: None,
     };
-    let phones = Phones::load(data_dir)?.phones.into_iter();
-    let phones = phones.map(|phone| Device {
+    let phones = phones.phones.into_iter().zip(views);
+    let phones = phones.map(|(phone, storage)| Device {
         kind: Kind::Phone,
         settings: phone.settings,
-        storage: Some(StorageView::new(&phone.storage, places)),
+        storage: Some(storage),
     });
-    Ok(std::iter::once(here).chain(phones).collect())
+    std::iter::once(here).chain(phones).collect()
 }
 
 fn found(data_dir: &Path, adb: Option<&Path>) -> Result<FoundPhones, String> {
@@ -534,9 +613,12 @@ fn change_phone(
     no_goal(manager.goal_under_way())?;
     phone.settings = checked?;
     let phone = phone.clone();
-    let spawn = prepare(&phone)?;
-    no_goal(!manager.begin_restart())?;
-    list.save(data_dir).inspect_err(|_| manager.go_on())?;
+    let spawn = or_put_back(&engine_dir(data_dir, &next.id), || {
+        let spawn = prepare(&phone)?;
+        no_goal(!manager.begin_restart())?;
+        list.save(data_dir).inspect_err(|_| manager.go_on())?;
+        Ok(spawn)
+    })?;
     start(&phone, spawn);
     Ok(())
 }
@@ -675,11 +757,65 @@ pub(crate) fn start_phones<R: Runtime>(app: &AppHandle<R>, only: Option<&str>) {
     }
 }
 
+/// `prepare_in_app` for a phone in the list, after `media_changed`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "nothing asks before a goal yet")
+)]
+pub(crate) fn prepare_again<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<CuSpawn, String> {
+    let mut list = Phones::load(&data_dir(app)?)?;
+    prepare_in_app(app, list.get_mut(id)?)
+}
+
+/// `copy_spawn` with what this computer has.
+#[cfg_attr(not(test), expect(dead_code, reason = "nothing copies yet"))]
+pub(crate) fn prepare_copy<R: Runtime>(
+    app: &AppHandle<R>,
+    id: &str,
+) -> Result<Option<CuSpawn>, String> {
+    let places = places(app)?;
+    let list = Phones::load(&places.app_data)?;
+    let shared = list.get(id).ok_or(NO_DEVICE)?.storage.shared.as_ref();
+    if !shared.is_some_and(|shared| shared.on) {
+        return Ok(None);
+    }
+    let path = std::env::var_os("PATH");
+    copy_spawn(&list, id, &places, Tools::find(app)?, path)
+}
+
+/// `look` works without the lock, since it can take long: a change of a device does not wait for it. What changed
+/// meanwhile is read again.
+async fn list_in_app<R: Runtime>(
+    app: AppHandle<R>,
+    look: impl Fn(&Folders, &Places) -> Vec<StorageView> + Clone + Send + 'static,
+) -> Result<Vec<Device>, String> {
+    let read = || {
+        alone_in_background(app.clone(), |app| {
+            let data_dir = data_dir(app)?;
+            Ok((cu_settings::load(&data_dir), Phones::load(&data_dir)?))
+        })
+    };
+    let mut folders = read().await?.1.folders();
+    loop {
+        let (places, look) = (places(&app)?, look.clone());
+        let looking = tauri::async_runtime::spawn_blocking(move || {
+            let views = look(&folders, &places);
+            (folders, views)
+        });
+        let (seen, views) = looking.await.map_err(|e| e.to_string())?;
+        let (here, phones) = read().await?;
+        folders = phones.folders();
+        if folders == seen {
+            return Ok(list(here, phones, views));
+        }
+    }
+}
+
 // All commands here are for the main window only (capabilities/main.json).
 
 #[tauri::command]
 pub async fn cu_devices<R: Runtime>(app: AppHandle<R>) -> Result<Vec<Device>, String> {
-    alone_in_background(app, |app| list(&places(app)?)).await
+    list_in_app(app, look_at).await
 }
 
 #[tauri::command]
@@ -798,8 +934,6 @@ pub(crate) mod tests {
     use std::time::Duration;
     use tauri::async_runtime::block_on;
 
-    use crate::cu_settings::write_copy_settings;
-    use crate::cu_storage::Shared;
     use crate::test_app::TestApp;
 
     const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-plan6.mjs");
@@ -885,7 +1019,9 @@ pub(crate) mod tests {
         }
 
         fn list(&self) -> Result<Vec<Device>, String> {
-            list(&self.places())
+            let phones = Phones::load(&self.0)?;
+            let views = look_at(&phones.folders(), &self.places());
+            Ok(list(cu_settings::load(&self.0), phones, views))
         }
 
         fn add(&self, serial: &str, name: &str) -> Result<String, String> {
@@ -1628,15 +1764,29 @@ pub(crate) mod tests {
 
         /// As before a copy.
         fn write_copy(&self, id: &str) -> Result<Option<PathBuf>, String> {
-            let phone = self.phone(id);
-            let target = Target::Phone {
-                serial: &phone.serial,
-                driver: &self.0.join(DRIVER),
-            };
-            let storage = phone.storage.check(&self.places())?;
-            let settings = with_models(&phone.settings, &self.0);
-            write_copy_settings(&settings, &self.of(id), &target, &storage)
+            let phones = Phones::load(&self.0).unwrap();
+            let path = Some("/usr/bin".into());
+            let spawn = copy_spawn(&phones, id, &self.places(), self.tools(), path)?;
+            Ok(spawn.map(|spawn| {
+                let file = self.of(id).join("copy.toml");
+                assert_eq!(spawn.args, ["--config", file.to_str().unwrap(), "files"]);
+                // It asks no model.
+                assert!(spawn.env.is_empty());
+                assert_eq!(spawn.serial.as_deref(), Some("SERIAL1"));
+                let path: Vec<_> = std::env::split_paths(&spawn.path.unwrap()).collect();
+                assert_eq!(path, [self.0.join("sdk"), "/usr/bin".into()]);
+                file
+            }))
         }
+
+        fn prepare_again(&self, id: &str) {
+            self.prepare(&self.phone(id)).unwrap();
+        }
+    }
+
+    fn gone(folder: &Path) -> String {
+        let folder = folder.display();
+        format!("The folder {folder} is not there. Is its drive connected?")
     }
 
     #[test]
@@ -1668,8 +1818,8 @@ pub(crate) mod tests {
         let in_cloud = folder.home("OneDrive - Acme/Photos");
         let shown = || serde_json::to_value(folder.list().unwrap()).unwrap()[1]["storage"].clone();
         let here = parent.join("DCIM").join("Camera");
-        let plain = json!({ "folder": media, "cloud": null });
-        let shared = |here: &Path, cloud: Value, on: bool| json!({ "on": on, "here": here, "on_phone": "DCIM/Camera", "cloud": cloud });
+        let plain = json!({ "folder": media, "cloud": null, "problem": null });
+        let shared = |here: &Path, cloud: Value, on: bool| json!({ "on": on, "here": here, "on_phone": "DCIM/Camera", "cloud": cloud, "problem": null });
         assert_eq!(
             shown(),
             json!({ "shared": shared(&here, Value::Null, true), "media": [plain] })
@@ -1684,7 +1834,7 @@ pub(crate) mod tests {
         assert_eq!(
             shown(),
             json!({ "shared": shared(&here, json!("Dropbox"), false),
-                "media": [plain, { "folder": in_cloud, "cloud": "OneDrive" }] })
+                "media": [plain, { "folder": in_cloud, "cloud": "OneDrive", "problem": null }] })
         );
     }
 
@@ -1809,55 +1959,233 @@ pub(crate) mod tests {
     fn nothing_is_written_with_a_folder_that_is_gone() {
         let folder = Folder::agreed("gone");
         let (id, parent, media) = with_folders(&folder);
-        let engine = folder.of(&id).join("plan6.toml");
-        std::fs::remove_file(&engine).unwrap();
-        std::fs::remove_dir(&parent).unwrap();
-        let gone = |folder: &Path| {
-            let folder = folder.display();
-            format!("The folder {folder} is not there. Is its drive connected?")
-        };
-        assert_eq!(folder.write_copy(&id), Err(gone(&parent)));
-        assert!(!parent.exists() && !folder.of(&id).join("copy.toml").exists());
-        // The agent can work without it.
-        folder.prepare(&folder.phone(&id)).unwrap();
-        std::fs::remove_file(&engine).unwrap();
-
+        let there = folder.home("there");
+        let mut storage = folder.phone(&id).storage;
+        storage.media.push(there.clone());
+        save_storage(&folder.0, &id, storage);
         std::fs::remove_dir(&media).unwrap();
-        let prepared = folder.prepare(&folder.phone(&id)).map(|_| ());
-        assert_eq!(prepared, Err(gone(&media)));
-        assert!(!media.exists() && !engine.exists());
+        // One is left out, and the rest goes on: the engine, the copy and other changes.
+        folder.prepare_again(&id);
+        let from = |id: &str| serde_json::to_value(&folder.toml(id)["files"]["from"]).unwrap();
+        assert_eq!(from(&id), json!([there]));
+        assert!(folder.write_copy(&id).unwrap().is_some());
+        let next = DeviceSettings {
+            name: "Renamed".into(),
+            apps: vec!["Notes".into()],
+            ..folder.settings(&id)
+        };
+        assert_eq!(change(&folder, &next, false), (Ok(()), true, false));
+        assert_eq!(folder.settings(&id), next);
+        let problems = || {
+            let shown = folder.list().unwrap()[1].storage.clone().unwrap();
+            let media = shown.media.into_iter().map(|m| m.problem);
+            (shown.shared.unwrap().problem, media.collect::<Vec<_>>())
+        };
+        assert_eq!(problems(), (None, vec![Some(gone(&media)), None]));
+
+        let copy = folder.of(&id).join("copy.toml");
+        std::fs::remove_file(&copy).unwrap();
+        std::fs::remove_dir(&parent).unwrap();
+        assert_eq!(folder.write_copy(&id), Err(gone(&parent)));
+        assert!(!copy.exists());
+        folder.prepare_again(&id);
+        assert_eq!(problems().0, Some(gone(&parent)));
+        // Nobody needs it while it is off.
+        let mut storage = folder.phone(&id).storage;
+        storage.shared.as_mut().unwrap().on = false;
+        save_storage(&folder.0, &id, storage);
+        assert_eq!(problems().0, None);
+        assert!(!media.exists() && !parent.exists());
     }
 
     #[test]
-    fn folders_are_checked_again_without_writing_anything() {
-        let folder = Folder::agreed("recheck");
-        let (id, parent, media) = with_folders(&folder);
-        let recheck = |id: &str| recheck(&folder.places(), id);
-        let files = || {
-            let files = std::fs::read_dir(folder.of(&id)).unwrap();
-            let mut names: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
-            names.sort();
-            names
-        };
-        let before = files();
-        assert_eq!(recheck(&id), Ok(()));
-        assert_eq!(recheck(HERE), Ok(()));
-        assert_eq!(recheck("phone-00000000"), Err(NO_DEVICE.into()));
-        for gone in [&media, &parent] {
-            std::fs::remove_dir(gone).unwrap();
-            let error = recheck(&id).unwrap_err();
-            assert!(error.contains(gone.to_str().unwrap()), "{error}");
-            #[cfg(unix)]
-            {
-                std::os::unix::fs::symlink(folder.home(".ssh"), gone).unwrap();
-                let error = recheck(&id).unwrap_err();
-                assert!(error.contains("passwords and keys"), "{error}");
-                std::fs::remove_file(gone).unwrap();
-            }
-            std::fs::create_dir(gone).unwrap();
-            assert_eq!(recheck(&id), Ok(()));
+    fn a_folder_of_two_phones_is_not_copied_and_both_say_so() {
+        let folder = Folder::agreed("two");
+        let (id, ..) = with_folders(&folder);
+        let other = folder.add("B", "Other").unwrap();
+        save_storage(&folder.0, &other, folder.phone(&id).storage);
+        let error = folder.write_copy(&id).unwrap_err();
+        assert!(error.starts_with("Another phone already uses"), "{error}");
+        for device in &folder.list().unwrap()[1..] {
+            let shared = device.storage.clone().unwrap().shared.unwrap();
+            assert_eq!(shared.problem, Some(error.clone()));
         }
-        assert_eq!(files(), before);
+    }
+
+    #[test]
+    fn the_engine_is_started_again_when_other_media_folders_can_be_used() {
+        let folder = Folder::agreed("media changed");
+        let (id, parent, media) = with_folders(&folder);
+        let changed = || media_changed(&folder.places(), &id).unwrap();
+        assert!(changed(), "it was started without");
+        folder.prepare_again(&id);
+        assert!(!changed());
+        // Its drive goes and comes back.
+        std::fs::remove_dir(&media).unwrap();
+        assert!(changed());
+        folder.prepare_again(&id);
+        assert!(!changed());
+        std::fs::create_dir(&media).unwrap();
+        assert!(changed());
+        folder.prepare_again(&id);
+        // The shared folder is not for the engine.
+        std::fs::remove_dir(&parent).unwrap();
+        assert!(!changed());
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir(&media).unwrap();
+            std::os::unix::fs::symlink(folder.home(".ssh"), &media).unwrap();
+            assert!(changed());
+            folder.prepare_again(&id);
+            assert!(!folder.toml(&id).contains_key("files"));
+            assert!(!changed());
+        }
+        // Nobody knows what the engine has read then.
+        std::fs::write(folder.of(&id).join("plan6.toml"), "[").unwrap();
+        assert!(changed());
+
+        assert_eq!(media_changed(&folder.places(), HERE), Ok(false));
+        let unknown = media_changed(&folder.places(), "phone-00000000");
+        assert_eq!(unknown, Err(NO_DEVICE.into()));
+    }
+
+    #[test]
+    fn the_file_says_what_the_engine_has_read_when_it_is_not_started_again() {
+        let folder = Folder::agreed("put back");
+        let (id, ..) = with_folders(&folder);
+        let file = folder.of(&id).join("plan6.toml");
+        let before = std::fs::read(&file).unwrap();
+        let change = |manager: &ComputerUseManager, meanwhile: &dyn Fn()| {
+            let changed = change_phone(
+                &folder.0,
+                folder.settings(&id),
+                manager,
+                |phone| {
+                    let spawn = folder.prepare(phone);
+                    assert_ne!(std::fs::read(&file).unwrap(), before);
+                    meanwhile();
+                    spawn
+                },
+                |_, _| panic!("started"),
+                || panic!("stopped"),
+            );
+            changed.unwrap_err()
+        };
+        let manager = ComputerUseManager::new();
+        let goal = || manager.record(&json!({ "t": "status", "state": "agent" }));
+        // The media folder is new for the engine, which gets a goal while the keys are read.
+        assert_eq!(change(&manager, &goal), GOAL_UNDER_WAY);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(media_changed(&folder.places(), &id).unwrap());
+    }
+
+    #[test]
+    fn a_damaged_storage_is_lost_alone() {
+        let folder = Folder::agreed("damaged storage");
+        let (id, ..) = with_folders(&folder);
+        let before = folder.settings(&id);
+        let file = folder.0.join(PHONES_FILE);
+        let good: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        for damaged in [
+            Value::Null,
+            json!("text"),
+            json!({ "media": null }),
+            json!({ "media": [1] }),
+            json!({ "shared": { "on": "yes" } }),
+        ] {
+            let mut raw = good.clone();
+            raw["phones"][0]["storage"] = damaged.clone();
+            std::fs::write(&file, raw.to_string()).unwrap();
+            let read = Phones::load(&folder.0).unwrap();
+            assert!(!read.complete, "{damaged}");
+            assert_eq!(read.phones.len(), 1, "{damaged}");
+            assert_eq!(read.phones[0].settings, before);
+            assert_eq!(read.phones[0].storage, Storage::default());
+        }
+        let aside = folder.0.join("computer-use-phones.broken.json");
+        assert!(aside.exists());
+    }
+
+    /// A disk in the network can take long to say that it is not there.
+    #[test]
+    fn a_change_does_not_wait_for_the_folders_of_the_list() {
+        let app = TestApp::new("slow");
+        save_phone(&app.data_dir, PHONE, false);
+        let (tx, listed) = channel();
+        let (handle, inner) = (app.clone(), app.clone());
+        std::thread::spawn(move || {
+            let look = move |folders: &Folders, places: &Places| {
+                let mut list = Phones::load(&places.app_data).unwrap();
+                let next = DeviceSettings {
+                    name: "Renamed".into(),
+                    ..list.get_mut(PHONE).unwrap().settings.clone()
+                };
+                let first = folders[0].1.media.is_empty();
+                block_on(cu_change_device(inner.clone(), next)).unwrap();
+                if first {
+                    let storage = Storage {
+                        shared: None,
+                        media: vec!["/pictures".into()],
+                    };
+                    save_storage(&places.app_data, PHONE, storage);
+                }
+                look_at(folders, places)
+            };
+            let _ = tx.send(block_on(list_in_app(handle, look)));
+        });
+        let devices = listed.recv_timeout(PATIENCE).expect("no deadlock").unwrap();
+        // What changed meanwhile is shown, also other folders.
+        assert_eq!(devices[1].settings.name, "Renamed");
+        let media = &devices[1].storage.as_ref().unwrap().media;
+        assert_eq!(media[0].folder, "/pictures");
+    }
+
+    /// Windows has none of these in names.
+    #[cfg(unix)]
+    #[test]
+    fn odd_names_of_folders_arrive_as_they_are() {
+        for name in [
+            "line\nbreak\r\n[rules]\napps = [\"*\"]",
+            "a \"quote\" and \\n \\",
+        ] {
+            let folder = Folder::agreed("odd names");
+            let id = folder.add("SERIAL1", "Phone").unwrap();
+            let odd = folder.home(name);
+            let storage = Storage {
+                shared: Some(Shared {
+                    on: true,
+                    parent: odd.clone(),
+                    on_phone: "Unstuck".into(),
+                }),
+                media: vec![odd.clone()],
+            };
+            save_storage(&folder.0, &id, storage.clone());
+            assert_eq!(folder.phone(&id).storage, storage);
+            folder.prepare_again(&id);
+            let copy = folder.write_copy(&id).unwrap().unwrap();
+            let engine = folder.toml(&id);
+            assert_eq!(engine["files"]["from"][0].as_str(), odd.to_str());
+            assert_eq!(
+                engine["rules"]["apps"][0].as_str(),
+                Some("(no app ticked yet)")
+            );
+            let text = std::fs::read_to_string(&copy).unwrap();
+            let read: toml::Table = text.parse().unwrap();
+            assert_eq!(read["files"]["folder"].as_str(), odd.to_str());
+            assert!(!media_changed(&folder.places(), &id).unwrap());
+            let shown = folder.list().unwrap()[1].storage.clone().unwrap();
+            assert_eq!(shown.media[0].folder, odd.to_str().unwrap());
+            assert_eq!(shown.media[0].problem, None);
+            let Some(program) = real_engine() else {
+                continue;
+            };
+            for file in [folder.of(&id).join("plan6.toml"), copy] {
+                let mut plan6 = std::process::Command::new(&program);
+                plan6.arg("--config").arg(file).arg("unfinished");
+                let read = plan6.output().unwrap();
+                assert!(read.status.success(), "{read:?}");
+            }
+        }
     }
 
     #[test]
@@ -1980,6 +2308,34 @@ pub(crate) mod tests {
                 .enabled
         );
         assert_eq!(start_phone_if_on(&app, PHONE), Ok(()));
+    }
+
+    #[test]
+    fn a_copy_and_a_new_start_are_only_for_phones_in_the_list() {
+        let app = TestApp::new("prepare");
+        save_phone(&app.data_dir, PHONE, true);
+        let error = |e: &str| Some(e.to_string());
+        for unknown in [HERE, "phone-0000000b"] {
+            assert_eq!(prepare_copy(&app, unknown).err(), error(NO_DEVICE));
+            assert_eq!(prepare_again(&app, unknown).err(), error(NO_DEVICE));
+        }
+        // Nothing is shared.
+        assert!(prepare_copy(&app, PHONE).unwrap().is_none());
+        if block_on(cu_support(app.clone())).computer {
+            eprintln!("skipped: this computer has an engine");
+            return;
+        }
+        let storage = Storage {
+            shared: Some(Shared {
+                on: true,
+                parent: "/pictures".into(),
+                on_phone: "Unstuck".into(),
+            }),
+            media: vec![],
+        };
+        save_storage(&app.data_dir, PHONE, storage);
+        assert_eq!(prepare_copy(&app, PHONE).err(), error(NO_PROGRAM));
+        assert_eq!(prepare_again(&app, PHONE).err(), error(NO_PROGRAM));
     }
 
     #[test]
