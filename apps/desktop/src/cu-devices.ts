@@ -36,10 +36,10 @@ export interface CuDevicesApi {
   support(): Promise<CuSupport>;
   /** `adb` is false when this computer has none. Can take 5 seconds. */
   findPhones(): Promise<{ adb: boolean; phones: FoundPhone[] }>;
-  /** Whether the person has agreed that text, pictures and sound of a phone go to the model services. */
-  phoneConsent(): Promise<boolean>;
-  /** Only after the person has read that. Before it no phone can be added. */
-  givePhoneConsent(): Promise<void>;
+  /** Whether the person has agreed to what is sent now to the model services from that kind of device. */
+  consent(kind: CuDevice['kind']): Promise<boolean>;
+  /** Only after the person has read that. Before it no phone can be added, and no goal starts. */
+  giveConsent(kind: CuDevice['kind']): Promise<void>;
   /** Returns the id of the new device, which is on and has no apps yet. */
   addPhone(serial: string, name: string): Promise<string>;
   /** Starts the engine of the device again when it is on. */
@@ -55,8 +55,8 @@ export function createCuDevicesApi(invoke: TauriIpcDeps['invoke']): CuDevicesApi
     list: () => invoke<CuDevice[]>('cu_devices'),
     support: () => invoke<CuSupport>('cu_support'),
     findPhones: () => invoke<{ adb: boolean; phones: FoundPhone[] }>('cu_find_phones'),
-    phoneConsent: () => invoke<boolean>('cu_phone_consent'),
-    givePhoneConsent: () => invoke<void>('cu_give_phone_consent'),
+    consent: (kind) => invoke<boolean>('cu_consent', { kind }),
+    giveConsent: (kind) => invoke<void>('cu_give_consent', { kind }),
     addPhone: (serial, name) => invoke<string>('cu_add_phone', { serial, name }),
     change: (device) => invoke<void>('cu_change_device', { device }),
     deleteRuns: (device) => invoke<void>('cu_delete_runs', { device }),

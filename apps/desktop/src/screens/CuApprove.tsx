@@ -38,6 +38,7 @@ function Question({ bridge, deviceName, startedBy, askedAt, question, ended }: {
   const left = useSecondsLeft(askedAt, question.seconds);
   const { ready, sent, error, answer } = useCuAnswer();
   const over = ended ?? (left <= 0 ? 'Time is up.' : null);
+  const [isTall, setIsTall] = useState(false);
   const disabled = !ready || sent || over !== null;
   const picture = pictureSource(question.picture);
 
@@ -56,7 +57,15 @@ function Question({ bridge, deviceName, startedBy, askedAt, question, ended }: {
         {inOurWords(question.text)}
       </h1>
       <div className="cu-question-body stack" tabIndex={0} role="group" aria-label="Details">
-        {picture ? <img src={picture} alt="The screen the agent sees" /> : null}
+        {picture ? (
+          <img
+            src={picture}
+            alt="The screen the agent sees"
+            // The button in question can be at the bottom of it.
+            className={isTall ? 'cu-question-tall' : ''}
+            onLoad={({ currentTarget: img }) => setIsTall(img.naturalHeight > img.naturalWidth)}
+          />
+        ) : null}
         <pre className="code-block">{question.details}</pre>
       </div>
       {error ? (

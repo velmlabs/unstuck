@@ -1546,6 +1546,13 @@ body {
   align-self: flex-start;
 }
 
+/* All of it, in the middle, without scrolling. The first words below it show that there is more. */
+.cu-question-body .cu-question-tall {
+  max-height: calc(100% - 64px);
+  align-self: center;
+  flex: none;
+}
+
 .cu-question-body .code-block {
   word-break: normal;
   overflow-wrap: anywhere;

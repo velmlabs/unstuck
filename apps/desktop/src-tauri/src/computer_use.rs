@@ -18,8 +18,9 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, EventTarget, Manager, Runtime, State};
 
 use crate::adb::without_console;
+use crate::cu_devices;
 use crate::cu_link::{self, CuRemote};
-use crate::cu_settings::restart_in_background;
+use crate::cu_settings::{self, restart_in_background};
 use crate::devices::now_ms;
 use crate::sidecar::{
     encode_json_line, exit_detail, remember_stderr, restart_backoff, JsonLineParser, QUIT_TIMEOUT,
@@ -741,6 +742,7 @@ pub fn cu_send(
     check_command(window.label(), &device, &cmd)?;
     let asked = engines.question(&device);
     check_answer(&prompts, window.label(), &device, &cmd, asked)?;
+    cu_devices::may_send(&cu_settings::data_dir(window.app_handle())?, &device, &cmd)?;
     if device == HERE {
         return remote.from_desktop(&engines.engine(HERE), cmd);
     }

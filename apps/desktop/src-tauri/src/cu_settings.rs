@@ -17,6 +17,9 @@ use crate::secrets::{is_model_key_name, SecretsState, MODEL_KEY_NAME_RULE};
 use crate::sidecar::QUIT_TIMEOUT;
 
 const SETTINGS_FILE: &str = "computer-use.json";
+/// Counts the texts on the page that say what is sent to the model services, for this computer and for phones. Make it
+/// one more when something new is sent: everybody is then asked once more before the next goal.
+pub(crate) const CONSENT_VERSION: u64 = 2;
 const PROGRAM: &str = if cfg!(windows) { "plan6.exe" } else { "plan6" };
 const PROGRAM_VARIABLE: &str = "UNSTUCK_PLAN6_BIN";
 /// Seconds that the mouse and keyboard have to be left alone before the agent goes on.
@@ -136,7 +139,15 @@ pub(crate) fn load(data_dir: &Path) -> CuSettings {
 }
 
 fn save(settings: &CuSettings, data_dir: &Path) -> Result<(), String> {
-    let raw = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
+    save_agreed(settings, consent_version(data_dir), data_dir)
+}
+
+fn save_agreed(settings: &CuSettings, consent_version: u64, data_dir: &Path) -> Result<(), String> {
+    let kept = Kept {
+        settings,
+        consent_version,
+    };
+    let raw = serde_json::to_string_pretty(&kept).map_err(|e| e.to_string())?;
     let file = data_dir.join(SETTINGS_FILE);
     if let Ok(old) = std::fs::read(&file) {
         if serde_json::from_slice::<CuSettings>(&old).is_err() {
@@ -164,6 +175,32 @@ pub(crate) fn keep_aside(file: &Path, raw: &[u8]) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The settings as they are in the file.
+#[derive(Serialize)]
+struct Kept<'a> {
+    #[serde(flatten)]
+    settings: &'a CuSettings,
+    consent_version: u64,
+}
+
+/// Which text about what is sent the person agreed to last. The first one was not counted.
+fn consent_version(data_dir: &Path) -> u64 {
+    std::fs::read(data_dir.join(SETTINGS_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|kept| kept["consent_version"].as_u64())
+        .unwrap_or_default()
+}
+
+/// Whether the person has agreed to what is sent now when the agent works on this computer.
+pub(crate) fn has_agreed(data_dir: &Path) -> bool {
+    consent_version(data_dir) >= CONSENT_VERSION
+}
+
+pub(crate) fn agree(data_dir: &Path) -> Result<(), String> {
+    save_agreed(&load(data_dir), CONSENT_VERSION, data_dir)
 }
 
 fn write(file: &Path, text: &str) -> Result<(), String> {
@@ -387,7 +424,13 @@ fn change(
     };
     // Reading the keys can take a while.
     no_goal(!manager.begin_restart())?;
-    save(next, data_dir).inspect_err(|_| manager.go_on())?;
+    // The text about what is sent is beside the switch.
+    let consent = if load(data_dir).enabled {
+        consent_version(data_dir)
+    } else {
+        CONSENT_VERSION
+    };
+    save_agreed(next, consent, data_dir).inspect_err(|_| manager.go_on())?;
     start(spawn);
     Ok(())
 }
@@ -479,7 +522,7 @@ pub(crate) fn change_in_app(app: &AppHandle, next: &CuSettings) -> Result<(), St
                 &manager,
                 || app.state::<SecretsState>().model_key_env(),
                 |spawn| {
-                    cu_link::switched(app, true);
+                    cu_link::switched(app, has_agreed(&data_dir));
                     engines.start(app, HERE, cu_devices::HERE_NAME, spawn);
                 },
                 || {
@@ -494,12 +537,13 @@ pub(crate) fn change_in_app(app: &AppHandle, next: &CuSettings) -> Result<(), St
 
 /// Starts the engine (again) if the person has switched it on and this build has it.
 fn start_if_on(app: &AppHandle) -> Result<(), String> {
-    let settings = load(&data_dir(app)?);
+    let data_dir = data_dir(app)?;
+    let settings = load(&data_dir);
     if !settings.enabled || installed_program().is_none() {
         return Ok(());
     }
-    // Also when it does not start.
-    cu_link::switched(app, true);
+    // Also when it does not start. For others this computer is off until the person has agreed.
+    cu_link::switched(app, has_agreed(&data_dir));
     change_in_app(app, &settings)
         .map_err(|e| not_restarted(&app.state::<CuEngines>().engine(HERE), e))
 }
@@ -868,6 +912,65 @@ pub(crate) mod tests {
                 .1
                 .is_some()
         );
+    }
+
+    #[test]
+    fn who_agreed_to_an_older_text_is_asked_once_more_and_keeps_the_settings() {
+        let folder = Folder::new("consent");
+        let dir = &folder.0;
+        let file = dir.join(SETTINGS_FILE);
+        let read = || -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap()
+        };
+        assert!(!has_agreed(dir), "never switched on");
+        // As the app wrote it before there was a version.
+        let mut settings = on(&["TextEdit"]);
+        settings.max_steps = 7;
+        std::fs::write(&file, serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(!has_agreed(dir));
+        // The engine starts again, or something else changes: that is no yes.
+        let manager = ComputerUseManager::new();
+        settings.max_steps = 8;
+        try_change(&settings, dir, Some("plan6"), &manager)
+            .0
+            .unwrap();
+        assert!(!has_agreed(dir));
+
+        agree(dir).unwrap();
+        assert!(has_agreed(dir));
+        assert_eq!(load(dir), settings);
+        // An older app needs these fields, and does not mind one more.
+        let kept = read();
+        for (name, value) in serde_json::to_value(&settings)
+            .unwrap()
+            .as_object()
+            .unwrap()
+        {
+            assert_eq!(&kept[name], value, "{name}");
+        }
+        // Once: it stays with every later change.
+        settings.enabled = false;
+        try_change(&settings, dir, None, &manager).0.unwrap();
+        settings.apps.push("Notes".into());
+        save(&settings, dir).unwrap();
+        assert!(has_agreed(dir));
+        assert_eq!(load(dir), settings);
+
+        // Who switches it on sees the text beside the switch.
+        std::fs::write(&file, serde_json::to_string(&settings).unwrap()).unwrap();
+        assert!(!has_agreed(dir));
+        settings.enabled = true;
+        try_change(&settings, dir, Some("plan6"), &manager)
+            .0
+            .unwrap();
+        assert!(has_agreed(dir));
+        // A version that this app does not know is newer, and what is no version is none.
+        for (version, agreed) in [(json!(99), true), (json!("2"), false), (json!(1), false)] {
+            let mut raw = read();
+            raw["consent_version"] = version;
+            std::fs::write(&file, raw.to_string()).unwrap();
+            assert_eq!(has_agreed(dir), agreed);
+        }
     }
 
     #[test]

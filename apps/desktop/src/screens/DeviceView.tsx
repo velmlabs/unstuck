@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
+import { Agree, WhatIsSent } from '../components/Consent';
 import { LivePicture, type LiveBadge } from '../components/LivePicture';
 import { StartedBy } from '../components/StartedBy';
 import { startedBy, type CuBridge, type CuState } from '../computer-use';
@@ -81,6 +82,9 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   const startedAt = useRef(-Infinity);
   const [sendError, setSendError] = useState<string | null>(null);
   const [hands, setHands] = useState(NO_HANDS);
+  /** To what is sent now. `null` until Rust has said it, and it refuses a goal itself. */
+  const [agreed, setAgreed] = useState<boolean | null>(null);
+  const [isAgreeing, setIsAgreeing] = useState(false);
   /** The picture takes the mouse and keyboard. */
   const [isActive, setIsActive] = useState(false);
   /** A second click of a double click must not undo the first. */
@@ -100,13 +104,25 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   const isTaken = isLive && status.takeover;
   const handsQuestion = question?.t === 'needs_you' && question.kind === 'takeover' ? question.id : null;
   const wantsHands = takeover !== null || (underWay && (handsQuestion ? hands.question === handsQuestion : hands.goal));
-  const canStart = canWrite && isReady && takeover === null && !state.takeoverAsked && !state.appsAsked && goal.trim() !== '';
+  const canStart = canWrite && isReady && agreed !== false && takeover === null && !state.takeoverAsked && !state.appsAsked && goal.trim() !== '';
 
   // At each start of the engine as well. Not during a goal: the engine does one thing at a time.
   const wantsApps = inSettings && isReady && !underWay;
   useEffect(() => {
     if (wantsApps) void send(() => bridge.askApps());
   }, [wantsApps, bridge]);
+
+  // Switching on this computer is a yes too.
+  const mustAgree = !isOff && agreed === false;
+  useEffect(() => {
+    if (isOff) return;
+    let left = false;
+    devicesApi.consent(device.kind).then(
+      (yes) => left || setAgreed(yes),
+      (err) => left || setSendError(String(err)),
+    );
+    return () => void (left = true);
+  }, [isOff, devicesApi, device.kind]);
 
   useEffect(() => {
     if (focus && mayMoveFocus(root.current)) root.current?.querySelector<HTMLElement>(focus.on)?.focus();
@@ -163,6 +179,16 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
       setSendError(err instanceof Error ? err.message : String(err));
       return false;
     }
+  }
+
+  async function agree() {
+    setIsAgreeing(true);
+    if (await send(() => devicesApi.giveConsent(device.kind))) {
+      setAgreed(true);
+      // The box that had it is gone.
+      setFocus({ on: GOAL_BOX });
+    }
+    setIsAgreeing(false);
   }
 
   async function switchOn() {
@@ -436,6 +462,13 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
           </div>
         ) : null}
         {settings?.apps.length === 0 ? <span>Tick an app in Settings first.</span> : null}
+        {mustAgree && !underWay ? (
+          <div className="stack" role="group" aria-label="What is sent">
+            <span>What can be sent has changed. Read it and agree before the next goal.</span>
+            <WhatIsSent kind={device.kind} />
+            <Agree disabled={isAgreeing} onAgree={() => void agree()} />
+          </div>
+        ) : null}
         <form className="stack" onSubmit={(e) => void handleStart(e)}>
           {underWay ? <StartedBy name={state.startedBy} /> : null}
           <textarea
@@ -569,9 +602,7 @@ function FirstRun({ disabled, onSwitchOn }: { disabled: boolean; onSwitchOn: () 
         An agent works in the apps on this computer for you. You give it a goal, see what it does, and can pause or stop it at
         any time. It asks you before it does anything that others will see.
       </p>
-      <strong>
-        Text and pictures of your screen are sent to the model services shown in Settings: Cloudflare and TypeSafe by default.
-      </strong>
+      <WhatIsSent kind="here" />
       <CuSwitch phone={false} on={false} disabled={disabled} onChange={() => void onSwitchOn()} />
       <p className="muted" style={{ margin: 0 }}>
         After that you add your model keys and tick the apps that the agent may use.

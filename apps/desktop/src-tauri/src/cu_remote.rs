@@ -41,6 +41,8 @@ const ANSWER_CHARS: usize = 500;
 const COMPARED_CHARS: usize = 60;
 /// So much of a question at a place where the engine has cut a text is taken for its beginning.
 const CUT_CHARS: usize = 4;
+/// All that an agent gets to know when something was typed.
+const TEXT_BOX: &str = "type a text into a text box";
 const RESULT_HIDDEN: &str =
     "The computer shows how it ended: that repeats a question for a person.";
 const RESULT_ANSWERED: &str =
@@ -189,6 +191,9 @@ struct Running {
     since: u64,
     /// The beginnings of all questions of this goal, which its agent must not see.
     hidden: Vec<String>,
+    /// The beginnings of the texts that were typed or shared for this goal, as `plain` writes them. The app shows them
+    /// again, and what has no name of its own is then called by them.
+    typed: Vec<String>,
     /// A question of it was closed, maybe with an answer in words. What the engine says from then on can repeat that in other words.
     answered: bool,
     /// The engine could not be told to stop, so it has to be told again.
@@ -426,6 +431,7 @@ impl RemoteControl {
             sent,
             since: self.now,
             hidden: vec![],
+            typed: vec![],
             answered: false,
             stop_again: false,
             stop_asked: false,
@@ -687,6 +693,7 @@ impl RemoteControl {
             .map(|action| action.strip_suffix('?').unwrap_or(action));
         self.hide(text);
         self.hide(action.unwrap_or_default());
+        self.remember_typed(text);
         let mut m = json!({ "t": "question", "device": THIS_COMPUTER, "question": id, "kind": kind,
             "text": text, "seconds": number(&ev["seconds"]) });
         for name in ["details", "picture"] {
@@ -738,10 +745,21 @@ impl RemoteControl {
         }
     }
 
+    fn remember_typed(&mut self, line: &str) {
+        if let Some(running) = &mut self.running {
+            for text in typed_in(line) {
+                if !text.is_empty() && !running.typed.contains(&text) {
+                    running.typed.push(text);
+                }
+            }
+        }
+    }
+
     fn activity(&mut self, ev: &Value) -> Vec<Effect> {
         let text = ev["text"].as_str().unwrap_or_default();
         let asks = QUESTION_LINES.iter().find_map(|l| text.strip_prefix(l));
         self.hide(asks.unwrap_or_default());
+        self.remember_typed(text);
         let Some(running) = self.running.as_ref().filter(|r| r.sent) else {
             return vec![];
         };
@@ -1111,6 +1129,29 @@ impl Running {
             })
     }
 
+    /// Whether what is left of the line `text` has a text in it that was typed for this goal, or its beginning where the
+    /// engine or the app has cut it.
+    fn repeats_typed(&self, shown: &str, text: &str) -> bool {
+        // Lines without a name from the screen.
+        if !shown.starts_with("Did: ") || shown.ends_with(TEXT_BOX) {
+            return false;
+        }
+        let shown = plain(shown);
+        let mut cuts: Vec<&str> = shown
+            .match_indices('…')
+            .map(|(at, _)| &shown[..at])
+            .collect();
+        if text.chars().count() >= LINE_CHARS {
+            cuts.push(&shown);
+        }
+        self.typed.iter().any(|typed| {
+            holds(&shown, typed)
+                || cuts
+                    .iter()
+                    .any(|cut| ends_with_start_of(cut.trim_end(), typed))
+        })
+    }
+
     /// What the agent of this goal gets to know of a line. `None` for all lines that are not known to be harmless.
     fn for_agent(&self, text: &str) -> Option<String> {
         let shown = match text.strip_prefix("Goal: ") {
@@ -1118,7 +1159,7 @@ impl Running {
             Some(goal) => {
                 (!goal.is_empty() && self.goal.text.starts_with(goal)).then(|| text.to_string())?
             }
-            None => harmless(text)?,
+            None => harmless(text).filter(|shown| !self.repeats_typed(shown, text))?,
         };
         if !self.answered {
             return (!self.hides(text)).then_some(shown);
@@ -1139,6 +1180,60 @@ fn ends_with_start_of(text: &str, hidden: &str) -> bool {
     starts
         .chain([hidden.len()])
         .any(|at| text.ends_with(&hidden[..at]))
+}
+
+/// In one form, since an app can write a text in another way than it was typed.
+fn plain(text: &str) -> String {
+    let words: Vec<_> = text.split_whitespace().collect();
+    words.join(" ").to_lowercase()
+}
+
+/// A short text counts only as a word of its own: a single letter is in nearly every line.
+fn holds(shown: &str, typed: &str) -> bool {
+    let is_part = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    shown.match_indices(typed).any(|(at, found)| {
+        typed.chars().count() >= CUT_CHARS
+            || !(is_part(shown[..at].chars().next_back())
+                || is_part(shown[at + found.len()..].chars().next()))
+    })
+}
+
+/// The beginnings of what this line of the engine, or its question, says was typed, shared or written.
+fn typed_in(line: &str) -> Vec<String> {
+    let mut texts = vec![];
+    for (before, after) in [("type \"", "\" into "), ("share \"", "\" to ")] {
+        if let Some((_, rest)) = line.split_once(before) {
+            // The text can have the words in it that come after it.
+            texts.push(
+                rest.split_once(after)
+                    .map_or(rest, |(text, _)| text)
+                    .to_string(),
+            );
+            texts.push(
+                rest.rsplit_once(after)
+                    .map_or(rest, |(text, _)| text)
+                    .to_string(),
+            );
+        }
+    }
+    // As Rust writes a text for programmers.
+    if let Some((_, rest)) = line
+        .strip_prefix("Did: wrote the message to ")
+        .and_then(|rest| rest.split_once(": \""))
+    {
+        let rest = rest.rsplit_once('"').map_or(rest, |(text, _)| text);
+        texts.push(
+            rest.replace("\\n", " ")
+                .replace("\\t", " ")
+                .replace('\\', ""),
+        );
+    }
+    let start = |text: &String| -> String {
+        let text = plain(text.trim_end_matches('…'));
+        let start: String = text.chars().take(COMPARED_CHARS).collect();
+        start.trim_end().into()
+    };
+    texts.iter().map(start).collect()
 }
 
 /// The part of the engine's line that tells what the agent did, in the forms that `words` in `host.rs` and `name` in
@@ -1178,8 +1273,8 @@ fn harmless(text: &str) -> Option<String> {
     Some(format!("Did: {before}{shown}{after}"))
 }
 
-/// What was done with a text, without the text. The last place that fits counts, so that no part of the text is taken for
-/// the box.
+/// What was done with a text, without the text. A box is not named: without a label, it is called by what is in it. The
+/// last place that fits counts, so that no part of the text is taken for the box.
 fn without_text(did: &str) -> Option<String> {
     let (verb, between, fits): (_, _, fn(&str) -> bool) = match did.split_once(' ')?.0 {
         "type" => ("type", " into ", |to| to == "a text box" || is_quoted(to)),
@@ -1187,7 +1282,11 @@ fn without_text(did: &str) -> Option<String> {
         _ => return None,
     };
     let (text, to) = did[verb.len() + 1..].rsplit_once(between)?;
-    (is_quoted(text) && fits(to)).then(|| format!("{verb} a text{between}{to}"))
+    let shown = match verb {
+        "type" => TEXT_BOX.into(),
+        _ => format!("{verb} a text{between}{to}"),
+    };
+    (is_quoted(text) && fits(to)).then_some(shown)
 }
 
 fn is_action(did: &str) -> bool {
@@ -1941,7 +2040,7 @@ pub(crate) mod tests {
             .any(|s| s.starts_with("The note Meeting is open")));
         assert!(shown
             .iter()
-            .any(|s| s == "Did: type a text into \"Title / Title\""));
+            .any(|s| s == "Did: type a text into a text box"));
         assert_eq!(agent.iter().filter(|m| m["ok"] == true).count(), 4);
         assert_eq!(agent.iter().filter(|m| m["state"] == "waiting").count(), 4);
     }
@@ -2689,7 +2788,7 @@ pub(crate) mod tests {
             ),
             (
                 "Did: type \"rina@example.com\" into \"Email address / Email address\"",
-                "Did: type a text into \"Email address / Email address\"",
+                "Did: type a text into a text box",
             ),
             (
                 "Did: type \"x\" into a text box",
@@ -2697,11 +2796,11 @@ pub(crate) mod tests {
             ),
             (
                 "Did: type \"my password\" into \"or\" into \"To\"",
-                "Did: type a text into \"To\"",
+                "Did: type a text into a text box",
             ),
             (
                 "Did: the text was gone, so again: type \"x\" into \"To\"",
-                "Did: the text was gone, so again: type a text into \"To\"",
+                "Did: the text was gone, so again: type a text into a text box",
             ),
             (
                 "Did: share \"Hello\" to com.example.app",
@@ -2774,6 +2873,114 @@ pub(crate) mod tests {
         ] {
             assert_eq!(shown(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn a_text_that_was_typed_does_not_come_back_as_a_name() {
+        let long = format!("My   address is\n{}", "Example Street 12, ".repeat(6));
+        let shown = |s: &str| s.chars().take(80).collect::<String>();
+        let goal = "goal-0001";
+        let after = |lines: &[String], text: &str| {
+            let mut c = rig();
+            start(&mut c, "a", goal);
+            for line_ in lines {
+                c.engine_event(&line(line_));
+            }
+            let told = said(&c.engine_event(&line(text)), "a");
+            told.first()
+                .map(|m| m["text"].as_str().unwrap().to_string())
+        };
+        // What typed it, and lines that would repeat it.
+        let cut = shown(&long);
+        for (typed, repeats) in [
+            (
+                "Did: type \"code 4471\" into a text box".to_string(),
+                vec![
+                    "Did: tap \"code 4471\"",
+                    "Did: double-click \"Rina: Code  4471, 10:20\"",
+                    "Did: drag \"a\" to \"code 4471\"",
+                    "Did: tap \"Message from Rina, code 44…\"",
+                    "Did: closed a pop-up: tap \"code 4471\" (nothing visible changed)",
+                ],
+            ),
+            (
+                "Did: share \"code 4471\" to com.example.app".into(),
+                vec!["Did: tap \"code 4471\""],
+            ),
+            (
+                "Did: type \"code 4471\" into \"To\" (approved by the owner)".into(),
+                vec!["Did: tap \"code 4471\""],
+            ),
+            (
+                "Not done: type \"code 4471\" into \"To\": the screen changed".into(),
+                vec!["Did: tap \"code 4471\""],
+            ),
+            (
+                "Did: wrote the message to Rina: \"Hi \\\"R\\\",\\nsee you at 8\"; it is in the message box, not sent yet"
+                    .into(),
+                vec!["Did: tap \"Hi \"R\",\nsee you at 8\""],
+            ),
+            (
+                "Did: type \"a\" into \"b\" into \"To\"".into(),
+                vec!["Did: tap \"a\" into \"b\"", "Did: tap \"a\""],
+            ),
+            (
+                "Did: type \"42\" into a text box".into(),
+                vec!["Did: tap \"42\"", "Did: tap \"Room 42, free\""],
+            ),
+            (
+                format!("Did: type \"{cut}…\" into a text box"),
+                vec!["Did: tap \"My address is Example Street 12, Example Street 12, Example Street 12, and more\""],
+            ),
+        ] {
+            for repeat in repeats {
+                assert!(after(&[], repeat).is_some(), "{repeat}");
+                assert_eq!(
+                    after(std::slice::from_ref(&typed), repeat),
+                    None,
+                    "{typed} / {repeat}"
+                );
+            }
+            // The box is named by what is in it.
+            let again = format!(
+                "Did: type \"more\" into \"{}\"",
+                typed.split('"').nth(1).unwrap()
+            );
+            assert_eq!(
+                after(std::slice::from_ref(&typed), &again).as_deref(),
+                Some("Did: type a text into a text box")
+            );
+        }
+        // The same long text as a name, which the engine cuts at the same place, also behind something else.
+        let typed = [format!("Did: type \"{cut}…\" into a text box")];
+        for name in [cut.clone(), shown(&format!("You, 10:20: {long}"))] {
+            assert_eq!(after(&typed, &format!("Did: tap \"{name}…\"")), None);
+        }
+        // Other lines still come, also when a short text is a part of a longer word in them.
+        let typed = ["Did: type \"a\" into a text box".to_string()];
+        for text in [
+            "Planned 2 steps",
+            "Did: tap \"Save\"",
+            "Did: type a text into a text box",
+        ] {
+            let said = if text.contains("type a") {
+                "Did: type \"a\" into a text box"
+            } else {
+                text
+            };
+            assert_eq!(after(&typed, said).as_deref(), Some(text));
+        }
+        // An approval that was not given says it too, and it counts for that goal only.
+        let mut c = rig();
+        start(&mut c, "a", goal);
+        c.engine_event(&json!({ "t": "approve_request", "id": "q1", "seconds": 60,
+            "text": "Allow plan6 to type \"code 4471\" into \"To\"?" }));
+        c.engine_event(&closed("q1", "answered"));
+        let tap = line("Did: tap \"code 4471\"");
+        assert!(said(&c.engine_event(&tap), "a").is_empty());
+        c.engine_event(&result(true, "Done"));
+        start(&mut c, "a", "goal-0002");
+        assert_eq!(said(&c.engine_event(&tap), "a").len(), 1);
     }
 
     #[test]

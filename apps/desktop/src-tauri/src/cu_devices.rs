@@ -13,10 +13,11 @@ use tauri::{AppHandle, Manager};
 
 use crate::adb::{self, PhoneState};
 use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
+use crate::cu_link;
 use crate::cu_settings::{
     self, alone_in_background, change_in_app, data_dir, engine_dir, find_file, installed_program,
     keep_aside, no_goal, not_restarted, text, write_engine_settings, CuSettings, Target,
-    NO_PROGRAM,
+    CONSENT_VERSION, NO_PROGRAM,
 };
 use crate::devices::clean_name;
 use crate::secrets::SecretsState;
@@ -64,13 +65,15 @@ struct Phone {
 struct Phones {
     /// The person agreed that text, pictures and sound of a phone go to the model services. Asked once for all phones.
     consent: bool,
+    /// Which text about that it was. The first one was not counted, and an older app reads only `consent`.
+    consent_version: u64,
     phones: Vec<Phone>,
     /// The file was there and nothing in it was left out.
     #[serde(skip)]
     complete: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Here,
@@ -128,6 +131,7 @@ impl Phones {
         let (consent, phones) = (read["consent"].as_bool(), read["phones"].as_array());
         let mut list = Self {
             consent: consent.unwrap_or_default(),
+            consent_version: read["consent_version"].as_u64().unwrap_or_default(),
             phones: Vec::new(),
             complete: consent.is_some() && phones.is_some(),
         };
@@ -154,6 +158,10 @@ impl Phones {
         let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
         write_atomic(&data_dir.join(PHONES_FILE), &raw)
             .map_err(|e| format!("The list of phones could not be saved: {e}"))
+    }
+
+    fn has_agreed(&self) -> bool {
+        self.consent && self.consent_version >= CONSENT_VERSION
     }
 
     fn get(&self, id: &str) -> Option<&Phone> {
@@ -330,9 +338,30 @@ fn agree(data_dir: &Path) -> Result<(), String> {
     let list = Phones::load(data_dir)?;
     Phones {
         consent: true,
+        consent_version: CONSENT_VERSION,
         ..list
     }
     .save(data_dir)
+}
+
+/// A goal starts only after the person agreed to what is sent now from that kind of device.
+pub(crate) fn may_send(data_dir: &Path, device: &str, cmd: &Value) -> Result<(), String> {
+    let kind = if device == HERE {
+        Kind::Here
+    } else {
+        Kind::Phone
+    };
+    if cmd["t"] != "goal" || has_agreed(data_dir, kind)? {
+        return Ok(());
+    }
+    Err(NO_CONSENT.into())
+}
+
+fn has_agreed(data_dir: &Path, kind: Kind) -> Result<bool, String> {
+    match kind {
+        Kind::Here => Ok(cu_settings::has_agreed(data_dir)),
+        Kind::Phone => Ok(Phones::load(data_dir)?.has_agreed()),
+    }
 }
 
 /// Adds a phone, switched on and without apps. When its engine cannot be prepared, nothing is added.
@@ -348,7 +377,7 @@ fn add(
     }
     let name = clean_name(name)?;
     let mut list = Phones::load(data_dir)?;
-    if !list.consent {
+    if !list.has_agreed() {
         return Err(NO_CONSENT.into());
     }
     if list.has_serial(serial) {
@@ -575,16 +604,27 @@ pub async fn cu_find_phones(app: AppHandle) -> Result<FoundPhones, String> {
         .map_err(|e| e.to_string())?
 }
 
-/// Whether the person has agreed that text, pictures and sound of a phone are sent to the model services.
+/// Whether the person has agreed to what is sent now to the model services from this computer, or from phones.
 #[tauri::command]
-pub async fn cu_phone_consent(app: AppHandle) -> Result<bool, String> {
-    alone_in_background(app, |app| Ok(Phones::load(&data_dir(app)?)?.consent)).await
+pub async fn cu_consent(app: AppHandle, kind: Kind) -> Result<bool, String> {
+    alone_in_background(app, move |app| has_agreed(&data_dir(app)?, kind)).await
 }
 
-/// The person has read that and agreed. No phone can be added before.
+/// The person has read that and agreed. No phone can be added before, and no goal starts.
 #[tauri::command]
-pub async fn cu_give_phone_consent(app: AppHandle) -> Result<(), String> {
-    alone_in_background(app, |app| agree(&data_dir(app)?)).await
+pub async fn cu_give_consent(app: AppHandle, kind: Kind) -> Result<(), String> {
+    alone_in_background(app, move |app| {
+        let data_dir = data_dir(app)?;
+        if kind == Kind::Phone {
+            return agree(&data_dir);
+        }
+        cu_settings::agree(&data_dir)?;
+        if cu_settings::load(&data_dir).enabled {
+            cu_link::agreed(app);
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// Returns the id of the new device. Its engine is started.
@@ -786,6 +826,50 @@ mod tests {
         folder.add("A", "Phone").unwrap();
         // This computer has a question of its own.
         assert!(!folder.settings("here").enabled);
+    }
+
+    #[test]
+    fn who_agreed_to_an_older_text_is_asked_before_the_next_goal_and_keeps_the_phones() {
+        let folder = Folder::agreed("older text");
+        let id = folder.add("A", "Phone").unwrap();
+        let file = folder.0.join(PHONES_FILE);
+        let read = || -> Value { serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap() };
+        // As the app wrote it before there was a version.
+        let before = json!({ "consent": true, "phones": read()["phones"] });
+        std::fs::write(&file, before.to_string()).unwrap();
+        let goal = json!({ "t": "goal", "goal": "x" });
+        assert_eq!(may_send(&folder.0, &id, &goal), Err(NO_CONSENT.into()));
+        assert_eq!(folder.add("B", "Second"), Err(NO_CONSENT.into()));
+        // Everything else goes on.
+        for t in ["stop_agent", "watch", "needs_you_answer", "apps"] {
+            assert_eq!(may_send(&folder.0, &id, &json!({ "t": t })), Ok(()), "{t}");
+        }
+        assert_eq!(folder.settings(&id).name, "Phone");
+        assert!(Phones::load(&folder.0).unwrap().complete);
+        // A change is no yes, and an older app that reads the file later still finds its own.
+        let mut settings = folder.settings(&id);
+        settings.enabled = false;
+        change_phone(
+            &folder.0,
+            settings,
+            &ComputerUseManager::new(),
+            |p| folder.prepare(p),
+            |_, _| {},
+            || {},
+        )
+        .unwrap();
+        assert_eq!(read()["consent"], true);
+        assert!(may_send(&folder.0, &id, &goal).is_err());
+
+        agree(&folder.0).unwrap();
+        assert_eq!(may_send(&folder.0, &id, &goal), Ok(()));
+        assert_eq!(read()["consent"], true);
+        assert!(!folder.settings(&id).enabled);
+        folder.add("B", "Second").unwrap();
+        // Phones and this computer have a text each.
+        assert_eq!(may_send(&folder.0, HERE, &goal), Err(NO_CONSENT.into()));
+        cu_settings::agree(&folder.0).unwrap();
+        assert_eq!(may_send(&folder.0, HERE, &goal), Ok(()));
     }
 
     #[test]
@@ -1364,8 +1448,8 @@ mod tests {
             "devices",
             "support",
             "find-phones",
-            "phone-consent",
-            "give-phone-consent",
+            "consent",
+            "give-consent",
             "add-phone",
             "change-device",
             "remove-device",

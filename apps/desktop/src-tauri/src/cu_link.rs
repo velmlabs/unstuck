@@ -347,6 +347,17 @@ impl CuRemote {
         self.act(engine, |control| control.switched(on));
     }
 
+    fn agreed(&self, engine: &ComputerUseManager) {
+        self.act(engine, |control| {
+            let mut effects = control.switched(true);
+            // It runs already, and nobody listened to it.
+            for ev in engine.snapshot().iter().filter(|ev| ev["t"] == "status") {
+                effects.extend(control.engine_event(ev));
+            }
+            effects
+        });
+    }
+
     fn device_removed(&self, engine: &ComputerUseManager, device: &str) {
         self.act(engine, |control| control.device_removed(device));
     }
@@ -386,6 +397,11 @@ pub fn sessions_lost<R: Runtime>(app: &AppHandle<R>) {
 /// Before the engine is started or stopped for it.
 pub fn switched<R: Runtime>(app: &AppHandle<R>, on: bool) {
     app.state::<CuRemote>().switched(&here(app), on);
+}
+
+/// The person has agreed to what is sent, with the engine already running.
+pub fn agreed<R: Runtime>(app: &AppHandle<R>) {
+    app.state::<CuRemote>().agreed(&here(app));
 }
 
 /// The folder of the engine of this computer is gone, and with it the file that holds a pause.
@@ -759,6 +775,44 @@ pub(crate) mod tests {
         assert!(live.desktop(json!({ "t": "pause" })).is_err());
         let control = live.remote.lock(&live.engine());
         assert!(control.pause.is_none());
+    }
+
+    #[test]
+    fn before_the_person_agreed_a_goal_starts_nothing_and_costs_nothing() {
+        if !has_node() {
+            return;
+        }
+        let mut live = Live::new();
+        live.reserve = Box::new(|| panic!("a run was reserved"));
+        // The engine runs, but for others this computer is off.
+        live.switch_on();
+        live.remote.switched(&live.engine(), false);
+        live.open("a", AGENT, "agent");
+        live.wait("a", json!({ "t": "status", "state": "off" }));
+        let ready = || {
+            live.engine()
+                .snapshot()
+                .iter()
+                .any(|m| m["state"] == "ready")
+        };
+        let deadline = Instant::now() + PATIENCE;
+        while !ready() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+        live.goal("a", "goal-0001", "x");
+        live.wait(
+            "a",
+            json!({ "t": "refused", "what": "goal", "error": "off" }),
+        );
+        assert!(!live.engine().goal_under_way());
+        // The engine was ready before that and does not say so again.
+        live.remote.agreed(&live.engine());
+        live.wait("a", json!({ "t": "status", "state": "ready" }));
+        live.reserve = Box::new(|| Ok(None));
+        live.goal("a", "goal-0002", "x");
+        live.wait("a", json!({ "t": "status", "state": "working" }));
+        live.switch_off();
     }
 
     #[test]

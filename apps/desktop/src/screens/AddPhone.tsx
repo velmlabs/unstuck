@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { Agree, WhatIsSent } from '../components/Consent';
 import { isNameTaken, NAME_TAKEN, suggestName, type CuDevice, type CuDevicesApi, type FoundPhone } from '../cu-devices';
 import { isMac } from '../platform';
 import { useWindowSeen } from '../window';
@@ -39,7 +40,7 @@ export function AddPhone({ devices, api, onOpenLink, onClose, onChanged, onAdded
   const taken = devices.map((d) => d.name);
 
   useEffect(() => {
-    api.phoneConsent().then(setAgreed, (err) => setError(textOf(err)));
+    api.consent('phone').then(setAgreed, (err) => setError(textOf(err)));
   }, [api]);
 
   useEffect(() => {
@@ -79,7 +80,7 @@ export function AddPhone({ devices, api, onOpenLink, onClose, onChanged, onAdded
 
   const agree = () =>
     attempt(async () => {
-      await api.givePhoneConsent();
+      await api.giveConsent('phone');
       setAgreed(true);
     });
 
@@ -114,15 +115,8 @@ export function AddPhone({ devices, api, onOpenLink, onClose, onChanged, onAdded
       <p className="muted" style={{ margin: 0 }}>
         An Android emulator that runs on this computer shows here too.
       </p>
-      <strong>
-        Text and pictures of the phone&apos;s screen, and sound it plays when the agent listens, are sent to the model services
-        shown in Settings: Cloudflare and TypeSafe by default.
-      </strong>
-      {agreed === false ? (
-        <label className="row">
-          <input type="checkbox" checked={false} disabled={busy} onChange={() => void agree()} />I agree
-        </label>
-      ) : null}
+      <WhatIsSent kind="phone" />
+      {agreed === false ? <Agree disabled={busy} onAgree={() => void agree()} /> : null}
       {shownError ? (
         <div className="error-banner" role="alert">
           {shownError}

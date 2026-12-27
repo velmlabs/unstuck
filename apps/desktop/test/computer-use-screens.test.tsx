@@ -97,7 +97,7 @@ const phone = (id: string, more: Partial<CuDevice> = {}): CuDevice => ({
 
 /** The devices as Rust keeps them. This computer is what `settings` says. */
 function fakeDevices(settings: ReturnType<typeof fakeSettings>['rust'], phones: CuDevice[]) {
-  const rust = { support: { computer: true, phones: true }, phones, consent: true, adb: true, found: [] as FoundPhone[], inUse: false };
+  const rust = { support: { computer: true, phones: true }, phones, consent: { here: true, phone: true }, adb: true, found: [] as FoundPhone[], inUse: false };
   const api = {
     list: vi.fn(async () => {
       const { apps, max_steps, max_dollars, enabled } = settings.settings;
@@ -108,8 +108,8 @@ function fakeDevices(settings: ReturnType<typeof fakeSettings>['rust'], phones: 
     }),
     support: vi.fn(async () => ({ ...rust.support })),
     findPhones: vi.fn(async () => structuredClone({ adb: rust.adb, phones: rust.found })),
-    phoneConsent: vi.fn(async () => rust.consent),
-    givePhoneConsent: vi.fn(async () => void (rust.consent = true)),
+    consent: vi.fn(async (kind: CuDevice['kind']) => rust.consent[kind]),
+    giveConsent: vi.fn(async (kind: CuDevice['kind']) => void (rust.consent[kind] = true)),
     addPhone: vi.fn(async (_serial: string, name: string) => {
       const id = `phone-${rust.phones.length + 1}`;
       rust.phones = [...rust.phones, phone(id, { name, apps: [] })];
@@ -518,7 +518,11 @@ const box = (label: string) =>
 const tick = (label: string) => act(async () => box(label)!.click());
 const alertText = () => container.querySelector('[role="alert"]')?.textContent ?? null;
 const NO_PROGRAM = 'Computer use is not part of this build yet.';
-const PRIVACY = 'Text and pictures of your screen are sent to the model services shown in Settings: Cloudflare and TypeSafe by default.';
+const PRIVACY =
+  'Text and pictures of your screen, and copied text when a goal needs it, are sent to the model services shown in Settings: Cloudflare and TypeSafe by default.';
+
+const PHONE_PRIVACY =
+  "Text and pictures of the phone's screen, and sound it plays when the agent listens, are sent to the model services shown in Settings: Cloudflare and TypeSafe by default. When a goal needs it, so are notifications of the apps you ticked, the names of quick settings, copied text and the words of voice messages.";
 
 /** The settings screen, with the engine running. */
 async function openSettings(opts: Parameters<typeof open>[1] = {}) {
@@ -527,6 +531,62 @@ async function openSettings(opts: Parameters<typeof open>[1] = {}) {
   await click('Settings');
   return app;
 }
+
+describe('A new text about what is sent', () => {
+  const agreeBefore = (app: Awaited<ReturnType<typeof open>>, kind: CuDevice['kind']) => {
+    app.devices.rust.consent[kind] = false;
+  };
+
+  it.each([
+    ['here', PRIVACY],
+    ['phone', PHONE_PRIVACY],
+  ] as const)('is agreed to once before the next goal: %s', async (kind, text) => {
+    const id = kind === 'here' ? 'here' : 'phone-1';
+    const app = await open('main', { phones: [phone('phone-1', { name: 'Brand A' })] });
+    agreeBefore(app, kind);
+    await goTo('Devices');
+    if (kind === 'phone') await choose('Brand A');
+    await app.emitFrom(id, status('ready'));
+    expect(container.textContent).toContain(text);
+    await type('[aria-label="Goal"]', 'share the note');
+    expect(button('Start')!.disabled).toBe(true);
+    app.devices.api.giveConsent.mockRejectedValueOnce('disk full');
+    await tick('I agree');
+    expect(alertText()).toContain('disk full');
+    expect(button('Start')!.disabled).toBe(true);
+    await tick('I agree');
+    expect(app.devices.api.giveConsent.mock.calls).toEqual([[kind], [kind]]);
+    expect(box('I agree')).toBeUndefined();
+    expect(container.textContent).not.toContain(text);
+    expect(alertText()).toBeNull();
+    expect(goalBox().value).toBe('share the note');
+    await click('Start');
+    expect(app.sent.at(-1)).toEqual({ t: 'goal', goal: 'share the note' });
+    // Nothing else of the settings was written.
+    expect(app.settings.api.set).not.toHaveBeenCalled();
+    expect(app.devices.api.change).not.toHaveBeenCalled();
+  });
+
+  it('is not shown to who agreed to it, and not twice to who switches this computer on', async () => {
+    const app = await openScreen({ settings: { enabled: false, apps: ['Notes'] } });
+    expect(container.textContent!.split(PRIVACY)).toHaveLength(2);
+    expect(box('I agree')).toBeUndefined();
+    await tick('Switch on computer use');
+    await app.emit(status('ready'));
+    expect(container.textContent).not.toContain(PRIVACY);
+    expect(box('I agree')).toBeUndefined();
+  });
+
+  it('leaves it to Rust to refuse a goal when it cannot be found out', async () => {
+    const app = await open('main');
+    app.devices.api.consent.mockRejectedValueOnce('no file');
+    await goTo('Devices');
+    await app.emit(status('ready'));
+    await type('[aria-label="Goal"]', 'share');
+    expect(button('Start')!.disabled).toBe(false);
+    expect(alertText()).toContain('no file');
+  });
+});
 
 describe('A goal from another device', () => {
   const LONG = 'A'.repeat(64);
@@ -1541,7 +1601,7 @@ describe('A build without the engine', () => {
     await wait(10_000);
     expect(pane().textContent).toBe(`Add a phoneCancel${NO_PHONES}`);
     expect(controls()).toEqual(['Cancel']);
-    expect(app.devices.api.phoneConsent).not.toHaveBeenCalled();
+    expect(app.devices.api.consent).not.toHaveBeenCalledWith('phone');
     expect(app.devices.api.findPhones).not.toHaveBeenCalled();
     await click('Cancel');
     expect(title()).toBe('This computer');
@@ -2058,7 +2118,7 @@ describe('Add a phone', () => {
 
   it('explains the three steps, and asks once before anything is sent to a model', async () => {
     const app = await openAdd((rust) => {
-      rust.consent = false;
+      rust.consent.phone = false;
       rust.found = [found('SER1')];
     });
     expect(title()).toBe('Add a phone');
@@ -2068,10 +2128,10 @@ describe('Add a phone', () => {
     expect(steps[1]).toContain('cable');
     expect(steps[2]).toContain('Allow');
     expect(container.textContent).toContain(
-      "Text and pictures of the phone's screen, and sound it plays when the agent listens, are sent to the model services shown in Settings: Cloudflare and TypeSafe by default.",
+      PHONE_PRIVACY,
     );
     expect(addButton(0).disabled).toBe(true);
-    app.devices.api.givePhoneConsent.mockRejectedValueOnce('disk full');
+    app.devices.api.giveConsent.mockRejectedValueOnce('disk full');
     await tick('I agree');
     expect(alertText()).toContain('disk full');
     expect(addButton(0).disabled).toBe(true);
@@ -2275,6 +2335,19 @@ describe('Computer use approval window', () => {
       const el = button('Allow once')! as unknown as Record<string, { onClick: () => void }>;
       el[Object.keys(el).find((k) => k.startsWith('__reactProps$'))!]!.onClick();
     });
+
+  it('shows a tall picture whole, and a wide one in its own size', async () => {
+    await open('cu-approve', { prompt: kept('phone-a', approval('a')) });
+    const img = container.querySelector<HTMLImageElement>('.cu-question-body img')!;
+    const load = async (w: number, h: number) => {
+      Object.defineProperties(img, { naturalWidth: { value: w, configurable: true }, naturalHeight: { value: h, configurable: true } });
+      await act(async () => void img.dispatchEvent(new Event('load')));
+    };
+    await load(1080, 2400);
+    expect(img.className).toBe('cu-question-tall');
+    await load(2400, 1080);
+    expect(img.className).toBe('');
+  });
 
   it('takes no click on "Allow once" right after opening', async () => {
     vi.useFakeTimers();
@@ -2535,14 +2608,14 @@ describe('createCuDevicesApi', () => {
   it('calls the commands with the names Rust gives their arguments', async () => {
     const phone: CuDevice = { id: 'phone-1', kind: 'phone', name: 'Pixel 7', apps: [], max_steps: 60, max_dollars: 0.25, enabled: true };
     const found = { adb: true, phones: [{ serial: 'A', model: 'Pixel 7', state: 'ready', added: false }] };
-    const answers: Record<string, unknown> = { cu_devices: [phone], cu_support: { computer: true, phones: false }, cu_find_phones: found, cu_phone_consent: false, cu_add_phone: 'phone-1' };
+    const answers: Record<string, unknown> = { cu_devices: [phone], cu_support: { computer: true, phones: false }, cu_find_phones: found, cu_consent: false, cu_add_phone: 'phone-1' };
     const invoke = vi.fn(async (cmd: string) => answers[cmd]);
     const api = createCuDevicesApi(invoke as never);
     expect(await api.list()).toEqual([phone]);
     expect(await api.support()).toEqual({ computer: true, phones: false });
     expect(await api.findPhones()).toEqual(found);
-    expect(await api.phoneConsent()).toBe(false);
-    await api.givePhoneConsent();
+    expect(await api.consent('here')).toBe(false);
+    await api.giveConsent('phone');
     expect(await api.addPhone('A', 'Pixel 7')).toBe('phone-1');
     await api.change(phone);
     await api.deleteRuns('phone-1');
@@ -2551,8 +2624,8 @@ describe('createCuDevicesApi', () => {
       ['cu_devices'],
       ['cu_support'],
       ['cu_find_phones'],
-      ['cu_phone_consent'],
-      ['cu_give_phone_consent'],
+      ['cu_consent', { kind: 'here' }],
+      ['cu_give_consent', { kind: 'phone' }],
       ['cu_add_phone', { serial: 'A', name: 'Pixel 7' }],
       ['cu_change_device', { device: phone }],
       ['cu_delete_runs', { device: 'phone-1' }],
