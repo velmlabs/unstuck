@@ -24,6 +24,9 @@ const ENGINE_FILE: &str = "plan6.toml";
 /// Counts the texts on the page that say what is sent to the model services, for this computer and for phones. Make it
 /// one more when something new is sent: everybody is then asked once more before the next goal.
 pub(crate) const CONSENT_VERSION: u64 = 2;
+/// The same for the text about media folders: small versions of the photos and videos in them go to the AI model. Who
+/// agreed to an older one is asked again before the next folder is added.
+pub(crate) const MEDIA_CONSENT_VERSION: u64 = 1;
 const PROGRAM: &str = if cfg!(windows) { "plan6.exe" } else { "plan6" };
 const PROGRAM_VARIABLE: &str = "UNSTUCK_PLAN6_BIN";
 /// Seconds that the mouse and keyboard have to be left alone before the agent goes on.

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-storage-copy-now"
+description = "Enables the cu_storage_copy_now command without any pre-configured scope."
+commands.allow = ["cu_storage_copy_now"]
+
+[[permission]]
+identifier = "deny-cu-storage-copy-now"
+description = "Denies the cu_storage_copy_now command without any pre-configured scope."
+commands.deny = ["cu_storage_copy_now"]

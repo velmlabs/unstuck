@@ -27,6 +27,8 @@ use crate::secrets::SecretsState;
 use crate::settings::write_atomic;
 use crate::sidecar::QUIT_TIMEOUT;
 
+pub mod folders;
+
 const PHONES_FILE: &str = "computer-use-phones.json";
 pub const HERE_NAME: &str = "This computer";
 /// The program that the engine puts on a phone, as `computer-use/android/driver/build.sh` calls it.
@@ -74,6 +76,8 @@ struct Phones {
     consent: bool,
     /// Which text about that it was. The first one was not counted, and an older app reads only `consent`.
     consent_version: u64,
+    /// Which text about media folders the person agreed to. Asked once for all phones, before the first such folder.
+    media_consent_version: u64,
     phones: Vec<Phone>,
     /// The file was there and nothing in it was left out.
     #[serde(skip)]
@@ -110,13 +114,15 @@ type Folders = Vec<(String, Storage)>;
 
 /// The shared folder of a phone, checked for the copy.
 fn shared_of(folders: &Folders, id: &str, places: &Places) -> Result<Checked, String> {
-    let (mine, others): (Vec<_>, Vec<_>) = folders.iter().partition(|(phone, _)| phone == id);
-    let others = others
-        .iter()
-        .filter_map(|(_, storage)| storage.shared.clone());
-    let others: Vec<Shared> = others.collect();
-    let (_, storage) = mine.first().ok_or(NO_DEVICE)?;
-    storage.check_shared(places, &others)
+    let mine = folders.iter().find(|(phone, _)| phone == id);
+    let (_, storage) = mine.ok_or(NO_DEVICE)?;
+    storage.check_shared(places, &shared_of_others(folders, id))
+}
+
+fn shared_of_others(folders: &Folders, id: &str) -> Vec<Shared> {
+    let others = folders.iter().filter(|(phone, _)| phone != id);
+    let shared = others.filter_map(|(_, storage)| storage.shared.clone());
+    shared.collect()
 }
 
 /// In the order of `folders`. A disk that does not answer can hold this up for some seconds.
@@ -214,6 +220,7 @@ impl Phones {
         let mut list = Self {
             consent: consent.unwrap_or_default(),
             consent_version: read["consent_version"].as_u64().unwrap_or_default(),
+            media_consent_version: read["media_consent_version"].as_u64().unwrap_or_default(),
             phones: Vec::new(),
             complete: consent.is_some() && phones.is_some(),
         };
@@ -296,6 +303,10 @@ fn with_models(phone: &DeviceSettings, data_dir: &Path) -> CuSettings {
 }
 
 pub(crate) fn places<R: Runtime>(app: &AppHandle<R>) -> Result<Places, String> {
+    #[cfg(test)]
+    if let Some(places) = app.try_state::<Places>() {
+        return Ok(places.inner().clone());
+    }
     Ok(Places {
         // Without one no folder is allowed, and phones without folders still work.
         home: app.path().home_dir().unwrap_or_default(),
@@ -1673,7 +1684,7 @@ pub(crate) mod tests {
         );
     }
 
-    fn has_node() -> bool {
+    pub fn has_node() -> bool {
         let found = std::process::Command::new("node")
             .arg("--version")
             .output()
@@ -2308,8 +2319,8 @@ pub(crate) mod tests {
     /// The page of a phone whose engine is a program that the test writes. The first one runs already, and nobody knows
     /// what folders it has read, so the first goal starts it again.
     #[cfg(unix)]
-    struct Page {
-        app: TestApp,
+    pub struct Page {
+        pub app: TestApp,
         said: Receiver<Value>,
     }
 
@@ -2353,7 +2364,7 @@ pub(crate) mod tests {
         const SILENT: &str = r#"echo '{"t":"up"}'
             while read -r line; do case "$line" in *quit*) exit;; esac; done"#;
 
-        fn new(name: &str, engine: &str) -> Self {
+        pub fn new(name: &str, engine: &str) -> Self {
             let app = TestApp::new(name);
             let program = app.data_dir.join("plan6");
             crate::test_app::script(&program, engine);
@@ -2383,7 +2394,7 @@ pub(crate) mod tests {
             engines.with_files(PHONE, Arc::new(files));
         }
 
-        fn next(&self, t: &str) -> Value {
+        pub fn next(&self, t: &str) -> Value {
             loop {
                 let ev = self.said.recv_timeout(Duration::from_secs(20)).expect(t);
                 if ev["t"] == t {
@@ -2392,11 +2403,11 @@ pub(crate) mod tests {
             }
         }
 
-        fn send(&self, cmd: Value) {
+        pub fn send(&self, cmd: Value) {
             self.app.state::<CuEngines>().send(PHONE, cmd).unwrap();
         }
 
-        fn goal(&self, goal: &str) {
+        pub fn goal(&self, goal: &str) {
             self.send(json!({ "t": "goal", "goal": goal }));
         }
 
@@ -2688,10 +2699,22 @@ pub(crate) mod tests {
             "change-device",
             "remove-device",
             "snapshot",
+            "storage-share",
+            "storage-choose-shared",
+            "storage-phone-folder",
+            "storage-add-media",
+            "storage-remove-media",
+            "storage-open-shared",
+            "storage-copy-now",
+            "storage-check-again",
+            "storage-media-consent",
+            "storage-give-media-consent",
         ];
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
         for file in std::fs::read_dir(folder).unwrap() {
             let raw = std::fs::read_to_string(file.unwrap().path()).unwrap();
+            // Only Rust opens the windows of the system, so no page can bring in a path.
+            assert!(!raw.contains("dialog:"), "{raw}");
             let capability: Value = serde_json::from_str(&raw).unwrap();
             let main = capability["windows"] == json!(["main"]);
             let permissions = capability["permissions"].as_array().unwrap();
@@ -2702,7 +2725,7 @@ pub(crate) mod tests {
         }
     }
 
-    const PHONE: &str = "phone-0000000a";
+    pub const PHONE: &str = "phone-0000000a";
 
     #[test]
     fn the_app_lists_changes_and_removes_a_phone() {

@@ -174,6 +174,13 @@ fn event(copied: Option<&Result<Copied, String>>) -> Value {
         "kept_both": kept_both, "skipped": skipped, "detail": detail })
 }
 
+/// Takes back the last word about the copies: it is about a folder that is not shared any more.
+fn no_files() -> Value {
+    let mut ev = event(None);
+    ev["state"] = json!("none");
+    ev
+}
+
 impl Folders {
     /// Copies the shared folder if there is one, and tells the windows. Nothing here goes into the log.
     fn copy(&self, reports: &CuReports, turn: &Turn) {
@@ -194,6 +201,24 @@ impl Folders {
             }
         };
         say(Some(&copied));
+    }
+}
+
+impl CuEngines {
+    pub(crate) fn is_copying(&self, device: &str) -> bool {
+        self.copies.is_running(device)
+    }
+
+    /// After the shared folder of a phone was switched off or changed.
+    pub(crate) fn forget_files<R: Runtime>(&self, app: &AppHandle<R>, device: &str, name: &str) {
+        if self.engine(device).forget_files() {
+            tell(app, device, name, &no_files());
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copies(&self) -> &Arc<Copies> {
+        &self.copies
     }
 }
 
@@ -319,6 +344,11 @@ impl ComputerUseManager {
         if let Some(folders) = self.folders() {
             folders.copies.stop(&folders.device);
         }
+    }
+
+    /// Whether windows may still show what the last copy did.
+    fn forget_files(&self) -> bool {
+        lock(&self.reports.0).files.take().is_some()
     }
 
     pub(super) fn copy_now(&self) -> Result<(), CopyError> {

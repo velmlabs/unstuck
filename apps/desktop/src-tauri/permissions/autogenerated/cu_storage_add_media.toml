@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-storage-add-media"
+description = "Enables the cu_storage_add_media command without any pre-configured scope."
+commands.allow = ["cu_storage_add_media"]
+
+[[permission]]
+identifier = "deny-cu-storage-add-media"
+description = "Denies the cu_storage_add_media command without any pre-configured scope."
+commands.deny = ["cu_storage_add_media"]

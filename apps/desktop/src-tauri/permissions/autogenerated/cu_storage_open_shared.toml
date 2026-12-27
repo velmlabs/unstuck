@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-storage-open-shared"
+description = "Enables the cu_storage_open_shared command without any pre-configured scope."
+commands.allow = ["cu_storage_open_shared"]
+
+[[permission]]
+identifier = "deny-cu-storage-open-shared"
+description = "Denies the cu_storage_open_shared command without any pre-configured scope."
+commands.deny = ["cu_storage_open_shared"]

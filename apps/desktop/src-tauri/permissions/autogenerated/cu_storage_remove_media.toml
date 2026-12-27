@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-storage-remove-media"
+description = "Enables the cu_storage_remove_media command without any pre-configured scope."
+commands.allow = ["cu_storage_remove_media"]
+
+[[permission]]
+identifier = "deny-cu-storage-remove-media"
+description = "Denies the cu_storage_remove_media command without any pre-configured scope."
+commands.deny = ["cu_storage_remove_media"]

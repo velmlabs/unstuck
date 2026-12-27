@@ -30,6 +30,7 @@ use tauri_plugin_autostart::MacosLauncher;
 
 use crate::cloud::HttpClient;
 use crate::computer_use::CuEngines;
+use crate::cu_devices::folders::Choosing;
 use crate::cu_link::CuRemote;
 use crate::cu_settings::CuSwitch;
 use crate::devices::{DevicesState, DEVICES_FILE};
@@ -56,6 +57,8 @@ pub fn run() {
         ))
         // Used by Rust only (to run the engine); no window has `shell:*` permissions.
         .plugin(tauri_plugin_shell::init())
+        // The same: Rust opens the windows in which a person chooses a folder.
+        .plugin(tauri_plugin_dialog::init())
         .manage(SecretsState::default())
         .manage(SettingsStore::default())
         .manage(DevicesState::default())
@@ -64,6 +67,7 @@ pub fn run() {
         .manage(SidecarManager::new())
         .manage(CuEngines::default())
         .manage(CuSwitch::default())
+        .manage(Choosing::default())
         .manage(CuRemote::default())
         .manage(TrayManager::new())
         .manage(AuxiliaryPromptState::default())
@@ -103,6 +107,16 @@ pub fn run() {
             cu_devices::cu_add_phone,
             cu_devices::cu_change_device,
             cu_devices::cu_remove_device,
+            cu_devices::folders::cu_storage_share,
+            cu_devices::folders::cu_storage_choose_shared,
+            cu_devices::folders::cu_storage_phone_folder,
+            cu_devices::folders::cu_storage_add_media,
+            cu_devices::folders::cu_storage_remove_media,
+            cu_devices::folders::cu_storage_open_shared,
+            cu_devices::folders::cu_storage_copy_now,
+            cu_devices::folders::cu_storage_check_again,
+            cu_devices::folders::cu_storage_media_consent,
+            cu_devices::folders::cu_storage_give_media_consent,
             windows::window_open_cu_approve,
             windows::window_open_cu_needs_you,
             devices::devices_list,

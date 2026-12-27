@@ -9,6 +9,7 @@ use tauri::{App, AppHandle, Manager, Window};
 
 use crate::cloud::HttpClient;
 use crate::computer_use::{CuEngines, CuSpawn};
+use crate::cu_devices::folders::Choosing;
 use crate::cu_link::CuRemote;
 use crate::cu_settings::CuSwitch;
 use crate::devices::{DevicesState, DEVICES_FILE};
@@ -40,6 +41,7 @@ impl TestApp {
             .manage(SidecarManager::default())
             .manage(CuEngines::default())
             .manage(CuSwitch::default())
+            .manage(Choosing::default())
             .manage(CuRemote::default())
             .manage(AuxiliaryPromptState::default())
             .build(context)

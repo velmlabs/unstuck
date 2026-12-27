@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-cu-storage-phone-folder"
+description = "Enables the cu_storage_phone_folder command without any pre-configured scope."
+commands.allow = ["cu_storage_phone_folder"]
+
+[[permission]]
+identifier = "deny-cu-storage-phone-folder"
+description = "Denies the cu_storage_phone_folder command without any pre-configured scope."
+commands.deny = ["cu_storage_phone_folder"]

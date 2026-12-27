@@ -125,13 +125,58 @@ impl Storage {
 /// Makes the folder that is offered first, and no other one: a folder that the person chose may be on a drive that is
 /// not connected. For the moment when sharing is turned on.
 pub fn make_default(shared: &Shared, places: &Places) -> Result<(), String> {
+    let (mine, at) = (shared.clone(), places.clone());
+    let make = move || {
+        if !is_in_offered(&mine, &at) {
+            return Ok(());
+        }
+        check_folder(&mine.here(), &at)?;
+        fs::create_dir_all(&mine.parent).map_err(|_| "The shared folder could not be made.".into())
+    };
+    in_time(&shared.here(), "make", PATIENCE, make).ok_or(NO_ANSWER)?
+}
+
+fn is_in_offered(shared: &Shared, places: &Places) -> bool {
     let real = |path: &Path| follow(path).ok().map(|(_, real)| real);
     let around = shared.parent.parent().and_then(real);
-    if around.is_none() || around != real(&places.home.join(OFFERED)) {
-        return Ok(());
+    around.is_some() && around == real(&places.home.join(OFFERED))
+}
+
+/// Whether this is a folder that the app offers first, and not one that the person chose. Not for the main thread.
+pub fn is_offered(shared: &Shared, places: &Places) -> bool {
+    let (mine, places) = (shared.clone(), places.clone());
+    let look = move || is_in_offered(&mine, &places);
+    in_time(&shared.here(), "offered", PATIENCE, look).unwrap_or_default()
+}
+
+/// Whether the person may choose this, on or off, with its real path. The folder that is offered first may be missing:
+/// it is made when sharing is turned on. Not for the main thread.
+pub fn may_share(shared: &Shared, places: &Places, others: &[Shared]) -> Result<Shared, String> {
+    let (mine, at) = (shared.clone(), places.clone());
+    let is_new = move || {
+        let is_new = !mine.parent.exists() && is_in_offered(&mine, &at);
+        is_new.then(|| check_folder(&mine.here(), &at))
+    };
+    check_phone_folder(&shared.on_phone)?;
+    if let Some(checked) = in_time(&shared.here(), "new", PATIENCE, is_new).ok_or(NO_ANSWER)? {
+        checked?;
+        check_not_shared_twice(shared, others)?;
+        return Ok(shared.clone());
     }
-    check_folder(&shared.here(), places)?;
-    fs::create_dir_all(&shared.parent).map_err(|_| "The shared folder could not be made.".into())
+    let storage = Storage {
+        shared: Some(Shared {
+            on: true,
+            ..shared.clone()
+        }),
+        media: Vec::new(),
+    };
+    let checked = storage.check_shared(places, others)?.0.shared;
+    checked
+        .map(|checked| Shared {
+            on: shared.on,
+            ..checked
+        })
+        .ok_or_else(|| NO_FOLDER.into())
 }
 
 /// `check_folder` for one that has to be there, with a limit for a disk that does not answer.
@@ -531,13 +576,26 @@ fn real(path: &Path) -> PathBuf {
         .map_or(path.into(), |(_, real)| real)
 }
 
-/// The name to show for a folder that a cloud service keeps in step with its servers. A guess: one with a name of its own
-/// is not noticed.
-pub fn cloud_of(folder: &Path, places: &Places) -> Option<String> {
+/// A service that keeps a folder in step with its servers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cloud {
+    pub name: &'static str,
+    /// The sign for it is one that Apple does not document.
+    pub maybe: bool,
+}
+
+/// A guess: a folder with a name of its own is not noticed.
+pub fn cloud_sign(folder: &Path, places: &Places) -> Option<Cloud> {
     let (folder, home) = (parts_here(&real(folder)), real(&places.home));
+    let cloud = |maybe| move |name| Cloud { name, maybe };
     cloud_name(&folder, &parts_here(&home), HERE)
-        .or_else(|| cloud_by_attribute(&folder, &home, HERE, attribute))
-        .map(String::from)
+        .map(cloud(false))
+        .or_else(|| cloud_by_attribute(&folder, &home, HERE, attribute).map(cloud(true)))
+}
+
+/// The name to show for such a folder.
+pub fn cloud_of(folder: &Path, places: &Places) -> Option<String> {
+    cloud_sign(folder, places).map(|cloud| cloud.name.into())
 }
 
 /// Never the name of the account, which is part of some of the folders' names. On paths from `parts`.
@@ -2246,6 +2304,45 @@ pub(crate) mod tests {
         assert_eq!(sharing(&computer, &on), Ok(Some(on)));
         // Again does no harm.
         make_default(&offered, &computer.places).unwrap();
+    }
+
+    #[test]
+    fn only_the_folder_that_is_offered_first_may_be_missing_when_it_is_chosen() {
+        let computer = Computer::new("may share");
+        let places = &computer.places;
+        let offered = default_shared(&places.home, "Pixel 7");
+        assert!(is_offered(&offered, places));
+        assert_eq!(may_share(&offered, places, &[]), Ok(offered.clone()));
+        assert!(!offered.parent.exists());
+        let others = std::slice::from_ref(&offered);
+        assert_eq!(may_share(&offered, places, others), Err(TWICE.into()));
+        let odd = Shared {
+            on_phone: "../x".into(),
+            ..offered.clone()
+        };
+        assert_eq!(may_share(&odd, places, &[]), Err(PHONE_FOLDER.into()));
+
+        let chosen = shared(&places.home.join("Photos"), "Unstuck");
+        let missing = may_share(&chosen, places, &[]);
+        assert_eq!(missing, Err(gone(&chosen.parent)));
+        computer.home("Photos");
+        assert!(!is_offered(&chosen, places));
+        // Whether it is on stays as it is, and it is checked all the same.
+        for on in [true, false] {
+            let chosen = Shared {
+                on,
+                ..chosen.clone()
+            };
+            assert_eq!(may_share(&chosen, places, &[]), Ok(chosen.clone()));
+            let ssh = Shared {
+                parent: computer.home(".ssh"),
+                ..chosen
+            };
+            assert_eq!(may_share(&ssh, places, &[]), Err(KEYS.into()));
+        }
+        let _hanging = Hanging::new(&offered.here());
+        assert_eq!(may_share(&offered, places, &[]), Err(NO_ANSWER.into()));
+        assert_eq!(make_default(&offered, places), Err(NO_ANSWER.into()));
     }
 
     #[cfg(unix)]
