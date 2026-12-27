@@ -243,14 +243,15 @@ impl ComputerUseManager {
         lock(&self.reports.0).with_goal(ev)
     }
 
-    /// `send` for a phone. While its goal waits, only that can be stopped: the engine knows nothing of it.
+    /// `send` for a phone. While its goal waits, only that can be stopped, and without a goal only a copy: the engine
+    /// knows nothing of them.
     pub(super) fn send_with_files(self: &Arc<Self>, cmd: Value) -> Result<(), String> {
         let Some(folders) = self.folders() else {
             return self.send(cmd);
         };
         match cmd["t"].as_str() {
             Some("goal") => self.prepare(folders, cmd),
-            Some("stop_agent") if self.stop_waiting() => Ok(()),
+            Some("stop_agent") if self.stop_waiting() || self.cancel_copy(&folders) => Ok(()),
             // The engine would do them, and then have no time for the goal.
             Some("apps" | "takeover") if self.reports.is_preparing() => Err(GOAL_UNDER_WAY.into()),
             _ => self.send(cmd),
@@ -338,6 +339,15 @@ impl ComputerUseManager {
         );
         folders.files.ended_early();
         true
+    }
+
+    /// Ends the copy that is under way without a goal. False when there is none. Never blocks.
+    fn cancel_copy(&self, folders: &Folders) -> bool {
+        let is_it = !self.goal_under_way() && folders.copies.is_running(&folders.device);
+        if is_it {
+            folders.copies.cancel(&folders.device);
+        }
+        is_it
     }
 
     pub(super) fn stop_copy(&self) {
@@ -949,6 +959,31 @@ pub(crate) mod tests {
         done(rig.copier.started());
         rig.wait("approve_request");
         assert_eq!(rig.engines.copy_now(PHONE), Err(CopyError::Busy));
+    }
+
+    #[test]
+    fn stop_ends_a_copy_without_a_goal() {
+        if !has_node() {
+            return;
+        }
+        let rig = Rig::new();
+        rig.engines.copy_now(PHONE).unwrap();
+        let copying = rig.copier.started();
+        rig.stop();
+        copying.wait_gone();
+        assert_eq!(rig.order("files failed"), ["files copying", "files failed"]);
+        // Also the one after a goal.
+        rig.goal("models");
+        done(rig.copier.started());
+        rig.wait("result");
+        let copying = rig.copier.started();
+        rig.stop();
+        copying.wait_gone();
+        assert_eq!(rig.wait("files")["state"], "copying");
+        assert_eq!(rig.wait("files")["detail"], COPY_STOPPED);
+        // Without either, it is for the engine as before.
+        rig.stop();
+        rig.engine_is_idle();
     }
 
     #[test]

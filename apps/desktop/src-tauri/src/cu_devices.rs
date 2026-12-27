@@ -21,7 +21,7 @@ use crate::cu_settings::{
     text, write_copy_settings, write_engine_settings, CuSettings, CuSwitch, Target,
     CONSENT_VERSION, NO_PROGRAM,
 };
-use crate::cu_storage::{at_once, check_there, cloud_of, Checked, Places, Shared, Storage};
+use crate::cu_storage::{at_once, check_there, cloud_of, Checked, Cloud, Places, Shared, Storage};
 use crate::devices::clean_name;
 use crate::secrets::SecretsState;
 use crate::settings::write_atomic;
@@ -144,14 +144,31 @@ impl StorageView {
                 on: shared.on,
                 here: text(&shared.here()),
                 on_phone: shared.on_phone.clone(),
-                cloud: cloud_of(&shared.here(), places),
+                cloud: cloud_of(&shared.here(), places).into(),
                 problem: shared_problem(),
             }),
             media: at_once(&storage.media, |folder| MediaView {
                 folder: text(folder),
-                cloud: cloud_of(folder, places),
+                cloud: cloud_of(folder, places).into(),
                 problem: check_there(folder, places).err(),
             }),
+        }
+    }
+}
+
+/// The service that keeps a folder in step with its servers.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CloudView {
+    pub cloud: Option<String>,
+    /// It is only likely.
+    pub cloud_maybe: bool,
+}
+
+impl From<Option<Cloud>> for CloudView {
+    fn from(cloud: Option<Cloud>) -> Self {
+        Self {
+            cloud: cloud.map(|cloud| cloud.name.into()),
+            cloud_maybe: cloud.is_some_and(|cloud| cloud.maybe),
         }
     }
 }
@@ -162,8 +179,8 @@ pub struct SharedView {
     /// The folder that is the same as the one on the phone.
     pub here: String,
     pub on_phone: String,
-    /// The service that keeps it in step with its servers.
-    pub cloud: Option<String>,
+    #[serde(flatten)]
+    pub cloud: CloudView,
     /// Why it is not copied now, while it is on.
     pub problem: Option<String>,
 }
@@ -171,7 +188,8 @@ pub struct SharedView {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MediaView {
     pub folder: String,
-    pub cloud: Option<String>,
+    #[serde(flatten)]
+    pub cloud: CloudView,
     /// Why the agent cannot choose from it now.
     pub problem: Option<String>,
 }
@@ -1918,8 +1936,9 @@ pub(crate) mod tests {
         let in_cloud = folder.home("OneDrive - Acme/Photos");
         let shown = || serde_json::to_value(folder.list().unwrap()).unwrap()[1]["storage"].clone();
         let here = parent.join("DCIM").join("Camera");
-        let plain = json!({ "folder": media, "cloud": null, "problem": null });
-        let shared = |here: &Path, cloud: Value, on: bool| json!({ "on": on, "here": here, "on_phone": "DCIM/Camera", "cloud": cloud, "problem": null });
+        let plain =
+            json!({ "folder": media, "cloud": null, "cloud_maybe": false, "problem": null });
+        let shared = |here: &Path, cloud: Value, on: bool| json!({ "on": on, "here": here, "on_phone": "DCIM/Camera", "cloud": cloud, "cloud_maybe": false, "problem": null });
         assert_eq!(
             shown(),
             json!({ "shared": shared(&here, Value::Null, true), "media": [plain] })
@@ -1934,8 +1953,20 @@ pub(crate) mod tests {
         assert_eq!(
             shown(),
             json!({ "shared": shared(&here, json!("Dropbox"), false),
-                "media": [plain, { "folder": in_cloud, "cloud": "OneDrive", "problem": null }] })
+                "media": [plain, { "folder": in_cloud, "cloud": "OneDrive", "cloud_maybe": false, "problem": null }] })
         );
+    }
+
+    #[test]
+    fn the_page_knows_when_a_cloud_service_is_only_likely() {
+        let name = "iCloud Drive";
+        for maybe in [false, true] {
+            let view = CloudView::from(Some(Cloud { name, maybe }));
+            assert_eq!(
+                serde_json::to_value(view).unwrap(),
+                json!({ "cloud": name, "cloud_maybe": maybe })
+            );
+        }
     }
 
     #[test]

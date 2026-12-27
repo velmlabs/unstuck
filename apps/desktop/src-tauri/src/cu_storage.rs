@@ -608,8 +608,8 @@ fn cloud_at(folder: &Path, home: &Path) -> Option<Cloud> {
 }
 
 /// The name to show for such a folder, also while it does not answer.
-pub fn cloud_of(folder: &Path, places: &Places) -> Option<String> {
-    cloud_at(&real(folder), &real(&places.home)).map(|cloud| cloud.name.into())
+pub fn cloud_of(folder: &Path, places: &Places) -> Option<Cloud> {
+    cloud_at(&real(folder), &real(&places.home))
 }
 
 /// Never the name of the account, which is part of some of the folders' names. On paths from `parts`.
@@ -1028,7 +1028,10 @@ pub(crate) mod tests {
         assert_eq!(check_there(&dead, places), Err(NO_ANSWER.into()));
         assert_eq!(mine.usable_media(places).media, [good]);
         // By its name, without a look.
-        assert_eq!(cloud_of(&dead, places).as_deref(), Some("Dropbox"));
+        assert_eq!(
+            cloud_of(&dead, places).map(|cloud| cloud.name),
+            Some("Dropbox")
+        );
         // That of another phone does not matter for this one.
         assert!(mine
             .check_shared(places, std::slice::from_ref(&other))
@@ -1660,15 +1663,15 @@ pub(crate) mod tests {
     fn a_folder_of_a_cloud_service_is_known_by_its_real_path() {
         let computer = Computer::new("cloud");
         let photos = computer.home("Dropbox/Photos");
-        let of = |folder: &Path| cloud_of(folder, &computer.places);
-        assert_eq!(of(&photos), Some("Dropbox".into()));
-        assert_eq!(of(&photos.join("new")), Some("Dropbox".into()));
+        let of = |folder: &Path| cloud_of(folder, &computer.places).map(|cloud| cloud.name);
+        assert_eq!(of(&photos), Some("Dropbox"));
+        assert_eq!(of(&photos.join("new")), Some("Dropbox"));
         assert_eq!(of(&computer.home("Pictures")), None);
         #[cfg(unix)]
         {
             let link = computer.places.home.join("link");
             std::os::unix::fs::symlink(&photos, &link).unwrap();
-            assert_eq!(of(&link), Some("Dropbox".into()));
+            assert_eq!(of(&link), Some("Dropbox"));
         }
     }
 
