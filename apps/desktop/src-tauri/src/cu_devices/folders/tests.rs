@@ -205,19 +205,25 @@ fn nothing_is_changed_during_a_goal_or_a_copy() {
     rig.set(Some(shared(&pictures, true)), &[&pictures]);
     let before = rig.file();
     let engines = rig.app.state::<CuEngines>();
-    let refused = || {
+    let refused = |why: &str| {
         // The last two are no changes.
         for answer in &all(&rig.app, PHONE, &pictures)[..7] {
-            assert_eq!(answer, &Err(BUSY.into()));
+            assert_eq!(answer, &Err(why.into()));
         }
         assert_eq!(rig.file(), before);
     };
     let copy = engines.copies().begin(PHONE).unwrap();
-    refused();
+    refused("Wait until the files are copied.");
+    // The one before a goal is a part of that.
+    engines
+        .engine(PHONE)
+        .record(&json!({ "t": "status", "state": "agent", "goal": "x" }));
+    refused("Wait until the agent is done.");
+    engines.engine(PHONE).record(&json!({ "t": "result" }));
     drop(copy);
     let status = |state: &str| json!({ "t": "status", "state": state, "goal": "x" });
     engines.engine(PHONE).record(&status("agent"));
-    refused();
+    refused("Wait until the agent is done.");
     engines.engine(PHONE).record(&json!({ "t": "result" }));
 
     // One that begins while a window is open.
@@ -356,8 +362,103 @@ fn a_cloud_folder_is_used_only_after_the_person_was_told() {
     let storage = rig.storage(PHONE);
     assert_eq!(storage.shared, Some(shared(&photos, false)));
     assert_eq!(storage.media, std::slice::from_ref(&photos));
-    // It was said when the folder was chosen.
-    assert_eq!(rig.share(true, &nobody()), Ok(true));
+    // Also when it is turned on: nobody knows whether it was in the cloud when it was chosen.
+    let person = nobody().says(false);
+    assert_eq!(rig.share(true, &person), Ok(false));
+    assert_eq!(person.asked(), [SHARED_IN_DROPBOX]);
+    assert!(!rig.storage(PHONE).shared.unwrap().on);
+    assert_eq!(rig.share(true, &nobody().says(true)), Ok(true));
+}
+
+#[test]
+fn a_name_on_the_phone_that_leads_into_the_cloud_is_asked_about() {
+    let rig = Rig::new("cloud name");
+    rig.set(Some(shared(&rig.home.make("Stuff"), true)), &[]);
+    let before = rig.file();
+    let rename = |name: &str, person: &Person| {
+        let change = Change::OnPhone(name.into());
+        block_on(change_shared(&rig.app, PHONE, person, change))
+    };
+    let person = nobody().says(false);
+    assert_eq!(rename("Dropbox", &person), Ok(false));
+    assert_eq!(person.asked(), [SHARED_IN_DROPBOX]);
+    assert_eq!(rig.file(), before);
+    // Not beside another window of the system.
+    let only = OnlyOne::begin(&rig.app).unwrap();
+    assert_eq!(rename("Dropbox", &nobody()), Ok(false));
+    drop(only);
+    assert_eq!(rename("Dropbox", &nobody().says(true)), Ok(true));
+    // The same service, another one, and none.
+    assert_eq!(rename("Dropbox/a", &nobody()), Ok(true));
+    let person = nobody().says(true);
+    assert_eq!(rename("OneDrive", &person), Ok(true));
+    assert!(person.asked()[0].starts_with("This folder is in OneDrive."));
+    assert_eq!(rename("Unstuck", &nobody()), Ok(true));
+}
+
+#[test]
+fn a_folder_that_does_not_say_whether_it_is_in_the_cloud_is_not_used() {
+    let rig = Rig::new("slow cloud");
+    let places = places(&rig.app).unwrap();
+    let folder = rig.home.make("Photos");
+    let _hanging = Hanging::new(&folder);
+    let no_answer = cloud_sign(&folder, &places).unwrap_err();
+    assert!(no_answer.contains("does not answer"), "{no_answer}");
+}
+
+/// The folder that the person knows of is the one that is saved. `Change::Folder` and media folders come from a link
+/// that is `from` at the first look and `to` at the second.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_is_another_one_by_now_is_not_used() {
+    let rig = Rig::new("another");
+    let before = rig.file();
+    let link = rig.home.0.join("link");
+    let point = |to: &str| {
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(rig.home.make(to), &link).unwrap();
+    };
+    for (from, to) in [
+        ("Dropbox/A", "Dropbox/B"),
+        ("Plain A", "Plain B"),
+        ("Plain A", "Dropbox/A"),
+        ("Dropbox/A", "Plain A"),
+    ] {
+        let places = places(&rig.app).unwrap();
+        let list = Phones::load(&places.app_data).unwrap();
+        point(from);
+        let change = Change::Folder(link.clone());
+        let (_, seen) = change.look(&list, PHONE, &places, false).unwrap();
+        let media = look_at_media(&link, &places).unwrap();
+        point(to);
+        let saved = save_change(&rig.app, PHONE, &change, &seen);
+        assert_eq!(saved, Err(CHANGED.into()), "{from} {to}");
+        let saved = save_media(&rig.app, PHONE, &link, &media);
+        assert_eq!(saved, Err(CHANGED.into()), "{from} {to}");
+        assert_eq!(rig.file(), before);
+        // As it was, it is saved.
+        point(from);
+        assert_eq!(change.look(&list, PHONE, &places, false).unwrap().1, seen);
+        assert_eq!(look_at_media(&link, &places).unwrap(), media);
+    }
+}
+
+#[test]
+fn another_name_on_the_phone_while_the_question_is_open_is_not_turned_on() {
+    let rig = Rig::new("renamed");
+    let photos = rig.home.make("Dropbox/Photos");
+    rig.set(Some(shared(&photos, false)), &[]);
+    let main = rig.app.window("main");
+    let rename = move || {
+        let renamed = cu_storage_phone_folder(main.clone(), PHONE.into(), "DCIM".into());
+        assert_eq!(block_on(renamed), Ok(true));
+    };
+    // Not from within the runtime of the test.
+    let rename = move || std::thread::scope(|s| s.spawn(&rename).join().unwrap());
+    let person = nobody().says(true).while_open(rename);
+    assert_eq!(rig.share(true, &person), Err(CHANGED.into()));
+    let now = rig.storage(PHONE).shared.unwrap();
+    assert_eq!((now.on, now.on_phone.as_str()), (false, "DCIM"));
 }
 
 #[test]
@@ -625,7 +726,7 @@ fn other_windows_may_do_nothing_with_folders() {
         let answers = [
             block_on(cu_storage_share(w(), id(), true)).map(drop),
             block_on(cu_storage_choose_shared(w(), id())).map(drop),
-            block_on(cu_storage_phone_folder(w(), id(), "DCIM".into())),
+            block_on(cu_storage_phone_folder(w(), id(), "DCIM".into())).map(drop),
             block_on(cu_storage_add_media(w(), id())).map(drop),
             block_on(cu_storage_remove_media(w(), id(), 0, "x".into())),
             block_on(cu_storage_open_shared(w(), id())),
@@ -777,6 +878,9 @@ fn the_last_copy_is_forgotten_with_the_folder() {
     std::fs::create_dir(&drive).unwrap();
     copied("done");
     assert_eq!(kept().unwrap()["to_phone"], 1);
+    let copy = app.state::<CuEngines>().copies().begin(PHONE);
+    assert_eq!(copy_now(app, PHONE), Err(COPYING.into()));
+    drop(copy);
 
     assert_eq!(block_on(share(app, id(), false, &nobody())), Ok(true));
     let said = page.next("files");

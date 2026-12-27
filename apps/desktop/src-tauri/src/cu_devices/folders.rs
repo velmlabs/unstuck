@@ -13,10 +13,11 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::cu_copy::CopyError;
 use crate::cu_settings::MEDIA_CONSENT_VERSION;
-use crate::cu_storage::{cloud_sign, default_shared, is_offered, make_default, may_share, Cloud};
+use crate::cu_storage::{cloud_sign, default_shared, identity, make_default, may_share, Cloud};
 use crate::windows::MAIN_WINDOW_LABEL;
 
 const BUSY: &str = "Wait until the agent is done.";
+const COPYING: &str = "Wait until the files are copied.";
 const NO_MEDIA_CONSENT: &str = "Agree first to what is sent to your AI model.";
 const TOO_MANY: &str = "A phone can have at most 20 media folders. Remove one first.";
 const NOT_LISTED: &str = "This folder is not in the list any more.";
@@ -31,6 +32,14 @@ const CHOOSE_SHARED: &str = "Choose where the shared folder is kept";
 const CHOOSE_MEDIA: &str = "Choose a folder with photos and videos";
 const USE: &str = "Use this folder";
 const CANCEL: &str = "Cancel";
+
+/// A Mac starts a folder that is laid out like a program, which files from a phone could do. The Finder shows what is in
+/// it. `None` is what the system has for folders.
+const OPENS_FOLDERS: Option<&str> = if cfg!(target_os = "macos") {
+    Some("Finder")
+} else {
+    None
+};
 
 const MOST_MEDIA_FOLDERS: usize = 20;
 
@@ -110,14 +119,23 @@ async fn without_lock<T: Send + 'static>(
     done.map_err(|e| e.to_string())?
 }
 
+fn check_idle<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(), String> {
+    let engines = app.state::<CuEngines>();
+    // First, since a goal has copies of its own.
+    if engines.engine(id).goal_under_way() {
+        return Err(BUSY.into());
+    }
+    if engines.is_copying(id) {
+        return Err(COPYING.into());
+    }
+    Ok(())
+}
+
 /// The list, if the folders of this phone may be changed now. This computer has none.
 fn may_change<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<Phones, String> {
     let list = Phones::load(&data_dir(app)?)?;
     list.get(id).ok_or(NO_DEVICE)?;
-    let engines = app.state::<CuEngines>();
-    if engines.engine(id).goal_under_way() || engines.is_copying(id) {
-        return Err(BUSY.into());
-    }
+    check_idle(app, id)?;
     Ok(list)
 }
 
@@ -167,15 +185,39 @@ impl Change {
         Ok(shared)
     }
 
-    /// The service that the person has to be told about. One that chose the folder was told then.
-    fn cloud(&self, shared: &Shared, places: &Places) -> Option<Cloud> {
-        let asks = match self {
-            Self::TurnOn => is_offered(shared, places),
-            Self::Folder(_) => true,
-            Self::OnPhone(_) => false,
-        };
-        asks.then(|| cloud_sign(&shared.here(), places)).flatten()
+    /// The settings after this change, checked, and what the person has to know of them. With `make`, the folder that is
+    /// offered first is made when sharing is turned on.
+    fn look(
+        &self,
+        list: &Phones,
+        id: &str,
+        places: &Places,
+        make: bool,
+    ) -> Result<(Shared, Seen), String> {
+        let shared = self.apply(list, id, places)?;
+        if make && matches!(self, Self::TurnOn) {
+            make_default(&shared, places)?;
+        }
+        let shared = may_share(&shared, places, &shared_of_others(&list.folders(), id))?;
+        let here = shared.here();
+        let mut cloud = cloud_sign(&here, places)?;
+        if matches!(self, Self::OnPhone(_)) {
+            let before = list.get(id).and_then(|phone| phone.storage.shared.as_ref());
+            let before = before.map(|before| cloud_sign(&before.here(), places));
+            // Another name in the same service is nothing new.
+            cloud = cloud.filter(|_| before != Some(Ok(cloud)));
+        }
+        let here = identity(&here)?;
+        Ok((shared, Seen { here, cloud }))
     }
+}
+
+/// What a shared folder was when the person was asked. It is saved only while it is still that.
+#[derive(Debug, PartialEq)]
+struct Seen {
+    here: Vec<String>,
+    /// The service that the person has to be told about.
+    cloud: Option<Cloud>,
 }
 
 /// False when the person did not want it after all.
@@ -185,37 +227,41 @@ async fn change_shared<R: Runtime>(
     dialogs: &dyn Dialogs,
     change: Change,
 ) -> Result<bool, String> {
-    let look = {
-        let (id, change) = (id.to_string(), change.clone());
-        move |list: &Phones, places: &Places, make: bool| {
-            let shared = change.apply(list, &id, places)?;
-            if make && matches!(change, Change::TurnOn) {
-                make_default(&shared, places)?;
-            }
-            let shared = may_share(&shared, places, &shared_of_others(&list.folders(), &id))?;
-            let cloud = change.cloud(&shared, places);
-            Ok::<_, String>((shared, cloud))
-        }
-    };
     let phone = id.to_string();
     let list = alone_in_background(app.clone(), move |app| may_change(app, &phone)).await?;
-    let (places, first) = (places(app)?, look.clone());
-    let (_, told) = without_lock(move || first(&list, &places, false)).await?;
-    if !wants(dialogs, told, shared_text).await {
+    let (places, first, phone) = (places(app)?, change.clone(), id.to_string());
+    let look = move || first.look(&list, &phone, &places, false);
+    let (_, seen) = without_lock(look).await?;
+    // The others have theirs since before they opened a window.
+    let mut _only = None;
+    if seen.cloud.is_some() && matches!(change, Change::OnPhone(_)) {
+        _only = OnlyOne::begin(app);
+        if _only.is_none() {
+            return Ok(false);
+        }
+    }
+    if !wants(dialogs, seen.cloud, shared_text).await {
         return Ok(false);
     }
     let phone = id.to_string();
-    alone_in_background(app.clone(), move |app| {
-        let mut list = may_change(app, &phone)?;
-        let (shared, cloud) = look(&list, &super::places(app)?, true)?;
-        if cloud != told {
-            return Err(CHANGED.into());
-        }
-        list.get_mut(&phone)?.storage.shared = Some(shared);
-        save_shared(app, &list, &phone)
-    })
-    .await?;
+    let save = move |app: &AppHandle<R>| save_change(app, &phone, &change, &seen);
+    alone_in_background(app.clone(), save).await?;
     Ok(true)
+}
+
+fn save_change<R: Runtime>(
+    app: &AppHandle<R>,
+    id: &str,
+    change: &Change,
+    seen: &Seen,
+) -> Result<(), String> {
+    let mut list = may_change(app, id)?;
+    let (shared, now) = change.look(&list, id, &places(app)?, true)?;
+    if now != *seen {
+        return Err(CHANGED.into());
+    }
+    list.get_mut(id)?.storage.shared = Some(shared);
+    save_shared(app, &list, id)
 }
 
 /// What the last copy did was about the folder from before.
@@ -317,33 +363,43 @@ async fn add_media<R: Runtime>(
     let Some(folder) = picked.flatten() else {
         return Ok(false);
     };
-    let look = move |places: &Places| {
-        let folder = check_there(&folder, places)?;
-        let cloud = cloud_sign(&folder, places);
-        Ok::<_, String>((folder, cloud))
-    };
-    let (places, first) = (places(app)?, look.clone());
-    let (_, told) = without_lock(move || first(&places)).await?;
-    if !wants(dialogs, told, media_text).await {
+    let (places, picked) = (places(app)?, folder.clone());
+    let seen = without_lock(move || look_at_media(&picked, &places)).await?;
+    if !wants(dialogs, seen.1, media_text).await {
         return Ok(false);
     }
-    alone_in_background(app.clone(), move |app| {
-        change_media(app, &id, |list| {
-            may_add_media(list, &id)?;
-            let (folder, cloud) = look(&super::places(app)?)?;
-            if cloud != told {
-                return Err(CHANGED.into());
-            }
-            let media = &mut list.get_mut(&id)?.storage.media;
-            let is_new = !media.contains(&folder);
-            if is_new {
-                media.push(folder);
-            }
-            Ok(is_new)
-        })
-    })
-    .await?;
+    let save = move |app: &AppHandle<R>| save_media(app, &id, &folder, &seen);
+    alone_in_background(app.clone(), save).await?;
     Ok(true)
+}
+
+/// The real path, and the service that keeps it.
+fn look_at_media(folder: &Path, places: &Places) -> Result<(PathBuf, Option<Cloud>), String> {
+    let folder = check_there(folder, places)?;
+    let cloud = cloud_sign(&folder, places)?;
+    Ok((folder, cloud))
+}
+
+/// `seen` is what `picked` was when the person was asked.
+fn save_media<R: Runtime>(
+    app: &AppHandle<R>,
+    id: &str,
+    picked: &Path,
+    seen: &(PathBuf, Option<Cloud>),
+) -> Result<(), String> {
+    change_media(app, id, |list| {
+        may_add_media(list, id)?;
+        let now = look_at_media(picked, &places(app)?)?;
+        if now != *seen {
+            return Err(CHANGED.into());
+        }
+        let media = &mut list.get_mut(id)?.storage.media;
+        let is_new = !media.contains(&now.0);
+        if is_new {
+            media.push(now.0);
+        }
+        Ok(is_new)
+    })
 }
 
 /// `folder` is what the page shows at `index`, only to compare: the list may have changed meanwhile.
@@ -377,8 +433,7 @@ fn open_shared<R: Runtime>(
     if !here.is_dir() {
         return Err(NOT_MADE.into());
     }
-    // With a separator at its end it can only be a folder. Windows could take `Unstuck` for an `Unstuck.exe` beside it. Its
-    // name has no dot, so a Mac does not take it for a program.
+    // With a separator at its end it can only be a folder. Windows could take `Unstuck` for an `Unstuck.exe` beside it.
     open(&here.join("")).then_some(()).ok_or(NOT_OPENED.into())
 }
 
@@ -394,7 +449,9 @@ fn copy_now<R: Runtime>(app: &AppHandle<R>, id: &str) -> Result<(), String> {
     let copied = app.state::<CuEngines>().copy_now(id);
     copied.map_err(|e| match e {
         CopyError::Failed(why) => why,
-        CopyError::Busy | CopyError::Cancelled => BUSY.into(),
+        CopyError::Busy | CopyError::Cancelled => {
+            check_idle(app, id).err().unwrap_or(COPYING.into())
+        }
     })
 }
 
@@ -458,16 +515,16 @@ pub async fn cu_storage_choose_shared<R: Runtime>(
     choose_shared(only_main(&window)?, device, &System(&window)).await
 }
 
-/// The name of the shared folder on the phone, which is also its last part here.
+/// The name of the shared folder on the phone, which is also its last part here. False when that leads into a cloud
+/// service and the person did not want it.
 #[tauri::command]
 pub async fn cu_storage_phone_folder<R: Runtime>(
     window: Window<R>,
     device: String,
     name: String,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (app, change) = (only_main(&window)?, Change::OnPhone(name));
-    let changed = change_shared(app, &device, &System(&window), change).await;
-    changed.map(drop)
+    change_shared(app, &device, &System(&window), change).await
 }
 
 /// False as in `cu_storage_choose_shared`.
@@ -496,7 +553,7 @@ pub async fn cu_storage_open_shared<R: Runtime>(
     device: String,
 ) -> Result<(), String> {
     let app = only_main(&window)?.clone();
-    let open = |folder: &Path| tauri_plugin_opener::open_path(folder, None::<&str>).is_ok();
+    let open = |folder: &Path| tauri_plugin_opener::open_path(folder, OPENS_FOLDERS).is_ok();
     without_lock(move || open_shared(&app, &device, open)).await
 }
 

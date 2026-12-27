@@ -142,13 +142,6 @@ fn is_in_offered(shared: &Shared, places: &Places) -> bool {
     around.is_some() && around == real(&places.home.join(OFFERED))
 }
 
-/// Whether this is a folder that the app offers first, and not one that the person chose. Not for the main thread.
-pub fn is_offered(shared: &Shared, places: &Places) -> bool {
-    let (mine, places) = (shared.clone(), places.clone());
-    let look = move || is_in_offered(&mine, &places);
-    in_time(&shared.here(), "offered", PATIENCE, look).unwrap_or_default()
-}
-
 /// Whether the person may choose this, on or off, with its real path. The folder that is offered first may be missing:
 /// it is made when sharing is turned on. Not for the main thread.
 pub fn may_share(shared: &Shared, places: &Places, others: &[Shared]) -> Result<Shared, String> {
@@ -568,12 +561,27 @@ fn is_in_cloud_drive(names: &[String], system: System) -> bool {
     system == System::Mac && names.len() > 3 && is_drive
 }
 
-/// As it is written when it cannot be opened now.
-fn real(path: &Path) -> PathBuf {
+/// As it is written when it cannot be opened now. `None` when it does not answer.
+fn real_in_time(path: &Path) -> Option<PathBuf> {
     let folder = path.to_path_buf();
-    let look = in_time(path, "follow", PATIENCE, move || follow(&folder));
-    look.and_then(Result::ok)
-        .map_or(path.into(), |(_, real)| real)
+    let look = in_time(path, "follow", PATIENCE, move || follow(&folder))?;
+    Some(look.map_or(path.into(), |(_, real)| real))
+}
+
+fn real(path: &Path) -> PathBuf {
+    real_in_time(path).unwrap_or(path.into())
+}
+
+/// Which folder this is now, only to compare: also for one that is made in between. A Mac may write a name in another
+/// way than it was made with.
+pub fn identity(folder: &Path) -> Result<Vec<String>, String> {
+    let names = parts_here(&real_in_time(folder).ok_or(NO_ANSWER)?);
+    if HERE != System::Mac {
+        return Ok(names);
+    }
+    let nfc = ComposingNormalizerBorrowed::new_nfc();
+    let same = |name: &String| nfc.normalize(name).into_owned();
+    Ok(names.iter().map(same).collect())
 }
 
 /// A service that keeps a folder in step with its servers.
@@ -584,18 +592,24 @@ pub struct Cloud {
     pub maybe: bool,
 }
 
-/// A guess: a folder with a name of its own is not noticed.
-pub fn cloud_sign(folder: &Path, places: &Places) -> Option<Cloud> {
-    let (folder, home) = (parts_here(&real(folder)), real(&places.home));
-    let cloud = |maybe| move |name| Cloud { name, maybe };
-    cloud_name(&folder, &parts_here(&home), HERE)
-        .map(cloud(false))
-        .or_else(|| cloud_by_attribute(&folder, &home, HERE, attribute).map(cloud(true)))
+/// Before a folder is used. One that does not answer is an error, since it may be in the cloud.
+pub fn cloud_sign(folder: &Path, places: &Places) -> Result<Option<Cloud>, String> {
+    let real = |path| real_in_time(path).ok_or(NO_ANSWER);
+    Ok(cloud_at(&real(folder)?, &real(&places.home)?))
 }
 
-/// The name to show for such a folder.
+/// A guess: a folder with a name of its own is not noticed. On real paths.
+fn cloud_at(folder: &Path, home: &Path) -> Option<Cloud> {
+    let folder = parts_here(folder);
+    let cloud = |maybe| move |name| Cloud { name, maybe };
+    cloud_name(&folder, &parts_here(home), HERE)
+        .map(cloud(false))
+        .or_else(|| cloud_by_attribute(&folder, home, HERE, attribute).map(cloud(true)))
+}
+
+/// The name to show for such a folder, also while it does not answer.
 pub fn cloud_of(folder: &Path, places: &Places) -> Option<String> {
-    cloud_sign(folder, places).map(|cloud| cloud.name.into())
+    cloud_at(&real(folder), &real(&places.home)).map(|cloud| cloud.name.into())
 }
 
 /// Never the name of the account, which is part of some of the folders' names. On paths from `parts`.
@@ -2311,7 +2325,6 @@ pub(crate) mod tests {
         let computer = Computer::new("may share");
         let places = &computer.places;
         let offered = default_shared(&places.home, "Pixel 7");
-        assert!(is_offered(&offered, places));
         assert_eq!(may_share(&offered, places, &[]), Ok(offered.clone()));
         assert!(!offered.parent.exists());
         let others = std::slice::from_ref(&offered);
@@ -2326,7 +2339,6 @@ pub(crate) mod tests {
         let missing = may_share(&chosen, places, &[]);
         assert_eq!(missing, Err(gone(&chosen.parent)));
         computer.home("Photos");
-        assert!(!is_offered(&chosen, places));
         // Whether it is on stays as it is, and it is checked all the same.
         for on in [true, false] {
             let chosen = Shared {
