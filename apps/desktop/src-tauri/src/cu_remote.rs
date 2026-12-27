@@ -40,13 +40,16 @@ const BY_PERMISSION: &str = " (approved by the owner in a standing permission)";
 const PERMISSION_WORDS: [&str; 6] = ["permit", "permiss", "approv", "allow", "izin", "setuju"];
 /// How the engine begins the lines after an approval that was given. After a refused one there is no such line.
 const APPROVED_LINES: [&str; 2] = ["You allowed: ", "The approval no longer counts: "];
-/// With these the engine says that something was copied, by the person or by a step.
-const COPIED_WORDS: [&str; 5] = [
-    "had copied",
-    "owner copied",
-    "you copied",
-    "was copied",
-    "clipboard",
+/// With these the engine says that the person, or something else than the agent, had copied something. The first one is what
+/// it calls each box that shows such a text, also in later goals.
+const COPIED_WORDS: [&str; 7] = [
+    "(hidden: ",
+    "what the owner copied",
+    "the owner had copied",
+    "what you copied",
+    "you copied this yourself",
+    "something else was copied",
+    "the very text that was copied before",
 ];
 /// Parts of words with which the model can say that too, once it was told.
 const COPIED_PARTS: [&str; 6] = ["copi", "copy", "paste", "salin", "tempel", "papan klip"];
@@ -810,7 +813,7 @@ impl RemoteControl {
         self.remember_typed(text);
         if let Some(running) = &mut self.running {
             running.permitted |= cu_permits::is_use(text);
-            running.copied |= has_any(text, &COPIED_WORDS);
+            running.copied |= has_any(&text.to_lowercase(), &COPIED_WORDS);
             if APPROVED_LINES.iter().any(|line| text.starts_with(line)) {
                 running.undecided = false;
             }
@@ -1235,7 +1238,8 @@ impl Running {
                 (!goal.is_empty() && self.goal.text.starts_with(goal)).then(|| text.to_string())?
             }
             None => harmless(text)
-                .filter(|shown| !self.repeats_typed(shown, text) && !tells_a_place(shown))?,
+                .filter(|shown| !self.repeats_typed(shown, text) && !tells_a_place(shown))
+                .filter(|shown| !has_any(&shown.to_lowercase(), &COPIED_WORDS))?,
         };
         if !self.answered {
             return (!self.hides(text)).then_some(shown);
@@ -1254,24 +1258,70 @@ fn has_any(text: &str, words: &[&str]) -> bool {
     words.iter().any(|word| text.contains(word))
 }
 
+/// Folders with which a full path begins.
+const ROOTS: [&str; 17] = [
+    "home", "users", "volumes", "root", "tmp", "var", "etc", "opt", "usr", "mnt", "media",
+    "private", "run", "proc", "sdcard", "storage", "data",
+];
+
 /// Whether there is the path of a file in it, or the serial of a phone as `adb` names it.
 fn tells_a_place(text: &str) -> bool {
-    let is_between = |c: char| c.is_whitespace() || "\"'`“”‘’()[]<>,;:=".contains(c);
-    has_any(text, &["file://", "content://", "\\\\", "emulator-"])
-        || text.split(is_between).any(|word| {
-            let folder = word.strip_prefix('/').and_then(|rest| rest.split_once('/'));
-            word == "adb"
-                || word.starts_with("~/")
-                || folder.is_some_and(|(folder, _)| !folder.is_empty())
-        })
-        // The letter of a drive.
-        || text.match_indices(':').any(|(at, _)| {
-            let mut before = text[..at].chars().rev();
-            let is_drive = before.next().is_some_and(|c| c.is_ascii_alphabetic())
-                && !before.next().is_some_and(char::is_alphanumeric);
+    let text = &without_web_addresses(&text.to_lowercase());
+    let is_part = |c: &char| c.is_alphanumeric();
+    let slash = |(at, _)| {
+        let before = text[..at].chars().next_back();
+        let rest: &str = &text[at + 1..];
+        let Some((folder, _)) = rest.split_once('/') else {
+            return before == Some('~');
+        };
+        let is_name = folder.starts_with(|c: char| c.is_alphanumeric() || "._~".contains(c))
+            && !folder.contains(|c: char| c.is_whitespace() || "<>|*\"".contains(c));
+        match before {
+            Some('~') => true,
+            // As in "and/or", "50%/60%", or later in a path.
+            Some(c) if c.is_ascii_alphanumeric() || "/%".contains(c) => false,
+            // Not every language has a space before it.
+            Some(c) if c.is_alphanumeric() => ROOTS.contains(&folder),
+            _ => is_name,
+        }
+    };
+    let drive = |(at, _)| {
+        let mut before = text[..at].chars().rev();
+        let is_letter = before.next().is_some_and(|c| c.is_ascii_alphabetic());
+        is_letter && !before.next().is_some_and(|c| is_part(&c)) && {
             let after = &text[at + 1..];
-            is_drive && (after.starts_with('\\') || after.starts_with('/') && !after.starts_with("//"))
-        })
+            after.starts_with('\\') || after.starts_with('/') && !after.starts_with("//")
+        }
+    };
+    let marks = [
+        "file://",
+        "content://",
+        "\\\\",
+        "emulator-",
+        "~\\",
+        "$home",
+        "%userprofile%",
+    ];
+    has_any(text, &marks)
+        || text.split(|c: char| !is_part(&c)).any(|word| word == "adb")
+        || text.match_indices('/').any(slash)
+        || text.match_indices(':').any(drive)
+}
+
+/// They have slashes as well.
+fn without_web_addresses(text: &str) -> String {
+    let (mut left, mut rest) = (String::new(), text);
+    while let Some(at) = ["https://", "http://"]
+        .iter()
+        .filter_map(|w| rest.find(w))
+        .min()
+    {
+        left += &rest[..at];
+        let is_end = |c: char| c.is_whitespace() || "\"'`<>|*{}“”‘’«»".contains(c);
+        rest = &rest[at..];
+        rest = &rest[rest.find(is_end).unwrap_or(rest.len())..];
+    }
+    left + rest
 }
 
 /// Whether `text` ends with the beginning of `hidden`.
@@ -2137,10 +2187,20 @@ pub(crate) mod tests {
             "a step put in what the owner had copied themselves; it may still be there. This task may not use it, so it ended here",
             "a step put in what the owner had copied themselves; it was taken back, and then something else was copied",
             "Nothing was copied in this task. Use the button that copies it first. What the owner copied themselves is not available to this goal.",
-            "What was copied is marked as secret, so it is not used.",
-            "The clipboard holds no text that may be used.",
+            "That copied the very text that was copied before, so nobody can tell whose copy it is and it is not used.",
+            "I tapped \"(hidden: what the owner copied)\", then nothing happened.",
         ] {
             assert_eq!(end(None, text), RESULT_PERMITTED, "{text}");
+        }
+        // What the agent copied itself is no secret.
+        let own = "Copied the link into Notes.";
+        for before in [
+            None,
+            Some("Not done: Nothing was copied in this task. Use the button that copies it first."),
+            Some("Not done: the clipboard is empty"),
+            Some("Stopped: used what was copied: \"code 4471\""),
+        ] {
+            assert_eq!(end(before, own), own, "{before:?}");
         }
         // The model can say it in its own words after it was told.
         let told = "Not done: What the owner copied themselves is not available to this goal.";
@@ -2153,6 +2213,34 @@ pub(crate) mod tests {
         }
         let other = "The note is open.";
         assert_eq!(end(Some(told), other), other);
+    }
+
+    /// The text stays on the screen, and the engine calls it so in later goals too.
+    #[test]
+    fn an_agent_does_not_hear_of_a_box_with_what_the_person_copied() {
+        let mut c = rig();
+        start(&mut c, "a", "goal-0001");
+        let over = "a step put in what the owner had copied themselves; it may still be there. This task may not use it, so it ended here";
+        let over = c.engine_event(&result(false, over));
+        assert_eq!(said(&over, "a")[0]["text"], RESULT_PERMITTED);
+        start(&mut c, "a", "goal-0002");
+        for did in [
+            "tap \"(hidden: what the owner copied)\"",
+            "tap \"Message / (hidden: what the ow…\"",
+            "closed a pop-up: tap \"(hidden: what the owner copied)\"",
+            "drag \"a\" to \"(hidden: what the owner copied)\"",
+            "press and hold \"(hidden: what the owner copied)\" (nothing visible changed)",
+        ] {
+            let effects = c.engine_event(&line(&format!("Did: {did}")));
+            assert_eq!(said(&effects, "a"), [] as [Value; 0], "{did}");
+            assert_eq!(said(&effects, "p").len(), 1);
+        }
+        let did = "Did: type \"x\" into \"(hidden: what the owner copied)\"";
+        let effects = c.engine_event(&line(did));
+        assert_eq!(
+            said(&effects, "a")[0]["text"],
+            "Did: type a text into a text box"
+        );
     }
 
     #[test]
@@ -2179,6 +2267,32 @@ pub(crate) mod tests {
             "content://media/1",
             "adb: device 'R58N123' not found",
             "emulator-5554 is offline",
+            "**/home/rina/a.txt**",
+            "|/home/rina/a.txt|",
+            "{/home/rina}",
+            "[/home/rina/a.txt]",
+            "</home/rina/a.txt>",
+            "“/home/rina/a.txt”",
+            "'/home/rina/a.txt'",
+            "`/home/rina/a.txt`",
+            "«/home/rina/a.txt»",
+            "→/home/rina/a.txt",
+            "_/home/rina/a.txt_",
+            "#/home/rina/a.txt",
+            "…/Notes/a.txt",
+            "../Notes/a.txt",
+            "a,/home/rina/a.txt",
+            "a;/home/rina/a.txt",
+            "Datei：/home/rina/a.txt",
+            "保存先/home/rina/a.txt",
+            "*~/Notes/a.txt*",
+            "$HOME/Notes",
+            "%USERPROFILE%\\Notes",
+            "*C:\\Users\\Rina*",
+            "{D:/Notes}",
+            "(adb) R58N123",
+            "https://example.com/a and /home/rina/a.txt",
+            "https://example.com/a|/home/rina/a.txt",
         ] {
             assert_eq!(told(text), (0, RESULT_PERMITTED.into()), "{text}");
         }
@@ -2187,6 +2301,16 @@ pub(crate) mod tests {
             "It costs 3/4 of that, and/or less, from 10/12/2026",
             "At 10:20: done / closed",
             "Read the badbooks",
+            "It is open 24/7",
+            "*and/or*, he/she/they, n/a, km/h",
+            "2026/12/27 and 27/12/2026",
+            "50%/60%/70%",
+            "[the page](https://example.com/a/b?c=/d/e) is open",
+            "<http://example.com/~rina/a>",
+            "example.com/a/b, www.example.com/a/b/",
+            "+/- 3 / 4",
+            "//",
+            "Café/Bar/Restaurant",
         ] {
             assert_eq!(told(text), (1, text.into()), "{text}");
         }
