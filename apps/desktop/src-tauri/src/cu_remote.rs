@@ -12,6 +12,7 @@ use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
 
 use crate::computer_use::HERE;
+use crate::cu_permits;
 use crate::devices::DeviceKind;
 use crate::sidecar::MAX_LINE_BYTES;
 
@@ -33,6 +34,10 @@ const MAX_MESSAGE: usize = MAX_LINE_BYTES - 1024;
 const QUESTION_LINES: [&str; 2] = ["Asks you: ", "Needs you: "];
 /// In a result these tell of a question.
 const QUESTION_WORDS: [&str; 2] = ["(approved by the owner", "the owner is needed: "];
+/// What the engine puts after a step that a permission covers.
+const BY_PERMISSION: &str = " (approved by the owner in a standing permission)";
+/// Parts of words with which the result can tell that one was used.
+const PERMISSION_WORDS: [&str; 6] = ["permit", "permiss", "approv", "allow", "izin", "setuju"];
 /// The engine cuts its lines here, without a sign.
 const LINE_CHARS: usize = 400;
 /// It cuts written answers here, also without a sign.
@@ -203,6 +208,8 @@ struct Running {
     typed: Vec<String>,
     /// A question of it was closed, maybe with an answer in words. What the engine says from then on can repeat that in other words.
     answered: bool,
+    /// A permission was used for it.
+    permitted: bool,
     /// The engine could not be told to stop, so it has to be told again.
     stop_again: bool,
     stop_asked: bool,
@@ -447,6 +454,7 @@ impl RemoteControl {
             hidden: vec![],
             typed: vec![],
             answered: false,
+            permitted: false,
             stop_again: false,
             stop_asked: false,
             shown: false,
@@ -774,6 +782,9 @@ impl RemoteControl {
         let asks = QUESTION_LINES.iter().find_map(|l| text.strip_prefix(l));
         self.hide(asks.unwrap_or_default());
         self.remember_typed(text);
+        if let Some(running) = &mut self.running {
+            running.permitted |= cu_permits::is_use(text);
+        }
         let Some(running) = self.running.as_ref().filter(|r| r.sent) else {
             return vec![];
         };
@@ -830,7 +841,10 @@ impl RemoteControl {
         let mut for_agent = m.clone();
         if running.answered {
             for_agent["text"] = RESULT_ANSWERED.into();
-        } else if m["text"].as_str().is_some_and(|text| running.hides(text)) {
+        } else if m["text"]
+            .as_str()
+            .is_some_and(|text| running.hides(text) || running.tells_of_permission(text))
+        {
             for_agent["text"] = RESULT_HIDDEN.into();
         }
         effects.extend(self.each(|s| match s.kind {
@@ -1165,8 +1179,16 @@ impl Running {
         })
     }
 
-    /// What the agent of this goal gets to know of a line. `None` for all lines that are not known to be harmless.
+    /// An agent does not get to know what the person allowed for good.
+    fn tells_of_permission(&self, result: &str) -> bool {
+        let result = result.to_lowercase();
+        self.permitted && PERMISSION_WORDS.iter().any(|part| result.contains(part))
+    }
+
+    /// What the agent of this goal gets to know of a line. `None` for all lines that are not known to be harmless. A step
+    /// that a permission covers looks like any other.
     fn for_agent(&self, text: &str) -> Option<String> {
+        let text = &text.replacen(BY_PERMISSION, "", 1);
         let shown = match text.strip_prefix("Goal: ") {
             // It is cut when it is long.
             Some(goal) => {
@@ -1989,6 +2011,34 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_agent_does_not_learn_that_a_permission_was_used() {
+        let end = |used: bool, text: &str| {
+            let mut c = rig();
+            start(&mut c, "a", "goal-0001");
+            if used {
+                let effects = c.engine_event(&line("By your standing permission: tap \"Save\""));
+                assert!(said(&effects, "a").is_empty());
+            }
+            let over = c.engine_event(&result(true, text));
+            assert_eq!(said(&over, "p")[0]["text"], text);
+            said(&over, "a")[0]["text"].as_str().unwrap().to_string()
+        };
+        for text in [
+            "The note was saved with your standing permission.",
+            "Saved; the owner had Permitted it.",
+            "The note was saved, which was already approved.",
+            "Saved without an approval.",
+            "Saved, as the owner always allowed.",
+            "Tersimpan dengan izin pemilik.",
+            "Tersimpan, sudah disetujui.",
+        ] {
+            assert_eq!(end(true, text), RESULT_HIDDEN, "{text}");
+            assert_eq!(end(false, text), text);
+        }
+        assert_eq!(end(true, "The note was saved."), "The note was saved.");
+    }
+
+    #[test]
     fn a_long_question_is_known_when_the_engine_cuts_it() {
         let mut c = rig();
         start(&mut c, "a", "goal-0001");
@@ -2058,8 +2108,14 @@ pub(crate) mod tests {
             phone.extend(said(&effects, "p"));
         }
         assert_eq!(goals, 5);
+        // One goal does by permission what was a question in the one before. There it is a step like any other.
+        let by_permission = |m: &&Value| m["text"] == "Did: tap \"Save\"";
+        let steps: Vec<_> = agent.iter().filter(by_permission).collect();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0]["goal"], "goal-0004");
         let mut shown = vec![];
-        agent.iter().for_each(|m| texts(m, &mut shown));
+        let others = agent.iter().filter(|m| !by_permission(m));
+        others.for_each(|m| texts(m, &mut shown));
         for secret in &secrets {
             assert!(!shown.iter().any(|s| s.contains(secret)), "{secret}");
         }
@@ -2847,6 +2903,15 @@ pub(crate) mod tests {
                 "Did: tap \"Save\" (then the app said \"Saved for Rina\")",
                 "Did: tap \"Save\"",
             ),
+            // As if it was one that needs no permission.
+            (
+                "Did: tap \"Save\" (approved by the owner in a standing permission)",
+                "Did: tap \"Save\"",
+            ),
+            (
+                "Did: press ctrl+s (approved by the owner in a standing permission) (then the app said \"Saved for Rina\")",
+                "Did: press ctrl+s",
+            ),
             (
                 "Did: scroll down (then the app said \"tap \"x\"\")",
                 "Did: scroll down",
@@ -2875,7 +2940,7 @@ pub(crate) mod tests {
             "Done: x",
             "Stopped: the owner did not approve: tap \"Send\"",
             "Did: tap \"Send\" (approved by the owner)",
-            "Did: tap \"Save\" (approved by the owner in a standing permission)",
+            "Did: tap \"Save\" (approved by the owner in a standing permission; nothing visible changed)",
             "Did: tap \"Save\" (approved by the owner) (then the app said \"Saved\")",
             "Did: open notes (approved by the owner)",
             "Did: open notes, which the person allowed",

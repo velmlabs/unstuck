@@ -10,12 +10,11 @@ export interface CuSettingsError {
   detail: string;
 }
 
-/** Made by the app itself. `list`: the engine can't read it. `keep`: a step was allowed, but only once. `ended`: the engine does not run. */
-export interface CuPermitsError {
-  t: 'permits_error';
-  about: 'list' | 'keep' | 'ended';
-  detail: string;
-}
+/**
+ * Made by the app itself. `list`: the engine can't read it, so nothing in it counts. `show`: it counts, but can't be shown. `keep`: a step was
+ * allowed, but only once. `ended`: the engine does not run. `remove`: that one is still allowed.
+ */
+export type CuPermitsError = { t: 'permits_error'; detail: string } & ({ about: 'list' | 'show' | 'keep' | 'ended' } | { about: 'remove'; id: number });
 
 /** Made by the app itself: a goal of another device did not start, since the person has not agreed yet to what is sent now. */
 export interface CuConsentNeeded {
@@ -63,7 +62,9 @@ export interface CuState {
   /** The apps were asked for and have not come yet. The engine does nothing else in that time. */
   appsAsked: boolean;
   /** What is allowed for good, or why that can't be shown. Null as long as the engine has not said that it knows such a thing. */
-  permits: { list: CuPermit[] } | { missing: 'list' | 'ended'; detail: string } | null;
+  permits: { list: CuPermit[] } | { missing: 'list' | 'show' | 'ended'; detail: string } | null;
+  /** The one that could not be removed, and why. */
+  notRemoved: { id: number; detail: string } | null;
   /** Why something was allowed only once and not for good. Until the person has read it. */
   notKept: string | null;
   /** Whose goal did not start until the person agrees to what is sent. `seen`: they were led there already. */
@@ -88,6 +89,7 @@ export function createCuState(): CuState {
     pausedByTakeover: false,
     appsAsked: false,
     permits: null,
+    notRemoved: null,
     notKept: null,
     consentNeeded: null,
   };
@@ -146,13 +148,17 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
     case 'apps':
       return { ...state, apps: event.apps, appsAsked: false };
     case 'permits':
-      return { ...state, permits: { list: event.permits } };
+      return {
+        ...state,
+        permits: { list: event.permits },
+        notRemoved: event.permits.some((permit) => permit.id === state.notRemoved?.id) ? state.notRemoved : null,
+      };
     case 'consent_needed':
       return state.consentNeeded ? state : { ...state, consentNeeded: { name: event.name, seen: false } };
     case 'permits_error':
-      return event.about === 'keep'
-        ? { ...state, notKept: event.detail }
-        : { ...state, permits: { missing: event.about, detail: event.detail } };
+      if (event.about === 'keep') return { ...state, notKept: event.detail };
+      if (event.about === 'remove') return { ...state, notRemoved: { id: event.id, detail: event.detail } };
+      return { ...state, permits: { missing: event.about, detail: event.detail } };
     case 'error':
       return {
         ...state,
@@ -194,9 +200,10 @@ function isCuEvent(v: unknown): v is CuEvent {
   if (isPlan6Event(v)) return true;
   const asked = v as Partial<CuConsentNeeded> | null | undefined;
   if (asked?.t === 'consent_needed') return asked.name === null || typeof asked.name === 'string';
-  const e = v as Partial<CuSettingsError | CuPermitsError> | null | undefined;
+  const e = v as { t?: unknown; detail?: unknown; error?: unknown; about?: unknown; id?: unknown } | null | undefined;
   if (typeof e?.detail !== 'string') return false;
-  return e.t === 'permits_error' ? ['list', 'keep', 'ended'].includes(e.about!) : e.t === 'error' && e.error === 'settings';
+  if (e.t !== 'permits_error') return e.t === 'error' && e.error === 'settings';
+  return e.about === 'remove' ? typeof e.id === 'number' : ['list', 'show', 'keep', 'ended'].includes(e.about as string);
 }
 
 /** Rust sends `{ device, …event }`, with the kind of device that a status names in `platform`. */
@@ -583,7 +590,10 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
       await transport.send({ t: 'approve', id, decision });
     },
     askPermits: () => transport.send({ t: 'permits' }),
-    removePermit: (id) => transport.send({ t: 'permit_remove', id }),
+    async removePermit(id): Promise<void> {
+      setState({ ...state, notRemoved: null });
+      await transport.send({ t: 'permit_remove', id });
+    },
     dismissNotKept: () => setState({ ...state, notKept: null }),
     consentSeen: () => state.consentNeeded && setState({ ...state, consentNeeded: { ...state.consentNeeded, seen: true } }),
     consentSettled: () => state.consentNeeded && setState({ ...state, consentNeeded: null }),

@@ -476,6 +476,14 @@ fn remove(data_dir: &Path, id: &str, stop: impl FnOnce()) -> Result<(), String> 
     list.save(data_dir)
 }
 
+/// The ids of all devices, or `None` when phones may be missing in the list.
+pub(crate) fn all_ids(data_dir: &Path) -> Option<Vec<String>> {
+    let aside = data_dir.join(PHONES_FILE).with_extension("broken.json");
+    let list = Phones::load(data_dir).ok().filter(|_| !aside.exists())?;
+    let phones = list.phones.into_iter().map(|p| p.settings.id);
+    Some(std::iter::once(HERE.to_string()).chain(phones).collect())
+}
+
 /// Only devices in the list get as far as a path.
 pub(crate) fn check_known(data_dir: &Path, id: &str) -> Result<(), String> {
     if id == HERE || Phones::load(data_dir)?.get(id).is_some() {
@@ -764,6 +772,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn all_devices_are_known_unless_the_list_was_damaged() {
+        let folder = Folder::agreed("all");
+        assert_eq!(all_ids(&folder.0), Some(vec!["here".into()]));
+        let id = folder.add("SERIAL1", "A").unwrap();
+        assert_eq!(all_ids(&folder.0), Some(vec!["here".into(), id]));
+        std::fs::write(folder.0.join(PHONES_FILE), "[").unwrap();
+        assert_eq!(all_ids(&folder.0), None);
+        // Nor later: phones may have been lost with it.
+        assert_eq!(all_ids(&folder.0), None);
     }
 
     #[test]

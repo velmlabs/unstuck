@@ -1392,6 +1392,12 @@ body {
   justify-self: end;
 }
 
+.permit-list li > .permit-error {
+  grid-column: 1 / -1;
+  justify-self: start;
+  color: #fecaca;
+}
+
 .permit-list code {
   font-family: var(--mono);
   font-size: 12px;

@@ -588,13 +588,23 @@ export function App({
     />
   ) : null;
 
+  /** Also for good, when it was the first one. */
+  const leaveGuide = (tab: HubTab) => {
+    setShowGuide(false);
+    setActiveTab(tab);
+    if (settings.firstRunDone) return;
+    const next = { ...settings, firstRunDone: true };
+    setSettings(next);
+    settingsStore.save(next);
+  };
+
   const consentNotice = computerUse ? (
     <ConsentNotice
       bridge={computerUse.device(HERE)}
       onNotify={sendNotification}
       onOpen={() => {
         setDeviceToShow(HERE);
-        setActiveTab('devices');
+        leaveGuide('devices');
       }}
     />
   ) : null;
@@ -811,14 +821,6 @@ export function App({
   }
 
   if (!settings.firstRunDone || showGuide) {
-    const finish = (tab: HubTab) => {
-      setShowGuide(false);
-      setActiveTab(tab);
-      if (settings.firstRunDone) return;
-      const next = { ...settings, firstRunDone: true };
-      setSettings(next);
-      settingsStore.save(next);
-    };
     return (
       <SetupGuide
         computerName={settings.computerName}
@@ -837,8 +839,8 @@ export function App({
           await bridge.openAgentBrowser();
         }}
         onCopy={copyText}
-        onOpenKeys={() => finish('keys')}
-        onDone={() => finish('overview')}
+        onOpenKeys={() => leaveGuide('keys')}
+        onDone={() => leaveGuide('overview')}
       />
     );
   }

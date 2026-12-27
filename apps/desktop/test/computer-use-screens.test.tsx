@@ -635,6 +635,32 @@ describe('A new text about what is sent', () => {
     expect(app.sendNotification).toHaveBeenCalledTimes(2);
   });
 
+  it('is read at once, also from the settings of this computer or the setup guide', async () => {
+    const app = await open('main');
+    const needed: CuEvent = { t: 'consent_needed', name: 'Posting agent' };
+    const read = () => act(async () => container.querySelector<HTMLElement>('[aria-label="Computer use needs your yes"] button')!.click());
+    agreeBefore(app, 'here');
+    await goTo('Devices');
+    await app.emit(status('ready'));
+    await click('Settings');
+    expect(container.textContent).not.toContain(PRIVACY);
+    await app.emit(needed);
+    await read();
+    expect(container.textContent).toContain(PRIVACY);
+    expect(box('I agree')).toBeTruthy();
+
+    act(() => root!.unmount());
+    const other = await open('main');
+    agreeBefore(other, 'here');
+    await goTo('Overview');
+    await click('Setup guide');
+    expect(container.querySelector('.device-pane')).toBeNull();
+    await other.emit(status('ready'), needed);
+    await read();
+    expect(container.textContent).toContain(PRIVACY);
+    expect(box('I agree')).toBeTruthy();
+  });
+
   it('is no longer asked for when the person agreed or switched it off in the meantime', async () => {
     for (const settings of [undefined, { enabled: false, apps: ['Notes'] }]) {
       const app = await open('main', { settings });
@@ -1076,9 +1102,21 @@ describe('Computer use settings', () => {
     const app = await openSettings();
     expect(container.textContent).toContain('Where logs are kept');
     expect(container.textContent).toContain('/data/sh.unstuck.desktop/computer-use/runs');
-    expect(container.textContent).toContain('What you always allowed stays: its own list has Remove.');
+    expect(container.textContent).toContain('What you always allowed stays until you remove it');
+    const dialog = () => container.querySelector('[role="dialog"]')!.textContent!;
+    const stays = 'What you always allowed stays, and so does the list of its uses, with the texts that were saved or sent that way. To delete that too, remove everything under Allowed without asking first, then delete again.';
     await click('Delete logs and pictures');
-    expect(container.querySelector('[role="dialog"]')!.textContent).toContain('What you always allowed stays');
+    expect(dialog()).toContain(stays);
+    await click('Cancel');
+    // Nothing is said about it when there is certainly nothing.
+    await app.emit({ t: 'permits', permits: [{ id: 1, from: null, name: null, text: 'tap "Save" in Notes', most: 20, today: 0 }] });
+    await click('Delete logs and pictures');
+    expect(dialog()).toContain(stays);
+    await app.emit({ t: 'permits_error', about: 'list', detail: 'x' });
+    expect(dialog()).toContain(stays);
+    await app.emit({ t: 'permits', permits: [] });
+    expect(dialog()).toContain("You can't get them back.");
+    expect(dialog()).not.toContain('always allowed');
     await click('Cancel');
     expect(container.querySelector('[role="dialog"]')).toBeNull();
     expect(app.settings.api.deleteRuns).not.toHaveBeenCalled();
@@ -2783,6 +2821,50 @@ describe('Allowed without asking', () => {
     await app.emit(permits);
     await act(async () => rows()[1]!.querySelector('button')!.click());
     expect(alertText()).toContain('computer use does not respond');
+  });
+
+  it('still shows what could not be removed, with its buttons', async () => {
+    const app = await openScreen();
+    await app.emit(status('ready'), permits);
+    const failed: CuEvent = { t: 'permits_error', about: 'remove', id: 4, detail: 'permits.json: Read-only <b>file</b> system' };
+    await act(async () => rows()[1]!.querySelector('button')!.click());
+    await app.emit(failed, permits);
+    expect(rows()).toHaveLength(2);
+    expect(section()!.textContent).not.toContain('asked each time');
+    expect(rows()[0]!.querySelector('[role="alert"]')).toBeNull();
+    expect(rows()[1]!.querySelector('[role="alert"]')!.textContent).toContain('This could not be removed. It is still allowed.');
+    expect(rows()[1]!.textContent).toContain('Read-only <b>file</b> system');
+    app.sent.length = 0;
+    await act(async () => rows()[1]!.querySelector('button')!.click());
+    expect(app.sent).toEqual([{ t: 'permit_remove', id: 4 }]);
+    expect(section()!.querySelector('[role="alert"]')).toBeNull();
+    await app.emit(failed, { t: 'permits', permits: [] });
+    expect(section()!.textContent).not.toContain('could not be removed');
+  });
+
+  it('asks again for a list that is missing', async () => {
+    const app = await openScreen({ phones: [phone('phone-1', { name: 'Brand A' })] });
+    const missing: CuEvent = { t: 'permits_error', about: 'list', detail: 'permits.json cannot be read' };
+    await app.emitFrom('phone-1', status('ready'), missing);
+    app.sent.length = 0;
+    await choose('Brand A');
+    expect(app.sent).toContainEqual({ t: 'permits' });
+    await app.emitFrom('phone-1', permits);
+    expect(rows()).toHaveLength(2);
+    // Quietly, when nothing runs that could have one.
+    await app.emit(status('offline'), { t: 'permits_error', about: 'ended', detail: '' });
+    app.transport.send.mockRejectedValue('computer use is not running');
+    await choose('This computer');
+    expect(app.transport.send).toHaveBeenLastCalledWith('here', { t: 'permits' });
+    expect(alertText()).toBeNull();
+  });
+
+  it('does not say that nothing counts when it only cannot be shown', async () => {
+    const app = await openScreen();
+    await app.emit(status('ready'), { t: 'permits_error', about: 'show', detail: 'there are too many permissions to show' });
+    expect(section()!.textContent).toContain("This list can't be shown now. What you allowed can still be done without asking.");
+    expect(section()!.textContent).toContain('too many permissions');
+    expect(section()!.textContent).not.toContain('asked each time');
   });
 
   it('is there for a phone too, each with its own', async () => {

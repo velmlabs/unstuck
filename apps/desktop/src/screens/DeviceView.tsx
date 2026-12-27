@@ -147,11 +147,10 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
     if (isPaused) return () => setHands((old) => ({ ...old, goal: false }));
   }, [isPaused]);
 
-  // The last list can be from yesterday, and the uses count for each day.
+  // The last list can be from yesterday, and the uses count for each day. One that is missing may be there again.
   const isSeen = useWindowSeen();
   useEffect(() => {
-    const { permits } = bridge.getState();
-    if (isSeen && permits && 'list' in permits) void bridge.askPermits().catch(() => undefined);
+    if (isSeen && bridge.getState().permits) void bridge.askPermits().catch(() => undefined);
   }, [isSeen, bridge]);
 
   const isIn = isActive && wantsHands;
@@ -557,7 +556,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
         ) : null}
         {result ? <Result result={result} startedBy={resultStartedBy(state)} /> : null}
         <Activity lines={activity} />
-        {state.permits ? <Permits permits={state.permits} onRemove={(id) => void send(() => bridge.removePermit(id))} /> : null}
+        {state.permits ? <Permits permits={state.permits} notRemoved={state.notRemoved} onRemove={(id) => void send(() => bridge.removePermit(id))} /> : null}
       </>
     );
   }
@@ -606,7 +605,7 @@ function LeftPhone({ device, settingsApi, devicesApi, onRemoved }: Parameters<ty
   return (
     <>
       {error ? <Alert>{error}</Alert> : null}
-      <Logs api={api} disabled={busy} onChange={change} />
+      <Logs api={api} permits={null} disabled={busy} onChange={change} />
       <RemovePhone
         name={device.name}
         busy={busy}

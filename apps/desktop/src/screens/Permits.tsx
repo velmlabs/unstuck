@@ -3,11 +3,18 @@ import type { CuState } from '../computer-use';
 
 export interface PermitsProps {
   permits: NonNullable<CuState['permits']>;
+  notRemoved: CuState['notRemoved'];
   onRemove: (id: number) => void;
 }
 
+const MISSING = {
+  list: "This list can't be read. Until that is fixed you are asked each time.",
+  show: "This list can't be shown now. What you allowed can still be done without asking.",
+  ended: "This list can't be shown while computer use is not running.",
+};
+
 /** What is done on a device without asking. */
-export function Permits({ permits, onRemove }: PermitsProps) {
+export function Permits({ permits, notRemoved, onRemove }: PermitsProps) {
   const section = useRef<HTMLElement>(null);
   const hadFocus = useRef(false);
   const list = 'list' in permits ? permits.list : null;
@@ -23,9 +30,7 @@ export function Permits({ permits, onRemove }: PermitsProps) {
       <strong>Allowed without asking</strong>
       {'missing' in permits ? (
         <span className="muted">
-          {permits.missing === 'ended'
-            ? "This list can't be shown while computer use is not running."
-            : "This list can't be read. Until that is fixed you are asked each time."}
+          {MISSING[permits.missing]}
           {permits.detail ? <code className="error-detail">{permits.detail}</code> : null}
         </span>
       ) : null}
@@ -50,6 +55,12 @@ export function Permits({ permits, onRemove }: PermitsProps) {
               >
                 Remove
               </button>
+              {notRemoved?.id === id ? (
+                <span className="permit-error" role="alert">
+                  This could not be removed. It is still allowed.
+                  <code className="error-detail">{notRemoved.detail}</code>
+                </span>
+              ) : null}
             </li>
           ))}
         </ul>

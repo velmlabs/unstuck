@@ -4,7 +4,7 @@
 //!
 //! They belong to the computer, not to an account: signing in or out leaves them alone.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +21,8 @@ use crate::settings::{write_atomic, SettingsStore};
 use crate::sidecar::SidecarManager;
 
 pub const DEVICES_FILE: &str = "devices.json";
+/// Next to it: the removed devices, each with the devices of computer use that keep nothing of it any more.
+const REMOVED_FILE: &str = "devices-removed.json";
 /// Tells the main window to read the list again, also when a device has connected or left. Carries nothing.
 pub const DEVICES_CHANGED: &str = "devices-changed";
 
@@ -155,6 +157,44 @@ struct State {
     removed: HashSet<String>,
     /// The engine got an empty list because this one could not be read.
     engine_got_none: bool,
+    /// What is in `REMOVED_FILE`, once it was read.
+    leaving: Option<Leaving>,
+}
+
+type Leaving = BTreeMap<String, BTreeSet<String>>;
+
+impl State {
+    fn leaving(&mut self) -> &mut Leaving {
+        let path = self.path.as_ref().map(|p| p.with_file_name(REMOVED_FILE));
+        self.leaving.get_or_insert_with(|| {
+            let raw = path.and_then(|path| std::fs::read(path).ok());
+            // Without it the list of devices still says who is gone.
+            raw.and_then(|raw| serde_json::from_slice(&raw).ok())
+                .unwrap_or_default()
+        })
+    }
+
+    /// Changes it, and saves it when that made a difference.
+    fn change_leaving(&mut self, change: impl FnOnce(&mut Leaving)) {
+        let before = self.leaving().clone();
+        change(self.leaving());
+        let after = self.leaving();
+        if *after == before {
+            return;
+        }
+        let raw = serde_json::to_string(after).unwrap_or_default();
+        let Some(path) = &self.path else { return };
+        if let Err(e) = write_atomic(&path.with_file_name(REMOVED_FILE), &raw) {
+            eprintln!("unstuck-desktop: the removed devices could not be saved: {e}");
+        }
+    }
+}
+
+/// Drops the removed devices that nobody keeps anything of any more. `None` when nobody knows who `all` are.
+fn drop_forgotten(leaving: &mut Leaving, all: Option<&[String]>) {
+    if let Some(all) = all {
+        leaving.retain(|_, done| all.iter().any(|device| !done.contains(device)));
+    }
 }
 
 pub struct DeviceStore<B: SecretBackend = SystemBackend> {
@@ -343,6 +383,8 @@ impl<B: SecretBackend> DeviceStore<B> {
         }
         let mut state = self.lock();
         state.removed.insert(id.into());
+        // First, so that what was allowed to it goes also when the list is lost.
+        state.change_leaving(|leaving| drop(leaving.insert(id.into(), BTreeSet::new())));
         let saved = self.open(&mut state).and_then(|(path, entries)| {
             entries.retain(|e| e.record.id != id);
             save(path, entries)
@@ -416,13 +458,33 @@ impl<B: SecretBackend> DeviceStore<B> {
     /// Whether this device was removed, or a list that nothing happened to does not have it. For what can't be brought
     /// back: after a damaged file, or without one, nobody knows who was in it.
     pub fn is_forgotten(&self, id: &str) -> bool {
-        let state = self.lock();
+        let mut state = self.lock();
         let whole = |path: &PathBuf| path.exists() && !path.with_extension("broken.json").exists();
-        let removed = state.removed.contains(id);
+        let removed = state.removed.contains(id) || state.leaving().contains_key(id);
         let is_whole = state.path.as_ref().is_some_and(whole);
         drop(state);
         // Reading it can be what shows that it is damaged, so that is looked for once more.
         removed || (is_whole && self.is_gone(id) && self.lock().path.as_ref().is_some_and(whole))
+    }
+
+    /// The removed devices that the engine of `device` may still keep something of. `all` are the ids of all devices that
+    /// computer use works on, if they are known.
+    pub fn to_forget(&self, device: &str, all: Option<&[String]>) -> Vec<String> {
+        let mut state = self.lock();
+        state.change_leaving(|leaving| drop_forgotten(leaving, all));
+        let leaving = state.leaving().iter();
+        let left = leaving.filter(|(_, done)| !done.contains(device));
+        left.map(|(id, _)| id.clone()).collect()
+    }
+
+    /// The engine of `device` keeps nothing of the removed `id` any more.
+    pub fn forgot(&self, id: &str, device: &str, all: Option<&[String]>) {
+        self.lock().change_leaving(|leaving| {
+            if let Some(done) = leaving.get_mut(id) {
+                done.insert(device.into());
+            }
+            drop_forgotten(leaving, all);
+        });
     }
 
     /// Whether this device is certainly not in the list. `false` when that cannot be told.
@@ -960,6 +1022,56 @@ mod tests {
         // The person removed this one.
         broken.remove(&id, || {}).unwrap();
         assert!(broken.is_forgotten(&id));
+    }
+
+    #[test]
+    fn a_removed_agent_is_known_until_each_device_has_forgotten_it() {
+        let computer = Computer::new("leaving");
+        let all = ["here", "phone-1"].map(String::from);
+        let all = Some(all.as_slice());
+        let store = computer.start();
+        let id = store.add("Agent", DeviceKind::Agent, 1).unwrap().0.id;
+        assert!(store.to_forget("here", all).is_empty());
+        store.remove(&id, || {}).unwrap();
+        // Also after a start with a list that is damaged.
+        std::fs::write(computer.file(), "[{").unwrap();
+        let store = computer.start();
+        assert!(listed(&store).is_empty());
+        assert!(store.is_forgotten(&id));
+        assert!(!store.is_forgotten("aaaaaaaa"));
+        assert_eq!(store.to_forget("here", all), [id.as_str()]);
+        store.forgot(&id, "here", all);
+        store.forgot("aaaaaaaa", "here", all);
+        let store = computer.start();
+        assert!(store.to_forget("here", all).is_empty());
+        assert_eq!(store.to_forget("phone-1", all), [id.as_str()]);
+        // Nobody knows which phones there are.
+        assert_eq!(store.to_forget("phone-1", None), [id.as_str()]);
+        store.forgot(&id, "phone-1", None);
+        assert!(store.is_forgotten(&id));
+        // That was the last one.
+        assert!(store.to_forget("here", all).is_empty());
+        assert!(!store.is_forgotten(&id));
+        assert!(!computer.start().is_forgotten(&id));
+    }
+
+    #[test]
+    fn a_phone_that_is_gone_keeps_nobody_waiting() {
+        let computer = Computer::new("leaving-phone");
+        let store = computer.start();
+        let id = store.add("Agent", DeviceKind::Agent, 1).unwrap().0.id;
+        store.remove(&id, || {}).unwrap();
+        store.forgot(&id, "here", Some(&["here".into(), "phone-1".into()]));
+        assert!(store.to_forget("here", Some(&["here".into()])).is_empty());
+        let file = computer.dir.join(REMOVED_FILE);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "{}");
+        // It can be damaged as well. Then the list of devices still says who is gone.
+        std::fs::write(&file, "[").unwrap();
+        let store = computer.start();
+        assert!(store.to_forget("here", None).is_empty());
+        let id = store.add("Agent", DeviceKind::Agent, 1).unwrap().0.id;
+        store.remove(&id, || {}).unwrap();
+        assert_eq!(computer.start().to_forget("here", None), [id]);
     }
 
     #[test]

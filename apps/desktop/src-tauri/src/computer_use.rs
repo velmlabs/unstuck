@@ -3,7 +3,7 @@
 //! nothing has to be said to start it.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
@@ -20,7 +20,7 @@ use tauri::{AppHandle, Emitter, EventTarget, Manager, Runtime, State};
 use crate::adb::without_console;
 use crate::cu_devices;
 use crate::cu_link::{self, CuRemote};
-use crate::cu_permits::{self, Said};
+use crate::cu_permits::{self, Ask, Said};
 use crate::cu_settings::{self, restart_in_background};
 use crate::devices::{now_ms, DevicesState};
 use crate::sidecar::{
@@ -95,9 +95,11 @@ struct Kept {
     /// The list was asked for since this program started.
     permits_looked: bool,
     /// Messages about permissions without an answer.
-    permits_asked: u32,
-    /// Agents that this program was told to forget because they are in no list.
+    permits_asked: VecDeque<Ask>,
+    /// Agents that this program was told to forget because they were removed.
     forgotten: BTreeSet<String>,
+    /// Agents of which this program has just said that nothing is left.
+    confirmed: Vec<String>,
 }
 
 impl CuReports {
@@ -125,7 +127,13 @@ impl CuReports {
                 kept.goal_sent = false;
             }
             Some("permits") => kept.permits = Some(ev.clone()),
-            Some("permits_error") if ev["about"] != "keep" => kept.permits = Some(ev.clone()),
+            Some("permits_error")
+                if ["list", "show", "ended"]
+                    .map(Value::from)
+                    .contains(&ev["about"]) =>
+            {
+                kept.permits = Some(ev.clone());
+            }
             Some("error") => match ev["error"].as_str() {
                 // The engine does one thing at a time, so this is about the last thing it was asked for.
                 Some("busy") if kept.asked_since > 0 => kept.asked_since -= 1,
@@ -187,7 +195,7 @@ impl CuReports {
             kept.permits.clone_from(&no_list);
         }
         kept.permits_looked = false;
-        kept.permits_asked = 0;
+        kept.permits_asked.clear();
         kept.forgotten.clear();
         let status = kept.status.clone();
         closed.into_iter().chain(status).chain(no_list).collect()
@@ -195,9 +203,10 @@ impl CuReports {
 
     /// Before anything else hears of it. What the engine says about permissions must not be taken for an answer about a
     /// goal. `None` when it says no more than that it knows none.
-    fn sort_out(&self, ev: Value) -> Option<Value> {
+    fn sort_out(&self, mut ev: Value) -> Option<Value> {
+        cu_permits::offer_only_what_can_be_undone(&mut ev);
         let mut kept = lock(&self.0);
-        let mut said = cu_permits::said(&ev, kept.permits_asked > 0);
+        let mut said = cu_permits::said(&ev, kept.permits_asked.front());
         if said == Said::Unknown && kept.knows_permits == Some(true) {
             said = Said::Other;
         }
@@ -206,8 +215,13 @@ impl CuReports {
             Said::Failed(error) if error["about"] == "keep" => return Some(error),
             _ => {}
         }
-        kept.permits_asked = kept.permits_asked.saturating_sub(1);
+        let asked = kept.permits_asked.pop_front();
         kept.knows_permits = Some(said != Said::Unknown);
+        if let (Said::List, Some(Ask::Forget(from))) = (&said, asked) {
+            if !cu_permits::agents(&ev).contains(from.as_str()) {
+                kept.confirmed.push(from);
+            }
+        }
         match said {
             Said::Failed(error) => Some(error),
             Said::Unknown => None,
@@ -216,11 +230,11 @@ impl CuReports {
     }
 
     /// Before a message about permissions is sent. False when this program does not know such messages.
-    fn permits_asked(&self) -> bool {
+    fn permits_asked(&self, ask: Ask) -> bool {
         let mut kept = lock(&self.0);
         let may_know = kept.knows_permits != Some(false);
         if may_know {
-            kept.permits_asked += 1;
+            kept.permits_asked.push_back(ask);
             kept.permits_looked = true;
         }
         may_know
@@ -228,7 +242,7 @@ impl CuReports {
 
     fn permits_not_asked(&self) {
         let mut kept = lock(&self.0);
-        kept.permits_asked = kept.permits_asked.saturating_sub(1);
+        kept.permits_asked.pop_back();
         kept.permits_looked = false;
     }
 
@@ -444,14 +458,16 @@ impl ComputerUseManager {
                 self.reports.asked();
                 run.send(&cmd)
             }
-            Some("permits" | "permit_remove" | "permits_forget") => {
-                if !self.reports.permits_asked() {
+            _ => {
+                let Some(ask) = Ask::of(&cmd) else {
+                    return run.send(&cmd);
+                };
+                if !self.reports.permits_asked(ask) {
                     return Ok(());
                 }
                 run.send(&cmd)
                     .inspect_err(|_| self.reports.permits_not_asked())
             }
-            _ => run.send(&cmd),
         }
     }
 
@@ -460,16 +476,27 @@ impl ComputerUseManager {
     }
 
     /// After everything the engine says: asks for the list of permissions when it starts and when one was given or used,
-    /// and has those forgotten that are for agents that `is_gone`.
-    pub(crate) fn follow_permits(&self, ev: &Value, is_gone: impl Fn(&str) -> bool) {
+    /// and has those forgotten that are for agents that `is_gone`, and at the start those of the agents in `left`, which
+    /// were removed before. Returns the agents that are forgotten now.
+    pub(crate) fn follow_permits(
+        &self,
+        ev: &Value,
+        is_gone: impl Fn(&str) -> bool,
+        left: impl FnOnce() -> Vec<String>,
+    ) -> Vec<String> {
         let first = ev["t"] == "status" && !lock(&self.reports.0).permits_looked;
         if first || cu_permits::may_have_changed(ev) {
             let _ = self.send(json!({ "t": "permits" }));
         }
         let gone = cu_permits::agents(ev).into_iter().filter(|f| is_gone(f));
-        for from in self.reports.not_forgotten(gone.map(String::from).collect()) {
+        let mut gone: BTreeSet<String> = gone.map(String::from).collect();
+        if first {
+            gone.extend(left());
+        }
+        for from in self.reports.not_forgotten(gone) {
             let _ = self.send(json!({ "t": "permits_forget", "from": from }));
         }
+        std::mem::take(&mut lock(&self.reports.0).confirmed)
     }
 
     /// False while a goal is under way. Otherwise no goal is taken any more until the engine is started again, stopped,
@@ -549,7 +576,12 @@ impl CuEngines {
                 tell(&app, &device_id, &name, ev);
             }
             let devices = app.state::<DevicesState>();
-            engine.follow_permits(ev, |from| devices.is_forgotten(from));
+            let all = || cu_devices::all_ids(&cu_settings::data_dir(&app).ok()?);
+            let is_gone = |from: &str| devices.is_forgotten(from);
+            let left = || devices.to_forget(&device_id, all().as_deref());
+            for from in engine.follow_permits(ev, is_gone, left) {
+                devices.forgot(&from, &device_id, all().as_deref());
+            }
             if engine.take_restart() {
                 restart_in_background(app.clone(), device_id.clone());
             }
@@ -594,8 +626,8 @@ impl CuEngines {
         lock(&self.get(device)?.reports.0).question.clone()
     }
 
-    /// The person removed this agent, and with it goes all that was allowed to it. An engine that does not run does that
-    /// when it starts.
+    /// The person removed this agent, and with it goes all that was allowed to it. An engine that does not run, or could
+    /// not do it, does that when it starts: see `DeviceStore::to_forget`.
     pub fn forget_agent(&self, id: &str) {
         for (_, engine) in self.all() {
             let _ = engine.send(json!({ "t": "permits_forget", "from": id }));
@@ -1627,6 +1659,7 @@ mod tests {
         };
         assert!(check(&question("1")).is_err());
         let mut offered = question("1");
+        offered["text"] = json!("Allow plan6 to tap \"Save\"?");
         offered["always"] = json!({ "text": "tap \"Save\" in Notes" });
         assert_eq!(check(&offered), Ok(()));
         offered["id"] = json!("2");
@@ -1791,17 +1824,31 @@ mod tests {
 
     /// With what the app does about permissions after each event.
     fn rig_with_permits(program: &[&str], is_gone: fn(&str) -> bool) -> (Arc<CuEngines>, Events) {
+        let (engines, events, _) = rig_with_removed(program, is_gone, &[]);
+        (engines, events)
+    }
+
+    /// `left`: agents that were removed before. The last one gets those that the engine has confirmed.
+    fn rig_with_removed(
+        program: &[&str],
+        is_gone: fn(&str) -> bool,
+        left: &'static [&'static str],
+    ) -> (Arc<CuEngines>, Events, Receiver<String>) {
         let engines = Arc::new(CuEngines::default());
         let (tx, events) = channel();
+        let (done, confirmed) = channel();
+        let left = move || left.iter().map(|id| id.to_string()).collect();
         let theirs = Arc::downgrade(&engines);
         let say = move |ev: &Value| {
             let _ = tx.send(of_device("here", ev));
             if let Some(engines) = theirs.upgrade() {
-                engines.engine("here").follow_permits(ev, is_gone);
+                for id in engines.engine("here").follow_permits(ev, is_gone, left) {
+                    let _ = done.send(id);
+                }
             }
         };
         engines.start_with("here", spawn(program), |_| Duration::ZERO, say);
-        (engines, events)
+        (engines, events, confirmed)
     }
     type Events = Receiver<Value>;
 
@@ -1886,6 +1933,67 @@ mod tests {
         engines.stop_all(PATIENCE);
     }
 
+    /// Has one permission and can't write its file any more.
+    const STUCK: &str = r#"
+        const say = (m) => console.log(JSON.stringify(m));
+        say({ t: 'status', protocol: 1, state: 'ready', device: 'linux', goal: null, paused: false, watching: false, takeover: false });
+        require('readline').createInterface({ input: process.stdin }).on('line', (l) => {
+            const { t } = JSON.parse(l);
+            if (t === 'quit') process.exit(0);
+            if (t === 'permits') say({ t, permits: [{ id: 3, from: 'abcdefgh', text: 'tap "Save" in Notes', most: 20, today: 0 }] });
+            else say({ t: 'error', error: 'failed', detail: '/data/runs/permits.json: Read-only file system (os error 30)' });
+        }).on('close', () => process.exit(0));"#;
+
+    #[test]
+    fn a_permission_that_cannot_be_removed_is_still_shown() {
+        if !has_node() {
+            return;
+        }
+        let (engines, events) = rig_with_permits(&["-e", STUCK], |_| false);
+        let list = wait_for(&events, "here", "permits");
+        engines
+            .send("here", json!({ "t": "permit_remove", "id": 3 }))
+            .unwrap();
+        assert_eq!(
+            wait_for(&events, "here", "permits_error"),
+            json!({ "t": "permits_error", "device": "here", "about": "remove", "id": 3,
+                "detail": "/data/runs/permits.json: Read-only file system (os error 30)" })
+        );
+        let kept = engines.snapshot(&CuRemote::default());
+        let kept = kept.iter().find(|ev| ev["t"] != "status").unwrap();
+        assert_eq!(kept["permits"][0]["id"], 3);
+        // The truth is asked for once more.
+        assert_eq!(wait_for(&events, "here", "permits"), list);
+        engines.stop_all(PATIENCE);
+    }
+
+    #[test]
+    fn a_removed_agent_is_forgotten_once_the_engine_says_so() {
+        if !has_node() {
+            return;
+        }
+        let (engines, events, confirmed) =
+            rig_with_removed(&[FAKE, "host"], |_| false, &["abcdefgh"]);
+        assert_eq!(confirmed.recv_timeout(PATIENCE).unwrap(), "abcdefgh");
+        wait_for(&events, "here", "permits");
+        engines.forget_agent("bcdefghi");
+        assert_eq!(confirmed.recv_timeout(PATIENCE).unwrap(), "bcdefghi");
+        engines.stop_all(PATIENCE);
+
+        let (engines, events, confirmed) =
+            rig_with_removed(&["-e", STUCK], |_| true, &["abcdefgh"]);
+        // Asked for at the start, and again after what failed. It is tried once in each run.
+        wait_for(&events, "here", "permits");
+        assert_eq!(
+            wait_for(&events, "here", "permits_error")["about"],
+            "forget"
+        );
+        wait_for(&events, "here", "permits");
+        engines.stop_all(PATIENCE);
+        assert_eq!(wait_for(&events, "here", "permits_error")["about"], "ended");
+        assert!(confirmed.try_recv().is_err());
+    }
+
     /// Knows nothing of permissions.
     const OLD: &str = r#"
         const say = (m) => console.log(JSON.stringify(m));
@@ -1930,33 +2038,89 @@ mod tests {
     fn an_error_about_permissions_is_told_apart_from_others() {
         let error =
             |what: &str, detail: &str| json!({ "t": "error", "error": what, "detail": detail });
-        let list = "/data/runs/permits.json cannot be read: x. Repair or delete it";
+        let about = |about: &str, detail: &str| json!({ "t": "permits_error", "about": about, "detail": detail });
+        let unreadable = "/data/runs/permits.json cannot be read: x. Repair or delete it";
+        let unwritable = "/data/runs/permits.json: Permission denied (os error 13)";
+        let long = "there are too many permissions to show";
         let reports = CuReports::default();
+        let ask = |cmd: Value| assert!(reports.permits_asked(Ask::of(&cmd).unwrap()));
         // Nobody asked for them.
-        let other = error("failed", list);
+        let other = error("failed", unreadable);
         assert_eq!(reports.sort_out(other.clone()), Some(other));
         let kept = "allowed this once, but not for good: disk full";
         assert_eq!(
             reports.sort_out(error("failed", kept)),
-            Some(json!({ "t": "permits_error", "about": "keep", "detail": "disk full" }))
+            Some(about("keep", "disk full"))
         );
-        assert!(reports.permits_asked());
+        ask(json!({ "t": "permits" }));
         let pause = error("failed", "it could not be paused: x");
         assert_eq!(reports.sort_out(pause.clone()), Some(pause));
-        let failed = json!({ "t": "permits_error", "about": "list", "detail": list });
+        let failed = about("list", unreadable);
         assert_eq!(
-            reports.sort_out(error("failed", list)),
+            reports.sort_out(error("failed", unreadable)),
             Some(failed.clone())
         );
         reports.record(&failed);
         assert!(reports.list().contains(&failed));
+
+        // They are answered in the order in which they were sent. Only what a plain look at the list can't read counts
+        // for nobody: all else leaves what was allowed as it was.
+        ask(json!({ "t": "permit_remove", "id": 7 }));
+        ask(json!({ "t": "permits_forget", "from": "abcdefgh" }));
+        ask(json!({ "t": "permits" }));
+        ask(json!({ "t": "permit_remove", "id": 8 }));
+        ask(json!({ "t": "permits" }));
+        let sort = |detail: &str| {
+            let ev = reports.sort_out(error("failed", detail)).unwrap();
+            reports.record(&ev);
+            ev
+        };
+        let mut remove = about("remove", unreadable);
+        remove["id"] = 7.into();
+        assert_eq!(sort(unreadable), remove);
+        assert_eq!(sort(unwritable), about("forget", unwritable));
+        assert!(
+            reports.list().contains(&failed),
+            "neither is about the list"
+        );
+        assert_eq!(sort(unwritable), about("show", unwritable));
+        // It was removed, and what is left can't be shown.
+        assert_eq!(sort(long), about("show", long));
+        assert_eq!(sort(long), about("show", long));
+        assert!(reports.list().contains(&about("show", long)));
+
         // It knows them, so this is about something else.
-        assert!(reports.permits_asked());
+        ask(json!({ "t": "permits" }));
         let bad = error("bad_message", "unknown or incomplete message");
         assert_eq!(reports.sort_out(bad.clone()), Some(bad));
         // One that is not kept says nothing about the list.
-        reports.record(&json!({ "t": "permits_error", "about": "keep", "detail": "" }));
-        assert!(reports.list().contains(&failed));
+        reports.record(&about("keep", ""));
+        assert!(reports.list().contains(&about("show", long)));
+    }
+
+    #[test]
+    fn nothing_is_offered_for_good_that_orders_or_deletes() {
+        let reports = CuReports::default();
+        let question = |text: &str, always: &str| json!({ "t": "approve_request", "id": "a1", "text": text, "always": { "text": always } });
+        let trash = question(
+            "Allow plan6 to tap \"Move to trash\"?",
+            "tap \"Move to trash\" in Notes",
+        );
+        let shown = reports.sort_out(trash.clone()).unwrap();
+        assert!(shown.get("always").is_none());
+        assert_eq!(shown["text"], trash["text"]);
+        let save = question("Allow plan6 to tap \"Save\"?", "tap \"Save\" in Notes");
+        assert_eq!(reports.sort_out(save.clone()), Some(save.clone()));
+
+        // Also when a window had it from somewhere else.
+        let prompts = AuxiliaryPromptState::default();
+        let yes = json!({ "t": "approve", "id": "a1", "decision": "always", "most": 20 });
+        for (mut question, may) in [(trash, false), (save, true)] {
+            question["device"] = "here".into();
+            prompts.set("cu-approve", Some(question));
+            let answer = check_answer(&prompts, "cu-approve", "here", &yes, None);
+            assert_eq!(answer.is_ok(), may);
+        }
     }
 
     #[test]

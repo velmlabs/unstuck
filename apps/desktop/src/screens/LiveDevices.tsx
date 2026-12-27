@@ -120,7 +120,7 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
               />
             ) : !isSupported(support, device) ? (
               <UnavailableDevice
-                key={`${device.id} ${opens}`}
+                key={device.id}
                 device={device}
                 settingsApi={settingsApi}
                 devicesApi={devicesApi}
@@ -128,7 +128,7 @@ export function LiveDevices({ hub, settingsApi, devicesApi, onShowQuestion, onOp
               />
             ) : (
               <DeviceView
-                key={device.id}
+                key={`${device.id} ${opens}`}
                 device={device}
                 otherNames={devices.filter((d) => d !== device).map((d) => d.name)}
                 bridge={hub.device(device.id)}

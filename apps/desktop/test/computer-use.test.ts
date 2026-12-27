@@ -980,7 +980,7 @@ describe('createCuBridge', () => {
 
 describe('Permissions', () => {
   const permit = { id: 1, from: 'abcdefgh', name: 'Posting agent', text: 'tap "Save" in Notes', most: 20, today: 3 };
-  const error = (about: 'list' | 'keep' | 'ended', detail = ''): CuEvent => ({ t: 'permits_error', about, detail });
+  const error = (about: 'list' | 'show' | 'keep' | 'ended', detail = ''): CuEvent => ({ t: 'permits_error', about, detail });
 
   it('keeps the newest list, or why there is none', () => {
     expect(createCuState().permits).toBeNull();
@@ -989,6 +989,7 @@ describe('Permissions', () => {
     expect(play([error('list', 'permits.json cannot be read')], listed).permits).toEqual({ missing: 'list', detail: 'permits.json cannot be read' });
     expect(play([error('ended'), { t: 'permits', permits: [] }], listed).permits).toEqual({ list: [] });
     expect(play([error('ended')], listed).permits).toEqual({ missing: 'ended', detail: '' });
+    expect(play([error('show', 'too many')], listed).permits).toEqual({ missing: 'show', detail: 'too many' });
   });
 
   it('keeps that one could not be stored until the person has read it', async () => {
@@ -1021,7 +1022,7 @@ describe('Permissions', () => {
     raw({ payload: { t: 'permits_error', device: 'here', about: 'ended', detail: '' } });
     raw({ payload: { t: 'consent_needed', device: 'here', name: 'Posting agent' } });
     raw({ payload: { t: 'consent_needed', device: 'here', name: 4 } });
-    for (const bad of [{ about: 'x', detail: '' }, { about: 'list' }]) raw({ payload: { t: 'permits_error', device: 'here', ...bad } });
+    for (const bad of [{ about: 'x', detail: '' }, { about: 'list' }, { about: 'remove', detail: '' }, { about: 'forget', detail: '' }]) raw({ payload: { t: 'permits_error', device: 'here', ...bad } });
     expect(heard).toEqual([
       { device: 'here', event: { t: 'permits', permits: [permit] } },
       { device: 'here', event: { t: 'permits_error', about: 'ended', detail: '' } },

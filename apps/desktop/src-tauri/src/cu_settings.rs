@@ -479,7 +479,8 @@ pub(crate) fn not_restarted(manager: &ComputerUseManager, error: String) -> Stri
     error
 }
 
-/// Deletes all in the folder `runs` except what the person allowed for good. Follows no link, and goes on after an error.
+/// Deletes all in the folder `runs`. What the person allowed for good stays, with the record of its uses, as long as
+/// there is something in it. Follows no link, and goes on after an error.
 fn delete_all_but_permits(runs: &Path) -> std::io::Result<()> {
     if !std::fs::symlink_metadata(runs)?.is_dir() {
         // For a link this deletes only the link.
@@ -487,17 +488,22 @@ fn delete_all_but_permits(runs: &Path) -> std::io::Result<()> {
     }
     let mut result = Ok(());
     let mut keeps = false;
+    let none_left = cu_permits::none_left(runs);
     for entry in std::fs::read_dir(runs)? {
         let deleted = entry.and_then(|entry| {
             let kind = entry.file_type()?;
             let is_kept = |name| entry.file_name() == name;
-            if kind.is_file() && cu_permits::FILES.into_iter().any(is_kept) {
+            if kind.is_file() && !none_left && cu_permits::FILES.into_iter().any(is_kept) {
                 keeps = true;
                 Ok(())
             } else if kind.is_dir() {
                 std::fs::remove_dir_all(entry.path())
             } else {
-                std::fs::remove_file(entry.path())
+                // On Windows a link to a folder is deleted like a folder. That deletes only the link.
+                std::fs::remove_file(entry.path()).or_else(|e| match kind.is_symlink() {
+                    true => std::fs::remove_dir(entry.path()),
+                    false => Err(e),
+                })
             }
         });
         result = result.and(deleted);
@@ -1247,9 +1253,9 @@ pub(crate) mod tests {
         for file in ["1.jsonl", "paused", "permits.edit", "deeper/permits.json"] {
             std::fs::write(runs.join(file), "x").unwrap();
         }
-        for file in ["permits.json", "permitted.jsonl"] {
-            std::fs::write(runs.join(file), file).unwrap();
-        }
+        let list = r#"{ "permits": [{ "id": 1, "text": "x", "most": 1 }], "last": 1 }"#;
+        std::fs::write(runs.join("permits.json"), list).unwrap();
+        std::fs::write(runs.join("permitted.jsonl"), "x").unwrap();
         assert_eq!(delete_runs(&engine, &manager, || {}), Ok(()));
         let left = || -> std::collections::BTreeSet<String> {
             let left = std::fs::read_dir(&runs).unwrap();
@@ -1261,10 +1267,55 @@ pub(crate) mod tests {
             ["permits.json", "permitted.jsonl"].map(String::from).into()
         );
         let kept = std::fs::read_to_string(runs.join("permits.json")).unwrap();
-        assert_eq!(kept, "permits.json");
-        // Again, with nothing new.
+        assert_eq!(kept, list);
+        // Again, with nothing new. A list that can't be read may have something in it.
+        for list in [list, "", "[", "{ \"permits\": 3 }"] {
+            std::fs::write(runs.join("permits.json"), list).unwrap();
+            assert_eq!(delete_runs(&engine, &manager, || {}), Ok(()));
+            assert_eq!(left().len(), 2, "{list}");
+        }
+    }
+
+    #[test]
+    fn the_record_of_uses_goes_with_the_logs_when_nothing_is_allowed_any_more() {
+        let folder = Folder::new("runs-uses");
+        let engine = folder.0.join("computer-use");
+        let runs = engine.join("runs");
+        let manager = ComputerUseManager::new();
+        for list in [
+            Some(r#"{ "permits": [], "last": 4, "told": "", "lines": 0 }"#),
+            Some("{}"),
+            None,
+        ] {
+            std::fs::create_dir_all(&runs).unwrap();
+            std::fs::write(runs.join("permitted.jsonl"), "x").unwrap();
+            if let Some(list) = list {
+                std::fs::write(runs.join("permits.json"), list).unwrap();
+            }
+            assert_eq!(delete_runs(&engine, &manager, || {}), Ok(()));
+            assert!(!runs.exists(), "{list:?}");
+        }
+    }
+
+    /// A junction is a link to a folder that needs no rights to make.
+    #[cfg(windows)]
+    #[test]
+    fn deleting_the_logs_deletes_a_link_to_a_folder() {
+        let folder = Folder::new("runs-junction");
+        let engine = folder.0.join("computer-use");
+        let runs = engine.join("runs");
+        let mine = folder.0.join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&runs).unwrap();
+        std::fs::write(mine.join("a"), "x").unwrap();
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([runs.join("1"), mine.clone()])
+            .status();
+        assert!(made.unwrap().success());
+        let manager = ComputerUseManager::new();
         assert_eq!(delete_runs(&engine, &manager, || {}), Ok(()));
-        assert_eq!(left().len(), 2);
+        assert!(!runs.exists() && mine.join("a").exists());
     }
 
     #[cfg(unix)]
