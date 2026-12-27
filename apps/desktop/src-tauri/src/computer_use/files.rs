@@ -253,8 +253,8 @@ fn in_plain_words(said: &str) -> &'static str {
     }
 }
 
-/// A file that was left out, and why. The program's own reasons are plain already.
-fn why_left_out(said: &str) -> String {
+/// The file that was left out, and why, unless the program says that in plain words of its own.
+fn odd_reason(said: &str) -> Option<(&str, &str)> {
     const PLAIN: [&str; 5] = [
         "its name does not work on every system",
         "there is a link or folder in its place here",
@@ -263,12 +263,16 @@ fn why_left_out(said: &str) -> String {
         "larger than ",
     ];
     // No name that is copied has a colon in it.
-    let Some((file, reason)) = said.split_once(": ") else {
+    let (file, reason) = said.split_once(": ")?;
+    let is_plain = said.starts_with('"') || PLAIN.iter().any(|plain| reason.starts_with(plain));
+    (!is_plain).then_some((file, reason))
+}
+
+/// A file that was left out, and why.
+fn why_left_out(said: &str) -> String {
+    let Some((file, reason)) = odd_reason(said) else {
         return said.into();
     };
-    if said.starts_with('"') || PLAIN.iter().any(|plain| reason.starts_with(plain)) {
-        return said.into();
-    }
     let reason = match trouble(reason) {
         Some(Trouble::NotConnected) => "the phone was not connected",
         Some(Trouble::NotAllowed) => "the phone did not allow this computer",
@@ -279,8 +283,33 @@ fn why_left_out(said: &str) -> String {
     format!("{file}: {reason}")
 }
 
+/// When the phone goes away on the way, the program leaves out all the files after that and still ends well.
+fn went_away(copied: &Copied) -> Option<&'static str> {
+    copied.skipped.iter().find_map(|said| {
+        let (_, reason) = odd_reason(said)?;
+        match trouble(reason)? {
+            Trouble::NotConnected => Some(NOT_CONNECTED),
+            Trouble::NotAllowed => Some(NOT_ALLOWED),
+            Trouble::NoSpace | Trouble::NotWritten => None,
+        }
+    })
+}
+
+/// What the log says of a copy that went wrong in a way that is not known here. Never the words of the program: they
+/// hold names of files and folders.
+fn unknown(copied: &Result<Copied, CopyError>) -> Option<&'static str> {
+    let is_odd = |said: &String| odd_reason(said).is_some_and(|(_, why)| trouble(why).is_none());
+    match copied {
+        Err(CopyError::Failed(why)) if in_plain_words(why) == NOT_COPIED => {
+            Some("copy failed: unknown")
+        }
+        Ok(copied) if copied.skipped.iter().any(is_odd) => Some("copy left out a file: unknown"),
+        _ => None,
+    }
+}
+
 impl Folders {
-    /// Copies the shared folder if there is one, and tells the windows. Nothing here goes into the log.
+    /// Copies the shared folder if there is one, and tells the windows. No name and no path goes into the log.
     fn copy(&self, reports: &CuReports, turn: &Turn) {
         let say = |copied: Option<&Result<Copied, String>>| {
             let ev = event(copied);
@@ -294,18 +323,25 @@ impl Folders {
             Err(why) => Err(why),
             Ok(Some(spawn)) => {
                 say(None);
-                let copied = turn.run(&spawn).map_err(|e| match e {
-                    CopyError::Failed(why) => in_plain_words(&why).into(),
-                    CopyError::Cancelled | CopyError::Busy => stopped(),
-                });
-                copied.map(|copied| Copied {
-                    skipped: copied
-                        .skipped
-                        .iter()
-                        .map(|said| why_left_out(said))
-                        .collect(),
-                    ..copied
-                })
+                let copied = turn.run(&spawn);
+                if let Some(what) = unknown(&copied) {
+                    eprintln!("unstuck-desktop: {what}");
+                }
+                match copied {
+                    Ok(copied) => match went_away(&copied) {
+                        Some(why) => Err(why.into()),
+                        None => Ok(Copied {
+                            skipped: copied
+                                .skipped
+                                .iter()
+                                .map(|said| why_left_out(said))
+                                .collect(),
+                            ..copied
+                        }),
+                    },
+                    Err(CopyError::Failed(why)) => Err(in_plain_words(&why).into()),
+                    Err(CopyError::Cancelled | CopyError::Busy) => Err(stopped()),
+                }
             }
         };
         say(Some(&copied));
@@ -819,6 +855,71 @@ pub(crate) mod tests {
         // It is back for the next one.
         done(rig.copier.started());
         rig.order("files done");
+    }
+
+    /// The program ends well then: every file that it still tried is only left out.
+    #[test]
+    fn a_copy_whose_phone_went_away_on_the_way_has_failed() {
+        if !has_node() {
+            return;
+        }
+        let rig = Rig::new();
+        for (adb, plain) in [
+            ("adb: device 'SERIAL1' not found", NOT_CONNECTED),
+            ("adb: device offline", NOT_CONNECTED),
+            ("adb: device unauthorized.", NOT_ALLOWED),
+        ] {
+            rig.engine().copy_now().unwrap();
+            let said = format!("sent Unstuck/a\nnot copied: Unstuck/big: larger than 500 MB\nnot copied: Unstuck/b: {adb}\n");
+            rig.copier.started().end(&said, "", 0);
+            assert_eq!(rig.next()["state"], "copying");
+            let failed = rig.next();
+            assert_eq!(
+                (&failed["state"], &failed["detail"]),
+                (&json!("failed"), &json!(plain))
+            );
+            assert_eq!(failed["skipped"], json!([]));
+            // `begin` is refused until that copy is quite over.
+            until("the copy is over", || !rig.engines.is_copying(PHONE));
+        }
+    }
+
+    #[test]
+    fn only_what_nobody_knows_is_logged_and_without_its_words() {
+        let left_out = |said: &[&str]| {
+            Ok(Copied {
+                skipped: said.iter().map(|said| said.to_string()).collect(),
+                ..Copied::default()
+            })
+        };
+        let failed = |why: &str| Err(CopyError::Failed(why.into()));
+        for (copied, logged) in [
+            (
+                failed("plan6: /home/me/Secret: odd"),
+                Some("copy failed: unknown"),
+            ),
+            (failed("exit code 3"), Some("copy failed: unknown")),
+            (failed("plan6: adb: device offline"), None),
+            (failed(TOO_LONG), None),
+            (Err(CopyError::Cancelled), None),
+            (left_out(&[]), None),
+            (
+                left_out(&[
+                    "Unstuck/a: larger than 500 MB",
+                    "\"a: b\": its name does not work on every system",
+                    "the phone could not list the new files yet; apps may show them only later",
+                    "Unstuck/b: cat: b: Permission denied",
+                    "and 12 more",
+                ]),
+                None,
+            ),
+            (
+                left_out(&["Unstuck/a: larger than 500 MB", "Unstuck/secret: odd"]),
+                Some("copy left out a file: unknown"),
+            ),
+        ] {
+            assert_eq!(unknown(&copied), logged, "{copied:?}");
+        }
     }
 
     #[test]
