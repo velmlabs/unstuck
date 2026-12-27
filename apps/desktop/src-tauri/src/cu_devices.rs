@@ -503,6 +503,7 @@ fn spawn(
         env,
         path: Some(path),
         serial: Some(phone.serial.clone()),
+        blocked: Vec::new,
     })
 }
 
@@ -2230,7 +2231,9 @@ pub(crate) mod tests {
         let shell = "[ \"$3\" = get-state ] && { echo device; exit; }
             cmd=$(printf %s \"$5\" | sed \"s#/sdcard#$phone#g\")
             case \"$cmd\" in
-                *find*) sh -c \"$cmd\" | sed \"s#$phone#/sdcard#g\";;
+                *find*) out=$(sh -c \"$cmd\"); code=$?
+                    [ -z \"$out\" ] || printf '%s\\n' \"$out\" | sed \"s#$phone#/sdcard#g\"
+                    exit $code;;
                 *content*) echo listed;;
                 *) exec sh -c \"$cmd\";;
             esac";

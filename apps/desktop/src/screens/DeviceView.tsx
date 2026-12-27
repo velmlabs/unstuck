@@ -505,7 +505,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
         {isUnplugged ? (
           <div className="muted">
             This phone is not connected. Check its cable and unlock it. It comes back by itself.
-            {error?.detail && !/:\s*$/.test(error.detail) ? <code className="error-detail">{error.detail}</code> : null}
+            {error?.detail ? <code className="error-detail">{error.detail}</code> : null}
           </div>
         ) : null}
         {!isLive && !underWay && !isUnplugged ? (
@@ -870,8 +870,20 @@ interface CuErrorProps {
   onOpenSettings?: () => void;
 }
 
+const MAC_PERMISSIONS: Record<string, string> = { accessibility: 'Accessibility', screen_recording: 'Screen Recording' };
+const NO_X11: Record<string, string> = {
+  wayland:
+    'This desktop runs on Wayland, and the agent needs X11. Sign out, choose a session with X11 or Xorg on the sign-in screen, and sign in again.',
+  no_x11: 'Unstuck finds no X11 screen. Start Unstuck in a desktop session with X11.',
+};
+
 function CuError({ error, phone, onOpenSettings }: CuErrorProps) {
   let message: ReactNode;
+  const why = error.why ?? [];
+  const missing = why.flatMap((name) => MAC_PERMISSIONS[name] ?? []);
+  const noX11 = why.map((name) => NO_X11[name]).find(Boolean);
+  // What Unstuck found out says more than the engine, which only says that there was an error.
+  const detail = missing.length > 0 || noX11 ? '' : error.detail;
   switch (error.error) {
     case 'device':
       if (phone) {
@@ -880,15 +892,19 @@ function CuError({ error, phone, onOpenSettings }: CuErrorProps) {
       }
       message = isMac() ? (
         <>
-          <strong>macOS must let Unstuck see and control this computer.</strong> Open System Settings yourself and allow Unstuck
-          in both places, then quit Unstuck and open it again:
+          <strong>macOS must let Unstuck see and control this computer.</strong> Open System Settings yourself
+          {missing.length > 0 ? ' and allow Unstuck here' : '. Check that both are on for Unstuck'}, then quit Unstuck and open it again:
           <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>
-            <li>System Settings › Privacy &amp; Security › Accessibility</li>
-            <li>System Settings › Privacy &amp; Security › Screen Recording</li>
+            {(missing.length > 0 ? missing : Object.values(MAC_PERMISSIONS)).map((place) => (
+              <li key={place}>System Settings › Privacy &amp; Security › {place}</li>
+            ))}
           </ul>
         </>
       ) : (
-        <strong>The agent can&apos;t see or control this computer.</strong>
+        <>
+          <strong>The agent can&apos;t see or control this computer.</strong>
+          {noX11 ? ` ${noX11}` : null}
+        </>
       );
       break;
     case 'models':
@@ -911,7 +927,7 @@ function CuError({ error, phone, onOpenSettings }: CuErrorProps) {
   return (
     <Alert>
       {message}
-      {error.detail ? <code className="error-detail">{error.detail}</code> : null}
+      {detail ? <code className="error-detail">{detail}</code> : null}
     </Alert>
   );
 }

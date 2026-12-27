@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
+use crate::cu_blocked;
 use crate::cu_copy::record::{self, Record};
 use crate::cu_devices;
 use crate::cu_link;
@@ -560,6 +561,7 @@ fn change(
         env: keys(),
         path: None,
         serial: None,
+        blocked: cu_blocked::here,
     };
     // Reading the keys can take a while.
     no_goal(!manager.begin_restart())?;

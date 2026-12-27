@@ -86,6 +86,7 @@ pub fn stand_in() -> CuSpawn {
         env: vec![("PLAN6_FAKE_MS".into(), "10".into())],
         path: None,
         serial: None,
+        blocked: Vec::new,
     }
 }
 

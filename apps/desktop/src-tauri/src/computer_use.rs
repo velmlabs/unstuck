@@ -66,6 +66,8 @@ pub struct CuSpawn {
     pub path: Option<OsString>,
     /// Of a phone. Taken out of what the engine says.
     pub serial: Option<String>,
+    /// Why the device cannot be used, as far as the app can tell. Asked after the engine said that it cannot.
+    pub blocked: fn() -> Vec<&'static str>,
 }
 
 /// A panic elsewhere must not take the manager down with it.
@@ -1068,7 +1070,7 @@ fn keep_running(
     emit: impl Fn(&Value),
 ) {
     let report = |ev: &Value| {
-        let ev = without_serial(ev, spawn).into_owned();
+        let ev = with_reason(without_serial(ev, spawn).into_owned(), spawn);
         let Some(ev) = reports.sort_out(ev) else {
             return;
         };
@@ -1112,6 +1114,17 @@ fn keep_running(
         run.wait(pause(attempt), |p| p.stopping);
         attempt = attempt.saturating_add(1);
     }
+}
+
+/// The engine says of an error of the device only that there was one.
+fn with_reason(mut ev: Value, spawn: &CuSpawn) -> Value {
+    if ev["t"] == "error" && ev["error"] == "device" {
+        let why = (spawn.blocked)();
+        if !why.is_empty() {
+            ev["why"] = json!(why);
+        }
+    }
+    ev
 }
 
 /// The last words of a program can quote what it was given, such as a header with a key in it.
@@ -1400,6 +1413,23 @@ mod tests {
             assert!(reports.goal_under_way(), "{state}, then ready");
             reports.record(&result);
             assert!(!reports.goal_under_way(), "{state}, then result");
+        }
+    }
+
+    #[test]
+    fn the_app_adds_why_this_computer_cannot_be_used() {
+        let why = |ev: &Value, blocked: fn() -> Vec<&'static str>| {
+            let spawn = CuSpawn {
+                blocked,
+                ..stand_in()
+            };
+            with_reason(ev.clone(), &spawn)["why"].clone()
+        };
+        let error = device_error("the device reported an error");
+        assert_eq!(why(&error, || vec!["wayland"]), json!(["wayland"]));
+        assert_eq!(why(&error, Vec::new), Value::Null);
+        for other in [failed("x"), status("offline")] {
+            assert_eq!(why(&other, || vec!["wayland"]), Value::Null);
         }
     }
 
@@ -1976,6 +2006,7 @@ mod tests {
             env: vec![("PLAN6_FAKE_MS".into(), "10".into())],
             path: None,
             serial: None,
+            blocked: Vec::new,
         }
     }
 
@@ -2404,6 +2435,7 @@ mod tests {
                 env: vec![],
                 path: None,
                 serial: None,
+                blocked: Vec::new,
             },
             move |attempt| {
                 let _ = pause_tx.send(attempt);
@@ -2465,6 +2497,7 @@ mod tests {
                 env: vec![],
                 path: None,
                 serial: None,
+                blocked: Vec::new,
             },
             move |attempt| {
                 let _ = tx.send(attempt);

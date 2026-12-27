@@ -405,6 +405,39 @@ describe('This computer on the Devices page', () => {
     expect(text).toContain('Accessibility: switch it on');
   });
 
+  it('names only the permission that is missing on macOS', async () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)');
+    const app = await openScreen();
+    const alert = async (why?: unknown) => {
+      await app.emit({ t: 'error', error: 'device', detail: 'the device reported an error', why } as CuEvent);
+      return container.querySelector('[role="alert"]')!.textContent;
+    };
+    const one = await alert(['screen_recording']);
+    expect(one).toContain('› Screen Recording');
+    expect(one).not.toContain('› Accessibility');
+    expect(one).not.toContain('the device reported an error');
+    expect(await alert(['accessibility'])).not.toContain('› Screen Recording');
+    // Nobody knows which, so the person looks at both.
+    for (const why of [undefined, [], ['later'], 'accessibility']) {
+      const both = await alert(why);
+      expect(both).toContain('Check that both are on');
+      expect(both).toContain('› Accessibility');
+      expect(both).toContain('› Screen Recording');
+    }
+  });
+
+  it('says on Linux that the agent needs X11', async () => {
+    const app = await openScreen();
+    const alert = async (why: string) => {
+      await app.emit({ t: 'error', error: 'device', detail: 'the device reported an error', why: [why] } as CuEvent);
+      return container.querySelector('[role="alert"]')!.textContent;
+    };
+    expect(await alert('wayland')).toBe(
+      "The agent can't see or control this computer. This desktop runs on Wayland, and the agent needs X11. Sign out, choose a session with X11 or Xorg on the sign-in screen, and sign in again.",
+    );
+    expect(await alert('no_x11')).toBe("The agent can't see or control this computer. Unstuck finds no X11 screen. Start Unstuck in a desktop session with X11.");
+  });
+
   it('shows only the reason for a device error elsewhere', async () => {
     const app = await openScreen();
     await app.emit({ t: 'error', error: 'device', detail: 'no screen' });
@@ -1405,8 +1438,6 @@ describe('Devices page', () => {
     expect(alertText()).toBeNull();
     expect(container.querySelector('.device-view-work')!.textContent).toContain('It comes back by itself.no answer');
     expect(button('Start it again')).toBeUndefined();
-    await app.emitFrom('phone-a', { t: 'error', error: 'device', detail: 'could not copy the driver to the phone: ' });
-    expect(container.querySelector('.device-pane code')).toBeNull();
     // It can also get lost during a goal.
     await app.emitFrom('phone-a', phoneStatus('ready'), { t: 'error', error: 'device', detail: 'lost' });
     expect(alertText()).toBe("The phone can't be reached.lost");

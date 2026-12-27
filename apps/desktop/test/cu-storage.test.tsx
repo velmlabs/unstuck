@@ -193,6 +193,8 @@ describe('Storage of a phone', () => {
     expect(guide).toContain('the next copy goes on from there');
     expect(guide).not.toContain('may not have all of it');
     expect(guide).toContain('may come back once');
+    // The engine has no way around it, so the person has to know.
+    expect(guide).toContain('Changing only the capitals of a name stops that file from being copied');
   });
 
   it('is there for a phone, with both parts off, and not for this computer', async () => {
