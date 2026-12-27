@@ -161,7 +161,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
 
   const phoneAnswers = useCallback(() => devicesApi.phoneAnswers(device.id), [devicesApi, device.id]);
   // A copy looks for the phone itself.
-  const isLost = usePhoneLost(bridge, isPhone && underWay && isLive && isSeen && !inSettings && state.files?.state !== 'copying', phoneAnswers);
+  const phoneState = usePhoneLost(bridge, isPhone && underWay && isLive && isSeen && !inSettings && state.files?.state !== 'copying', phoneAnswers);
 
   const isIn = isActive && wantsHands;
   /** The picture got the keyboard once. After that the person decides who has it. */
@@ -521,7 +521,11 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
             {error?.detail && !isNotAllowed(error) ? <code className="error-detail">{error.detail}</code> : null}
           </div>
         ) : null}
-        {isLost ? <strong role="status">The phone does not answer. Trying to connect again.</strong> : null}
+        {phoneState === 'ready' ? null : (
+          <strong role="status">
+            {phoneState === 'unauthorized' ? NOT_ALLOWED : 'The phone does not answer. Trying to connect again.'}
+          </strong>
+        )}
         {!isLive && !underWay && !isUnplugged ? (
           <div className="between">
             <span className="muted">

@@ -6,7 +6,7 @@ import { App, type WindowKind } from '../src/App';
 import type { StoredAuthSession } from '../src/auth';
 import { createSidecarBridge, type SidecarTransport } from '../src/bridge';
 import { createCuHub, type CuDeviceEvent, type CuEvent, type CuHubTransport } from '../src/computer-use';
-import { createCuDevicesApi, type CuDevice, type CuDevicesApi, type FoundPhone } from '../src/cu-devices';
+import { createCuDevicesApi, type CuDevice, type CuDevicesApi, type FoundPhone, type PhoneState } from '../src/cu-devices';
 import type { CuWindows } from '../src/cu-question';
 import { createCuSettingsApi, type CuSettings, type CuSettingsApi } from '../src/cu-settings';
 import type { AppToPlan6, Plan6State, Plan6ToApp } from '../src/plan6';
@@ -109,7 +109,7 @@ function fakeDevices(settings: ReturnType<typeof fakeSettings>['rust'], phones: 
     }),
     support: vi.fn(async () => ({ ...rust.support })),
     findPhones: vi.fn(async () => structuredClone({ adb: rust.adb, phones: rust.found })),
-    phoneAnswers: vi.fn(async (_id: string) => true),
+    phoneAnswers: vi.fn(async (_id: string): Promise<PhoneState> => 'ready'),
     consent: vi.fn(async (kind: CuDevice['kind']) => rust.consent[kind]),
     giveConsent: vi.fn(async (kind: CuDevice['kind']) => void (rust.consent[kind] = true)),
     addPhone: vi.fn(async (_serial: string, name: string) => {
@@ -1490,7 +1490,7 @@ describe('Devices page', () => {
 
     it('says so as soon as adb does, with Stop, and is as before when the phone answers', async () => {
       const { asked, say } = await atWork();
-      asked.mockResolvedValue(false);
+      asked.mockResolvedValue('offline');
       await wait(7900);
       expect(asked).not.toHaveBeenCalled();
       await wait(200);
@@ -1500,11 +1500,27 @@ describe('Devices page', () => {
       await wait(3000);
       expect(asked).toHaveBeenCalledTimes(2);
       expect(isLost()).toBe(true);
-      asked.mockResolvedValue(true);
+      asked.mockResolvedValue('ready');
       await wait(3000);
       expect(isLost()).toBe(false);
-      asked.mockResolvedValue(false);
+      asked.mockResolvedValue('offline');
       await wait(20_000);
+      expect(isLost()).toBe(true);
+      await say(picture(2));
+      expect(isLost()).toBe(false);
+    });
+
+    it('says that the person has to tap Allow when the phone no longer lets this computer in', async () => {
+      const { asked, say } = await atWork();
+      asked.mockResolvedValue('unauthorized');
+      await wait(8000);
+      const text = () => container.querySelector('.device-view-work')!.textContent!;
+      const ALLOW = 'This phone has not allowed this computer yet. Unlock the phone and tap Allow on it.';
+      expect(text()).toContain(ALLOW);
+      expect(isLost()).toBe(false);
+      asked.mockResolvedValue('offline');
+      await wait(3000);
+      expect(text()).not.toContain(ALLOW);
       expect(isLost()).toBe(true);
       await say(picture(2));
       expect(isLost()).toBe(false);
@@ -1534,18 +1550,18 @@ describe('Devices page', () => {
       await wait(8000);
       expect(asked).toHaveBeenCalledTimes(1);
       expect(isLost()).toBe(false);
-      let answer = (_: boolean) => undefined as void;
+      let answer = (_: PhoneState) => undefined as void;
       asked.mockImplementationOnce(() => new Promise((resolve) => void (answer = resolve)));
       await wait(16_000);
       expect(asked).toHaveBeenCalledTimes(2);
       await say(picture(2));
-      await act(async () => answer(false));
+      await act(async () => answer('offline'));
       expect(isLost()).toBe(false);
     });
 
     it('stops asking when the goal is over', async () => {
       const { asked, say } = await atWork();
-      asked.mockResolvedValue(false);
+      asked.mockResolvedValue('offline');
       await wait(8000);
       expect(isLost()).toBe(true);
       await say(result(), phoneStatus('ready', { watching: true }));
@@ -3211,13 +3227,13 @@ describe('createCuDevicesApi', () => {
   it('calls the commands with the names Rust gives their arguments', async () => {
     const phone: CuDevice = { id: 'phone-1', kind: 'phone', name: 'Pixel 7', apps: [], max_steps: 60, max_dollars: 0.25, enabled: true };
     const found = { adb: true, phones: [{ serial: 'A', model: 'Pixel 7', state: 'ready', added: false }] };
-    const answers: Record<string, unknown> = { cu_devices: [phone], cu_support: { computer: true, phones: false }, cu_find_phones: found, cu_phone_answers: false, cu_consent: false, cu_add_phone: 'phone-1' };
+    const answers: Record<string, unknown> = { cu_devices: [phone], cu_support: { computer: true, phones: false }, cu_find_phones: found, cu_phone_answers: 'unauthorized', cu_consent: false, cu_add_phone: 'phone-1' };
     const invoke = vi.fn(async (cmd: string) => answers[cmd]);
     const api = createCuDevicesApi(invoke as never);
     expect(await api.list()).toEqual([phone]);
     expect(await api.support()).toEqual({ computer: true, phones: false });
     expect(await api.findPhones()).toEqual(found);
-    expect(await api.phoneAnswers('phone-1')).toBe(false);
+    expect(await api.phoneAnswers('phone-1')).toBe('unauthorized');
     expect(await api.consent('here')).toBe(false);
     await api.giveConsent('phone');
     expect(await api.addPhone('A', 'Pixel 7')).toBe('phone-1');

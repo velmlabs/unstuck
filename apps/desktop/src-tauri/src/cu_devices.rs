@@ -550,12 +550,20 @@ fn found(data_dir: &Path, adb: Option<&Path>) -> Result<FoundPhones, String> {
     })
 }
 
-/// False only when adb says that the phone is not connected.
-fn answers(data_dir: &Path, id: &str, adb: Option<&Path>) -> Result<bool, String> {
+/// Something else than `Ready` only when adb says so.
+fn answers(data_dir: &Path, id: &str, adb: Option<&Path>) -> Result<PhoneState, String> {
     let list = Phones::load(data_dir)?;
     let phone = list.get(id).ok_or(NO_DEVICE)?;
-    let is_there = adb.and_then(|adb| adb::is_there(adb, &phone.serial, &|| true));
-    Ok(is_there.unwrap_or(true))
+    let Some(adb) = adb else {
+        return Ok(PhoneState::Ready);
+    };
+    if adb::is_there(adb, &phone.serial, &|| true) != Some(false) {
+        return Ok(PhoneState::Ready);
+    }
+    let listed = adb::list(adb)
+        .into_iter()
+        .find(|p| p.serial == phone.serial);
+    Ok(listed.map_or(PhoneState::Offline, |p| p.state))
 }
 
 fn agree(data_dir: &Path) -> Result<(), String> {
@@ -991,7 +999,7 @@ pub async fn cu_find_phones<R: Runtime>(app: AppHandle<R>) -> Result<FoundPhones
 pub async fn cu_phone_answers<R: Runtime>(
     app: AppHandle<R>,
     device: String,
-) -> Result<bool, String> {
+) -> Result<PhoneState, String> {
     tauri::async_runtime::spawn_blocking(move || {
         answers(&data_dir(&app)?, &device, adb::find().as_deref())
     })
@@ -1762,15 +1770,23 @@ pub(crate) mod tests {
         };
         assert_eq!(
             asked("[ \"$*\" = '-s SERIAL1 get-state' ] && echo device"),
-            Ok(true)
+            Ok(PhoneState::Ready)
         );
-        assert_eq!(asked("echo offline"), Ok(false));
-        assert_eq!(
-            asked("echo 'error: device not found' >&2; exit 1"),
-            Ok(false)
-        );
+        assert_eq!(asked("echo offline"), Ok(PhoneState::Offline));
+        // What `get-state` says of such a phone is no answer, so the list has to tell them apart.
+        for (listed, state) in [
+            ("SERIAL1 unauthorized usb:1-1", PhoneState::Unauthorized),
+            ("SERIAL2 unauthorized usb:1-2", PhoneState::Offline),
+            ("SERIAL1 authorizing", PhoneState::Offline),
+            ("", PhoneState::Offline),
+        ] {
+            let text = format!(
+                "[ \"$1\" = devices ] && printf 'List of devices attached\\n{listed}\\n' && exit\necho 'error: x' >&2; exit 1"
+            );
+            assert_eq!(asked(&text), Ok(state), "{listed}");
+        }
         // Nobody can tell.
-        assert_eq!(answers(&folder.0, &id, None), Ok(true));
+        assert_eq!(answers(&folder.0, &id, None), Ok(PhoneState::Ready));
         for unknown in [HERE, "phone-0000000b"] {
             assert_eq!(
                 answers(&folder.0, unknown, Some(&adb)),

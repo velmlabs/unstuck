@@ -70,10 +70,12 @@ export interface CuStorageApi {
 /** The serial is only for `addPhone`: a phone that is added already comes without it. */
 export type FoundPhone = FoundPhoneInfo & ({ added: false; serial: string } | { added: true });
 
+/** `unauthorized`: the person has to tap "Allow" on the phone. */
+export type PhoneState = 'ready' | 'unauthorized' | 'offline';
+
 interface FoundPhoneInfo {
   model: string;
-  /** `unauthorized`: the person has to tap "Allow" on the phone. */
-  state: 'ready' | 'unauthorized' | 'offline';
+  state: PhoneState;
 }
 
 /** What this build has the programs for. */
@@ -88,8 +90,8 @@ export interface CuDevicesApi {
   support(): Promise<CuSupport>;
   /** `adb` is false when this computer has none. Can take 5 seconds. */
   findPhones(): Promise<{ adb: boolean; phones: FoundPhone[] }>;
-  /** False when adb says that the phone is not connected, true also when nobody can tell. Can take 5 seconds. */
-  phoneAnswers(id: string): Promise<boolean>;
+  /** `ready` also when nobody can tell. Can take 10 seconds. */
+  phoneAnswers(id: string): Promise<PhoneState>;
   /** Whether the person has agreed to what is sent now to the model services from that kind of device. */
   consent(kind: CuDevice['kind']): Promise<boolean>;
   /** Only after the person has read that. Before it no phone can be added, and no goal starts. */
@@ -110,7 +112,7 @@ export function createCuDevicesApi(invoke: TauriIpcDeps['invoke']): CuDevicesApi
     list: () => invoke<CuDevice[]>('cu_devices'),
     support: () => invoke<CuSupport>('cu_support'),
     findPhones: () => invoke<{ adb: boolean; phones: FoundPhone[] }>('cu_find_phones'),
-    phoneAnswers: (id) => invoke<boolean>('cu_phone_answers', { device: id }),
+    phoneAnswers: (id) => invoke<PhoneState>('cu_phone_answers', { device: id }),
     consent: (kind) => invoke<boolean>('cu_consent', { kind }),
     giveConsent: (kind) => invoke<void>('cu_give_consent', { kind }),
     addPhone: (serial, name) => invoke<string>('cu_add_phone', { serial, name }),
