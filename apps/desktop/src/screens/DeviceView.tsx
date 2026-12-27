@@ -4,7 +4,7 @@ import { StartedBy } from '../components/StartedBy';
 import { startedBy, type CuBridge, type CuState } from '../computer-use';
 import { changeDevice, deviceLabel, isNameTaken, NAME_TAKEN, phoneSettingsApi, type CuDevice, type CuDevicesApi } from '../cu-devices';
 import type { CuSettingsApi } from '../cu-settings';
-import { ANSWER_AFTER_MS } from '../cu-question';
+import { ANSWER_AFTER_MS, inOurWords } from '../cu-question';
 import { isMac } from '../platform';
 import { mayMoveFocus } from '../window';
 import { CuSettings, CuSwitch, Logs, useCuSettings, type CuSettingsProps } from './CuSettings';
@@ -249,7 +249,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
       {question ? (
         <div className="connect-banner" role="status">
           <span className="cu-text">
-            <strong>The agent asks you:</strong> {question.text}
+            <strong>The agent asks you:</strong> {inOurWords(question.text)}
           </span>
           <button type="button" className="btn btn-primary btn-sm" onClick={() => onShowQuestion(question)}>
             Show question

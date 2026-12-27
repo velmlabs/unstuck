@@ -3,6 +3,9 @@ import { useEffect, useState } from 'react';
 import { startedBy, type CuHub, type CuState } from './computer-use';
 import { isPlan6Event, type Plan6Closed, type Plan6ToApp } from './plan6';
 
+/** The engine calls itself plan6, a name that the person has not seen anywhere else. */
+export const inOurWords = (text: string) => text.replace(/^Allow plan6 to /, 'Allow the agent to ');
+
 export type CuWindowLabel = 'cu-approve' | 'cu-needs-you';
 
 export interface CuWindows {

@@ -437,6 +437,12 @@ describe('This computer on the Devices page', () => {
     expect(app.windows.close).not.toHaveBeenCalled();
   });
 
+  it('calls the engine "the agent" on the page of the device too', async () => {
+    const app = await openScreen();
+    await app.emit({ ...approval('a'), text: 'Allow plan6 to tap "Allow plan6 to tap"?' });
+    expect(container.textContent).toContain('The agent asks you: Allow the agent to tap "Allow plan6 to tap"?');
+  });
+
   it('opens the window for a question of a phone too, and again for the one that waited behind it', async () => {
     const app = await openScreen();
     await app.emitFrom('phone-1', approval('a'));

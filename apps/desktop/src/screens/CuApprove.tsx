@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { StartedBy } from '../components/StartedBy';
 import type { CuBridge, CuHub } from '../computer-use';
-import { useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
+import { inOurWords, useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
 
 export interface CuApproveProps {
   hub: CuHub;
@@ -22,9 +22,6 @@ function pictureSource(picture: string | undefined): string | null {
   if (picture.startsWith('iVBORw0KGgo')) return `data:image/png;base64,${picture}`;
   return null;
 }
-
-/** The engine calls itself plan6, a name that the person has not seen anywhere else. */
-const inOurWords = (text: string) => text.replace(/^Allow plan6 to /, 'Allow the agent to ');
 
 function useSecondsLeft(askedAt: number, seconds: number): number {
   const end = askedAt + seconds * 1000;
