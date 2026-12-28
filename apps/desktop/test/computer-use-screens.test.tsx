@@ -438,6 +438,25 @@ describe('This computer on the Devices page', () => {
     expect(container.querySelector('[role="alert"]')!.textContent).not.toContain('The reason is in the log');
   });
 
+  describe('when what has to stay hidden cannot be read or stored', () => {
+    it('says the file and what to do, on this computer', async () => {
+      const app = await openScreen();
+      await app.emit(hiddenError({ hidden, why: ['wayland'], log: '/x/runs' }));
+      expectHidden(alertText());
+      await app.emit(hiddenError({ hidden: { folder: '/data/state' } }));
+      expect(alertText()).toContain('It is a file in this folder:/data/state');
+      expect(alertText()).toContain('Make the files there readable for you, or free some disk space. If one is damaged,');
+      for (const wrong of [undefined, 7, {}, { folder: 7 }]) {
+        await app.emit(hiddenError({ hidden: wrong }));
+        expect(alertText()).toContain('What has to stay hidden on this device');
+      }
+    });
+
+    it('goes by the words of the engine', () => {
+      expect(readFileSync('../../computer-use/core/src/marks.rs', 'utf8')).toContain(`const BROKEN: &str = "${HIDDEN}"`);
+    });
+  });
+
   it('says on Linux that the agent needs X11', async () => {
     const app = await openScreen();
     const alert = async (why: string) => {
@@ -569,6 +588,18 @@ const box = (label: string) =>
   [...container.querySelectorAll('label')].find((l) => l.textContent?.trim().startsWith(label))?.querySelector('input');
 const tick = (label: string) => act(async () => box(label)!.click());
 const alertText = () => container.querySelector('[role="alert"]')?.textContent ?? null;
+const HIDDEN = 'what has to stay hidden on this device cannot be read or stored, so the agent does not look at it';
+const MARKS_FILE = '/data <b>/computer-use-state/a.marks';
+const hidden = { folder: '/data <b>/computer-use-state', file: MARKS_FILE };
+const hiddenError = (more: object) => ({ t: 'error', error: 'device', detail: HIDDEN, ...more }) as CuEvent;
+const expectHidden = (text: string | null | undefined) => {
+  expect(text).toContain('What has to stay hidden on this device cannot be read or stored, so the agent does not look at it.');
+  expect(text).toContain(MARKS_FILE);
+  expect(text).toContain('Make this file readable for you, or free some disk space.');
+  expect(text).toContain('If it is damaged, first remove from your apps what you copied and did not allow');
+  expect(text).toContain('delete key and all files that end in .marks there');
+  for (const other of ["can't see or control", 'X11', 'real_error', "can't be reached", 'not connected', 'cable']) expect(text).not.toContain(other);
+};
 const NO_PROGRAM = 'Computer use is not part of this build yet.';
 const PRIVACY =
   'Text and pictures of your screen, and copied text when a goal needs it, are sent to the model services shown in Settings: Cloudflare and TypeSafe by default.';
@@ -2032,7 +2063,7 @@ describe('Taking over a phone', () => {
     const answers = () => app.sent.filter((m) => m.t === 'needs_you_answer');
     await wait(2000);
     expect(answers()).toEqual([]);
-    expect(container.textContent).toContain('Your text is still being typed on the phone. If you give back now, some of it may be lost.');
+    expect(container.textContent).toContain('Your text is still being typed on the phone. If you give back now, it still arrives first.');
     await say({ t: 'focus', kind: 'text' }, { t: 'focus', kind: 'text' });
     expect(answers()).toEqual([{ t: 'needs_you_answer', id: 'mine', outcome: 'done' }]);
     await say(closed('mine', 'resolved'), ready());
@@ -2183,7 +2214,7 @@ describe('Taking over a phone', () => {
     expect(app.sent.filter((m) => m.t === 'resume')).toHaveLength(1);
     expect(button('Giving back…')).toBeDefined();
     await say(working);
-    expect(container.textContent).toContain('Some of what you typed may not have arrived. Check the text on the phone.');
+    expect(container.textContent).toContain('Some of what you typed or tapped may not have arrived. Check the screen of the phone.');
     await click('OK');
     expect(container.textContent).not.toContain('may not have arrived');
     expect(labels()).toEqual(['Settings', 'Take over', 'Pause', 'Stop']);
@@ -2205,6 +2236,26 @@ describe('Taking over a phone', () => {
       expect(controls()).toBe(true);
       act(() => root?.unmount());
       root = null;
+    }
+  });
+
+  it('says it on the page of a phone, whether a goal ended with it or not', async () => {
+    const { say } = await openPhone();
+    await say(hiddenError({ hidden }), phoneStatus('offline'));
+    expectHidden(alertText());
+    expect(container.textContent).not.toContain('This phone is not connected');
+    await say(phoneStatus('agent', { goal: 'share' }), hiddenError({ hidden }));
+    expectHidden(alertText());
+  });
+
+  it('says what was lost in the words of the engine, also when it was no letter', async () => {
+    const { say } = await takeOver();
+    for (const [detail, shown] of [
+      ['the connection broke, and 1 key (such as enter) and 2 taps or clicks may not have arrived; look at the screen before you go on', 'The connection broke, and 1 key (such as enter) and 2 taps or clicks may not have arrived; look at the screen before you go on.'],
+      ['too much was typed at once, so a part of it was left out; look at the text box before you go on', 'Too much was typed at once, so a part of it was left out; look at the text box before you go on.'],
+    ]) {
+      await say({ t: 'error', error: 'failed', detail: detail! });
+      expect(alertText()).toBe(`${shown}OK`);
     }
   });
 
@@ -2237,12 +2288,13 @@ describe('Taking over a phone', () => {
     expect(labels()).toEqual(['Settings', 'Finishing…', 'Stop']);
     expect(button('Finishing…')!.disabled).toBe(true);
     await wait(2000);
-    expect(container.textContent).toContain('If you finish now, some of it may be lost.');
+    expect(container.textContent).toContain('If you finish now, it still arrives first.');
     expect(app.sent.some((m) => m.t === 'needs_you_answer')).toBe(false);
     await click('Done now');
     expect(app.sent.filter((m) => m.t === 'needs_you_answer')).toEqual([{ t: 'needs_you_answer', id: 'q', outcome: 'done' }]);
     await say(closed('q'), phoneStatus('agent', { goal: 'share', watching: true }));
-    expect(alertText()).toContain('may not have arrived');
+    // The engine takes the rest before the answer, and says itself what was lost.
+    expect(alertText()).toBeNull();
     expect(labels()).toEqual(['Settings', 'Take over', 'Pause', 'Stop']);
   });
 

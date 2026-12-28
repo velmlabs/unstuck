@@ -59,6 +59,13 @@ export function startedBy(event: object): string | null | undefined {
   return kind === 'desktop' ? null : undefined;
 }
 
+/** What Rust adds to an error of the device. */
+interface Found {
+  why?: string[];
+  log?: string;
+  hidden?: { folder: string; file?: string };
+}
+
 export interface CuState {
   status: Extract<Plan6ToApp, { t: 'status' }> | null;
   /** Open from its own message until its `closed`, whatever the status says. */
@@ -70,8 +77,11 @@ export interface CuState {
   activity: { at: number; text: string }[];
   result: Extract<Plan6ToApp, { t: 'result' }> | null;
   apps: Plan6App[];
-  /** `why`: what Rust found out about an error of the device, such as `wayland`. `log`: the folder with the log, when it found nothing. */
-  error: { error: string; detail: string; why?: string[]; log?: string } | null;
+  /**
+   * `why`: what Rust found out about an error of the device, such as `wayland`. `log`: the folder with the log, when it found
+   * nothing. `hidden`: where the engine keeps what it hides, when that is the reason.
+   */
+  error: ({ error: string; detail: string } & Found) | null;
   /** A goal was sent and its `result` has not come yet. */
   goalSent: boolean;
   /** The name of the device that started the goal under way, or the last one. Null for the person at this computer. */
@@ -148,8 +158,11 @@ const withActivity = (state: CuState, at: number, text: string): CuState => ({
 });
 
 /** The engine doesn't send it, so its messages don't name it. */
-function whyOf(event: CuEvent): { why?: string[]; log?: string } {
-  const { why, log } = event as { why?: unknown; log?: unknown };
+function whyOf(event: CuEvent): Found {
+  const { why, log, hidden } = event as { why?: unknown; log?: unknown; hidden?: { folder?: unknown; file?: unknown } };
+  if (typeof hidden?.folder === 'string') {
+    return { hidden: { folder: hidden.folder, ...(typeof hidden.file === 'string' ? { file: hidden.file } : {}) } };
+  }
   if (Array.isArray(why) && why.length > 0) return { why: why.map(String) };
   return typeof log === 'string' ? { log } : {};
 }
@@ -383,7 +396,7 @@ const LOOK_AGAIN_MS = 3000;
 const INPUT_WAIT_MS = 3000;
 /**
  * Longer than this without a sign of the device, it does not wait for what was typed. Slow apps take 15 letters a second,
- * and the engine can put in 200 before it says anything.
+ * and the engine can put in 50 before it says anything.
  */
 const INPUT_STILL_MS = 15_000;
 /** Shorter than this, nobody has to know that it waits. */
@@ -588,15 +601,13 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   async function doneOnceTyped(id: string): Promise<void> {
     if (state.answering !== null) return;
     setState({ ...state, answering: id });
-    const isDone = await inputDone();
+    await inputDone();
     if (state.answering !== id) return;
-    // The end of the takeover can be heard before this is through.
-    isUnsure = !isDone;
     try {
+      // The engine takes it after all input from before, and says itself what was lost.
       await transport.send({ t: 'needs_you_answer', id, outcome: 'done' });
       isTyping = false;
     } catch (e) {
-      isUnsure = false;
       stopAnswering();
       throw e;
     }

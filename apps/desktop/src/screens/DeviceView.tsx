@@ -110,7 +110,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   const isReady = status?.state === 'ready';
   const isLive = status !== null && status.state !== 'offline';
   // The engine of a phone that is only unplugged goes on looking for it.
-  const isUnplugged = isPhone && status?.state === 'offline' && !underWay && (!error || error.error === 'device');
+  const isUnplugged = isPhone && status?.state === 'offline' && !underWay && (!error || (error.error === 'device' && !isHiddenLost(error)));
   const canWrite = !underWay && !busy && Boolean(settings?.apps.length);
   const isPaused = Boolean(status?.paused);
   const isTaken = isLive && status.takeover;
@@ -317,7 +317,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
           <div className="between">
             <span>
               {state.handsNotice === null
-                ? 'Some of what you typed may not have arrived. Check the text on the phone.'
+                ? 'Some of what you typed or tapped may not have arrived. Check the screen of the phone.'
                 : asSentence(state.handsNotice)}
             </span>
             <button type="button" className="btn btn-sm" onClick={bridge.dismissHandsNotice}>
@@ -505,8 +505,8 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   }
 
   let stillTypingHint = 'If you give back now, the rest of it is lost.';
-  // The engine goes on with what it has, but nobody knows whether it has all.
-  if (answering !== null) stillTypingHint = `If you ${answering === handsQuestion ? 'finish' : 'give back'} now, some of it may be lost.`;
+  // The engine does this answer after all that came before it.
+  if (answering !== null) stillTypingHint = `If you ${answering === handsQuestion ? 'finish' : 'give back'} now, it still arrives first.`;
 
   let work: ReactNode;
   if (isOff) {
@@ -916,6 +916,27 @@ const isNotAllowed = (error: CuState['error']) =>
   error?.error === 'device' && error.detail.includes('the phone has not allowed this computer yet; its owner has to accept that on the phone');
 const NOT_ALLOWED = 'This phone has not allowed this computer yet. Unlock the phone and tap Allow on it.';
 
+/** In its own words, as for `isNotAllowed` (computer-use/core/src/marks.rs). */
+const isHiddenLost = (error: CuState['error']) =>
+  error?.error === 'device' && error.detail.includes('what has to stay hidden on this device cannot be read or stored');
+
+function HiddenLost({ error }: { error: NonNullable<CuState['error']> }) {
+  const { folder, file } = error.hidden ?? {};
+  let where: ReactNode = null;
+  if (file) where = ' It is this file:';
+  else if (folder) where = ' It is a file in this folder:';
+  return (
+    <Alert>
+      <strong>{asSentence(error.detail)}</strong>
+      {where}
+      {file ?? folder ? <code className="error-detail">{file ?? folder}</code> : null}
+      {file ? 'Make this file' : 'Make the files there'} readable for you, or free some disk space. If {file ? 'it' : 'one'} is damaged, first
+      remove from your apps what you copied and did not allow. Then delete <code>key</code> and all files that end in <code>.marks</code> there,
+      and start again: after that, the agent no longer knows what to hide.
+    </Alert>
+  );
+}
+
 const MAC_PERMISSIONS: Record<string, string> = { accessibility: 'Accessibility', screen_recording: 'Screen Recording' };
 const NO_X11: Record<string, string> = {
   wayland:
@@ -924,6 +945,7 @@ const NO_X11: Record<string, string> = {
 };
 
 function CuError({ error, phone, onOpenSettings }: CuErrorProps) {
+  if (isHiddenLost(error)) return <HiddenLost error={error} />;
   let message: ReactNode;
   const why = error.why ?? [];
   const missing = why.flatMap((name) => MAC_PERMISSIONS[name] ?? []);

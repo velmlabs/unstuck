@@ -685,7 +685,7 @@ describe('createCuBridge', () => {
     it.each([
       ['the person does not wait', (b: CuBridge) => void b.giveBackNow()],
       ['nothing changes any more', () => later(15_000)],
-    ])('says once that some may be lost when %s', async (_what, end) => {
+    ])('leaves it to the engine to say what was lost when %s', async (_what, end) => {
       const lost: Plan6ToApp = { t: 'error', error: 'failed', detail: 'up to 5 letters were not typed' };
       for (const told of [false, true]) {
         const { f, bridge, said } = await typed('share');
@@ -696,7 +696,7 @@ describe('createCuBridge', () => {
         expect(said()).toEqual([answer]);
         if (told) f.emit(lost);
         f.emit(...over('share'));
-        expect(bridge.getState()).toMatchObject({ typingUnsure: !told, handsNotice: told ? lost.detail : null });
+        expect(bridge.getState()).toMatchObject({ typingUnsure: false, handsNotice: told ? lost.detail : null });
       }
     });
 
