@@ -10,6 +10,7 @@ use std::sync::Arc;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, Runtime};
 
 use crate::adb::{self, PhoneState};
@@ -41,6 +42,7 @@ const DRIVER_VARIABLE: &str = "UNSTUCK_PLAN6_DRIVER";
 
 const NO_DEVICE: &str = "There is no such device.";
 const NO_DRIVER: &str = "Phones are not part of this build yet.";
+const OTHER_DRIVER: &str = "A part of Unstuck is of another version, so phones cannot be used. Install the newest version of Unstuck again.";
 const NO_ADB: &str =
     "Unstuck needs adb to reach a phone. Install the Android SDK Platform-Tools first.";
 const NO_CONSENT: &str = "Agree first to what is sent to the model services.";
@@ -374,9 +376,15 @@ impl Tools {
         if let Some(tools) = app.try_state::<Self>() {
             return Ok(tools.inner().clone());
         }
+        let program = installed_program().ok_or(NO_PROGRAM)?;
+        let driver = installed_driver(app).ok_or(NO_DRIVER)?;
+        // One from elsewhere is for people who work on it.
+        if std::env::var_os(DRIVER_VARIABLE).is_none() {
+            check_driver(&driver, option_env!("UNSTUCK_DRIVER_SHA256"))?;
+        }
         Ok(Self {
-            program: installed_program().ok_or(NO_PROGRAM)?,
-            driver: installed_driver(app).ok_or(NO_DRIVER)?,
+            program,
+            driver,
             adb: adb::find().ok_or(NO_ADB)?,
         })
     }
@@ -409,6 +417,16 @@ fn driver_folder<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, Strin
 
 fn installed_driver<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     find_driver(&driver_folder(app).ok()?, std::env::var_os(DRIVER_VARIABLE))
+}
+
+/// `expected`: the SHA-256 of the one that this app was built with, from build.rs.
+fn check_driver(driver: &Path, expected: Option<&str>) -> Result<(), String> {
+    let Some(expected) = expected else {
+        return Ok(());
+    };
+    let is_own =
+        std::fs::read(driver).is_ok_and(|jar| format!("{:x}", Sha256::digest(jar)) == expected);
+    is_own.then_some(()).ok_or_else(|| OTHER_DRIVER.into())
 }
 
 fn find_driver(folder: &Path, named: Option<OsString>) -> Option<PathBuf> {
@@ -1617,6 +1635,22 @@ pub(crate) mod tests {
         // The tests run in the folder of Cargo.toml.
         let named = find_driver(&folder.0, Some("Cargo.toml".into())).unwrap();
         assert!(named.is_absolute() && named.ends_with("Cargo.toml"));
+    }
+
+    /// Such as after an update that was broken off. The engine itself does not always notice.
+    #[test]
+    fn only_the_driver_that_the_app_was_built_with_is_used() {
+        let folder = Folder::new("own driver");
+        let driver = folder.0.join("driver.jar");
+        std::fs::write(&driver, "abc").unwrap();
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(check_driver(&driver, Some(abc)), Ok(()));
+        assert_eq!(check_driver(&driver, None), Ok(()), "built without one");
+        std::fs::write(&driver, "abd").unwrap();
+        assert_eq!(check_driver(&driver, Some(abc)), Err(OTHER_DRIVER.into()));
+        std::fs::remove_file(&driver).unwrap();
+        assert_eq!(check_driver(&driver, Some(abc)), Err(OTHER_DRIVER.into()));
+        assert!(!OTHER_DRIVER.to_lowercase().contains("delete"));
     }
 
     #[test]

@@ -55,6 +55,8 @@ const COMMANDS: &[&str] = &[
     "devices_only_keyed",
 ];
 
+use sha2::Digest;
+
 mod build_source;
 
 /// What a debug build can do without: the phone driver, and the computer-use engine with its notices.
@@ -69,6 +71,13 @@ fn allow_missing_computer_use() {
     // The folder, so that a file that comes later is noticed. The browser engine is in it too.
     println!("cargo:rerun-if-changed=binaries");
     let fits = build_source::fits(std::path::Path::new("binaries"));
+    // The app checks with it that it has this driver and no other one.
+    if let (true, Ok(driver)) = (fits, std::fs::read(format!("binaries/{DRIVER}"))) {
+        println!(
+            "cargo:rustc-env=UNSTUCK_DRIVER_SHA256={:x}",
+            sha2::Sha256::digest(driver)
+        );
+    }
     if !std::env::var("PROFILE").is_ok_and(|p| p == "debug") {
         assert!(fits, "{}", build_source::OTHER);
         return;
