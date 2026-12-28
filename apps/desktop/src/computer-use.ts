@@ -145,7 +145,11 @@ export function createCuState(): CuState {
 const NOT_COPIED = 'Not all files were copied.';
 
 /** Why a copy failed, in the words of Rust. One of them says already that it did. */
-export const notCopied = (why: string) => (why.startsWith('The files could not be copied.') ? why : `${NOT_COPIED} ${why}`.trimEnd());
+export function notCopied(why: string): string {
+  // The last file can have been there already: Unstuck then only looks at them once more.
+  if (why === 'Copying was stopped.') return `${why} Some files may not have been copied.`;
+  return why.startsWith('The files could not be copied.') ? why : `${NOT_COPIED} ${why}`.trimEnd();
+}
 
 /** Errors that are about one goal or one request, so the end of a goal ends them too. */
 const ENDS_WITH_RESULT: readonly string[] = ['busy', 'bad_message', 'too_late', 'failed'];

@@ -399,7 +399,7 @@ describe('Storage of a phone', () => {
     expect(app.asked('cu_send')).toEqual([['cu_send', { device: 'phone-a', cmd: { t: 'stop_copy' } }]]);
     expect(alertIn(sharedPart())).toBe('computer use is not running');
     await app.emit(files('failed', { detail: 'Copying was stopped.' }));
-    expect(said()).toBe('Not all files were copied. Copying was stopped.');
+    expect(said()).toBe('Copying was stopped. Some files may not have been copied.');
     // It was about the copy that is over.
     expect(alertIn(sharedPart())).toBeUndefined();
     vi.advanceTimersByTime(1000);
