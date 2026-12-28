@@ -935,14 +935,14 @@ function HiddenLost({ says, hidden }: { says: string; hidden: NonNullable<CuStat
       {place ? <code className="error-detail">{place}</code> : null}
       {file ? (
         <>
-          Make this file readable for you, or free some disk space. If that doesn&apos;t help, a file there is damaged or missing. First remove from your
+          You must be able to read and change this file and its folder, and there must be free disk space. If that doesn&apos;t help, a file there is damaged or missing. First remove from your
           apps what you copied and did not allow. Then delete all files in its folder and start again: after that, the agent no longer knows what
           to hide.
         </>
       ) : (
         // It can also be that the engine and the phone driver don't fit together, and then nothing there is broken.
         <>
-          Make the files there readable for you, or free some disk space. Quit Unstuck and open it again. If that doesn&apos;t help, install the
+          You must be able to read and change this folder and the files in it, and there must be free disk space. Quit Unstuck and open it again. If that doesn&apos;t help, install the
           newest version of Unstuck again.
         </>
       )}

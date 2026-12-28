@@ -448,7 +448,7 @@ describe('This computer on the Devices page', () => {
       expect(alertText()).toContain("Quit Unstuck and open it again. If that doesn't help, install the newest version of Unstuck again.");
       expect(alertText()).not.toMatch(/delete|damaged/i);
       expect(alertText()).toContain('It is about a file in this folder:/data/state');
-      expect(alertText()).toContain('Make the files there readable for you, or free some disk space. Quit Unstuck');
+      expect(alertText()).toContain('You must be able to read and change this folder and the files in it, and there must be free disk space. Quit Unstuck');
       for (const wrong of [undefined, 7, {}, { folder: 7 }]) {
         await app.emit(hiddenError({ hidden: wrong }));
         expect(alertText()).toContain('What has to stay hidden on this device');
@@ -493,7 +493,7 @@ describe('This computer on the Devices page', () => {
         'first remove from your apps what you copied and did not allow',
         'delete all files in that folder',
         'A file that is named can be in order',
-        'First free some disk space, make the file readable for you and start Unstuck again',
+        'First free some disk space, make sure that you can read and change the file and its folder, and start Unstuck again',
         'Only if that does not help',
         'the page says so and how many',
         'Check the screen of the phone',
@@ -645,7 +645,7 @@ const hiddenError = (more: object) => ({ t: 'error', error: 'device', detail: HI
 const expectHidden = (text: string | null | undefined) => {
   expect(text).toContain('What has to stay hidden on this device cannot be read or stored, so the agent does not look at it.');
   expect(text).toContain(MARKS_FILE);
-  expect(text).toContain('Make this file readable for you, or free some disk space.');
+  expect(text).toContain('You must be able to read and change this file and its folder, and there must be free disk space.');
   expect(text).toContain("If that doesn't help, a file there is damaged or missing. First remove from your apps what you copied and did not allow. Then delete all files in its folder and start again");
   for (const other of ["can't see or control", 'X11', 'real_error', "can't be reached", 'not connected', 'cable']) expect(text).not.toContain(other);
 };
