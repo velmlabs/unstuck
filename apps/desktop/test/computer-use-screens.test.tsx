@@ -476,14 +476,23 @@ describe('This computer on the Devices page', () => {
       const guide = readFileSync('../../docs/computer-use.md', 'utf8').replaceAll(/[*`]/g, '');
       for (const words of [
         'What you did not allow stays hidden',
-        'In a text box that also holds after a restart or an update of Unstuck, and after you removed the phone and added it again',
+        'That also holds after a restart or an update of Unstuck, and after you removed the phone and added it again',
         '30 days after it was last seen',
         'nobody can work out from it what you copied',
-        'how long the text is and where it stands',
+        'not the text and no fingerprint of it',
+        'whether it has a digit',
+        'what the system notes about that copy, such as its time',
+        'how many letters the box held before',
         'can guess such names and words',
-        'If the box has changed in the meantime, all of it stays hidden',
+        'it knows the text and hides only that',
+        'If something else was copied since',
+        'can hide too much',
+        'until it is empty',
+        'so something harmless can be among them',
+        'A part of Unstuck is of another version',
+        'Nothing is lost, so delete nothing',
         'on the same page or in the same chat',
-        'Text that stood anywhere else on a screen can come up again',
+        'can come up again when another page of the app shows it inside a longer text',
         'fewer than 8 letters and digits',
         'Only your account on this computer can open it',
         'Leave it out of your backups all the same',
@@ -501,6 +510,7 @@ describe('This computer on the Devices page', () => {
         "when the 10 minutes of a takeover without a task, or of the agent's question, are over",
       ])
         expect(guide).toContain(words);
+      for (const old of ['no longer knows what the text says, only where it is', 'as it was before', 'keep a hash']) expect(guide).not.toContain(old);
     });
 
     it('goes by the words of the engine', () => {
