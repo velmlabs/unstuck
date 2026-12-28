@@ -505,9 +505,8 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
     );
   }
 
-  let stillTypingHint = 'If you give back now, the rest of it is lost.';
-  // The engine does this answer after all that came before it.
-  if (answering !== null) stillTypingHint = `If you ${answering === handsQuestion ? 'finish' : 'give back'} now, it still arrives first.`;
+  // The engine takes that answer only after all that came before it, and has no way to drop the rest.
+  const mustArrive = answering !== null && answering === handsQuestion;
 
   let work: ReactNode;
   if (isOff) {
@@ -608,11 +607,14 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
         {state.stillTyping ? (
           <div className="between">
             <span>
-              <strong role="status">Your text is still being typed on the phone.</strong> {stillTypingHint}
+              <strong role="status">Your text is still being typed on the phone.</strong>{' '}
+              {mustArrive ? 'The agent goes on once all of it has arrived. A long text can take minutes.' : 'If you give back now, the rest of it is lost.'}
             </span>
-            <button type="button" className="btn btn-sm" onClick={bridge.giveBackNow}>
-              {answering !== null && answering === handsQuestion ? 'Done now' : 'Give back now'}
-            </button>
+            {mustArrive ? null : (
+              <button type="button" className="btn btn-sm" onClick={bridge.giveBackNow}>
+                Give back now
+              </button>
+            )}
           </div>
         ) : null}
         {state.files?.state === 'copying' ? (

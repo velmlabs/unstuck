@@ -651,6 +651,7 @@ describe('createCuBridge', () => {
     const mine: CuEvent = { t: 'needs_you', id: 'q', kind: 'takeover', text: 'x', seconds: 600 };
     const focus: CuEvent = { t: 'focus', kind: 'text' };
     const answer: AppToPlan6 = { t: 'needs_you_answer', id: 'q', outcome: 'done' };
+    const end: AppToPlan6 = { t: 'stop_agent' };
     beforeEach(() => void vi.useFakeTimers());
     afterEach(() => void vi.useRealTimers());
     const later = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
@@ -697,6 +698,24 @@ describe('createCuBridge', () => {
         if (told) f.emit(lost);
         f.emit(...over('share'));
         expect(bridge.getState()).toMatchObject({ typingUnsure: false, handsNotice: told ? lost.detail : null });
+      }
+    });
+
+    it.each([
+      ['the person does not wait', (b: CuBridge) => void b.giveBackNow()],
+      ['nothing changes any more', () => later(15_000)],
+    ])('drops the rest of it without a goal when %s, and says so', async (_what, stopWaiting) => {
+      const lost: Plan6ToApp = { t: 'error', error: 'failed', detail: 'up to 5 letters were not typed' };
+      for (const told of [false, true]) {
+        const { f, bridge, said } = await typed(null);
+        void bridge.answer('q', { outcome: 'done' });
+        await later();
+        await stopWaiting(bridge);
+        await later();
+        expect(said()).toEqual([end]);
+        if (told) f.emit(lost);
+        f.emit(closed('q'), status('ready'));
+        expect(bridge.getState()).toMatchObject({ answering: null, takeover: null, typingUnsure: !told, handsNotice: told ? lost.detail : null });
       }
     });
 

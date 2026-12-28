@@ -2112,7 +2112,7 @@ describe('Taking over a phone', () => {
     const answers = () => app.sent.filter((m) => m.t === 'needs_you_answer');
     await wait(2000);
     expect(answers()).toEqual([]);
-    expect(container.textContent).toContain('Your text is still being typed on the phone. If you give back now, it still arrives first.');
+    expect(container.textContent).toContain('Your text is still being typed on the phone. If you give back now, the rest of it is lost.');
     await say({ t: 'focus', kind: 'text' }, { t: 'focus', kind: 'text' });
     expect(answers()).toEqual([{ t: 'needs_you_answer', id: 'mine', outcome: 'done' }]);
     await say(closed('mine', 'resolved'), ready());
@@ -2123,6 +2123,20 @@ describe('Taking over a phone', () => {
     await tap();
     await press('a');
     expect(app.sent).toEqual([]);
+  });
+
+  it('gives back at once without a goal too when the person wants that, and says what was lost', async () => {
+    const { app, say } = await takeOver();
+    await press('a');
+    await click('Give back');
+    await wait(2000);
+    app.sent.length = 0;
+    await click('Give back now');
+    expect(app.sent.filter((m) => m.t !== 'mouse')).toEqual([{ t: 'stop_agent' }]);
+    await say({ t: 'error', error: 'failed', detail: 'up to 1800 letters were not typed' }, closed('mine', 'cancelled'), ready());
+    expect(alertText()).toContain('Up to 1800 letters were not typed.');
+    expect(container.textContent).not.toContain('still being typed');
+    expect(button('Take over')!.disabled).toBe(false);
   });
 
   it('gives the keyboard to the picture also when a click does not focus a button, but not away from a goal', async () => {
@@ -2324,7 +2338,7 @@ describe('Taking over a phone', () => {
     expect(container.textContent).not.toContain('may not have arrived');
   });
 
-  it('says Done to the agent only when the text has arrived, unless the person wants it at once', async () => {
+  it('says Done to the agent only when the text has arrived, and does not promise to be faster', async () => {
     const { app, say, draw } = await openPhone();
     const asked = phoneStatus('needs_you', { goal: 'share', watching: true, takeover: true });
     await say(phoneStatus('agent', { goal: 'share', watching: true }), { ...HANDS, id: 'q' }, asked);
@@ -2337,9 +2351,10 @@ describe('Taking over a phone', () => {
     expect(labels()).toEqual(['Settings', 'Finishing…', 'Stop']);
     expect(button('Finishing…')!.disabled).toBe(true);
     await wait(2000);
-    expect(container.textContent).toContain('If you finish now, it still arrives first.');
+    expect(container.textContent).toContain('Your text is still being typed on the phone. The agent goes on once all of it has arrived. A long text can take minutes.');
+    for (const label of ['Done now', 'Give back now']) expect(button(label)).toBeUndefined();
     expect(app.sent.some((m) => m.t === 'needs_you_answer')).toBe(false);
-    await click('Done now');
+    await say({ t: 'focus', kind: 'text' }, { t: 'focus', kind: 'text' });
     expect(app.sent.filter((m) => m.t === 'needs_you_answer')).toEqual([{ t: 'needs_you_answer', id: 'q', outcome: 'done' }]);
     await say(closed('q'), phoneStatus('agent', { goal: 'share', watching: true }));
     // The engine takes the rest before the answer, and says itself what was lost.

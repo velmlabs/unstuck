@@ -354,7 +354,7 @@ export interface CuBridge {
   pause(): Promise<void>;
   /** Once the input has arrived. Whatever needs the pause again calls it off. */
   resume(how?: 'resume' | 'give back'): Promise<void>;
-  /** Ends the wait of `resume` or `answer` for what was typed. After `resume` the rest of it is lost. */
+  /** Ends the wait of `resume` or `answer` for what was typed. The rest of it is lost, but not after a question of the agent. */
   giveBackNow(): void;
   /** Gives the person the device: at once without a goal, else by pausing it. Not again while that is under way. */
   takeOver(): Promise<void>;
@@ -608,13 +608,17 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   async function doneOnceTyped(id: string): Promise<void> {
     if (state.answering !== null) return;
     setState({ ...state, answering: id });
-    await inputDone();
+    const isDone = await inputDone();
     if (state.answering !== id) return;
+    // The engine takes Done after all input from before, and says itself what was lost. Only a stop drops the rest, and
+    // that would end a goal too.
+    const drops = !isDone && !hasGoal();
+    isUnsure = drops;
     try {
-      // The engine takes it after all input from before, and says itself what was lost.
-      await transport.send({ t: 'needs_you_answer', id, outcome: 'done' });
+      await transport.send(drops ? { t: 'stop_agent' } : { t: 'needs_you_answer', id, outcome: 'done' });
       isTyping = false;
     } catch (e) {
+      isUnsure = false;
       stopAnswering();
       throw e;
     }
