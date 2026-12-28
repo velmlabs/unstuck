@@ -25,7 +25,14 @@ class Driver:
             d = os.read(self.p.stdout.fileno(), 1 << 16)
             if not d: raise EOFError("the driver ended")
             self.buf += d
-        l, self.buf = self.buf.split(b"\n", 1); return json.loads(l)
+        l, self.buf = self.buf.split(b"\n", 1); l = json.loads(l)
+        if "marks" not in l: return l
+        self.keep(l); return self.line(max(0, end - time.time()))
+    def keep(self, l):
+        """As plan6 does: what has to stay hidden is kept for the next driver."""
+        m = l["marks"]; new = {**self.marks["new"], **m["new"]}; self.marks = {"list": m["list"], "new": {e["mark"]: new[e["mark"]] for e in m["list"]}}
+        if l.get("wait"): self.send(b'{"kept":true}\n')
+    marks = {"list": [], "new": {}}
     def send(self, b): self.p.stdin.write(b); self.p.stdin.flush()
     def ask(self, cmd, **k): self.send((json.dumps({"id": 7, "cmd": cmd, **k}) + "\n").encode()); r = self.line(); assert r["id"] == 7, r; return r
     def look(self, **k): return self.ask("look", **k)["screen"]
@@ -108,7 +115,40 @@ def test_what_the_person_copied_stays_hidden_when_a_step_pastes_it(d):
     start(d=d); p = person("the PIN is 4711"); n = d.ask("clip")["number"]; d.on("type", "Title", text="Dear Ana"); d.on("tap", "Title"); t = time.time(); r = d.act("keys", keys="ctrl+v"); print(f"      a paste that was taken back took {time.time() - t:.2f} s")
     assert "(hidden: " not in json.dumps(r); assert r["screen"]["theirs"] and r["screen"].get("undone") is True and "4711" not in json.dumps(r), r; assert find(r["screen"], "Title")["text"] == "Dear Ana"; assert "4711" not in json.dumps(d.look()); d.ask("forget"); assert "theirs" not in d.look()
     r = d.act("keys", keys="ctrl+v", paste=n); assert "4711" in json.dumps(r) and "theirs" not in r["screen"], "a paste that was allowed is shown"
-    d.ask("again"); s = d.look(); assert "4711" not in json.dumps(s) and "theirs" not in s, "a new driver after a break hides it"; p.kill()
+    p.kill()
+KEY = "00112233445566778899aabbccddeeff"
+def test_a_new_driver_goes_on_hiding(_):
+    said = lambda d: json.dumps(d.look()); body = lambda d: [e for e in d.look()["elements"] if e.get("edit") and e["box"][3] - e["box"][1] > 60][0]["text"]
+    def after(d, wait=0, quit=False): # the driver ends, and what plan6 kept goes to the next one
+        marks = d.marks; assert "4711" not in json.dumps(marks) and "PIN" not in json.dumps(marks); d.close() if quit else (d.p.kill(), d.p.wait()); time.sleep(wait); d = Driver(); d.marks = marks; assert d.ask("marks", key=KEY, marks=json.loads(json.dumps(marks))).get("ok"); return d
+    def first(button): d = Driver(); assert d.ask("marks", key=KEY).get("ok"); start(mode="draft", d=d); p = person("the PIN is 4711"); r = d.on("tap", button); return d, p, r
+    d, p, r = first("Mix"); assert r["screen"]["theirs"] and "4711" not in json.dumps(r); d.ask("forget"); q = None
+    for n in range(3):
+        d = after(d, quit=n == 1); s = d.look(); assert "4711" not in json.dumps(s) and "(hidden)" in json.dumps(s) and "theirs" not in s, (n, s)
+        if n == 0: q = person("something else")
+    d.on("tap", "Draft"); time.sleep(0.4); assert body(d).startswith("Dear Ana"), "what else is written there is shown"; d.look(); assert all("late" in e for e in d.marks["list"]), d.marks; d.close(); p.kill(); q.kill()
+    # It comes only after the driver has ended, and by then something else was copied.
+    d, p, r = first("Later"); assert "theirs" not in r["screen"]; d = after(d, wait=4.5); q = person("something else"); s = d.look(); assert "4711" not in json.dumps(s) and "(hidden)" in json.dumps(s) and "theirs" not in s, s; d.close(); p.kill(); q.kill()
+    # Nobody asks this driver anything while it comes, and then the next goal begins.
+    d, p, r = first("Later"); time.sleep(11); d.ask("forget"); s = d.look(); assert "4711" not in json.dumps(s) and "(hidden)" in json.dumps(s) and "theirs" not in s, s; d = after(d); assert "4711" not in said(d); assert d.ask("marks", key="x")["error"] == d.ask("marks", key=KEY, marks={"list": 1})["error"] == "bad_marks"; d.close(); p.kill()
+def test_a_draft_is_put_back_as_it_was(d):
+    draft = "Dear Ana,\nthanks for the beans.\n"; start(mode="draft", d=d); p = person("the PIN is 4711"); had = lambda: [e for e in events() if e["do"] == "draft"][-1]
+    # A button puts it in, with the cursor in the box or not; ctrl+v puts it at the cursor, or in place of what is marked.
+    for how in ("Append", "Amid", "Tidy", "Elsewhere", "ctrl+v", "marked", "all", "Mix"):
+        d.ask("forget"); d.on("tap", "Draft"); time.sleep(0.3)
+        for k in {"ctrl+v": ["ctrl+home", "end"], "marked": ["ctrl+home", "ctrl+shift+right"], "all": ["ctrl+a"]}.get(how, []): d.act("keys", keys=k)
+        r = d.act("keys", keys="ctrl+v") if how in ("ctrl+v", "marked", "all") else d.on("tap", how); s = r["screen"]; assert s["theirs"] and "4711" not in json.dumps(r), (how, r); time.sleep(0.3); h = had()
+        assert s.get("undone", False) is (how != "Mix"), (how, h, s); assert h["text"] == (draft if how != "Mix" else draft + "the PIN is 4711 and my own words"), (how, h)
+        if how in ("Append", "Amid", "ctrl+v"): assert h["bold"] == "Ana", (how, h)
+    p.kill(); d.ask("forget")
+def test_marked_words_come_back_that_share_letters_with_the_paste(d):
+    draft = "Dear Ana,\nthanks for the beans.\n"; start(mode="draft", d=d); had = lambda: [e for e in events() if e["do"] == "draft"][-1]["text"]
+    for how, text in (("Swap", "Aunt 4711"), ("Swap", "4711 for Lea"), ("Swap", "Aunt 4711 for Lea"), ("Neat", 'Ask "the door" 1234567'), ("marked", "Dial 4711"), ("all", "Dial 4711 for the beans.\n"), ("Blend", "Aunt 4711")):
+        p = person(text); d.ask("forget"); d.on("tap", "Draft"); time.sleep(0.3)
+        for k in {"marked": ["ctrl+home", "ctrl+shift+right"], "all": ["ctrl+a"]}.get(how, []): d.act("keys", keys=k)
+        r = d.act("keys", keys="ctrl+v") if how in ("marked", "all") else d.on("tap", how); s = r["screen"]; time.sleep(0.3); h = had(); assert s.get("theirs") and "4711" not in json.dumps(r) and "1,234" not in json.dumps(r), (how, text, r)
+        assert (s.get("undone", False), s.get("lost", False)) == (how != "Blend", how == "Blend"), (how, text, h, s); assert h == (draft if how != "Blend" else "Dear Aunt 4711 and my own words,\nthanks for the beans.\n"), (how, text, h); p.kill()
+    start(d=d); d.ask("forget"); p = person("Paid 4711"); d.on("type", "Title", text="Paul"); d.on("tap", "Title"); d.act("keys", keys="ctrl+a"); r = d.act("keys", keys="ctrl+v"); s = r["screen"]; assert s["theirs"] and s.get("undone") and find(s, "Title")["text"] == "Paul", s; p.kill(); d.ask("forget")
 def test_shortcuts(d): start(d=d); d.on("type", "Title", text="By key"); r = d.act("keys", keys="ctrl+s"); assert "error" not in r, r; assert event("save")["title"] == "By key"; r = d.act("keys", keys="hyper+x"); assert r["error"] == "failed", r
 def test_enter(d): start(d=d); d.on("tap", "Share…"); d.on("type", "Email address", text="a@example.com"); d.on("tap", "Email address"); r = d.act("key", key="enter"); assert "error" not in r, r
 def test_double_click_opens(d): start(d=d); d.on("tap", "Meeting"); assert not [e for e in events() if e["do"] == "open"]; time.sleep(0.6); r = d.on("double", "Trip to Bandung"); assert event("open")["title"] == "Trip to Bandung"; assert find(r["screen"], "Title")["text"] == "Trip to Bandung"

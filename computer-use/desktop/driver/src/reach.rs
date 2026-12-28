@@ -87,6 +87,7 @@ impl Desk for Here {
     }
     fn read(&mut self, h: &Self::Handle) -> Result<String, String> { let e = h.as_ref().ok_or("nothing")?; e.text().read_all().map_err(say).or_else(|_| fresh(e).map(|e| e.value.clone().unwrap_or_default())) }
     fn write(&mut self, h: &Self::Handle, text: &str) -> Result<(), String> { h.as_ref().ok_or("nothing")?.set_value(text).map_err(say) }
+    fn mark(&mut self, h: &Self::Handle, from: u32, to: u32) -> Result<String, String> { let e = h.as_ref().ok_or("nothing")?; e.select_text(from, to).map_err(say)?; let t = e.text(); match t.selections().map_err(say)?[..] { [r] => t.read(r).map_err(say), _ => Err("not one part is marked".into()) } }
     fn focused(&mut self, h: &Self::Handle) -> bool { h.as_ref().and_then(|e| fresh(e).ok()).is_some_and(|e| e.states.focused) }
     fn input(&mut self, i: &Input) -> Result<(), String> {
         let s = self.sim.as_ref().ok_or("not ready")?; let m = s.mouse();

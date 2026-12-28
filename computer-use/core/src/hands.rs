@@ -1,5 +1,5 @@
 //! A person's hands on the device from elsewhere: their touches, clicks and keys go in, pictures come out. The whole device, not only the agent's apps.
-use crate::{device::{Hand, Device, DeviceError}, screen::{Element, Kind}, unstuck::{Event, Far, Input}};
+use crate::{device::{Hand, Device, DeviceError, BROKE}, screen::{Element, Kind}, unstuck::{Event, Far, Input}};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::{collections::VecDeque, time::{Duration, Instant}};
@@ -7,29 +7,39 @@ use std::{collections::VecDeque, time::{Duration, Instant}};
 /// Fingers stay down this long after the last bit of scrolling, so that the next bit goes on with the same movement.
 pub const REST: Duration = Duration::from_millis(140);
 #[derive(Default)]
-pub struct Hands { finger: Option<Finger>, size: [i32; 2], looked: Option<Instant>, picture: String, shown: Option<Instant>, fields: Value, focus: Value, tell_focus: bool }
+pub struct Hands { finger: Option<Finger>, size: [i32; 2], looked: Option<Instant>, picture: String, shown: Option<Instant>, fields: Value, focus: Value, tell_focus: bool, /** So many letters did not arrive, and nobody knows yet. */ lost: usize, /** The same for keys and for taps, when the connection broke. */ broke: [usize; 2] }
 struct Finger { x: f64, y: f64, scroll: Option<Instant>, /** It began at the edge of the screen: notifications, home and back are opened from there. */ edge: bool, /** The mouse button that is held, on a desktop. */ button: Option<String> }
 type Res = Result<(), DeviceError>;
 
 impl Hands {
     pub fn input(&mut self, phone: &mut dyn Device, i: Input) -> Res {
+        let kind = match &i { Input::Key { .. } => Some(0), Input::Mouse { .. } => Some(1), _ => None };
+        match self.pass(phone, i) { Err(DeviceError::Refused { code, .. }) => { if let Some(k) = kind.filter(|_| code == BROKE) { self.broke[k] += 1; } Ok(()) } r => r } // the person sees that nothing happened
+    }
+    fn pass(&mut self, phone: &mut dyn Device, i: Input) -> Res {
         if self.size[0] == 0 { self.size = phone.view(false)?.0.size; }
-        if phone.kind().desktop() { return match self.computer(phone, i) { Err(DeviceError::Refused { .. }) => Ok(()), r => r }; }
-        let r = match i {
+        if phone.kind().desktop() { return self.computer(phone, i); }
+        match i {
             Input::Mouse { action, x, y, button } => { self.tell_focus |= action == "up"; self.mouse(phone, &action, (x, y), button == "left") }
             Input::Wheel { x, y, dx, dy } => self.wheel(phone, (x, y), (dx, dy)),
-            Input::Text { text } => if text.is_empty() { Ok(()) } else { phone.hand(&Hand::Text { text }) },
+            Input::Text { text } => self.write(phone, text),
             Input::Key { action, key, text, modifiers } => {
                 if action != "down" { return Ok(()); }
                 let name = match key.as_str() { "Enter" => "enter", "Backspace" => "backspace", "Delete" => "delete", "Tab" => "tab", "Escape" | "BrowserBack" => "back", "BrowserHome" => "home", "ContextMenu" => "recents", "ArrowLeft" => "left", "ArrowRight" => "right", "ArrowUp" => "up", "ArrowDown" => "down", "Home" => "line_start", "End" => "line_end", "PageUp" => "page_up", "PageDown" => "page_down", _ => "" };
                 let shortcut = modifiers as i64 & 6 != 0; // Ctrl or Cmd
                 if !name.is_empty() { phone.hand(&Hand::Key { key: name.into() }) }
                 else if shortcut { match key.to_lowercase().as_str() { k @ ("a" | "c" | "v" | "x" | "z") => phone.hand(&Hand::Key { key: format!("ctrl_{k}") }), _ => Ok(()) } }
-                else { match text { Some(text) if !text.is_empty() => phone.hand(&Hand::Text { text }), _ => Ok(()) } }
+                else { self.write(phone, text.unwrap_or_default()) }
             }
-        };
-        match r { Err(DeviceError::Refused { .. }) => Ok(()), r => r } // the person sees that nothing happened
+        }
     }
+    /// Remembers how much of it did not arrive.
+    fn write(&mut self, to: &mut dyn Device, text: String) -> Res {
+        if text.is_empty() { return Ok(()); } let n = text.chars().count();
+        match to.hand(&Hand::Text { text }) { Err(DeviceError::Refused { code, why, .. }) => { let known = if code == "part_typed" { why.split(' ').next().and_then(|w| w.parse().ok()) } else { None }; self.lost += known.unwrap_or(n); Ok(()) } r => r }
+    }
+    /// Tells the person when letters, keys or taps did not arrive.
+    pub fn tell(&mut self, to: &mut dyn Far) { let (n, k) = (std::mem::take(&mut self.lost), std::mem::take(&mut self.broke)); if n + k[0] + k[1] > 0 { to.show(json!({"t": "error", "error": "failed", "detail": if k == [0, 0] { crate::told::letters(n) } else { crate::told::broke(n, k) }})); } }
     /// A desktop takes the mouse, the wheel and shortcuts as they are.
     fn computer(&mut self, desk: &mut dyn Device, i: Input) -> Res {
         match i {
@@ -44,12 +54,12 @@ impl Hands {
                 Ok(())
             }
             Input::Wheel { x, y, dx, dy } => { if !dx.is_finite() || !dy.is_finite() { return Ok(()); } let (x, y) = self.inside((x, y)); let far = |v: f64| v.clamp(-5000.0, 5000.0) as i32; desk.hand(&Hand::Wheel { x: x as i32, y: y as i32, dx: far(dx), dy: far(dy) }) }
-            Input::Text { text } => if text.is_empty() { Ok(()) } else { desk.hand(&Hand::Text { text }) },
+            Input::Text { text } => self.write(desk, text),
             Input::Key { action, key, text, modifiers } => {
                 if action != "down" { return Ok(()); }
                 let m = modifiers as i64; let sign = key.chars().count() == 1; let mac = desk.kind() == Kind::Macos;
-                if sign && m & 7 == 0 { return match text { Some(t) if !t.is_empty() => desk.hand(&Hand::Text { text: t }), _ => desk.hand(&Hand::Text { text: key }) }; }
-                if sign && m & 3 == 3 { if let Some(t) = text.filter(|t| !t.is_empty()) { return desk.hand(&Hand::Text { text: t }); } } // AltGr writes signs
+                if sign && m & 7 == 0 { return self.write(desk, text.filter(|t| !t.is_empty()).unwrap_or(key)); }
+                if sign && m & 3 == 3 { if let Some(t) = text.filter(|t| !t.is_empty()) { return self.write(desk, t); } } // AltGr writes signs
                 let held = [(2, "ctrl"), (1, "alt"), (8, "shift"), (4, if sign && !mac { "ctrl" } else { "meta" })]; // cmd+c on the person's Mac means ctrl+c here
                 let key = match key.as_str() { " " => "space", "BrowserBack" => "escape", k => k };
                 match crate::rules::shortcut(&held.iter().filter(|h| m & h.0 != 0).map(|h| h.1).chain([key]).collect::<Vec<_>>().join("+")) { Some(keys) => desk.hand(&Hand::Keys { keys }), None => Ok(()) }
@@ -85,10 +95,11 @@ impl Hands {
         let f = self.finger.as_mut().unwrap(); (f.x, f.y, f.scroll) = (to.0, to.1, Some(Instant::now())); Ok(())
     }
     /// Takes the finger off the screen or lets the mouse button go, if one is down.
-    pub fn lift(&mut self, phone: &mut dyn Device) -> Res { match self.finger.take() { None => Ok(()), Some(f) => match phone.hand(&Hand::Up { x: f.x as i32, y: f.y as i32, button: f.button }) { Err(DeviceError::Refused { .. }) => Ok(()), r => r } } }
+    pub fn lift(&mut self, phone: &mut dyn Device) -> Res { match self.finger.take() { None => Ok(()), Some(f) => match phone.hand(&Hand::Up { x: f.x as i32, y: f.y as i32, button: f.button }) { Err(DeviceError::Refused { code, .. }) => { if code == BROKE && f.scroll.is_none() { self.broke[1] += 1; } Ok(()) } r => r } } }
 
     /// Call often: ends a scroll that has come to rest, and shows the person what changed.
     pub fn tick(&mut self, phone: &mut dyn Device, to: &mut dyn Far) -> Res {
+        self.tell(to);
         if self.finger.as_ref().and_then(|f| f.scroll).is_some_and(|t| t.elapsed() >= REST) { self.lift(phone)?; }
         if !to.watched() { self.picture.clear(); self.fields = Value::Null; self.looked = None; return Ok(()); }
         let painted = to.painted(); if !painted && !to.ready() || self.looked.is_some_and(|t| t.elapsed() < Duration::from_millis(if painted { 250 } else { 80 })) { return Ok(()); }
@@ -102,12 +113,17 @@ impl Hands {
         Ok(())
     }
 }
+/// So many letters are typed in one go. An app can take as few as 15 a second, and until they are all there nothing else happens.
+const GO: usize = 50;
 /// What waits in the row, the next first. Letters that wait together are typed in one go. Only plain ones: a sign that no keyboard has is entered in another way, and would take the letters around it along.
 pub fn next(row: &mut VecDeque<Event>) -> Option<Event> {
     let first = row.pop_front()?; let Some(mut all) = letters(&first).filter(|t| !t.is_empty()).map(String::from) else { return Some(first) };
-    while all.len() < 200 { match row.front().and_then(letters) { Some(t) => all += t, None => break } row.pop_front(); }
+    while all.len() < GO { match row.front().and_then(letters) { Some(t) => all += t, None => break } row.pop_front(); }
+    if all.len() > GO { row.push_front(Event::Input(Input::Text { text: all.split_off(GO) })); } // plain letters are one byte each
     Some(Event::Input(Input::Text { text: all }))
 }
+/// How many letters still wait there.
+pub fn unwritten(row: &VecDeque<Event>) -> usize { row.iter().map(|e| match e { Event::Input(Input::Text { text }) => text.chars().count(), e => letters(e).map_or(0, |t| t.chars().count()) }).sum() }
 /// Of a key that writes something, what it writes. Letting go of a key does nothing here, nor does shift alone.
 fn letters(e: &Event) -> Option<&str> {
     let plain = |t: &str| t.chars().all(|c| matches!(c, ' '..='~')); let Event::Input(i) = e else { return None };

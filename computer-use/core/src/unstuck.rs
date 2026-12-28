@@ -127,7 +127,7 @@ impl Session {
 
     /// The next thing the person did, waiting at most this long. Also keeps the connection alive, so call it often.
     pub fn poll(&mut self, wait: Duration) -> Option<Event> {
-        if let Some(e) = self.events.pop_front() { return Some(e); }
+        if let Some(e) = crate::hands::next(&mut self.events) { return Some(e); }
         if self.over { return Some(Event::Over("the link was closed".into())); }
         if now() >= self.expires { return Some(Event::Over("the time is up".into())); }
         if self.ws.is_some() && self.left.is_some_and(|t| t.elapsed() > COME_BACK) { return Some(Event::Over("the person left the page".into())); }
@@ -145,7 +145,7 @@ impl Session {
             Ok(Message::Close(c)) => { self.over |= c.is_some_and(|c| u16::from(c.code) == 4409); self.lost(); } Err(_) => self.lost(), Ok(_) => {}
         }
         let late: Vec<u32> = self.devices.iter().filter(|(_, d)| !d.greeted && d.since.elapsed() > HELLO).map(|(c, _)| *c).collect(); for c in late { self.close(c, 1008); }
-        self.events.pop_front()
+        crate::hands::next(&mut self.events)
     }
     fn relay(&mut self, m: &str) {
         let Ok(m) = serde_json::from_str::<Value>(m) else { return }; let c = m["c"].as_u64().unwrap_or(0) as u32;
@@ -199,7 +199,9 @@ impl Session {
         let Some((c, d)) = self.holder.and_then(|c| self.devices.get_mut(&c).map(|d| (c, d))) else { return }; d.last_frame = Instant::now(); let mut b = vec![if d.credit { 2 } else { 1 }];
         if d.credit { d.frames += 1; b.extend(d.frames.to_be_bytes()); } for v in size { b.extend((v as u16).to_be_bytes()); } b.extend(jpeg); self.tell(c, &b);
     }
-    pub fn show(&mut self, v: Value) { if let Some(c) = self.holder { self.say(c, v); } }
+    pub fn show(&mut self, v: Value) {
+        if v["t"] == "error" { return eprintln!("On the phone: {}.", v["detail"].as_str().unwrap_or("")); } // its page knows no such message
+        if let Some(c) = self.holder { self.say(c, v); } }
     /// Tells the person how it ended and closes the link. `status` is one of Unstuck's: resolved, answered, cancelled, timed_out.
     pub fn end(mut self, status: &str, answer: Option<Value>) { self.finish(status, answer); }
     fn finish(&mut self, status: &str, answer: Option<Value>) {

@@ -39,6 +39,8 @@ pub struct Clip { pub text: String, pub number: u64 }
 /// A recording of the screen that lies on the device.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Tape { pub file: String, pub ms: u64, /** Why it has no sound. */ pub mute: Option<String>, /** The loudest moment, 0 to 1. */ pub peak: f64, /** Something of the owner's lay over the app, such as a notification. */ pub covered: bool }
+/// The code for something a person did that may have been lost, because the connection broke.
+pub const BROKE: &str = "connection_broke";
 #[derive(Debug)]
 pub enum DeviceError {
     /// The device did not do it. Safe to look again and decide anew.
@@ -118,7 +120,6 @@ pub trait Device {
     fn lend(&mut self, _number: u64) -> Result<(), DeviceError> { Err(no_clip()) }
     /// Someone else had the device: what our own steps copied before counts no longer.
     /// After a break: hide what the owner copied, wherever it is on the screen now. The driver before may have brought it up.
-    fn hide_clip(&mut self) -> Result<(), DeviceError> { Ok(()) }
     fn forget_clip(&mut self) -> Result<(), DeviceError> { Ok(()) }
     /// Like `act`, for a step that pastes: only if what was copied last has this number.
     fn paste(&mut self, _act: &Act, _number: u64, _exact: bool, _clip: u64) -> Result<Acted, DeviceError> { Err(no_clip()) }

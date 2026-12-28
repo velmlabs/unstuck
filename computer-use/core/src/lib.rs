@@ -9,6 +9,7 @@ pub mod files;
 pub mod hands;
 pub mod host;
 pub mod job;
+pub mod marks;
 pub mod mcp;
 pub mod memory;
 pub mod models;

@@ -26,7 +26,14 @@ class Phone:
             d = os.read(self.fd, 1 << 16)
             if not d: raise EOFError("driver ended: " + self.buf.decode())
             self.buf += d
-        l, self.buf = self.buf.split(b"\n", 1); return json.loads(l)
+        l, self.buf = self.buf.split(b"\n", 1); l = json.loads(l)
+        if "marks" not in l: return l
+        self.keep(l); return self.line(max(0, end - time.time()))
+    def keep(self, l):
+        """As plan6 does: what has to stay hidden is kept for the next driver."""
+        m = l["marks"]; new = {**self.marks["new"], **m["new"]}; self.marks = {"list": m["list"], "new": {e["mark"]: new[e["mark"]] for e in m["list"]}}
+        if l.get("wait"): self.send(b'{"kept":true}\n')
+    marks = {"list": [], "new": {}}
     def ask(self, cmd, **k): self.send((json.dumps({"id": 7, "cmd": cmd, **k}) + "\n").encode()); r = self.line(); assert r["id"] == 7, r; return r
     def look(self, **k): return self.ask("look", **k)["screen"]
     def page(self, path):
@@ -117,6 +124,18 @@ def test_hands_type_fast_and_in_order(p):
     key("backspace", "backspace", *["left"] * 4); hand(p, "text", text="lazy "); tap("Link"); key("ctrl_a"); hand(p, "text", text="one"); tap("Own"); key("line_end"); hand(p, "text", text="."); tap("Link"); key("line_end", "enter"); hand(p, "text", text=" two☕"); hand(p, "text", text="!"); time.sleep(0.5)
     s = p.look(); e = [find(s, hint=h).get("text") for h in boxes]; assert e == ["The quick brown fox jumps over 13 lazy dogs.", "one two☕!"], e
     s = p.page("/keys"); boxes["Own"] = find(s, hint="Own")["box"]; tap("Own"); time.sleep(1); hand(p, "text", text="Ab!"); key("left", "ctrl_a", "backspace"); hand(p, "text", text="Z"); time.sleep(0.5); t = [e.get("text", "") for e in p.look()["elements"]]; assert re.search("Held: none of [5-9]", " ".join(t)), t
+def test_hands_type_a_long_text_whole(p): # needs android/practice/bin/practice.apk on the phone
+    if WIRE: return
+    import random; r = random.Random(7); words = lambda n: "".join(r.choice("abcdefghijklmnopqrstuvwxyzABC0123456789,.?") for _ in range(n)); box = lambda: next(e for e in p.look()["elements"] if e.get("focused") and e.get("edit"))
+    # At once, one by one without waiting, and in parts as plan6 sends them. An app of Android takes one letter per picture of the screen, a page is faster.
+    for n, page in ((300, False), (2000, True), *([(2000, False)] if os.environ.get("LONG") else [])):
+        if page: press(p, find(p.page("/new"), hint="Body"))
+        else:
+            photogram(p, "event"); end = time.time() + 8
+            while not any(e.get("hint") == "Address" for e in p.look()["elements"]) and time.time() < end: time.sleep(0.2)
+            press(p, find(p.look(), hint="Address"))
+        w = words(n); t = time.time(); p.send((json.dumps({"id": 7, "cmd": "hand", "kind": "text", "text": w}) + "\n").encode()); a = p.line(200); assert a.get("ok"), a.get("why"); print(f"      {n} letters into {'a page' if page else 'an app'} took {time.time() - t:.1f} s"); time.sleep(0.7)
+        s = p.look(); got = p.ask("text", i=next(e for e in s["elements"] if e.get("focused") and e.get("edit"))["i"], screen=s["number"])["text"]; assert got == w, (n, page, len(got))
 def test_hands_type_a_password_that_stays_hidden(p):
     if WIRE: return
     s = p.page("/login"); press(p, next(e for e in s["elements"] if e.get("password"))); hand(p, "text", text="s3cret-Pw"); time.sleep(0.4); s = p.ask("wait")["screen"]; assert "s3cret" not in json.dumps(s), s
@@ -142,7 +161,9 @@ def test_every_gesture_arrives_as_what_it_is(p):
 def photogram(p, mode, *more):
     f = "/data/data/plan6.practice/files"; sh = lambda c: subprocess.run(["docker", "exec", NAME, "/system/bin/sh", "-c", c], capture_output=True, text=True).stdout
     u = sh("stat -c %u /data/data/plan6.practice").strip(); sh(f"mkdir -p {f}; rm -f {f}/events; echo '{{\"name\":\"{mode}\",\"seed\":3}}' > {f}/scenario; chown -R {u}:{u} {f}"); ash = lambda c: subprocess.run([f"{ROOT}/android/runtime/ash", NAME, c], capture_output=True, text=True).stdout
-    ash("am force-stop plan6.practice; pm grant plan6.practice android.permission.POST_NOTIFICATIONS"); r = p.ask("act", kind="open", app="plan6.practice", screen=p.look()["number"]); time.sleep(1); return p.ask("wait")["screen"], lambda: sh(f"cat {f}/events")
+    ash("am force-stop plan6.practice; pm grant plan6.practice android.permission.POST_NOTIFICATIONS"); r = {"error": "old_screen"}; end = time.time() + 8
+    while r.get("error") == "old_screen" and time.time() < end: r = p.ask("act", kind="open", app="plan6.practice", screen=p.look()["number"]) # the app that was stopped may still be leaving the screen
+    assert "error" not in r, r; time.sleep(1); return p.ask("wait")["screen"], lambda: sh(f"cat {f}/events")
 def test_pull_to_refresh_goes_to_the_top_and_loads_once(p): # needs android/practice/bin/practice.apk on the phone
     s, events = photogram(p, "fresh"); old = lambda s: any("Midnight" in e.get("text", "") for e in s["elements"]); assert not old(s)
     for _ in range(3): s = p.ask("act", kind="scroll", dir="down", screen=s["number"])["screen"]
@@ -263,11 +284,25 @@ def test_what_the_person_copied_stays_hidden_when_a_step_brings_it_up(p):
     p.ask("forget"); s = p.look(); assert not s.get("theirs") and any("hidden" in e.get("text", "") for e in s["elements"]), "the next goal does not see it either"
     tap(text="Clear"); r = tap(text="Late"); assert not r["screen"].get("theirs"); time.sleep(3); clean({"screen": p.look()})
     assert p.ask("lend", number=n - 1)["error"] == "not_yours"; assert p.ask("lend", number=n).get("ok"); s = p.look(); assert not s.get("theirs") and has(s, "PIN 4711 for Ana"), "after a yes it is shown"
-    p.ask("forget"); tap(text="Clear"); r = tap(text="Stuck"); clean(r)
+    p.ask("forget"); tap(text="Clear"); r = tap(text="Stuck"); clean(r, True); assert next(e for e in r["screen"]["elements"] if "Long" in (e.get("hint"), e.get("label")))["text"] == "Dear ", "the draft is back"
+    p.ask("forget"); tap(text="Clear"); r = tap(text="Mix"); clean(r, False)
     # The menu of a text box, without a look at what its words say.
     p.ask("forget"); tap(text="Clear"); s = p.look(); r = p.ask("act", kind="long", i=find(s, hint="Box")["i"], screen=s["number"]); m = [e for e in r["screen"]["elements"] if e.get("text", e.get("label")) in ("Paste", "PASTE")]
     if m: r = p.ask("act", kind="tap", i=m[0]["i"], screen=r["screen"]["number"]); clean(r)
     else: print("      no menu with Paste came up")
+def test_a_draft_is_put_back_as_it_was(p): # needs android/practice/bin/practice.apk on the phone
+    if WIRE: return
+    draft = "Dear Ana,\nthanks for the beans.\n"; tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); note = lambda s: [e for e in s["elements"] if e.get("edit")][-1]
+    for cursor, l in ((False, ("Append",)), (True, ("Append", "Amid", "Tidy", "Swap", "Mix"))):
+        for b in l:
+            photogram(p, "event"); p.ask("forget"); end = time.time() + 8
+            while not any(e.get("hint") == "Address" for e in p.look()["elements"]) and time.time() < end: time.sleep(0.2)
+            press(p, find(p.look(), hint="Address")); time.sleep(0.5); p.ask("hand", kind="text", text="the PIN is 4711"); time.sleep(1.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); assert p.ask("clip").get("text") == "the PIN is 4711"
+            p.ask("act", kind="hide_keyboard", screen=p.look()["number"]); s = p.look(); p.ask("act", kind="scroll", i=next(e["i"] for e in s["elements"] if e.get("scroll")), dir="down", screen=s["number"]); s = p.look()
+            if cursor: p.ask("act", kind="tap", i=note(s)["i"], screen=s["number"]); time.sleep(0.5); p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
+            r = tap(text=b); s = r["screen"]; assert s.get("theirs") is True and "4711" not in json.dumps(note(s)), (b, cursor, s); assert s.get("undone", False) is (b != "Mix"), (b, cursor, note(s))
+            if b != "Mix": assert p.ask("text", i=note(s)["i"], screen=s["number"])["text"] == draft, (b, cursor, note(s))
+            else: assert note(s)["text"] == "(hidden)", "it holds words that are not from the step"
 def test_the_persons_own_box_is_never_undone(p):
     if WIRE: return
     p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); own = lambda: next(e for e in p.look()["elements"] if e.get("hint") == "Own" or e.get("label") == "Own")
@@ -280,13 +315,43 @@ def test_late_after_another_step_and_after_a_restart_it_is_hidden_too(p):
     p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); copy = lambda: ([p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")], time.sleep(0.5), p.ask("act", kind="hide_keyboard", screen=p.look()["number"]))
     tap(hint="Own"); time.sleep(0.5); copy(); p.ask("wait"); shown = lambda s: [e for e in s["elements"] if "4711" in json.dumps(e) and e.get("hint") != "Own" and e.get("label") != "Own"]
     r = tap(text="Late"); assert not r["screen"].get("theirs"); r = p.ask("act", kind="scroll", dir="down", screen=r["screen"]["number"]); assert not r["screen"].get("theirs") and not shown(r["screen"]), "too slow for this test"; time.sleep(3); s = p.look(); assert s.get("theirs") is True and not shown(s), s
-    p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); assert "4711" in json.dumps(p.look()), "their own box, which was there before"; assert p.ask("again").get("ok"); s = p.look(); assert "4711" not in json.dumps(s) and not s.get("theirs"), s
+    p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); s = p.look(); assert "4711" not in json.dumps(s) and not s.get("theirs"), "it is still in that app, so it stays hidden"
     # A common word on the screen ends nothing.
-    p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="Jakarta"); time.sleep(0.5); copy(); assert p.ask("clip").get("text") == "Jakarta"
+    p.ask("marks", key="0" * 32); p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="Jakarta"); time.sleep(0.5); copy(); assert p.ask("clip").get("text") == "Jakarta"
     for b in ("Show", "Insert", "Late"):
         if b == "Late": p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
         r = tap(text=b); assert "error" not in r and not r["screen"].get("theirs"), (b, r)
     time.sleep(3); s = p.look(); assert not s.get("theirs") and sum("jakarta" in json.dumps(e).lower() for e in s["elements"]) >= 3, s
+def test_marked_words_come_back_that_share_letters_with_the_paste(p): # needs android/practice/bin/practice.apk on the phone
+    if WIRE: return
+    draft = "Dear Ana,\nthanks for the beans.\n"; note = lambda s: [e for e in s["elements"] if e.get("edit")][-1]; p.ask("marks", key="0" * 32)
+    for cursor, how, text in ((False, "Swap", "Aunt 4711"), (True, "Swap", "4711 for Lea"), (False, "Neat", 'Ask "the door" 1234567'), (True, "Neat", "Ask 1234567 for Lea"), (False, "Blend", "Aunt 4711")):
+        p.ask("forget"); photogram(p, "event"); subprocess.run([f"{ROOT}/android/runtime/ash", NAME, f"am start -n plan6.practice/.Main --es copy '{text}'"], capture_output=True); time.sleep(1); p.ask("wait"); s = p.look()
+        for _ in range(4):
+            if any(e.get("text") == how for e in s["elements"]): break
+            s = p.ask("act", kind="scroll", dir="down", screen=s["number"])["screen"]
+        if cursor: p.ask("act", kind="tap", i=note(s)["i"], screen=s["number"]); time.sleep(0.5); s = p.ask("act", kind="hide_keyboard", screen=p.look()["number"])["screen"]
+        r = p.ask("act", kind="tap", i=find(s, text=how)["i"], screen=s["number"]); s = r["screen"]; assert s.get("theirs") and "4711" not in json.dumps(r) and "1,234" not in json.dumps(r), (how, text, r); assert (s.get("undone", False), s.get("lost", False)) == (how != "Blend", how == "Blend"), (how, text, note(s))
+        if how != "Blend": assert p.ask("text", i=note(s)["i"], screen=s["number"])["text"] == draft, (how, text, note(s))
+KEY = "00112233445566778899aabbccddeeff"
+def test_a_new_driver_goes_on_hiding(p): # needs android/practice/bin/practice.apk on the phone
+    if WIRE: return
+    def copy(t): subprocess.run([f"{ROOT}/android/runtime/ash", NAME, f"am start -n plan6.practice/.Main --es copy '{t}'"], capture_output=True); time.sleep(1); p.ask("wait")
+    def first(button):
+        assert p.ask("marks", key=KEY).get("ok"); p.marks = Phone.marks; photogram(p, "event"); copy("the PIN is 4711"); s = p.look()
+        for _ in range(4):
+            if any(e.get("text") == button for e in s["elements"]): break
+            s = p.ask("act", kind="scroll", dir="down", screen=s["number"])["screen"]
+        return p.ask("act", kind="tap", i=find(s, text=button)["i"], screen=s["number"])
+    def after(wait=0): # the driver ends, and what plan6 kept goes to the next one
+        assert "4711" not in json.dumps(p.marks) and "practice" not in json.dumps(p.marks); marks = p.marks; p.close(); time.sleep(max(wait, 1)); p.__init__(); p.marks = marks; assert p.ask("marks", key=KEY, marks=marks).get("ok")
+    def hidden(why): s = p.look(); assert "4711" not in json.dumps(s) and "(hidden)" in json.dumps(s) and not s.get("theirs"), (why, "4711" in json.dumps(s), s.get("theirs"), [e.get("text") for e in s["elements"]])
+    r = first("Mix"); assert r["screen"].get("theirs") and "4711" not in json.dumps(r), r; p.ask("forget"); after(); hidden("after a restart"); copy("something else"); hidden("something else was copied"); after(); hidden("after another one")
+    e = next(e for e in p.look()["elements"] if e.get("edit") and e.get("text") == "(hidden)"); assert "error" not in p.ask("act", kind="type", i=e["i"], text="my own words", clear=True, screen=p.look()["number"]); assert "my own words" in json.dumps(p.look()) and "(hidden)" not in json.dumps(p.look()), p.look(); p.look(); assert all("late" in e for e in p.marks["list"]), p.marks
+    # It comes only after the driver has ended, and by then something else was copied.
+    r = first("Later"); assert not r["screen"].get("theirs"), "too slow for this test"; after(5); copy("something else"); hidden("it came late")
+    # Nobody asks this driver anything while it comes, and then the next goal begins.
+    r = first("Later"); assert not r["screen"].get("theirs"), "too slow for this test"; time.sleep(11); p.ask("forget"); hidden("the next goal"); after(); hidden("and after a restart"); assert p.ask("marks", key="x")["error"] == p.ask("marks", key=KEY, marks={"list": 1})["error"] == "bad_marks"
 def differ(a, b): # more than a blinking cursor
     from PIL import Image, ImageChops; import io; a, b = (Image.open(io.BytesIO(base64.b64decode(x))).convert("L") for x in (a, b)); return sum(ImageChops.difference(a, b).histogram()[40:]) > 1500
 def test_androids_card_about_a_copied_text_goes_or_is_grey(p):

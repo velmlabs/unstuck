@@ -54,7 +54,7 @@ public final class Driver {
 
     final UiAutomation ui;
     final Point size = new Point();
-    Screen last; final Guard guard = new Guard();
+    Screen last; Guard guard = new Guard(); private PrintStream told = System.out; /** plan6 says here that it has stored what has to stay hidden. */ private final java.util.concurrent.BlockingQueue<String> kept = new java.util.concurrent.LinkedBlockingQueue<>();
     int counter;
     
     Driver() {
@@ -76,20 +76,23 @@ public final class Driver {
     static void serve(PrintStream out) {
         int code = 0;
         try {
-            swept(); Driver d = new Driver(); new Thread(Camera::start, "camera").start();
+            swept(); Driver d = new Driver(); d.told = out; long wait = 0; new Thread(Camera::start, "camera").start();
             // Android hands over the windows a moment after connecting, and some apps (Instagram) only then prepare their texts.
             for (long end = SystemClock.uptimeMillis() + 3000; d.look().items.isEmpty() && SystemClock.uptimeMillis() < end; ) Thread.sleep(100);
-            out.println(new JSONObject().put("ready", true).put("protocol", 1).put("eyes", true).put("android", android.os.Build.VERSION.SDK_INT).put("model", android.os.Build.MODEL));
+            out.println(new JSONObject().put("ready", true).put("protocol", 1).put("eyes", true).put("android", android.os.Build.VERSION.SDK_INT).put("model", android.os.Build.MODEL).put("id", name()));
             // Whoever watches gets pictures also while something else is being done, so those questions do not wait in the same row.
             java.util.concurrent.BlockingQueue<String> row = new java.util.concurrent.LinkedBlockingQueue<>(), peeks = new java.util.concurrent.LinkedBlockingQueue<>(); String over = "";
-            new Thread(() -> { try { BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)); for (String l; (l = in.readLine()) != null; ) if (!l.trim().isEmpty()) (l.contains("\"peek\":") ? peeks : row).add(l); } catch (java.io.IOException e) { System.err.println("could not read: " + e); } row.add(over); }, "read").start();
+            new Thread(() -> { try { BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)); for (String l; (l = in.readLine()) != null; ) if (!l.trim().isEmpty()) (l.contains("\"peek\":") ? peeks : l.startsWith("{\"kept\":") ? d.kept : row).add(l); } catch (java.io.IOException e) { System.err.println("could not read: " + e); } row.add(over); }, "read").start();
             Thread eyes = new Thread(() -> d.peek(peeks, out), "eyes"); eyes.setDaemon(true); eyes.start();
-            for (String line; !(line = row.take()).isEmpty(); ) {
+            while (true) {
+                // Nobody asks for some seconds: what the last step brings up late is found all the same.
+                long due = d.guard.due(); String line = due < 0 ? row.take() : row.poll(Math.max(due, wait), java.util.concurrent.TimeUnit.MILLISECONDS);
+                if (line == null) { try { d.look(); wait = 0; } catch (Throwable e) { wait = 1000; } d.news(); continue; } if (line.isEmpty()) break;
                 Object id = null; JSONObject r;
                 try { JSONObject q = new JSONObject(line); id = q.opt("id"); r = d.handle(q); }
                 catch (Refused e) { r = new JSONObject().put("error", e.code).put("why", e.getMessage()); if (d.last != null) r.put("screen", d.json(d.last)); }
                 catch (Throwable e) { r = new JSONObject().put("error", "failed").put("why", String.valueOf(e)); }
-                say(out, r.put("id", id == null ? JSONObject.NULL : id));
+                d.news(); say(out, r.put("id", id == null ? JSONObject.NULL : id));
             }
             d.lift(); Camera.clear(); Mic.shut(); SystemClock.sleep(100); // never leave a finger on the screen, or something of the owner's in front of the camera
         } catch (Throwable e) {
@@ -99,6 +102,10 @@ public final class Driver {
         out.flush(); System.exit(code);
     }
 
+    /** What this phone is called for good, however it is connected. Empty when Android does not say. */
+    static String name() { try { String n = run("settings", "get", "secure", "android_id").trim(); return n.matches("[0-9a-f]{8,}") ? n : ""; } catch (Exception e) { return ""; } }
+    /** What the next driver has to know, before anything else is said or done. */
+    void news() throws JSONException { if (guard.news) say(told, new JSONObject().put("marks", guard.save())); }
     static void say(PrintStream out, JSONObject r) { synchronized (out) { out.println(r); out.flush(); } }
     /** The whole screen for a person who watches. "same" when nothing changed since the last one. */
     void peek(java.util.concurrent.BlockingQueue<String> asked, PrintStream out) {
@@ -150,7 +157,8 @@ public final class Driver {
             case "forget": copied = 0; guard.over(); Tape.away(); return new JSONObject().put("ok", true);
             // They saw what they had copied and allowed it.
             // After a break, for a driver that knows nothing of the steps before.
-            case "again": { know(); look(); guard.again(last.pieces(said(last.app)), last.app); look(); return new JSONObject().put("ok", true); }
+            // The first command of plan6: what the driver before this one had hidden, and the key to know it by.
+            case "marks": try { guard = Guard.load(q.getString("key"), q.isNull("marks") ? null : q.getJSONObject("marks")); return new JSONObject().put("ok", true); } catch (JSONException e) { throw new Refused("bad_marks", "what was hidden before cannot be read"); }
             case "lend": { long n = stamp(); if (n <= 0 || n != q.optLong("number", -1)) throw new Refused("not_yours", "something else was copied meanwhile"); know(); if (stamp() != n) throw new Refused("not_yours", "something else was copied meanwhile"); guard.lend(); look(); return new JSONObject().put("ok", true); }
             case "apps": return new JSONObject().put("apps", new JSONArray(apps()));
             case "hand": hand(q); return new JSONObject().put("ok", true);
@@ -166,7 +174,7 @@ public final class Driver {
     // ---- a person's hands: raw touches and keys, for a takeover ----
     long down = 0; Point finger = new Point();
     void hand(JSONObject q) throws Exception {
-        String kind = q.getString("kind"); long now = SystemClock.uptimeMillis(); copied = 0; guard.free(); Tape.away();
+        String kind = q.getString("kind"); long now = SystemClock.uptimeMillis(); copied = 0; if (guard.open()) { look(); guard.free(); } Tape.away();
         switch (kind) {
             case "down": lift(); point(q); down = press(finger); break;
             case "move": if (down != 0) { point(q); send(motion(down, now, MotionEvent.ACTION_MOVE, finger.x, finger.y)); } break;
@@ -207,7 +215,16 @@ public final class Driver {
     /** Types where the cursor is, also in password boxes. The text never appears in an answer or an error. */
     void write(String t) throws Exception {
         KeyEvent[] keys = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(t.toCharArray());
-        if (keys != null) { row(keys); wrote = SystemClock.uptimeMillis(); return; }
+        if (keys != null) {
+            // Android throws away keys that waited 10 seconds, and an app may take only one per picture. So a few at a time, each as new as it is.
+            int done = 0; List<KeyEvent> some = new ArrayList<>(); Set<Integer> held = new HashSet<>(); int n = 0;
+            for (int k = 0; k < keys.length; k++) {
+                KeyEvent e = keys[k]; some.add(e); if (e.getAction() == KeyEvent.ACTION_DOWN) held.add(e.getKeyCode()); else { held.remove(e.getKeyCode()); if (!KeyEvent.isModifierKey(e.getKeyCode())) n++; } if (k < keys.length - 1 && (n < 10 || !held.isEmpty())) continue;
+                long now = SystemClock.uptimeMillis(); KeyEvent[] l = new KeyEvent[some.size()]; for (int j = 0; j < l.length; j++) l[j] = KeyEvent.changeTimeRepeat(some.get(j), now, 0);
+                try { row(l); } catch (Refused x) { throw new Refused("part_typed", Math.max(1, t.length() - done) + " letters may be missing"); } done += n; n = 0; some.clear();
+            }
+            wrote = SystemClock.uptimeMillis(); return;
+        }
         // Signs that no keyboard has, such as emoji. The whole text is written anew then, so it has to be known with what was typed just before.
         if (SystemClock.uptimeMillis() - wrote < 1500) { String was = null; for (int k = 0; k < 10; k++) { SystemClock.sleep(120); fresh(); AccessibilityNodeInfo x = typing(ui.getRootInActiveWindow(), 0); String is = x == null ? "" : str(x.getText()) + x.getTextSelectionStart(); if (is.equals(was)) break; was = is; } }
         fresh(); AccessibilityNodeInfo root = ui.getRootInActiveWindow(), n = typing(root, 0);
@@ -227,17 +244,38 @@ public final class Driver {
     List<String> said(String app) { List<String> l = new ArrayList<>(); synchronized (brief) { for (String[] b : brief) if (b[0].equals(app)) l.add(b[1]); } return l; }
     /** Has the guard know what was copied last, if it is not from us. Read again only after another copy. */
     void know() { long n = stamp(); if (n > 0 && n == copied) { guard.theirs(n, null); return; } if (!guard.unknown(n)) return; String t = null; try { t = clerk("all").getString("text"); } catch (Exception e) { } guard.theirs(n, t); }
-    /** Takes back what a step of ours pasted, if that is certain to change nothing else: only in text boxes whose text before is known. True when they hold that again. */
+    /** Takes back what a step of ours pasted, if that is certain to change nothing else: only in text boxes whose text before is known. True when they hold that again. A box that a person changed meanwhile is left alone. */
     boolean undo(Screen was) throws Exception {
         if (!last.app.equals(was.app)) return false; List<Item> bad = new ArrayList<>(), old = new ArrayList<>();
-        for (Item i : last.items) if (i.hidden && i.edit) { Item o = null; int n = 0; for (Item x : was.items) if (x.edit && !x.password && (x.kind + '|' + x.label + '|' + x.hint + '|' + x.id).equals(i.kind + '|' + i.label + '|' + i.hint + '|' + i.id)) { o = x; n++; } if (n != 1) return false;
+        for (Item i : last.items) if (i.hidden && i.edit) { Item o = null; int n = 0; for (Item x : was.items) if (x.edit && !x.password && spot(x).equals(spot(i))) { o = x; n++; } if (n != 1) return false;
             // One that holds the same as before was not changed by the step: whatever undo takes back there is the person's own.
             if (!i.text.equals(o.text)) { bad.add(i); old.add(o); } }
         if (bad.isEmpty()) return false;
-        if (bad.size() == 1 && bad.get(0).node.isFocused()) { combo(KeyEvent.KEYCODE_Z); for (int k = 0; k < 8 && !back(bad, old); k++) SystemClock.sleep(60); }
-        // In a long text this could lose bold words and pictures, so there only when undo took more than it should.
-        if (!back(bad, old)) { for (int k = 0; k < bad.size(); k++) if (!bad.get(k).node.isMultiLine() || old.get(k).text.isEmpty() || !holds(bad.get(k)).equals(bad.get(k).text)) { Bundle b = new Bundle(); b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, old.get(k).text); bad.get(k).node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b); } for (int k = 0; k < 8 && !back(bad, old); k++) SystemClock.sleep(60); }
+        fresh(); List<String> held = new ArrayList<>(), before = new ArrayList<>(); for (int k = 0; k < bad.size(); k++) { held.add(holds(bad.get(k))); before.add(old.get(k).text); } List<int[]> put = guard.put(before, held); if (put == null) return false;
+        // In a longer text only what was put in is taken out, where that works: bold words and pictures stay. Not where it took the place of other words, which would then be missing.
+        for (int k = 0; k < bad.size(); k++) if (bad.get(k).node.isMultiLine() && bad.get(k).node.isFocused() && !before.get(k).isEmpty() && held.get(k).length() == before.get(k).length() + put.get(k)[1]) cut(bad.get(k), held.get(k), before.get(k), put.get(k));
+        // Some apps take a space away with it. Undo would bring back what was put in, so the old text is written again.
+        boolean keys = false; fresh(); for (int k = 0; k < bad.size(); k++) if (!holds(bad.get(k)).equals(before.get(k)) && Arrays.equals(Guard.loose(holds(bad.get(k))), Guard.loose(before.get(k)))) { write(bad.get(k), before.get(k)); keys = true; }
+        if (!keys && bad.size() == 1 && bad.get(0).node.isFocused() && !back(bad, old)) { if (!holds(bad.get(0)).equals(held.get(0))) return false; keys = true; combo(KeyEvent.KEYCODE_Z); for (int k = 0; k < 8 && !back(bad, old); k++) SystemClock.sleep(60); }
+        // Undo can take more than it should, or nothing.
+        if (!back(bad, old)) { for (int k = 0; k < bad.size(); k++) { if (!keys && !holds(bad.get(k)).equals(held.get(k)) && !holds(bad.get(k)).equals(before.get(k))) return false; write(bad.get(k), before.get(k)); } for (int k = 0; k < 8 && !back(bad, old); k++) SystemClock.sleep(60); }
         boolean ok = back(bad, old); settle(1500); for (Item i : last.items) if (i.hidden) { boolean had = false; for (Item o : was.items) had |= !o.hidden && (o.kind + o.text + o.label + o.hint).equals(i.kind + i.text + i.label + i.hint); ok &= had; } if (ok && last.mute.isEmpty()) { guard.undone(); look(); return true; } return false;
+    }
+    static void write(Item i, String t) { Bundle b = new Bundle(); b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, t); i.node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b); }
+    static String spot(Item i) { return i.kind + '|' + i.label + '|' + i.hint + '|' + i.id; }
+    /** Whether one of these text boxes, which it was put into, does not have all of what it held before. */
+    boolean lost(List<Item> held, Screen was) {
+        for (Item i : held) {
+            boolean had = false, all = false; for (Item o : was.items) if (o.edit && !o.password && spot(o).equals(spot(i))) { String a = o.text, b = holds(i); int most = Math.min(a.length(), b.length()), from = 0, end = 0; while (from < most && a.charAt(from) == b.charAt(from)) from++; while (end < most && a.charAt(a.length() - 1 - end) == b.charAt(b.length() - 1 - end)) end++; had = true; all |= from + end >= a.length(); }
+            if (had && !all) return true;
+        }
+        return false;
+    }
+    /** Marks what was put in and deletes it. */
+    void cut(Item i, String now, String old, int[] put) throws Exception {
+        Bundle b = new Bundle(); b.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, put[0]); b.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, put[0] + put[1]); if (!holds(i).equals(now) || !i.node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, b)) return;
+        for (int k = 0; k < 6; k++) { i.node.refresh(); if (i.node.getTextSelectionStart() == put[0] && i.node.getTextSelectionEnd() == put[0] + put[1]) break; if (k == 5) return; SystemClock.sleep(50); }
+        long t = SystemClock.uptimeMillis(); row(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL, 0), new KeyEvent(t, t, KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL, 0)); for (int k = 0; k < 8 && !holds(i).equals(old); k++) SystemClock.sleep(60);
     }
     boolean back(List<Item> bad, List<Item> old) { fresh(); for (int k = 0; k < bad.size(); k++) { if (!holds(bad.get(k)).equals(old.get(k).text)) return false; } return true; }
     String holds(Item i) { AccessibilityNodeInfo n = i.node; n.refresh(); return n.isShowingHintText() ? "" : str(n.getText()); }
@@ -321,7 +359,7 @@ public final class Driver {
     JSONObject film(int ms, int every) throws Exception {
         java.util.concurrent.FutureTask<JSONObject> sound = new java.util.concurrent.FutureTask<>(() -> Ear.listen(ms, false)); new Thread(sound, "ear").start();
         JSONArray all = new JSONArray(); long begin = SystemClock.uptimeMillis();
-        for (int k = 0; k * every < ms; k++) { SystemClock.sleep(Math.max(0, begin + (long) k * every - SystemClock.uptimeMillis())); if (guard.watching()) look(); JSONObject o = new JSONObject(); shot(o, 800, true); all.put(o); }
+        for (int k = 0; k * every < ms; k++) { SystemClock.sleep(Math.max(0, begin + (long) k * every - SystemClock.uptimeMillis())); if (guard.open()) look(); JSONObject o = new JSONObject(); shot(o, 800, true); all.put(o); }
         JSONObject r = new JSONObject().put("shots", all);
         try { r.put("sound", sound.get(ms + 15000L, java.util.concurrent.TimeUnit.MILLISECONDS)); } catch (java.util.concurrent.ExecutionException e) { r.put("no_sound", String.valueOf(e.getCause().getMessage())); }
         return r;
@@ -394,7 +432,7 @@ public final class Driver {
         // A step that pastes was allowed for one thing that was copied, and for no other.
         if (q.has("paste") && (held < 0 || held != q.optLong("paste", -2))) throw new Refused("not_yours", "something else was copied meanwhile");
         // Any touch or key can paste, whatever its button says.
-        boolean came = guard.came; if (copies || kind.equals("drag")) know(); if ((copies || kind.equals("drag")) && !q.has("paste")) guard.before(last.pieces(said(last.app))); else guard.other(); Screen then = last;
+        boolean came = guard.came; if (copies || kind.equals("drag")) know(); if ((copies || kind.equals("drag")) && !q.has("paste")) { guard.before(last.pieces(said(last.app)), last.app); say(told, new JSONObject().put("marks", guard.save()).put("wait", true)); if (kept.poll(20, java.util.concurrent.TimeUnit.SECONDS) == null) throw new Refused("not_kept", "plan6 did not store what has to stay hidden, so nothing was done"); } else guard.other(); Screen then = last;
         if (kind.equals("type") || kind.equals("share")) guard.wrote(q.getString("text")); if (kind.equals("link")) guard.wrote(q.getString("url"));
         Boolean typed = null; JSONObject said = null;
         switch (kind) {
@@ -447,9 +485,9 @@ public final class Driver {
                 // Where Android does not say who copied, only a text that the person did not copy before is from our step.
                 if (ours && !told) { boolean other = false; try { String t = clerk("all").getString("text"); other = !guard.wasTheirs(t); twice = !other; } catch (Refused e) { } ours = other; } copied = ours ? at : 0; for (long till = SystemClock.uptimeMillis() + 800; ours && !tidy() && SystemClock.uptimeMillis() < till; ) SystemClock.sleep(50); } // another app that copied meanwhile is not our step
         }
-        boolean undone = (copies || kind.equals("drag")) && guard.came && !came && undo(then);
+        boolean fresh = (copies || kind.equals("drag")) && guard.came && !came, undone, lost; List<Item> hit = new ArrayList<>(); if (fresh) for (Item i : last.items) if (i.hidden && i.edit) hit.add(i); undone = fresh && undo(then); lost = !undone && lost(hit, then);
         JSONObject r = reply(q).put("changed", last.number != number || told(last.app)).put("settled", settled);
-        if (undone) r.getJSONObject("screen").put("undone", true); if (twice) r.put("same", true); if (ours) r.put("copied", copied); if (typed != null) r.put("typed", typed); if (said != null) r.put("recorded", said);
+        if (undone || lost) r.getJSONObject("screen").put(undone ? "undone" : "lost", true); if (twice) r.put("same", true); if (ours) r.put("copied", copied); if (typed != null) r.put("typed", typed); if (said != null) r.put("recorded", said);
         return r;
     }
     /** Presses the button that records, and once the app does, plays a sound file into the microphone; without one, the video that the camera was given. `hold` lets go only at the end. */

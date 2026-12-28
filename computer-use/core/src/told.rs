@@ -24,10 +24,23 @@ const AWAY: &[&str] = &["device '", "device \"", "device not found", "no devices
 
 /// Why the connection to the device broke or could not be made.
 pub fn device(real: &str) -> &'static str {
-    tell(real, &["the connection is broken", "the connection was made again", "the connection broke while you showed it; please show it again", "another agent is already using this device"], &[
+    tell(real, &["the connection is broken", "the connection was made again", "the connection broke while you showed it; please show it again", "another agent is already using this device", crate::marks::BROKEN], &[
         (&["paused for its owner"], "it is paused for its owner"), (&["unauthorized"], "the phone has not allowed this computer yet; its owner has to accept that on the phone"), (&["no answer", "timed out", "does not answer"], "the device did not answer in time"),
         (&["lacks a permission", "permission"], "a permission is missing on the device"), (AWAY, "the device cannot be reached; it may be off or not connected"), (&["did not start", "build it with", "build.sh", "protocol"], "the driver on the device did not start")], "the device reported an error")
 }
+
+/// To the person who typed.
+pub fn letters(n: usize) -> String { format!("up to {n} letters were not typed; look at the text box before you go on") }
+/// To the person who used the device while the connection broke: letters, keys and taps.
+pub fn broke(letters: usize, [keys, taps]: [usize; 2]) -> String {
+    let s = |n: usize| if n == 1 { "" } else { "s" }; let mut l = vec![];
+    if letters > 0 { l.push(format!("up to {letters} letters")); }
+    if keys > 0 { l.push(format!("{keys} key{} (such as enter)", s(keys))); }
+    if taps > 0 { l.push(format!("{taps} tap{0} or click{0}", s(taps))); }
+    let last = l.pop().unwrap_or_default(); let all = if l.is_empty() { last } else { format!("{} and {last}", l.join(", ")) }; format!("the connection broke, and {all} may not have arrived; look at the screen before you go on")
+}
+/// To the person who typed far too much.
+pub const FLOOD: &str = "too much was typed at once, so a part of it was left out; look at the text box before you go on";
 
 /// What a driver says when it does not do something. Its other sentences are its own words about the screen; these codes can come with words of the system.
 pub fn refusal(code: &str, why: &str) -> String {
@@ -55,7 +68,7 @@ pub fn unusable(real: &str) -> String { format!("a model cannot be used: {}", mo
 /// The file with what was learned about apps.
 pub fn memory(real: &str) -> &'static str { tell(real, &[], &[], "what was learned about apps cannot be read; the owner can repair or delete that file") }
 /// Why a goal could not begin.
-pub fn begin(real: &str) -> String { if ["environment variable", "must start with https", "unclosed {"].iter().any(|w| real.contains(w)) { unusable(real) } else if real.contains("Repair or delete it") { "a file with settings or notes cannot be read; the owner can repair or delete it".into() } else { device(real).into() } }
+pub fn begin(real: &str) -> String { if real.contains(crate::marks::BROKEN) { device(real).into() } else if ["environment variable", "must start with https", "unclosed {"].iter().any(|w| real.contains(w)) { unusable(real) } else if real.contains("Repair or delete it") { "a file with settings or notes cannot be read; the owner can repair or delete it".into() } else { device(real).into() } }
 /// How a goal ended, for whoever handed it over. What the planner's server answered stays here.
 pub fn ended(why: &str) -> String { const P: &str = "planning model: "; match why.split_once(P) { Some((a, e)) => format!("{a}{P}{}", model(e)), None => why.into() } }
 

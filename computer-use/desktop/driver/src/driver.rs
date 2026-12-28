@@ -1,13 +1,15 @@
 //! Reads the front window, clicks and types. Knows no operating system: that is `Desk`.
-use crate::{desk::*, guard::{Guard, Piece, HIDDEN, TITLE}, picture};
+use crate::{desk::*, guard::{loose, Guard, Piece, HIDDEN, TITLE}, picture};
 use base64::Engine;
 use serde_json::{json, Value};
-use std::{io::{BufRead, Write}, sync::{mpsc::{channel, Receiver}, Mutex}, thread::sleep, time::{Duration, Instant}};
+use std::{io::{BufRead, Write}, sync::{mpsc::{channel, Receiver, RecvTimeoutError}, Mutex}, thread::sleep, time::{Duration, Instant}};
 
 /// Longest text put in a list entry; `text` requests return the rest.
 const CUT: usize = 300;
 const MAX_ELEMENTS: usize = 250;
 const QUIET: Duration = Duration::from_millis(300);
+/// So long plan6 may take to store what has to stay hidden. Before that no step is made that could bring it up.
+const STORED: Duration = Duration::from_secs(20);
 /// How long after an input of ours the system may still count it as new.
 const OURS: Duration = Duration::from_millis(150);
 /// How high the title of a window is at most.
@@ -60,7 +62,7 @@ const AFTER_CLICK: Duration = Duration::from_millis(300);
 /// On macOS 26 an app freezes for good when it is told to save while it still saves by itself what was just typed. Seen in 9 of 16 tries at once and still in 1 of 21 after this long, so it is rare, not gone.
 const SAVES_ITSELF: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 4000 });
 struct Reel { film: Box<dyn Film>, area: Area, pid: u32, since: Instant, /** Something of another app lay over it. */ covered: bool }
-pub struct Driver<D: Desk> { desk: D, quiet: Duration, last: Option<Screen<D::Handle>>, /** The programs that started us, the nearest first. */ hosts: Option<Vec<u32>>, counter: u64, /** When we last used the mouse or keyboard. */ ours: Option<Instant>, held: Option<Button>, /** The screen is being recorded. */ film: Option<Reel>, /** When a person last clicked through us. */ clicked: Option<Instant>, /** When text was last typed. */ typed: Option<Instant>, apps: Vec<App>, /** An app that never said what it shows, so nobody waits for it again. */ mute: Option<u32>, /** What was started and has not come to the front yet. */ tape: Option<crate::ear::Ear>, /** The number of what our own last step copied. Gone as soon as a person uses the computer. */ copied: Option<u64>, guard: Guard, starting: Option<(String, Instant)> }
+pub struct Driver<'a, D: Desk> { desk: D, /** Says something that nobody asked for. */ tell: Box<dyn FnMut(Value) -> bool + 'a>, quiet: Duration, last: Option<Screen<D::Handle>>, /** The programs that started us, the nearest first. */ hosts: Option<Vec<u32>>, counter: u64, /** When we last used the mouse or keyboard. */ ours: Option<Instant>, held: Option<Button>, /** The screen is being recorded. */ film: Option<Reel>, /** When a person last clicked through us. */ clicked: Option<Instant>, /** When text was last typed. */ typed: Option<Instant>, apps: Vec<App>, /** An app that never said what it shows, so nobody waits for it again. */ mute: Option<u32>, /** What was started and has not come to the front yet. */ tape: Option<crate::ear::Ear>, /** The number of what our own last step copied. Gone as soon as a person uses the computer. */ copied: Option<u64>, guard: Guard, starting: Option<(String, Instant)> }
 
 /// Marks a question for a picture, which does not wait in the same row as everything else. In a text its quotes would be escaped.
 const PEEK: &str = "\"peek\":";
@@ -78,17 +80,21 @@ fn peek(asked: Receiver<String>, picture: &mut dyn FnMut() -> Result<(Area, Imag
 }
 /// Answers until the input ends. False when the desktop cannot be used. `eyes` makes what gives the pictures in between, in a thread of its own.
 pub fn serve<D: Desk, P: FnMut() -> Result<(Area, Image), String>>(desk: D, eyes: impl FnOnce() -> P + Send, quiet: Duration, input: impl BufRead + Send, out: &mut (impl Write + Send)) -> bool {
-    let mut d = Driver { desk, quiet, last: None, hosts: None, counter: 0, ours: None, held: None, clicked: None, typed: None, apps: vec![], mute: None, starting: None, tape: None, film: None, copied: None, guard: Guard::default() }; let out = Mutex::new(out); let say = |v: Value| { let mut o = out.lock().unwrap(); let _ = writeln!(o, "{v}"); let _ = o.flush(); };
+    let out = Mutex::new(out); let say = |v: Value| { let mut o = out.lock().unwrap(); let _ = writeln!(o, "{v}"); let _ = o.flush(); }; let say = &say;
+    let mut d = Driver { desk, tell: Box::new(|_| true), quiet, last: None, hosts: None, counter: 0, ours: None, held: None, clicked: None, typed: None, apps: vec![], mute: None, starting: None, tape: None, film: None, copied: None, guard: Guard::default() };
     if let Err(why) = d.desk.check() { say(json!({"ready": false, "protocol": 1, "why": why})); return false; }
     d.apps = d.desk.apps(); say(json!({"ready": true, "protocol": 1, "eyes": true, "device": d.desk.kind()}));
-    let ((row, lines), (asks, peeks)) = (channel::<String>(), channel()); let say = &say;
+    let mut wait = Duration::ZERO; let ((row, lines), (asks, peeks), (kept, stored)) = (channel::<String>(), channel(), channel());
+    d.tell = Box::new(move |v| { say(v); stored.recv_timeout(STORED).is_ok() });
     std::thread::scope(|s| {
-    s.spawn(move || for l in input.lines() { let Ok(l) = l else { break }; if l.trim().is_empty() { continue; } let _ = if l.contains(PEEK) { asks.send(l) } else { row.send(l) }; });
+    s.spawn(move || for l in input.lines() { let Ok(l) = l else { break }; if l.trim().is_empty() { continue; } let _ = if l.contains(PEEK) { asks.send(l) } else if l.starts_with("{\"kept\":") { kept.send(l) } else { row.send(l) }; });
     s.spawn(move || peek(peeks, &mut eyes(), say));
-    for line in lines {
+    loop {
+        // Nobody asks for some seconds: what the last step brings up late is found all the same.
+        let line = match d.guard.due() { None => match lines.recv() { Ok(l) => l, Err(_) => break }, Some(t) => match lines.recv_timeout(t.max(wait)) { Ok(l) => l, Err(RecvTimeoutError::Disconnected) => break, Err(RecvTimeoutError::Timeout) => { wait = if d.look().is_ok() { Duration::ZERO } else { Duration::from_secs(1) }; if d.guard.news { let m = d.guard.save(); say(json!({"marks": m})); } continue; } } };
         let q: Value = match serde_json::from_str(&line) { Ok(q) => q, Err(e) => { say(json!({"id": null, "error": "failed", "why": e.to_string()})); continue; } };
         let mut r = d.handle(&q).unwrap_or_else(|e| { let mut r = json!({"error": e.code, "why": e.why}); if let Some(s) = &d.last { r["screen"] = show(s); } r });
-        r["id"] = q["id"].clone(); say(r);
+        r["id"] = q["id"].clone(); if d.guard.news { let m = d.guard.save(); say(json!({"marks": m})); } say(r);
     }
     });
     let _ = d.lift(); true // never leave a button pressed
@@ -96,6 +102,13 @@ pub fn serve<D: Desk, P: FnMut() -> Result<(Area, Image), String>>(desk: D, eyes
 fn text<'a>(q: &'a Value, k: &str) -> Res<&'a str> { q[k].as_str().ok_or(Refused { code: "bad_request", why: format!("{k} is missing") }) }
 fn number(q: &Value, k: &str) -> Res<i32> { q[k].as_i64().and_then(|n| i32::try_from(n).ok()).ok_or(Refused { code: "bad_request", why: format!("{k} is missing") }) }
 fn same(a: &str, b: &str) -> bool { let f = |s: &str| s.replace("\r\n", "\n").replace(['\r', '\u{2029}'], "\n").replace('\u{a0}', " ").trim_end_matches('\n').to_string(); f(a) == f(b) }
+/// Which text box it is.
+fn spot<H>(i: &Item<H>) -> (&str, &str, &str, &str, Area) { (i.kind, &i.label, &i.hint, &i.id, i.area) }
+/// Its letters, with every line break as one sign, and where each begins in UTF-16.
+fn even(t: &str) -> (Vec<char>, Vec<u32>) {
+    let (mut l, mut at, mut n) = (vec![], vec![], 0); let mut c = t.chars().peekable();
+    while let Some(x) = c.next() { at.push(n); n += x.len_utf16() as u32; if x == '\r' { n += c.next_if_eq(&'\n').map_or(0, |_| 1); } l.push(match x { '\r' | '\u{2029}' => '\n', '\u{a0}' => ' ', x => x }); } at.push(n); (l, at)
+}
 fn button(q: &Value) -> Button { match q["button"].as_str() { Some("right") => Button::Right, Some("middle") => Button::Middle, _ => Button::Left } }
 
 fn show<H>(s: &Screen<H>) -> Value {
@@ -174,7 +187,7 @@ fn called(apps: &[App], class: &str) -> String { let c = class.trim(); known(app
 
 /// What is in the clipboard is not from us.
 const NOT_OURS: &str = "not_yours";
-impl<D: Desk> Driver<D> {
+impl<D: Desk> Driver<'_, D> {
     fn handle(&mut self, q: &Value) -> Res<Value> {
         if self.copied.is_some() && self.touched() { self.copied = None; }
         self.watch_film();
@@ -191,7 +204,8 @@ impl<D: Desk> Driver<D> {
             "forget" => { self.copied = None; self.film = None; self.guard.over(); Ok(json!({"ok": true})) }
             // They saw what they had copied and said yes to it.
             // After a break, for a driver that knows nothing of the steps before.
-            "again" => { self.know(); let (p, app) = { let s = self.look()?; (s.pieces(), s.app.clone()) }; self.guard.again(p, &app); self.look()?; Ok(json!({"ok": true})) }
+            // The first command of plan6: what the driver before this one had hidden, and the key to know it by.
+            "marks" => match self.guard.load(text(q, "key")?, &q["marks"]) { Some(()) => Ok(json!({"ok": true})), None => no("bad_marks", "what was hidden before cannot be read") },
             "lend" => { let n = self.stamp(); if n.is_none() || n != q["number"].as_u64() { return no(NOT_OURS, "something else was copied meanwhile"); } self.know(); if self.stamp() != n { return no(NOT_OURS, "something else was copied meanwhile"); } self.guard.lend(); if let Some(l) = &mut self.last { l.title_hidden = false; for i in &mut l.items { i.hidden = false; } } Ok(json!({"ok": true})) }
             "notices" => self.notices(q),
             "listen" => self.listen(q),
@@ -339,7 +353,7 @@ impl<D: Desk> Driver<D> {
         // A step that pastes was allowed for one thing that was copied, and for no other.
         if !q["paste"].is_null() && (held.is_none() || held != q["paste"].as_u64()) { return no(NOT_OURS, "something else was copied meanwhile"); }
         // A step that is not a paste must not bring up what the person copied.
-        let came = self.guard.came; let pastes = copies || kind == "drag"; if pastes || kind == "hover" { self.know(); } if (pastes || kind == "hover") && q["paste"].is_null() { self.guard.before(now.pieces()); } else { self.guard.other(); } // a pointer that rests somewhere can bring up a preview of it
+        let came = self.guard.came; let pastes = copies || kind == "drag"; if pastes || kind == "hover" { self.know(); } if (pastes || kind == "hover") && q["paste"].is_null() { self.guard.before(now.pieces(), &now.app); if self.guard.news { let m = self.guard.save(); if !(self.tell)(json!({"marks": m, "wait": true})) { return no("not_kept", "plan6 did not store what has to stay hidden, so nothing was done"); } } } else { self.guard.other(); } // a pointer that rests somewhere can bring up a preview of it
         if let Some(t) = match kind { "type" => q["text"].as_str(), "link" => q["url"].as_str(), _ => None } { self.guard.wrote(t); }
         match kind {
             "tap" => { let p = place(self)?; self.send(Input::Click(p, Button::Left, 1))?; }
@@ -376,19 +390,36 @@ impl<D: Desk> Driver<D> {
                 if !self.touched() && may && new { if windows { let _ = self.desk.clip(false); } self.copied = self.stamp(); copied = self.copied; } same = may && !new;
             }
         }
-        let undone = pastes && self.guard.came && !came && self.undo(&now)?; let mut r = self.reply(q)?; if undone { r["screen"]["undone"] = json!(true); } if let Some(n) = copied { r["copied"] = json!(n); } if same { r["same"] = json!(true); } r["changed"] = json!(self.last.as_ref().unwrap().number != number_then); r["settled"] = json!(settled);
+        let fresh = pastes && self.guard.came && !came; let held = if fresh { self.last.as_ref().unwrap().items.iter().filter(|i| i.hidden && i.edit).cloned().collect() } else { vec![] }; let undone = fresh && self.undo(&now)?; let lost = !undone && self.lost(&held, &now); let mut r = self.reply(q)?; if lost { r["screen"]["lost"] = json!(true); } if undone { r["screen"]["undone"] = json!(true); } if let Some(n) = copied { r["copied"] = json!(n); } if same { r["same"] = json!(true); } r["changed"] = json!(self.last.as_ref().unwrap().number != number_then); r["settled"] = json!(settled);
         if let Some(t) = typed { r["typed"] = json!(t); } Ok(r)
+    }
+    /// Whether one of these text boxes, which it was put into, does not have all of what it held before.
+    fn lost(&mut self, held: &[Item<D::Handle>], was: &Screen<D::Handle>) -> bool {
+        held.iter().any(|i| { let now = self.desk.read(&i.handle).unwrap_or_else(|_| i.text.clone()); let mut old = was.items.iter().filter(|o| o.edit && !o.password && spot(o) == spot(i)).peekable(); old.peek().is_some() && old.all(|o| { let (a, b) = (even(&o.text).0, even(&now).0); let from = a.iter().zip(&b).take_while(|(x, y)| x == y).count(); let end = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count(); from + end < a.len() }) })
     }
     /// Takes back what a step of ours pasted, if that is certain to change nothing else: only in text boxes whose text before is known. True when they hold that again.
     fn undo(&mut self, was: &Screen<D::Handle>) -> Res<bool> {
-        let place = |i: &Item<D::Handle>| (i.kind, i.label.clone(), i.hint.clone(), i.id.clone(), i.area); let s = self.last.as_ref().unwrap(); if s.app != was.app || self.touched() || !self.front_is()? { return Ok(false); }
-        let s = self.last.as_ref().unwrap(); let bad: Vec<_> = s.items.iter().filter(|i| i.hidden && i.edit).cloned().collect(); let mut old: Vec<_> = bad.iter().filter_map(|i| { let mut l = was.items.iter().filter(|o| o.edit && !o.password && place(o) == place(i)); l.next().filter(|_| l.next().is_none()).map(|o| (i.clone(), o.text.clone())) }).collect();
+        let s = self.last.as_ref().unwrap(); if s.app != was.app || self.touched() || !self.front_is()? { return Ok(false); }
+        let s = self.last.as_ref().unwrap(); let bad: Vec<_> = s.items.iter().filter(|i| i.hidden && i.edit).cloned().collect(); let mut old: Vec<_> = bad.iter().filter_map(|i| { let mut l = was.items.iter().filter(|o| o.edit && !o.password && spot(o) == spot(i)); l.next().filter(|_| l.next().is_none()).map(|o| (i.clone(), o.text.clone())) }).collect();
         // A box that holds the same as before was not changed by the step: whatever undo takes back there is the person's own.
         if old.len() != bad.len() { return Ok(false); } old.retain(|(i, t)| !same(&i.text, t)); if old.is_empty() { return Ok(false); } let back = |me: &mut Self| old.iter().all(|(i, t)| me.desk.read(&i.handle).is_ok_and(|n| same(&n, t)));
-        if old.len() == 1 && self.desk.focused(&old[0].0.handle) { self.keys(if self.desk.kind() == "macos" { "meta+z" } else { "ctrl+z" })?; for _ in 0..8 { sleep(Duration::from_millis(60)); if back(self) { break; } } }
-        // In a long text this could lose bold words and pictures, so there only when undo took more than it should.
-        if !back(self) { for (i, t) in &old { if i.kind != "TextArea" || t.is_empty() || self.desk.read(&i.handle).is_ok_and(|n| !same(&n, &i.text)) { let _ = self.desk.write(&i.handle, t); } } } let ok = back(self); self.settle(1500)?; let s = self.last.as_ref().unwrap();
+        let held: Vec<String> = old.iter().map(|(i, _)| self.desk.read(&i.handle).unwrap_or_else(|_| i.text.clone())).collect(); let (now, at): (Vec<_>, Vec<_>) = held.iter().map(|t| even(t)).unzip(); let before: Vec<_> = old.iter().map(|(_, t)| even(t).0).collect();
+        let Some(put) = self.guard.put(&before, &now) else { return Ok(false) }; let still = |me: &mut Self, k: usize| me.desk.read(&old[k].0.handle).is_ok_and(|n| n == held[k]);
+        // In a longer text only what was put in is taken out, where that works: bold words and pictures stay. Not where it took the place of other words, which would then be missing.
+        for (k, (i, t)) in old.iter().enumerate() { let (from, n) = put[k]; if i.kind == "TextArea" && !t.is_empty() && now[k].len() == before[k].len() + n && self.desk.focused(&i.handle) && still(self, k) { self.cut(i, &held[k], t, at[k][from], at[k][from + n])?; } }
+        // Some apps take a space away with it. Undo would bring back what was put in, so the old text is written again.
+        let mut keys = false; for (i, t) in &old { if self.desk.read(&i.handle).is_ok_and(|n| !same(&n, t) && loose(&even(&n).0) == loose(&even(t).0)) { let _ = self.desk.write(&i.handle, t); keys = true; } }
+        if !keys && !back(self) && old.len() == 1 && self.desk.focused(&old[0].0.handle) { if !still(self, 0) { return Ok(false); } keys = true; self.keys(if self.desk.kind() == "macos" { "meta+z" } else { "ctrl+z" })?; for _ in 0..8 { sleep(Duration::from_millis(60)); if back(self) { break; } } }
+        // Undo can take more than it should, or nothing.
+        if !back(self) { for (k, (i, t)) in old.iter().enumerate() { if !keys && !still(self, k) && !self.desk.read(&i.handle).is_ok_and(|n| same(&n, t)) { return Ok(false); } let _ = self.desk.write(&i.handle, t); } for _ in 0..8 { if back(self) { break; } sleep(Duration::from_millis(60)); } }
+        let ok = back(self); self.settle(1500)?; let s = self.last.as_ref().unwrap();
         if !ok || s.title_hidden && s.title != was.title || s.items.iter().any(|i| i.hidden && !was.items.iter().any(|o| !o.hidden && (o.kind, &o.text, &o.label, &o.hint) == (i.kind, &i.text, &i.label, &i.hint))) { return Ok(false); } self.guard.undone(); self.look()?; Ok(true)
+    }
+    /// Marks what was put in and deletes it.
+    fn cut(&mut self, i: &Item<D::Handle>, now: &str, old: &str, from: u32, to: u32) -> Res<()> {
+        let part: Vec<u16> = now.encode_utf16().skip(from as usize).take((to - from) as usize).collect(); let part = String::from_utf16_lossy(&part); let mut tries = 0;
+        while !self.desk.mark(&i.handle, from, to).is_ok_and(|m| m == part) { tries += 1; if tries == 4 { return Ok(()); } sleep(Duration::from_millis(50)); }
+        self.keys("delete")?; for _ in 0..8 { if self.desk.read(&i.handle).is_ok_and(|n| same(&n, old)) { break; } sleep(Duration::from_millis(60)); } Ok(())
     }
     fn keys(&mut self, k: &str) -> Res<()> { if !self.front_is()? { return no("old_screen", "another window came to the front"); } self.send(Input::Keys(k.into())) }
     /// Puts the text in the box and waits until it is there.
@@ -436,7 +467,7 @@ impl<D: Desk> Driver<D> {
     }
 
     // ---- a person's hands: the whole desktop, no checks ----
-    fn hand(&mut self, q: &Value) -> Res<()> { self.copied = None; self.guard.free();
+    fn hand(&mut self, q: &Value) -> Res<()> { self.copied = None; if self.guard.open() { self.look()?; self.guard.free(); }
         let at = |me: &mut Self| -> Res<At> { let a = me.desk.area()?; let (x, y) = (a[0].saturating_add(number(q, "x")?), a[1].saturating_add(number(q, "y")?)); if inside(&a, (x, y)) { Ok((x, y)) } else { no("off_screen", "outside the screen") } };
         let kind = text(q, "kind")?; if kind == "keys" && text(q, "keys")?.contains("meta") { self.let_it_save(); }
         if matches!(kind, "key" | "keys" | "text") { if let Some(t) = self.clicked.take() { sleep(AFTER_CLICK.saturating_sub(t.elapsed())); } }

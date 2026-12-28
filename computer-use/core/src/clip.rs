@@ -58,11 +58,11 @@ impl Agent<'_> {
     pub(super) fn lent(&mut self, c: &Clip, st: &mut Session) -> Res<()> { st.lent = Some(c.text.clone()); match self.device.lend(c.number) { Err(DeviceError::Lost(w)) => Err(lost(DeviceError::Lost(w))), _ => Ok(()) } }
     /// A step put on the screen what the person had copied, without anyone knowing before that it would. The device hides it. Ends the goal, or asks them if it is their own.
     pub(super) fn brought_up(&mut self, st: &mut Session) -> Res<Next> {
-        let undone = st.screen.undone; self.note(json!({"theirs_shown": true, "taken_back": undone})); let what = format!("a step put in what the owner had copied themselves{}", if undone { "; it was taken back" } else { "; it may still be there" });
+        let (undone, torn) = (st.screen.undone, st.screen.lost); self.note(json!({"theirs_shown": true, "taken_back": undone, "words_missing": torn})); let what = format!("a step put in what the owner had copied themselves{}", if undone { "; it was taken back" } else if torn { "; it may still be there, and words of the owner's own may be missing" } else { "; it may still be there" });
         let c = if !self.outside(st) { match self.device.clip(None) { Ok(c) => Some(c), Err(DeviceError::Refused { .. }) => None, Err(e) => return Err(lost(e)) } } else { None };
         let Some(c) = c else { self.device.forget_clip().map_err(lost)?; st.ours = None; return Err(if self.outside(st) { NEEDS_OWNER.into() } else { format!("{what}. This task may not use it, so it ended here") }); };
         if st.lent.as_ref() != Some(&c.text) {
-            let (action, reasons) = (format!("use what you copied; a step put it in, {}", if undone { "and that was taken back" } else { "and it may still be there" }), vec![THEIRS.to_string()]); self.note(json!({"asking_owner": action, "reasons": reasons}));
+            let (action, reasons) = (format!("use what you copied; a step put it in, {}", if undone { "and that was taken back" } else if torn { "and it may still be there, and words of your own may be missing" } else { "and it may still be there" }), vec![THEIRS.to_string()]); self.note(json!({"asking_owner": action, "reasons": reasons}));
             if !self.owner.approve(&Approval { action: action.clone(), app: self.rules.place(&st.screen.app), reasons, texts: vec![c.text.clone()], warnings: vec![], shot: None, always: None }) { let w = if self.owner.unanswered() { "nobody answered" } else { "the owner did not approve" }; self.device.forget_clip().map_err(lost)?; return Err(format!("{w}: {action}")); }
             self.halt()?; self.note(json!({"approved": action}));
         }

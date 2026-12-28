@@ -46,7 +46,7 @@ public class Main extends Activity {
     Chats chats() { if (chats == null) chats = new Chats(this, order); return chats; }
     /** What happens when a person touches the phone while the agent works. */
     @Override protected void onNewIntent(android.content.Intent i) {
-        super.onNewIntent(i); String what = i.getStringExtra("person"); if (what == null) return; log("person", what);
+        super.onNewIntent(i); if (i.hasExtra("copy")) getSystemService(android.content.ClipboardManager.class).setPrimaryClip(android.content.ClipData.newPlainText("text", i.getStringExtra("copy"))); String what = i.getStringExtra("person"); if (what == null) return; log("person", what);
         if (what.equals("notification")) opened(posts, posts.size() - 1); // someone else's post, inside this very app; the unfinished post is gone
         if (what.equals("tell")) tell();
         if (what.startsWith("says ")) chats().says(what.substring(5).split("\\|")); // "says Budi|hi|are you open?"

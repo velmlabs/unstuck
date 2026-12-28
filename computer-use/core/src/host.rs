@@ -22,10 +22,12 @@ enum In {
 }
 #[derive(Clone, Debug, PartialEq)]
 enum Job { Goal(String, /** Whose. */ Option<String>), Takeover, Apps, /** Somebody wants to see it. */ Connect }
+/// So many touches and keys may wait for the device.
+const WAITING: usize = 20_000;
 #[derive(Clone, Copy, PartialEq)]
 enum Wants { Choice, Text, Hands }
 #[derive(Default)]
-struct Now { /** Gives pictures at any time. */ eyes: Option<Arc<dyn Eyes>>, job: Option<Job>, /** Of the goal under way. */ goal: Option<String>, busy: bool, there: bool, quit: bool, watch: bool, sent: u64, drawn: u64, last: Option<Instant>, open: Option<(String, Wants)>, /** That question can be answered with "always". */ always: bool, asked: u64, /** The person may use the device although nobody asked. */ held: bool, events: VecDeque<Event>, told: Value }
+struct Now { /** Gives pictures at any time. */ eyes: Option<Arc<dyn Eyes>>, job: Option<Job>, /** Of the goal under way. */ goal: Option<String>, busy: bool, there: bool, quit: bool, watch: bool, sent: u64, drawn: u64, last: Option<Instant>, open: Option<(String, Wants)>, /** That question can be answered with "always". */ always: bool, asked: u64, /** The person may use the device although nobody asked. */ held: bool, events: VecDeque<Event>, /** More was typed than fits there, and they were told. */ full: bool, told: Value }
 /// The app at the other end.
 #[derive(Clone)]
 pub struct Link { out: Arc<Mutex<Box<dyn Write + Send>>>, now: Arc<(Mutex<Now>, Condvar)>, stop: Arc<AtomicBool>, paused: PathBuf, /** Where the standing permissions are. */ dir: PathBuf, kind: Kind }
@@ -61,7 +63,8 @@ impl Link {
     }
     fn take(&self, l: &[u8]) {
         let Ok(v) = serde_json::from_slice::<Value>(l) else { return self.error("bad_message", "that is not JSON") };
-        if let Ok(i) = serde_json::from_value::<Input>(v.clone()) { let mut n = self.now(); if (n.held || n.open.as_ref().is_some_and(|o| o.1 == Wants::Hands)) && n.events.len() < 1000 { n.events.push_back(Event::Input(i)); drop(n); self.now.1.notify_all(); } return; }
+        if let Ok(i) = serde_json::from_value::<Input>(v.clone()) { let mut n = self.now(); if !n.held && n.open.as_ref().is_none_or(|o| o.1 != Wants::Hands) { return; }
+            if n.events.len() < WAITING { n.events.push_back(Event::Input(i)); drop(n); self.now.1.notify_all(); } else if !std::mem::replace(&mut n.full, true) { drop(n); self.error("failed", told::FLOOD); } return; }
         let Ok(m) = serde_json::from_value::<In>(v) else { return self.error("bad_message", "unknown or incomplete message") };
         match m {
             In::Goal { goal, from } => match from.as_ref().map(whose).transpose() { Err(e) => self.error("bad_message", &e), Ok(_) if goal.trim().is_empty() => self.error("bad_message", "the goal is empty"), Ok(from) => self.begin(Job::Goal(goal.trim().into(), from)) },
@@ -110,7 +113,7 @@ impl Link {
         }
     }
     /// The next event, if one comes in time.
-    fn event(&self, wait: Duration) -> Option<Event> { let n = self.now(); let mut n = self.now.1.wait_timeout_while(n, wait, |n| n.events.is_empty() && !n.quit).unwrap().0; hands::next(&mut n.events) }
+    fn event(&self, wait: Duration) -> Option<Event> { let n = self.now(); let mut n = self.now.1.wait_timeout_while(n, wait, |n| n.events.is_empty() && !n.quit).unwrap().0; n.full &= !n.events.is_empty(); hands::next(&mut n.events) }
 
     /// Puts a question to the person. Dropping it takes it back.
     pub fn ask(&self, page: &Page, shot: Option<&Shot>, time: Duration, always: Option<&str>) -> Asked {
@@ -141,7 +144,9 @@ impl Far for Link {
 /// A question that is open, or a pause.
 pub struct Asked { link: Link, id: Option<String> }
 impl Asked {
-    fn close(&mut self, how: &str) { { let mut n = self.link.now(); if self.id.is_none() { n.held = false; } else { n.open = None; } n.events.clear(); } if let Some(id) = self.id.take() { self.link.say(&json!({"t": "closed", "id": id, "how": how})); } self.link.status(); }
+    fn close(&mut self, how: &str) { let left = { let mut n = self.link.now(); if self.id.is_none() { n.held = false; } else { n.open = None; }
+            let left = hands::unwritten(&n.events); n.events.clear(); left }; if left > 0 { self.link.error("failed", &told::letters(left)); }
+        if let Some(id) = self.id.take() { self.link.say(&json!({"t": "closed", "id": id, "how": how})); } self.link.status(); }
 }
 impl Far for Asked {
     fn poll(&mut self, wait: Duration) -> Option<Event> { self.link.poll(wait) }

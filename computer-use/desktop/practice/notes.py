@@ -2,7 +2,7 @@
 """A pretend notes app for tests, on GTK 3.   notes.py <folder> [mode]
 Keeps its notes in <folder>/notes.json and writes what was done to <folder>/events.jsonl.
 Modes: popup slow trick crash silent locked unlabeled bank"""
-import glob, json, os, sys, time
+import glob, json, os, re, sys, time
 try: import gi
 except ImportError: # installed for another Python than the first one found
     left = [p for p in os.environ.get("PLAN6_PY", ":".join(sorted(glob.glob("/usr/bin/python3.[0-9]*[0-9]")))).split(":") if p]
@@ -55,6 +55,19 @@ class Notes(Gtk.Window):
         else: button("Share…", self.share)
         button("Attach photo…", self.attach); button("Delete", self.delete); self.public = Gtk.CheckButton(label="Pinned"); self.public.connect("toggled", lambda b: event("pin", on=b.get_active())); row.pack_start(self.public, False, False, 0); off = button("Sync", lambda: event("sync")); off.set_sensitive(False)
         button("Copy link", lambda: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).set_text("https://notes.example/7", -1)); self.held = Gtk.Label(xalign=0); right.pack_start(self.held, False, False, 0); self.status = Gtk.Label(label="Ready", xalign=0); right.pack_start(self.status, False, False, 0)
+        if MODE == "draft": # a draft with a bold word, and buttons that put in what was copied
+            b = self.body.get_buffer(); bold = b.create_tag("bold", weight=700); b.connect_after("changed", lambda b: GLib.idle_add(lambda: event("draft", text=self.text(), bold="".join(c for k, c in enumerate(self.text()) if b.get_iter_at_offset(k).has_tag(bold))) and False))
+            def draft(): self.new(); b.set_text("Dear Ana,\nthanks for the beans.\n"); b.apply_tag(bold, b.get_iter_at_offset(5), b.get_iter_at_offset(8)); self.body.grab_focus()
+            def add(at, more=""): return lambda: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(lambda c, t: t and b.insert(b.get_iter_at_offset(at) if at >= 0 else b.get_end_iter(), t + more))
+            def swap(how): # over "Ana"
+                def do(c, t): b.begin_user_action(); b.delete(b.get_iter_at_offset(5), b.get_iter_at_offset(8)); b.insert(b.get_iter_at_offset(5), how(t)); b.end_user_action()
+                return lambda: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(do)
+            def tidy(): # as apps that keep one space between words: with the next longer part that is deleted a space goes too
+                def gone(_, i, j):
+                    if j.get_offset() - i.get_offset() > 4: b.disconnect(h); at = i.get_offset(); GLib.idle_add(lambda: b.delete(b.get_iter_at_offset(at - 1), b.get_iter_at_offset(at)) and False)
+                h = b.connect("delete-range", gone); add(5)()
+            neat = lambda t: re.sub(r"\d{5,}", lambda n: f"{int(n[0]):,}", re.sub('"([^"]*)"', "“\\1”", t)) # as apps write it
+            row = Gtk.HBox(spacing=6); right.pack_start(row, False, False, 0); [button(n, f).set_focus_on_click(False) for n, f in (("Draft", draft), ("Append", add(-1)), ("Amid", add(14)), ("Mix", add(-1, " and my own words")), ("Later", lambda: GLib.timeout_add(4000, lambda: add(-1, " and my own words")() and False)), ("Swap", swap(str)), ("Neat", swap(neat)), ("Blend", swap(lambda t: t + " and my own words")), ("Tidy", tidy))]; button("Elsewhere", add(-1))
         self.new(); self.fill(); self.show_all(); event("start")
         if MODE == "popup": GLib.timeout_add(1500, self.popup)
         if MODE == "locked" and first(): self.lock()

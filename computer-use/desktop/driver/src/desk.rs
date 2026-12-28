@@ -65,6 +65,8 @@ pub trait Desk {
     fn nodes(&mut self, pid: u32) -> Result<Nodes<Self::Handle>, String>;
     fn read(&mut self, h: &Self::Handle) -> Result<String, String>;
     fn write(&mut self, h: &Self::Handle, text: &str) -> Result<(), String>;
+    /// Marks this part of a text, counted in UTF-16, and says what is marked then.
+    fn mark(&mut self, h: &Self::Handle, from: u32, to: u32) -> Result<String, String>;
     fn focused(&mut self, h: &Self::Handle) -> bool;
     fn input(&mut self, i: &Input) -> Result<(), String>;
     fn picture(&mut self) -> Result<Image, String>;

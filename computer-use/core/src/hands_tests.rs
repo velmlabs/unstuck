@@ -1,5 +1,5 @@
 use super::*;
-use crate::{device::{Act, Acted}, screen::{Screen, Shot}};
+use crate::{device::{Act, Acted, BROKE}, screen::{Screen, Shot}};
 #[derive(Default)]
 struct Fake(Vec<String>, bool, Kind);
 impl Device for Fake {
@@ -54,5 +54,33 @@ fn press(k: &str, text: Option<&str>, m: i32) -> Value { let mut v = json!({"t":
     for w in ["a", "Shift", "B", " "] { row.extend(k(w, if w == "B" { 8.0 } else { 0.0 })); } row.push_back(tap()); row.extend(k("c", 0.0)); row.extend(k("Backspace", 0.0)); row.extend(k("d", 0.0)); row.extend(k("a", 2.0)); row.extend(k("e", 0.0)); row.extend(k("é", 0.0)); row.extend(k("f", 0.0)); row.push_back(Event::Input(Input::Text { text: "gh".into() })); row.push_back(Event::Done); row.extend(k("x", 0.0));
     let mut out = vec![]; while let Some(e) = next(&mut row) { out.push(match e { Event::Input(Input::Text { text }) => format!("'{text}'"), Event::Input(Input::Mouse { .. }) => "tap".into(), Event::Input(Input::Key { action, key, modifiers, .. }) => { if action != "down" { continue; } format!("{key}{modifiers}") } Event::Done => "done".into(), _ => panic!() }); }
     assert_eq!(out, ["'aB '", "tap", "'c'", "Backspace0", "'d'", "a2", "'e'", "é0", "'fgh'", "done", "'x'"]);
-    let mut row: VecDeque<Event> = (0..450).map(|_| Event::Input(Input::Text { text: "y".into() })).collect(); let mut n = vec![]; while let Some(Event::Input(Input::Text { text })) = next(&mut row) { n.push(text.len()); } assert_eq!(n, [200, 200, 50]);
+    let mut row: VecDeque<Event> = (0..450).map(|_| Event::Input(Input::Text { text: "y".into() })).collect(); let mut n = vec![]; while let Some(Event::Input(Input::Text { text })) = next(&mut row) { n.push(text.len()); } assert_eq!(n, [50; 9]);
+    // Also of one long text: a phone can take only some letters a second, and forgets those that wait too long.
+    let long: String = (0..2000).map(|k| char::from(b'a' + (k % 26) as u8)).collect(); let mut row: VecDeque<Event> = [Event::Input(Input::Text { text: long.clone() }), tap(), Event::Input(Input::Text { text: "☕".repeat(90) })].into(); let mut got = String::new(); let mut most = 0;
+    loop { match next(&mut row) { Some(Event::Input(Input::Text { text })) => { most = most.max(text.len()); got += &text; } Some(e) => { assert!(matches!(e, Event::Input(Input::Mouse { .. }))); break; } None => panic!() } } assert_eq!((got == long, most), (true, 50)); assert!(matches!(next(&mut row), Some(Event::Input(Input::Text { text })) if text.chars().count() == 90), "written in one go anyway");
+    let mut row: VecDeque<Event> = [Event::Input(Input::Text { text: "ab☕".into() }), Event::Done].into(); row.extend(k("c", 0.0)); row.extend(k("a", 2.0)); assert_eq!(unwritten(&row), 4);
+}
+struct Page(Vec<Value>);
+impl Far for Page { fn poll(&mut self, _: Duration) -> Option<Event> { None } fn watched(&self) -> bool { false } fn ready(&self) -> bool { false } fn picture(&mut self, _: [i32; 2], _: &[u8]) {} fn show(&mut self, v: Value) { self.0.push(v); } fn end(self: Box<Self>, _: &str, _: Option<Value>) {} }
+/// Neither are keys and taps when the connection breaks.
+#[test] fn what_a_break_took_is_told() {
+    struct Gone(Kind, Vec<Hand>); impl Device for Gone { fn kind(&self) -> Kind { self.0 } fn look(&mut self, _: bool) -> Result<(Screen, Option<Shot>), DeviceError> { Ok((Screen { size: [720, 1280], ..Default::default() }, None)) } fn wait(&mut self, _: u64) -> Result<Screen, DeviceError> { unreachable!() } fn text(&mut self, _: usize, _: u64) -> Result<String, DeviceError> { unreachable!() } fn act(&mut self, _: &Act, _: u64, _: bool) -> Result<Acted, DeviceError> { unreachable!() }
+        fn hand(&mut self, h: &Hand) -> Result<(), DeviceError> { self.1.push(h.clone()); match h { Hand::Down { .. } | Hand::Move { .. } | Hand::Wheel { .. } => Ok(()), Hand::Text { .. } => Err(DeviceError::Refused { code: "part_typed".into(), why: "2 letters".into(), screen: None }), _ => Err(DeviceError::Refused { code: BROKE.into(), why: String::new(), screen: None }) } } }
+    let mouse = |a: &str| Input::Mouse { action: a.into(), x: 300.0, y: 300.0, button: "left".into() }; let key = |k: &str| serde_json::from_value::<Input>(press(k, None, 0)).unwrap(); let said = |to: &mut Page| std::mem::take(&mut to.0).iter().map(|v| v["detail"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    for k in [Kind::Android, Kind::Linux] {
+        let (mut p, mut h, mut to) = (Gone(k, vec![]), Hands::default(), Page(vec![])); h.input(&mut p, key("Enter")).unwrap(); h.tick(&mut p, &mut to).unwrap(); assert_eq!(said(&mut to), ["the connection broke, and 1 key (such as enter) may not have arrived; look at the screen before you go on"], "{k:?}");
+        for i in [mouse("down"), mouse("up"), mouse("down"), mouse("up"), key("Backspace"), Input::Text { text: "abc".into() }] { h.input(&mut p, i).unwrap(); } h.tick(&mut p, &mut to).unwrap(); h.tick(&mut p, &mut to).unwrap(); assert_eq!(said(&mut to), ["the connection broke, and up to 2 letters, 1 key (such as enter) and 2 taps or clicks may not have arrived; look at the screen before you go on"], "{k:?}");
+        // Scrolling that did not happen is seen.
+        h.input(&mut p, Input::Wheel { x: 300.0, y: 600.0, dx: 0.0, dy: 50.0 }).unwrap(); h.lift(&mut p).unwrap(); h.tick(&mut p, &mut to).unwrap(); assert!(to.0.is_empty(), "{:?}", to.0);
+    }
+}
+/// Letters that the device did not take are never lost without a word.
+#[test] fn letters_that_were_not_typed_are_told() {
+    for k in [Kind::Android, Kind::Linux] {
+        let (mut p, mut h, mut to) = (Fake(vec![], true, k), Hands::default(), Page(vec![])); h.input(&mut p, Input::Text { text: "abc☕".into() }).unwrap(); h.input(&mut p, serde_json::from_value(press("d", Some("d"), 0)).unwrap()).unwrap(); h.input(&mut p, serde_json::from_value(press("Enter", None, 0)).unwrap()).unwrap();
+        for _ in 0..2 { h.tick(&mut p, &mut to).unwrap(); } assert_eq!(to.0, [json!({"t": "error", "error": "failed", "detail": "up to 5 letters were not typed; look at the text box before you go on"})], "once");
+    }
+    // The device knows better how many it was.
+    struct Part; impl Device for Part { fn look(&mut self, _: bool) -> Result<(Screen, Option<Shot>), DeviceError> { Ok((Screen { size: [720, 1280], ..Default::default() }, None)) } fn wait(&mut self, _: u64) -> Result<Screen, DeviceError> { unreachable!() } fn text(&mut self, _: usize, _: u64) -> Result<String, DeviceError> { unreachable!() } fn act(&mut self, _: &Act, _: u64, _: bool) -> Result<Acted, DeviceError> { unreachable!() } fn hand(&mut self, _: &Hand) -> Result<(), DeviceError> { Err(DeviceError::Refused { code: "part_typed".into(), why: "2 letters".into(), screen: None }) } }
+    let (mut h, mut to) = (Hands::default(), Page(vec![])); h.input(&mut Part, Input::Text { text: "abcdef".into() }).unwrap(); h.tick(&mut Part, &mut to).unwrap(); assert!(to.0[0]["detail"].as_str().unwrap().starts_with("up to 2 letters"), "{:?}", to.0);
 }

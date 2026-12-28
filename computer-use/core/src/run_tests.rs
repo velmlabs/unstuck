@@ -44,7 +44,7 @@ impl App {
         let app = match self.page.as_str() { "home" => "launcher", "frozen" => "", "bank" => "bank", "shade" => "com.android.systemui", "system" | "notify" | "photos" => "com.android.permissioncontroller", _ => "app" };
         let mut e = e; if self.fault == "titled" && self.page == "form" { e.push(Element { tap: false, area: [0, 10, 300, 60], ..b(9, "dewi") }); }
         let mut s = Screen { kind: if self.desk { Kind::Linux } else { Kind::Android }, title: if self.desk { "SECRET title".into() } else { String::new() }, number: 0, app: app.into(), keyboard: self.keyboard, size: [720, 1280], elements: e, locked: self.fault == "locked", ..Default::default() };
-        if let Some(u) = self.brought { s.theirs = true; s.undone = u; } let p = format!("{s:?}"); if p != self.last { self.n += 1; self.last = p; } s.number = self.n; s
+        if let Some(u) = self.brought { s.theirs = true; s.undone = u; s.lost = self.fault == "sneaks, lost"; } let p = format!("{s:?}"); if p != self.last { self.n += 1; self.last = p; } s.number = self.n; s
     }
 }
 impl Device for Fake {
@@ -853,12 +853,13 @@ fn share() -> Step { Step { app: "app".into(), ..step(Do::Share, "", "see {clipb
 }
 #[test] fn a_step_that_brings_up_what_they_copied_ends_the_goal_or_asks() {
     let next = || step(Do::Tap, "Next", "");
-    for fault in ["sneaks", "sneaks, undone"] {
+    for fault in ["sneaks", "sneaks, undone", "sneaks, lost"] {
         // A goal of another agent never asks and ends at once.
         let mut t = clips(vec![vec![next(), step(Do::Done, "", "ok")]]).fault(fault); t.rules.from = Some("other".into()); let o = t.go(); assert!(!format!("{o:?}").contains("cop"), "it is not said what it was: {o:?}"); assert!(matches!(&o, Outcome::Stopped(w) if w == NEEDS_OWNER), "{o:?}"); unseen(&t, &o); assert!(t.boss.seen.is_empty()); assert_eq!((t.plans.why.len(), t.app.0.borrow().lent.len()), (1, 0));
         // Their own goal shows exactly what it is, also when it never asked for it.
-        let mut t = clips(vec![vec![next()], vec![next()]]).fault(fault); t.go(); assert_eq!(t.boss.seen.len(), 1, "a yes counts for this text: {:?}", t.log); assert_eq!(t.boss.seen[0].texts, [SECRET]); assert_eq!(t.app.0.borrow().lent[0], 1); assert!(t.plans.why[1].contains("The owner then allowed it") && !format!("{:?}{:?}", t.plans.why, t.log).contains("4711")); assert_eq!(t.plans.why[1].contains("{clipboard}"), fault != "sneaks");
-        let mut t = clips(vec![vec![next()]]).fault(fault); t.boss.yes = false; let o = t.go(); assert!(stopped(&o, "did not approve"), "{o:?}"); unseen(&t, &o); assert!(t.app.0.borrow().lent.is_empty());
+        let mut t = clips(vec![vec![next()], vec![next()]]).fault(fault); t.go(); assert_eq!(t.boss.seen.len(), 1, "a yes counts for this text: {:?}", t.log); assert_eq!(t.boss.seen[0].texts, [SECRET]); assert_eq!(t.app.0.borrow().lent[0], 1); assert!(t.plans.why[1].contains("The owner then allowed it") && !format!("{:?}{:?}", t.plans.why, t.log).contains("4711")); assert_eq!(t.plans.why[1].contains("{clipboard}"), fault == "sneaks, undone");
+        for w in [&t.plans.why[1], &t.boss.seen[0].action] { assert_eq!((w.contains("may still be there"), w.contains("words of the owner's own may be missing") || w.contains("words of your own may be missing")), (fault != "sneaks, undone", fault == "sneaks, lost"), "{w}"); }
+        let mut t = clips(vec![vec![next()]]).fault(fault); t.boss.yes = false; let o = t.go(); assert!(stopped(&o, "did not approve"), "{o:?}"); assert_eq!(stopped(&o, "may be missing"), fault == "sneaks, lost", "{o:?}"); unseen(&t, &o); assert!(t.app.0.borrow().lent.is_empty());
         // Over MCP nobody can be asked.
         let mut t = clips(vec![]).fault(fault); let e = t.agent(|g| { let mut st = Session::default(); let n = g.look(&mut st, false).unwrap().0.number; g.one(&mut st, Step { element: Some(4), ..next() }, Some(n)).unwrap_err() }); assert_eq!(e, NEEDS_OWNER); assert!(t.boss.seen.is_empty()); unseen(&t, &Outcome::Stopped(e));
     }

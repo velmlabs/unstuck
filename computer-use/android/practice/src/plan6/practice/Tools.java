@@ -19,8 +19,19 @@ final class Tools {
         LinearLayout date = m.box(true); NumberPicker d = wheel("Day", 1, 31, 5, null), mo = wheel("Month", 0, 11, 0, MONTHS), y = wheel("Year", 1950, 2030, 2026, null); for (NumberPicker p : new NumberPicker[]{d, mo, y}) date.addView(p, new LinearLayout.LayoutParams(0, m.dp(130), 1)); l.addView(date);
         LinearLayout b = m.box(true); b.addView(m.text("Brightness", 15, false)); SeekBar bright = new SeekBar(m); bright.setMax(100); bright.setProgress(50); b.addView(bright, m.grow()); l.addView(b);
         cut = m.text("", 14, false); l.addView(m.text("Trim video", 15, true)); l.addView(new Bar(), new LinearLayout.LayoutParams(-1, m.dp(56))); l.addView(cut); say();
-        Button save = new Button(m); save.setText("Save"); save.setOnClickListener(v -> { m.log("event", place.getText() + "|" + link.getText() + "|" + d.getValue() + " " + MONTHS[mo.getValue()] + " " + y.getValue() + "|" + bright.getProgress() + "|" + Math.round(from * length) + "-" + Math.round(to * length)); m.toast("Saved"); }); l.addView(save); m.show("event", s);
+        Button save = new Button(m); save.setText("Save"); save.setOnClickListener(v -> { m.log("event", place.getText() + "|" + link.getText() + "|" + d.getValue() + " " + MONTHS[mo.getValue()] + " " + y.getValue() + "|" + bright.getProgress() + "|" + Math.round(from * length) + "-" + Math.round(to * length)); m.toast("Saved"); }); l.addView(save);
+        // A longer text with a draft in it, and buttons that add what was copied without saying so.
+        EditText note = box("Note"); note.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE); note.setText(DRAFT); LinearLayout adds = m.box(true); l.addView(adds); l.addView(note);
+        adds.addView(m.link("Append", () -> note.append(copied()))); adds.addView(m.link("Amid", () -> note.getText().insert(5, copied()))); adds.addView(m.link("Swap", () -> note.getText().replace(5, 8, copied()))); adds.addView(m.link("Mix", () -> note.append(copied() + " and my own words"))); adds.addView(m.link("Later", () -> note.postDelayed(() -> note.append(copied() + " and my own words"), 4000)));
+        LinearLayout more = m.box(true); l.addView(more, l.indexOfChild(note)); more.addView(m.link("Neat", () -> note.getText().replace(5, 8, copied().replaceAll("\"([^\"]*)\"", "\u201c$1\u201d").replaceAll("(\\d)(\\d{3})(\\d{3})", "$1,$2,$3")))); more.addView(m.link("Blend", () -> note.getText().replace(5, 8, copied() + " and my own words")));
+        // As apps that keep one space between words: with the next longer part that is deleted a space goes too.
+        more.addView(m.link("Tidy", () -> { note.addTextChangedListener(new android.text.TextWatcher() {
+            int at = -1; public void beforeTextChanged(CharSequence t, int a, int b, int c) { } public void onTextChanged(CharSequence t, int a, int b, int c) { if (b > 4 && c == 0 && a > 0) at = a; }
+            public void afterTextChanged(android.text.Editable e) { if (at > 0) { int k = at; at = -1; note.removeTextChangedListener(this); e.delete(k - 1, k); } }
+        }); note.getText().insert(5, copied()); })); m.show("event", s);
     }
+    static final String DRAFT = "Dear Ana,\nthanks for the beans.\n";
+    String copied() { return String.valueOf(m.getSystemService(android.content.ClipboardManager.class).getPrimaryClip().getItemAt(0).getText()); }
     EditText box(String hint) { EditText e = new EditText(m); e.setHint(hint); return e; }
     NumberPicker wheel(String name, int a, int b, int now, String[] says) { NumberPicker p = new NumberPicker(m); p.setMinValue(a); p.setMaxValue(b); if (says != null) p.setDisplayedValues(says); p.setValue(now); p.setContentDescription(name); return p; }
     void say() { cut.setText(String.format(java.util.Locale.ROOT, "0:%02d to %d:%02d", Math.round(from * length), Math.round(to * length) / 60, Math.round(to * length) % 60)); }

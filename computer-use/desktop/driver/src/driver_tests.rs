@@ -3,7 +3,7 @@ use std::{cell::RefCell, rc::Rc};
 
 /// A pretend desktop. A handle is the number of a node.
 #[derive(Default)]
-struct World { /** What the next click pastes: the text and into which node. The bool: that node is a box. */ pasting: Option<(String, usize, bool)>, /** Scrolling brings it up too. */ slow_paste: bool, /** What ctrl+z brings back. */ back: Option<(usize, String)>, /** Undo does nothing. */ firm: bool, /** Undo takes back more than the last thing. */ far: bool, /** The programs that started us. */ hosts: Vec<u32>, /** Programs whose windows are minimized or hidden. */ away: Vec<u32>, /** What was recorded: where, how long, and whether it still runs. */ filmed: Vec<(Area, u64, bool)>, hears: Option<Vec<i16>>, /** The last recording has sound. */ loud: bool, notes: Option<Vec<(u64, Note, Duration)>>, clip: Option<Result<String, String>>, /** How often something was copied, and by which program. */ copies: u64, by: Option<u32>, /** What the next click or shortcut copies. */ copying: Option<&'static str>, /** The same, but only after a while. */ late: Option<(&'static str, Duration)>, /** Someone moves the mouse all the time. */ restless: bool, wins: Vec<Win>, front: Option<u64>, nodes: Vec<Node<usize>>, done: Vec<Input>, wrote: Vec<(usize, String)>, started: Vec<(String, Option<String>)>, raised: Vec<u64>, idle: Option<Duration>, used: Option<Instant>, takes: bool, /** What the keyboard writes into. */ cursor: Option<usize>, sick: Option<&'static str>, steal: usize, /** Enter leaves the box. */ closes: bool, kind: &'static str, /** How often it is too busy to say what it shows. */ busy: usize, /** New windows open behind the front one, or not at all. */ behind: bool, windowless: bool, /** How often raising fails. */ stiff: usize }
+struct World { /** What the next click pastes: the text and into which node. The bool: that node is a box. */ pasting: Option<(String, usize, bool)>, /** Scrolling brings it up too. */ slow_paste: bool, /** What ctrl+z brings back. */ back: Option<(usize, String)>, /** Undo does nothing. */ firm: bool, /** Its letters that the paste replaces; without it the paste comes at the end. */ spot: Option<(usize, usize)>, /** What is marked, and in which node. */ marked: Option<(usize, u32, u32)>, /** Nothing can be marked there. */ smooth: bool, /** Undo takes back more than the last thing. */ far: bool, /** Deleting takes so many letters before it as well, as some apps do with a space. */ neat: usize, /** The programs that started us. */ hosts: Vec<u32>, /** Programs whose windows are minimized or hidden. */ away: Vec<u32>, /** What was recorded: where, how long, and whether it still runs. */ filmed: Vec<(Area, u64, bool)>, hears: Option<Vec<i16>>, /** The last recording has sound. */ loud: bool, notes: Option<Vec<(u64, Note, Duration)>>, clip: Option<Result<String, String>>, /** How often something was copied, and by which program. */ copies: u64, by: Option<u32>, /** What the next click or shortcut copies. */ copying: Option<&'static str>, /** The same, but only after a while. */ late: Option<(&'static str, Duration)>, /** Someone moves the mouse all the time. */ restless: bool, wins: Vec<Win>, front: Option<u64>, nodes: Vec<Node<usize>>, done: Vec<Input>, wrote: Vec<(usize, String)>, started: Vec<(String, Option<String>)>, raised: Vec<u64>, idle: Option<Duration>, used: Option<Instant>, takes: bool, /** What the keyboard writes into. */ cursor: Option<usize>, sick: Option<&'static str>, steal: usize, /** Enter leaves the box. */ closes: bool, kind: &'static str, /** How often it is too busy to say what it shows. */ busy: usize, /** New windows open behind the front one, or not at all. */ behind: bool, windowless: bool, /** How often raising fails. */ stiff: usize }
 #[derive(Clone, Default)] struct Fake(Rc<RefCell<World>>);
 impl Desk for Fake {
     type Handle = usize;
@@ -17,11 +17,12 @@ impl Desk for Fake {
     fn nodes(&mut self, _: u32) -> Result<(Vec<Node<usize>>, bool), String> { let mut w = self.0.borrow_mut(); if w.busy > 0 { w.busy -= 1; return Err("busy".into()); } if w.sick == Some("nodes") { return Err("no answer".into()); } Ok((w.nodes.clone(), false)) }
     fn read(&mut self, h: &usize) -> Result<String, String> { Ok(self.0.borrow().nodes[*h].value.clone()) }
     fn write(&mut self, h: &usize, t: &str) -> Result<(), String> { let mut w = self.0.borrow_mut(); w.wrote.push((*h, t.into())); if !w.takes { return Err("cannot".into()); } w.nodes[*h].value = t.into(); Ok(()) }
+    fn mark(&mut self, h: &usize, from: u32, to: u32) -> Result<String, String> { let mut w = self.0.borrow_mut(); if w.smooth { return Err("no".into()); } w.marked = Some((*h, from, to)); let u: Vec<u16> = w.nodes[*h].value.encode_utf16().collect(); String::from_utf16(&u[from as usize..to as usize]).map_err(|e| e.to_string()) }
     fn focused(&mut self, h: &usize) -> bool { self.0.borrow().cursor == Some(*h) }
     fn input(&mut self, i: &Input) -> Result<(), String> {
         let mut w = self.0.borrow_mut(); if w.sick == Some("input") { return Err("SECRET not typed".into()); } w.done.push(i.clone()); w.used = Some(Instant::now()); if let (Some(t), false) = (w.copying, matches!(i, Input::Text(_))) { w.clip = Some(Ok(t.into())); w.copies += 1; }
-        if let (Some((t, k, edit)), false) = (w.pasting.clone(), matches!(i, Input::Text(_)) || matches!(i, Input::Wheel(..)) && !w.slow_paste) { if matches!(i, Input::Keys(k) if k == "ctrl+z") { if !w.firm { if let Some((k, t)) = w.back.take() { w.nodes[k].value = t; } } } else if edit { w.back = Some((k, if w.far { String::new() } else { w.nodes[k].value.clone() })); w.nodes[k].value += &t; } else { w.nodes[k].name = t; } }
-        match i { Input::Click(p, ..) => { let p = *p; w.cursor = w.nodes.iter().position(|n| n.editable && n.area.is_some_and(|a| inside(&a, p))).or(w.cursor); } Input::Text(t) => { if let Some(c) = w.cursor { w.nodes[c].value += t; } if w.steal > 0 { w.steal -= 1; if w.steal == 0 { w.cursor = None; } } } Input::Keys(k) if k == "enter" && w.closes => w.nodes[2].focused = false, Input::Keys(k) if k == "delete" => if let Some(c) = w.cursor { w.nodes[c].value.clear(); }, _ => {} } Ok(())
+        if let (Some((t, k, edit)), false) = (w.pasting.clone(), matches!(i, Input::Text(_)) || matches!(i, Input::Keys(k) if k == "delete") || matches!(i, Input::Wheel(..)) && !w.slow_paste) { if matches!(i, Input::Keys(k) if k == "ctrl+z") { if !w.firm { if let Some((k, t)) = w.back.take() { w.nodes[k].value = t; } } } else if edit { w.back = Some((k, if w.far { String::new() } else { w.nodes[k].value.clone() })); let mut l: Vec<char> = w.nodes[k].value.chars().collect(); let (a, b) = w.spot.unwrap_or((l.len(), l.len())); l.splice(a..b, t.chars()); w.nodes[k].value = l.into_iter().collect(); } else { w.nodes[k].name = t; } }
+        match i { Input::Click(p, ..) => { let p = *p; w.cursor = w.nodes.iter().position(|n| n.editable && n.area.is_some_and(|a| inside(&a, p))).or(w.cursor); } Input::Text(t) => { if let Some(c) = w.cursor { w.nodes[c].value += t; } if w.steal > 0 { w.steal -= 1; if w.steal == 0 { w.cursor = None; } } } Input::Keys(k) if k == "enter" && w.closes => w.nodes[2].focused = false, Input::Keys(k) if k == "delete" && w.marked.is_some() => { let (k, a, b) = w.marked.take().unwrap(); let mut u: Vec<u16> = w.nodes[k].value.encode_utf16().collect(); u.drain((a as usize - w.neat)..b as usize); w.nodes[k].value = String::from_utf16(&u).unwrap(); } Input::Keys(k) if k == "delete" => if let Some(c) = w.cursor { w.nodes[c].value.clear(); }, _ => {} } Ok(())
     }
     fn picture(&mut self) -> Result<Image, String> { if self.0.borrow().sick == Some("picture") { return Err("no picture".into()); } Ok(Image { width: 1000, height: 800, rgba: vec![255; 1000 * 800 * 4] }) }
     fn apps(&mut self) -> Vec<App> { vec![App { names: vec!["app".into(), "The App".into()], start: vec!["app".into()] }, App { names: vec!["other".into()], start: vec!["other".into()] }, App { names: vec!["dead".into()], start: vec![] }] }
@@ -42,9 +43,9 @@ fn root() -> Node<usize> { Node { role: "Application", visible: true, ..Default:
 fn field(h: usize, p: usize, name: &str, area: Area) -> Node<usize> { Node { editable: true, ..n(h, p, "TextField", name, area) } }
 /// The app's window at 100, 100 with a box, a button and a text, and the other app behind it.
 fn world() -> Fake { let f = Fake::default(); { let mut w = f.0.borrow_mut(); w.wins = vec![win(1, 7, [100, 100, 500, 400], "App"), win(2, 8, [300, 300, 900, 700], "other")]; w.front = Some(1); w.takes = true; w.nodes = vec![root(), window(1, "w1", [100, 100, 500, 400]), field(2, 1, "Title", [110, 110, 300, 130]), n(3, 1, "Button", "Send", [110, 200, 200, 230]), n(4, 1, "StaticText", "Hello", [110, 250, 200, 270])]; } f }
-fn on(f: &Fake) -> Driver<Fake> { let mut d = Driver { desk: f.clone(), quiet: Duration::from_millis(400), last: None, mute: None, hosts: None, starting: None, tape: None, film: None, typed: None, copied: None, guard: Default::default(), counter: 0, ours: None, held: None, clicked: None, apps: vec![] }; d.apps = d.desk.apps(); d }
-fn go(d: &mut Driver<Fake>, q: Value) -> Result<Value, &'static str> { d.handle(&q).map_err(|e| e.code) }
-fn act(d: &mut Driver<Fake>, mut q: Value) -> Result<Value, &'static str> { if q["screen"].is_null() { q["screen"] = go(d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); } q["cmd"] = json!("act"); q["ms"] = json!(400); go(d, q) }
+fn on(f: &Fake) -> Driver<'static, Fake> { let mut d = Driver { desk: f.clone(), tell: Box::new(|_| true), quiet: Duration::from_millis(400), last: None, mute: None, hosts: None, starting: None, tape: None, film: None, typed: None, copied: None, guard: Default::default(), counter: 0, ours: None, held: None, clicked: None, apps: vec![] }; d.apps = d.desk.apps(); d }
+fn go(d: &mut Driver<'_, Fake>, q: Value) -> Result<Value, &'static str> { d.handle(&q).map_err(|e| e.code) }
+fn act(d: &mut Driver<'_, Fake>, mut q: Value) -> Result<Value, &'static str> { if q["screen"].is_null() { q["screen"] = go(d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); } q["cmd"] = json!("act"); q["ms"] = json!(400); go(d, q) }
 fn names(r: &Value) -> Vec<String> { r["screen"]["elements"].as_array().unwrap().iter().map(|e| ["text", "label", "hint"].iter().find_map(|k| e[*k].as_str()).unwrap_or("").to_string()).collect() }
 fn list(nodes: Vec<Node<usize>>) -> Vec<Item<usize>> { items(&nodes, &[0, 0, 500, 500], &[win(1, 7, [0, 0, 500, 500], "app")], 7, &[1]).0 }
 
@@ -87,7 +88,7 @@ fn list(nodes: Vec<Node<usize>>) -> Vec<Item<usize>> { items(&nodes, &[0, 0, 500
     let mut d = on(&f); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert_eq!(r["screen"]["app"], "UserNotificationCenter"); assert_eq!(names(&r), ["Allow"]); act(&mut d, json!({"kind": "tap", "i": 1})).unwrap(); act(&mut d, json!({"kind": "keys", "keys": "escape"})).unwrap();
 }
 #[test] fn a_busy_app_is_waited_for_and_a_silent_one_only_once() {
-    let f = world(); let mut d = on(&f); let look = |d: &mut Driver<Fake>| go(d, json!({"cmd": "look"})).unwrap(); f.0.borrow_mut().busy = 3; let r = look(&mut d); assert!(!names(&r).is_empty() && r["screen"].get("unread").is_none(), "{r}");
+    let f = world(); let mut d = on(&f); let look = |d: &mut Driver<'_, Fake>| go(d, json!({"cmd": "look"})).unwrap(); f.0.borrow_mut().busy = 3; let r = look(&mut d); assert!(!names(&r).is_empty() && r["screen"].get("unread").is_none(), "{r}");
     f.0.borrow_mut().sick = Some("nodes"); let t = Instant::now(); let r = look(&mut d); assert!(t.elapsed() >= BUSY && r["screen"]["unread"] == "no answer", "{r}"); let t = Instant::now(); look(&mut d); assert!(t.elapsed() < BUSY / 2);
     f.0.borrow_mut().sick = None; assert!(!names(&look(&mut d)).is_empty()); f.0.borrow_mut().busy = 3; assert!(!names(&look(&mut d)).is_empty(), "waits again");
 }
@@ -232,7 +233,7 @@ fn none() -> Peek { Box::new(|| Err("no picture".into())) }
 
 #[test] fn an_app_is_known_by_its_short_name_too() { let a = |n: &str| App { names: vec![n.into()], start: vec![] }; let l = [a("firefox-esr"), a("thunar"), a("mail-one"), a("mail-two")]; assert_eq!(edition(&l, "Firefox").unwrap().names[0], "firefox-esr"); for n in ["mail", "fire", "", "thunar"] { assert!(edition(&l, n).is_none(), "{n}"); } }
 #[test] fn only_messages_of_allowed_apps_are_told() {
-    let f = world(); let mut d = on(&f); let ask = |d: &mut Driver<Fake>, open: Value| go(d, json!({"cmd": "notices", "apps": ["App", "other"], "open": open})); assert_eq!(ask(&mut d, Value::Null), Err("no_notices"));
+    let f = world(); let mut d = on(&f); let ask = |d: &mut Driver<'_, Fake>, open: Value| go(d, json!({"cmd": "notices", "apps": ["App", "other"], "open": open})); assert_eq!(ask(&mut d, Value::Null), Err("no_notices"));
     let n = |k: u64, from: &[&str], t: &str, s: u64| (k, Note { from: from.iter().map(|f| f.to_string()).collect(), title: t.into(), text: "x".into() }, Duration::from_secs(s)); f.0.borrow_mut().notes = Some(vec![n(3, &["other"], "New", 10), n(2, &["?", "The App"], "Rina", 190), n(1, &["bank"], "Code 1234", 200)]);
     assert_eq!(ask(&mut d, Value::Null).unwrap(), json!({"others": 1, "notices": [{"key": "3", "app": "other", "title": "New", "text": "x", "minutes": 0}, {"key": "2", "app": "app", "title": "Rina", "text": "x", "minutes": 3}]}));
     assert_eq!(ask(&mut d, json!("3")).unwrap()["screen"]["app"], "other"); assert_eq!(f.0.borrow().raised, [2]); assert_eq!(ask(&mut d, json!("1")), Err("gone"), "not of an allowed app"); assert_eq!(ask(&mut d, json!("9")), Err("gone"));
@@ -251,7 +252,7 @@ fn none() -> Peek { Box::new(|| Err("no picture".into())) }
 
 /// Someone else copies this.
 fn copies(f: &Fake, t: &str) { let mut w = f.0.borrow_mut(); w.clip = Some(Ok(t.into())); w.copies += 1; }
-fn own(d: &mut Driver<Fake>, n: &Value) -> Result<String, &'static str> { go(d, json!({"cmd": "clip", "own": n})).map(|v| v["text"].as_str().unwrap().to_string()) }
+fn own(d: &mut Driver<'_, Fake>, n: &Value) -> Result<String, &'static str> { go(d, json!({"cmd": "clip", "own": n})).map(|v| v["text"].as_str().unwrap().to_string()) }
 #[test] fn only_what_our_own_step_copied_is_ours() {
     for q in [json!({"kind": "tap", "i": 2}), json!({"kind": "keys", "keys": "ctrl+c"})] {
         let f = world(); let mut d = on(&f); copies(&f, "PIN 1234"); let r = act(&mut d, json!({"kind": "tap", "i": 2})).unwrap(); assert!(r["copied"].is_null(), "nothing was copied by it"); assert_eq!(own(&mut d, &json!(1)), Err("not_yours"), "the number alone is not enough");
@@ -261,7 +262,7 @@ fn own(d: &mut Driver<Fake>, n: &Value) -> Result<String, &'static str> { go(d, 
     }
 }
 #[test] fn a_person_or_a_pause_ends_it() {
-    let ends: [fn(&Fake, &mut Driver<Fake>); 3] = [|f, _| { sleep(Duration::from_millis(400)); f.0.borrow_mut().idle = Some(Duration::ZERO); }, |_, d| { go(d, json!({"cmd": "hand", "kind": "key", "key": "tab"})).unwrap(); }, |_, d| { go(d, json!({"cmd": "forget"})).unwrap(); }];
+    let ends: [fn(&Fake, &mut Driver<'_, Fake>); 3] = [|f, _| { sleep(Duration::from_millis(400)); f.0.borrow_mut().idle = Some(Duration::ZERO); }, |_, d| { go(d, json!({"cmd": "hand", "kind": "key", "key": "tab"})).unwrap(); }, |_, d| { go(d, json!({"cmd": "forget"})).unwrap(); }];
     for (k, end) in ends.iter().enumerate() { let f = world(); let mut d = on(&f); f.0.borrow_mut().copying = Some("x"); let n = act(&mut d, json!({"kind": "tap", "i": 2})).unwrap()["copied"].clone(); f.0.borrow_mut().copying = None; assert!(own(&mut d, &n).is_ok()); end(&f, &mut d); assert_eq!(own(&mut d, &n), Err("not_yours"), "{k}"); f.0.borrow_mut().idle = None; assert_eq!(own(&mut d, &n), Err("not_yours"), "{k}: for good"); }
     // Somebody uses the mouse during the step itself: nobody knows who copied.
     let f = world(); let mut d = on(&f); d.quiet = Duration::ZERO; { let mut w = f.0.borrow_mut(); w.copying = Some("x"); } let look = go(&mut d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); f.0.borrow_mut().restless = true; let r = act(&mut d, json!({"kind": "tap", "i": 2, "screen": look})).unwrap(); assert!(r["copied"].is_null());
@@ -277,7 +278,7 @@ fn own(d: &mut Driver<Fake>, n: &Value) -> Result<String, &'static str> { go(d, 
     let r = act(&mut d, json!({"kind": "tap", "i": 2})).unwrap(); assert_eq!(own(&mut d, &r["copied"]).unwrap(), "https://x.y");
 }
 #[test] fn a_step_that_pastes_does_so_only_with_what_was_allowed() {
-    let f = world(); let mut d = on(&f); copies(&f, "mine"); let keys = |d: &mut Driver<Fake>, n: Value| act(d, json!({"kind": "keys", "keys": "ctrl+v", "paste": n})); keys(&mut d, json!(1)).unwrap(); let n = f.0.borrow().done.len();
+    let f = world(); let mut d = on(&f); copies(&f, "mine"); let keys = |d: &mut Driver<'_, Fake>, n: Value| act(d, json!({"kind": "keys", "keys": "ctrl+v", "paste": n})); keys(&mut d, json!(1)).unwrap(); let n = f.0.borrow().done.len();
     copies(&f, "SECRET"); assert_eq!(keys(&mut d, json!(1)), Err("not_yours")); assert_eq!(keys(&mut d, json!(0)), Err("not_yours")); f.0.borrow_mut().sick = Some("stamp"); assert_eq!(keys(&mut d, json!(2)), Err("not_yours")); assert_eq!(f.0.borrow().done.len(), n, "nothing was pressed");
 }
 #[test] fn whether_it_is_ours_is_told_without_reading_it() {
@@ -297,16 +298,33 @@ impl Film for Roll { fn end(self: Box<Self>) -> Result<(String, f64, Option<Stri
 }
 
 /// A click pastes what the person copied: into the box, or somewhere else.
-fn pasted(t: &str, edit: bool, change: impl Fn(&mut World)) -> (Fake, Driver<Fake>, Result<Value, &'static str>) { let f = world(); let mut d = on(&f); copies(&f, t); { let mut w = f.0.borrow_mut(); w.nodes[2].value = "Dear Ana ".into(); w.pasting = Some((t.trim_start_matches("secret:").into(), if edit { 2 } else { 4 }, edit)); change(&mut w); } let r = act(&mut d, json!({"kind": "tap", "i": 2})); (f, d, r) }
+fn pasted(t: &str, edit: bool, change: impl Fn(&mut World)) -> (Fake, Driver<'static, Fake>, Result<Value, &'static str>) { let f = world(); let mut d = on(&f); copies(&f, t); { let mut w = f.0.borrow_mut(); w.nodes[2].value = "Dear Ana ".into(); w.pasting = Some((t.trim_start_matches("secret:").into(), if edit { 2 } else { 4 }, edit)); change(&mut w); } let r = act(&mut d, json!({"kind": "tap", "i": 2})); (f, d, r) }
 #[test] fn only_what_this_step_changed_is_taken_back() {
     let undos = |f: &Fake| f.0.borrow().done.iter().filter(|i| matches!(i, Input::Keys(k) if k == "ctrl+z")).count();
     // They copied it from the box where the cursor is, and the step brought it up elsewhere.
     let (f, _, r) = pasted("the PIN is 4711", false, |w| { w.cursor = Some(2); w.nodes[2].value = "the PIN is 4711".into(); }); let r = r.unwrap(); assert!(r["screen"]["theirs"] == true && r["screen"]["undone"].is_null(), "{r}"); assert_eq!((undos(&f), f.0.borrow().nodes[2].value.as_str(), f.0.borrow().wrote.len()), (0, "the PIN is 4711", 0));
     // It could not be taken back in an earlier step. The next steps change nothing, or only what the agent means to.
-    let (f, mut d, _) = pasted("the PIN is 4711", true, |w| { w.cursor = Some(2); w.firm = true; w.nodes[2].role = "TextArea"; }); assert_eq!(undos(&f), 1); let held = f.0.borrow().nodes[2].value.clone(); { let mut w = f.0.borrow_mut(); w.firm = false; w.pasting = None; w.nodes[2].value = held.clone() + " and their own words"; }
+    let (f, mut d, _) = pasted("the PIN is 4711", true, |w| { w.cursor = Some(2); w.firm = true; w.takes = false; w.smooth = true; w.nodes[2].role = "TextArea"; }); assert_eq!(undos(&f), 1); let held = f.0.borrow().nodes[2].value.clone(); { let mut w = f.0.borrow_mut(); w.firm = false; w.takes = true; w.pasting = None; w.nodes[2].value = held.clone() + " and their own words"; }
     for i in [2, 1] { let r = act(&mut d, json!({"kind": "tap", "i": i})).unwrap(); assert!(r["screen"]["theirs"] == true && r["screen"]["undone"].is_null()); } act(&mut d, json!({"kind": "type", "i": 1, "text": "mine"})).unwrap(); assert_eq!((undos(&f), f.0.borrow().nodes[2].value.as_str()), (1, "mine"));
     // Undo went further than the paste: their text comes back, even where that could lose its look.
-    let (f, _, r) = pasted("the PIN is 4711", true, |w| { w.cursor = Some(2); w.far = true; w.nodes[2].role = "TextArea"; }); assert_eq!((r.unwrap()["screen"]["undone"] == true, f.0.borrow().nodes[2].value.as_str()), (true, "Dear Ana "));
+    let (f, _, r) = pasted("the PIN is 4711", true, |w| { w.cursor = Some(2); w.far = true; w.smooth = true; w.nodes[2].role = "TextArea"; }); assert_eq!((r.unwrap()["screen"]["undone"] == true, f.0.borrow().nodes[2].value.as_str()), (true, "Dear Ana "));
+}
+#[test] fn a_long_draft_is_put_back_as_it_was() {
+    let d = "Dear Ana 👍,\r\nthanks for the beans.\n"; let go = |t: &str, spot, change: &dyn Fn(&mut World)| { let (f, _, r) = pasted(t, true, |w| { w.nodes[2].role = "TextArea"; w.nodes[2].value = d.into(); w.cursor = Some(2); w.firm = true; w.spot = spot; change(w); }); let r = r.unwrap(); assert!(!r.to_string().contains("4711"), "{r}"); let w = f.0.borrow(); (r["screen"]["undone"] == true, w.nodes[2].value.clone(), w.wrote.len()) };
+    // Only what came is taken out, so bold words stay: at the end, in the middle, and next to the same letters.
+    for spot in [None, Some((5, 5)), Some((13, 13)), Some((0, 0))] { assert_eq!(go("the PIN is 4711", spot, &|_| {}), (true, d.into(), 0), "{spot:?}"); } assert_eq!(go("D4711D", Some((1, 1)), &|_| {}), (true, d.into(), 0));
+    // It took the place of marked words, or the cursor is elsewhere, or nothing can be marked: then the old text is put in again.
+    assert_eq!(go("the PIN is 4711", Some((5, 8)), &|_| {}), (true, d.into(), 1)); assert_eq!(go("the PIN is 4711", Some((0, 30)), &|_| {}), (true, d.into(), 1)); assert_eq!(go("the PIN is 4711", None, &|w| w.cursor = None), (true, d.into(), 1)); assert_eq!(go("the PIN is 4711", None, &|w| w.smooth = true), (true, d.into(), 1));
+    // The marked words have letters in common with it, or the app writes it another way, or the box is full.
+    for (old, spot, copied, put) in [("Dear Paul", (5, 9), "PIN 4711", "PIN 4711"), ("Dear Bea", (5, 8), "4711 for Ana", "4711 for Ana"), ("Dear Paul", (5, 9), "PIN 4711 is it, Pal", "PIN 4711 is it, Pal"), ("Dear Ana ", (9, 9), "it's \"4711\"", "it’s “4711”"), ("Dear tom", (5, 8), "the PIN is 4711 7", "the PIN is 4711")] {
+        for role in ["TextArea", "TextField"] { let at = |w: &mut World| { w.nodes[2].role = role; w.nodes[2].value = old.into(); w.spot = Some(spot); w.pasting = Some((put.into(), 2, true)); }; assert_eq!(go(&format!("secret:{copied}"), None, &at), (true, old.into(), if spot.0 == spot.1 && role == "TextArea" { 0 } else { 1 }), "{put} over {old}"); }
+    }
+    // The app takes the space away with it, or more than that, which nobody can tell from a person's hand.
+    assert_eq!(go("the PIN is 4711", Some((5, 5)), &|w| w.neat = 1), (true, d.into(), 1)); let (_, _, r) = pasted("the PIN is 4711", true, |w| { w.nodes[2].role = "TextArea"; w.nodes[2].value = d.into(); w.cursor = Some(2); w.spot = Some((5, 5)); w.neat = 3; }); let r = r.unwrap(); assert!(r["screen"]["undone"].is_null() && r["screen"]["lost"] == true, "{r}");
+    // Something else came with it, which may be from the person.
+    let (undone, held, wrote) = go("secret:the PIN is 4711", None, &|w| w.pasting = Some(("the PIN is 4711 and my own words".into(), 2, true))); assert_eq!((undone, wrote, held.ends_with("4711 and my own words")), (false, 0, true));
+    // Then it is said whether words of theirs may be missing.
+    for (spot, lost) in [(None, false), (Some((0, 0)), false), (Some((5, 8)), true), (Some((0, 30)), true)] { let (_, _, r) = pasted("secret:the PIN is 4711", true, |w| { w.nodes[2].role = "TextArea"; w.nodes[2].value = d.into(); w.spot = spot; w.pasting = Some(("the PIN is 4711 and my own words".into(), 2, true)); }); let r = r.unwrap(); assert_eq!((r["screen"]["undone"].is_null(), r["screen"]["lost"] == true), (true, lost), "{spot:?} {r}"); }
 }
 #[test] fn what_comes_late_or_by_hovering_or_before_a_restart_is_hidden_too() {
     let keys = |f: &Fake| f.0.borrow().done.iter().filter(|i| matches!(i, Input::Keys(_))).count();
@@ -314,7 +332,16 @@ fn pasted(t: &str, edit: bool, change: impl Fn(&mut World)) -> (Fake, Driver<Fak
     let (f, mut d, r) = pasted("the PIN is 4711", false, |w| w.pasting = None); assert!(r.unwrap()["screen"]["theirs"].is_null()); let n = go(&mut d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); f.0.borrow_mut().pasting = Some(("the PIN is 4711".into(), 2, true)); f.0.borrow_mut().slow_paste = true;
     let r = act(&mut d, json!({"kind": "scroll", "dir": "down", "screen": n})).unwrap(); assert!(r["screen"]["theirs"] == true && r["screen"]["undone"].is_null() && !r.to_string().contains("4711"), "{r}"); assert_eq!(keys(&f), 0);
     let f = world(); let mut d = on(&f); copies(&f, "the PIN is 4711"); f.0.borrow_mut().pasting = Some(("the PIN is 4711".into(), 4, false)); let r = act(&mut d, json!({"kind": "hover", "i": 2})).unwrap(); assert!(r["screen"]["theirs"] == true && !r.to_string().contains("4711"), "{r}"); assert_eq!(keys(&f), 0);
-    let f = world(); f.0.borrow_mut().nodes[4].name = "the PIN is 4711".into(); copies(&f, "the PIN is 4711"); let mut d = on(&f); assert!(go(&mut d, json!({"cmd": "look"})).unwrap().to_string().contains("4711"), "what they copied it from can be read"); go(&mut d, json!({"cmd": "again"})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(!r.to_string().contains("4711") && r["screen"]["theirs"].is_null(), "{r}");
+    let f = world(); f.0.borrow_mut().nodes[4].name = "the PIN is 4711".into(); copies(&f, "the PIN is 4711"); let mut d = on(&f); assert!(go(&mut d, json!({"cmd": "look"})).unwrap().to_string().contains("4711"), "what they copied it from can be read");
+}
+/// What the driver says of its own is kept as plan6 does, and given to the next one.
+#[test] fn the_next_driver_goes_on_hiding() {
+    let key = "00112233445566778899aabbccddeeff"; let told: Rc<RefCell<Vec<(Value, usize)>>> = Default::default(); let mut all = json!({}); let mut last = Value::Null;
+    let f = world(); copies(&f, "the PIN is 4711"); f.0.borrow_mut().pasting = Some(("the PIN is 4711".into(), 4, false)); let mut d = on(&f); let (to, w) = (told.clone(), f.clone()); d.tell = Box::new(move |v| { to.borrow_mut().push((v, w.0.borrow().done.len())); true }); 
+    assert_eq!(go(&mut d, json!({"cmd": "marks", "key": "x"})).unwrap_err(), "bad_marks"); go(&mut d, json!({"cmd": "marks", "key": key})).unwrap(); let r = act(&mut d, json!({"kind": "tap", "i": 1})).unwrap(); assert!(r["screen"]["theirs"] == true && !r.to_string().contains("4711"), "{r}"); assert_eq!(told.borrow()[0].1, 0, "before the step, not after it"); go(&mut d, json!({"cmd": "forget"})).unwrap();
+    told.borrow_mut().push((json!({"marks": d.guard.save()}), 0)); let late = told.borrow()[0].0.clone(); for (v, _) in told.borrow().iter() { let m = &v["marks"]; for (k, x) in m["new"].as_object().unwrap() { all[k] = x.clone(); } last = json!({"list": m["list"], "new": all}); } assert!(!last.to_string().contains("PIN"));
+    // Its end is known, or only that the step was made; and by now they copied something else.
+    for m in [last, late["marks"].clone()] { copies(&f, "other words"); let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key, "marks": m})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(!r.to_string().contains("4711") && r.to_string().contains("(hidden)") && r["screen"]["theirs"].is_null(), "{r}"); }
 }
 #[test] fn the_app_that_started_us_is_never_read_or_used() {
     let f = world(); f.0.borrow_mut().hosts = vec![3, 7]; let mut d = on(&f); let r = go(&mut d, json!({"cmd": "look", "shot": true})).unwrap(); let s = &r["screen"]; assert_eq!((s["app"].as_str(), s["title"].as_str(), s["elements"].as_array().unwrap().len()), (Some(""), Some(""), 0)); assert!(!s.to_string().contains("Hello") && !s.to_string().contains("w1"));
@@ -326,7 +353,7 @@ fn pasted(t: &str, edit: bool, change: impl Fn(&mut World)) -> (Fake, Driver<Fak
 }
 #[test] fn only_the_nearest_app_above_us_is_the_one_that_started_us() {
     // The browser (7) opened a link that started the app (20), which started us over a shell (3).
-    let app = |w: &mut World| w.wins.push(win(60, 20, [600, 100, 900, 400], "starter")); let front = |f: &Fake, id| f.0.borrow_mut().front = Some(id); let seen = |d: &mut Driver<Fake>| go(d, json!({"cmd": "look"})).unwrap()["screen"]["app"].as_str().unwrap().to_string();
+    let app = |w: &mut World| w.wins.push(win(60, 20, [600, 100, 900, 400], "starter")); let front = |f: &Fake, id| f.0.borrow_mut().front = Some(id); let seen = |d: &mut Driver<'_, Fake>| go(d, json!({"cmd": "look"})).unwrap()["screen"]["app"].as_str().unwrap().to_string();
     let f = world(); { let mut w = f.0.borrow_mut(); w.hosts = vec![3, 20, 7]; app(&mut w); } let mut d = on(&f); assert_eq!(seen(&mut d), "app", "the browser can be used"); front(&f, 60); assert_eq!(seen(&mut d), ""); assert_eq!(act(&mut d, json!({"kind": "open", "app": "app"})).unwrap()["screen"]["app"], "app"); front(&f, 60); assert_eq!(act(&mut d, json!({"kind": "open", "app": "starter"})).unwrap_err(), "no_app");
     // It is minimized or hidden when we look first.
     let f = world(); { let mut w = f.0.borrow_mut(); w.hosts = vec![3, 20, 7]; w.away = vec![20]; } let mut d = on(&f); assert_eq!(seen(&mut d), "app"); { let mut w = f.0.borrow_mut(); w.away.clear(); app(&mut w); } front(&f, 60); assert_eq!(seen(&mut d), "");
@@ -342,14 +369,14 @@ fn pasted(t: &str, edit: bool, change: impl Fn(&mut World)) -> (Fake, Driver<Fak
         let (f, _, r) = pasted(t, edit, |_| {}); let r = r.unwrap(); assert_eq!(r["screen"]["theirs"], true, "{t}"); assert_eq!(r["screen"]["undone"] == true, edit); let s = r.to_string(); assert!(!s.contains("4711") && !s.contains("hunter2") && !s.contains("Ana 7"), "{s}"); assert_eq!(f.0.borrow().nodes[2].value, "Dear Ana ", "taken back");
         assert_eq!(names(&r)[if edit { 0 } else { 2 }], if edit { "Dear Ana " } else { HIDDEN });
     }
-    // Undo does nothing here, so the text is put back; in a long text that could lose its look.
+    // Undo does nothing here, so the text is put back.
     let (f, _, r) = pasted("the PIN is 4711", true, |w| w.firm = true); assert_eq!((r.unwrap()["screen"]["undone"] == true, f.0.borrow().nodes[2].value.as_str()), (true, "Dear Ana "));
-    let (f, mut d, r) = pasted("the PIN is 4711", true, |w| { w.firm = true; w.nodes[2].role = "TextArea"; w.wins[0].title = "the PIN is 4711 - Notes".into(); }); let r = r.unwrap(); assert!(r["screen"]["undone"].is_null() && f.0.borrow().nodes[2].value.contains("4711")); assert!(!r.to_string().contains("4711"));
+    let (f, mut d, r) = pasted("the PIN is 4711", true, |w| { w.firm = true; w.takes = false; w.smooth = true; w.nodes[2].role = "TextArea"; w.wins[0].title = "the PIN is 4711 - Notes".into(); }); let r = r.unwrap(); assert!(r["screen"]["undone"].is_null() && f.0.borrow().nodes[2].value.contains("4711")); assert!(!r.to_string().contains("4711"));
     assert_eq!(HIDDEN, "(hidden)", "an outside agent must not learn what it is"); let l = go(&mut d, json!({"cmd": "look", "shot": true})).unwrap(); assert_eq!((&l["screen"]["title"], l["screen"]["theirs"] == true), (&json!(HIDDEN), true), "until somebody dealt with it"); assert_eq!(go(&mut d, json!({"cmd": "text", "i": 1, "screen": l["screen"]["number"]})), Err("theirs")); go(&mut d, json!({"cmd": "forget"})).unwrap();
     let l = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(!l.to_string().contains("4711") && l["screen"]["theirs"].is_null(), "the next goal does not see it either");
 }
 #[test] fn a_picture_hides_it_too() {
-    let (_, mut d, r) = pasted("the PIN is 4711", false, |_| {}); r.unwrap(); let dark = |d: &mut Driver<Fake>| { let r = go(d, json!({"cmd": "look", "shot": true})).unwrap(); r["shot"].as_str().unwrap().len() };
+    let (_, mut d, r) = pasted("the PIN is 4711", false, |_| {}); r.unwrap(); let dark = |d: &mut Driver<'_, Fake>| { let r = go(d, json!({"cmd": "look", "shot": true})).unwrap(); r["shot"].as_str().unwrap().len() };
     let a = dark(&mut d); let n = d.stamp(); go(&mut d, json!({"cmd": "lend", "number": n})).unwrap(); assert_ne!(a, dark(&mut d), "a black field is gone");
 }
 #[test] fn after_a_yes_it_is_shown_and_no_other_text_is() {
