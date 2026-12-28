@@ -443,9 +443,12 @@ describe('This computer on the Devices page', () => {
       const app = await openScreen();
       await app.emit(hiddenError({ hidden, why: ['wayland'], log: '/x/runs' }));
       expectHidden(alertText());
+      // The engine named no file: nobody knows that one is broken, so nothing is to be deleted.
       await app.emit(hiddenError({ hidden: { folder: '/data/state' } }));
+      expect(alertText()).toContain("Quit Unstuck and open it again. If that doesn't help, install the newest version of Unstuck again.");
+      expect(alertText()).not.toMatch(/delete|damaged/i);
       expect(alertText()).toContain('It is about a file in this folder:/data/state');
-      expect(alertText()).toContain('Make the files there readable for you, or free some disk space. If that doesn');
+      expect(alertText()).toContain('Make the files there readable for you, or free some disk space. Quit Unstuck');
       for (const wrong of [undefined, 7, {}, { folder: 7 }]) {
         await app.emit(hiddenError({ hidden: wrong }));
         expect(alertText()).toContain('What has to stay hidden on this device');
@@ -472,9 +475,14 @@ describe('This computer on the Devices page', () => {
         'What you did not allow stays hidden',
         'also after a restart or an update of Unstuck, and after you removed the phone and added it again',
         '30 days after it was last seen',
-        'Whoever can read this folder may be able to work out parts of what you copied',
+        'nobody can work out from it what you copied',
+        'how long the text is and where it stands',
+        'can guess such names and words',
+        'If the box has changed in the meantime, all of it stays hidden',
+        'Empty the box to end that',
+        'fewer than 8 letters and digits',
         'Only your account on this computer can open it',
-        'Leave it out of your backups',
+        'Leave it out of your backups all the same',
         'computer-use-state',
         '%LOCALAPPDATA%\\sh.unstuck.desktop',
         'What has to stay hidden on this device cannot be read or stored',
@@ -487,6 +495,7 @@ describe('This computer on the Devices page', () => {
     });
 
     it('goes by the words of the engine', () => {
+      expect(readFileSync('../../docs/computer-use.md', 'utf8')).not.toContain('work out parts of what you copied');
       expect(readFileSync('../../computer-use/core/src/marks.rs', 'utf8')).toContain(`const BROKEN: &str = "${HIDDEN}"`);
     });
   });
@@ -630,7 +639,7 @@ const expectHidden = (text: string | null | undefined) => {
   expect(text).toContain('What has to stay hidden on this device cannot be read or stored, so the agent does not look at it.');
   expect(text).toContain(MARKS_FILE);
   expect(text).toContain('Make this file readable for you, or free some disk space.');
-  expect(text).toContain("If that doesn't help, a file there is damaged. First remove from your apps what you copied and did not allow. Then delete all files in its folder and start again");
+  expect(text).toContain("If that doesn't help, a file there is damaged or missing. First remove from your apps what you copied and did not allow. Then delete all files in its folder and start again");
   for (const other of ["can't see or control", 'X11', 'real_error', "can't be reached", 'not connected', 'cable']) expect(text).not.toContain(other);
 };
 const NO_PROGRAM = 'Computer use is not part of this build yet.';

@@ -1091,8 +1091,8 @@ fn keep_running(
     pause: impl Fn(u32) -> Duration,
     emit: impl Fn(&Value),
 ) {
-    let report = |ev: &Value| {
-        let ev = with_reason(without_serial(ev, spawn).into_owned(), spawn);
+    let report = |ev: &Value, said: Option<&str>| {
+        let ev = with_reason(without_serial(ev, spawn).into_owned(), spawn, said);
         let Some(ev) = reports.sort_out(ev) else {
             return;
         };
@@ -1126,7 +1126,8 @@ fn keep_running(
                 }
                 let code = exit.and_then(|e| e.code());
                 if code == Some(WRONG_SETTINGS) {
-                    report(&json!({ "t": "error", "error": "settings", "detail": last_stderr }));
+                    let error = json!({ "t": "error", "error": "settings", "detail": last_stderr });
+                    report(&error, None);
                     return;
                 }
                 let detail = exit_detail(code, exit.and_then(signal), &last_stderr);
@@ -1139,15 +1140,11 @@ fn keep_running(
 }
 
 /// The engine says of an error of the device only that there was one. This goes to the windows of this computer.
-fn with_reason(mut ev: Value, spawn: &CuSpawn) -> Value {
+/// `said`: what it wrote on its error output about a file that is broken.
+fn with_reason(mut ev: Value, spawn: &CuSpawn, said: Option<&str>) -> Value {
     let is_error = ev["t"] == "error" && ev["error"] == "device";
-    let says = match () {
-        () if is_error => ev["detail"].as_str(),
-        () if ev["t"] == "result" && ev["ok"] == false => ev["text"].as_str(),
-        () => None,
-    };
-    if says.is_some_and(|says| says.contains(cu_hidden::BROKEN)) {
-        ev["hidden"] = cu_hidden::reason(&spawn.state);
+    if tells_of_hidden(&ev) {
+        ev["hidden"] = cu_hidden::reason(&spawn.state, said);
     } else if is_error {
         let why = (spawn.blocked)();
         if !why.is_empty() {
@@ -1157,6 +1154,16 @@ fn with_reason(mut ev: Value, spawn: &CuSpawn) -> Value {
         }
     }
     ev
+}
+
+/// Whether the device can't be used, or a goal ended, because what has to stay hidden can't be read or stored.
+fn tells_of_hidden(ev: &Value) -> bool {
+    let says = match () {
+        () if ev["t"] == "error" && ev["error"] == "device" => ev["detail"].as_str(),
+        () if ev["t"] == "result" && ev["ok"] == false => ev["text"].as_str(),
+        () => None,
+    };
+    says.is_some_and(|says| says.contains(cu_hidden::BROKEN))
 }
 
 /// The last words of a program can quote what it was given, such as a header with a key in it.
@@ -1262,11 +1269,23 @@ fn read_until_exit(
     output: &Receiver<Output>,
     last_stderr: &mut String,
     attempt: &mut u32,
-    report: &impl Fn(&Value),
+    report: &impl Fn(&Value, Option<&str>),
 ) -> Option<ExitStatus> {
     let mut parser = JsonLineParser::new();
+    // What it said of a file that is broken, and an error that came before that.
+    let mut said: Option<String> = None;
+    let mut unexplained: Option<Value> = None;
     let mut handle = |out: Output| match out {
-        Output::Stderr(line) => remember_stderr(last_stderr, &line),
+        Output::Stderr(line) => {
+            remember_stderr(last_stderr, &line);
+            let line = String::from_utf8_lossy(&line);
+            if line.contains(cu_hidden::BROKEN) {
+                if let Some(ev) = unexplained.take() {
+                    report(&ev, Some(&line));
+                }
+                said = Some(line.into_owned());
+            }
+        }
         Output::Stdout(bytes) => {
             for parsed in parser.push_bytes(&bytes) {
                 match parsed {
@@ -1274,7 +1293,14 @@ fn read_until_exit(
                         if ev.should_reset_backoff() {
                             *attempt = 0;
                         }
-                        report(&ev.0);
+                        let ev = ev.0;
+                        if ev["t"] == "status" && ev["state"] == "ready" {
+                            (said, unexplained) = (None, None);
+                        }
+                        report(&ev, said.as_deref());
+                        if said.is_none() && ev["t"] == "error" && tells_of_hidden(&ev) {
+                            unexplained = Some(ev);
+                        }
                     }
                     Err(warning) => eprintln!("unstuck-desktop: computer use: {warning}"),
                 }
@@ -1302,7 +1328,7 @@ fn read_until_exit(
         handle(out);
     }
     if let Some(Ok(ev)) = parser.flush() {
-        report(&ev.0);
+        report(&ev.0, None);
     }
     exit
 }
@@ -1474,7 +1500,7 @@ mod tests {
         };
         let detail = format!("{}, so the agent does not look at it", cu_hidden::BROKEN);
         let mut error = device_error(&detail);
-        let told = with_reason(error.clone(), &spawn);
+        let told = with_reason(error.clone(), &spawn, None);
         error["hidden"] = json!({ "folder": state, "file": state.join("key") });
         assert_eq!(
             told, error,
@@ -1483,12 +1509,64 @@ mod tests {
         // A disk that gets full ends a goal with it.
         let mut over =
             json!({ "t": "result", "ok": false, "text": format!("lost the connection: {detail}") });
-        let told = with_reason(over.clone(), &spawn);
+        let told = with_reason(over.clone(), &spawn, None);
         over["hidden"] = error["hidden"].clone();
         assert_eq!(told, over);
         let other = json!({ "t": "result", "ok": false, "text": "lost the connection" });
-        assert_eq!(with_reason(other.clone(), &spawn), other);
+        assert_eq!(with_reason(other.clone(), &spawn, None), other);
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// It says the file only on its error output, which can be heard before or after the error.
+    #[test]
+    fn the_file_that_the_engine_names_beside_the_error_is_shown() {
+        if !has_node() {
+            return;
+        }
+        let state = crate::test_app::state().join("named");
+        let file = state.join("all.marks").to_string_lossy().into_owned();
+        let detail = format!("{}, so x", cu_hidden::BROKEN);
+        let line = json!(format!(
+            "plan6: {}: {file}: it is missing",
+            cu_hidden::BROKEN
+        ));
+        let error = device_error(&detail);
+        let ready = status("ready");
+        let say = |first: &str, then: &str| {
+            format!("{first}; setTimeout(() => {{ {then}; setTimeout(() => process.exit(2), 200); }}, 200)")
+        };
+        let tell = format!("console.error({line})");
+        let fail = format!("console.log(JSON.stringify({error}))");
+        let again = format!("console.log(JSON.stringify({ready})); {fail}");
+        for (script, expected) in [
+            (say(&tell, &fail), vec![Some(&file)]),
+            (say(&fail, &tell), vec![None, Some(&file)]),
+            // It could be used in between, so what was said before is about something else.
+            (say(&tell, &again), vec![None]),
+        ] {
+            let (tx, events) = channel();
+            let spawn = CuSpawn {
+                args: vec!["-e".into(), script.clone()],
+                state: state.clone(),
+                ..stand_in()
+            };
+            let (run, reports) = (Run::default(), CuReports::default());
+            keep_running(
+                &run,
+                &reports,
+                &spawn,
+                |_| Duration::ZERO,
+                |ev| {
+                    let _ = tx.send(ev.clone());
+                },
+            );
+            let named = events.try_iter().filter(|ev| ev["error"] == "device");
+            let named: Vec<_> = named
+                .map(|ev| ev["hidden"]["file"].as_str().map(String::from))
+                .collect();
+            let expected: Vec<_> = expected.into_iter().map(|file| file.cloned()).collect();
+            assert_eq!(named, expected, "{script}");
+        }
     }
 
     #[test]
@@ -1499,7 +1577,7 @@ mod tests {
                 log: log.map(PathBuf::from),
                 ..stand_in()
             };
-            let ev = with_reason(ev.clone(), &spawn);
+            let ev = with_reason(ev.clone(), &spawn, None);
             (ev["why"].clone(), ev["log"].clone())
         };
         let error = device_error("the device reported an error");

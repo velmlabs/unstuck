@@ -929,9 +929,19 @@ function HiddenLost({ says, hidden }: { says: string; hidden: NonNullable<CuStat
       <strong>{asSentence(says.slice(says.indexOf(HIDDEN_LOST)))}</strong>
       {place ? ` It is about ${file ? 'this file' : 'a file in this folder'}:` : null}
       {place ? <code className="error-detail">{place}</code> : null}
-      Make {file ? 'this file' : 'the files there'} readable for you, or free some disk space. If that doesn&apos;t help, a file there is damaged.
-      First remove from your apps what you copied and did not allow. Then delete all files in {file ? 'its' : 'that'} folder and start again: after
-      that, the agent no longer knows what to hide.
+      {file ? (
+        <>
+          Make this file readable for you, or free some disk space. If that doesn&apos;t help, a file there is damaged or missing. First remove from your
+          apps what you copied and did not allow. Then delete all files in its folder and start again: after that, the agent no longer knows what
+          to hide.
+        </>
+      ) : (
+        // It can also be that the engine and the phone driver don't fit together, and then nothing there is broken.
+        <>
+          Make the files there readable for you, or free some disk space. Quit Unstuck and open it again. If that doesn&apos;t help, install the
+          newest version of Unstuck again.
+        </>
+      )}
     </Alert>
   );
 }
