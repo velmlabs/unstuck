@@ -536,6 +536,19 @@ describe('This computer on the Devices page', () => {
     expect(alertText()).toBe(says);
   });
 
+  it('offers a new start only where that can help', async () => {
+    const app = await openScreen();
+    await app.emit(status('offline'));
+    expect(container.textContent).toContain('It can take a moment to start.');
+    const starts = () => [...container.querySelectorAll('button')].some((b) => b.textContent === 'Start it again');
+    await app.emit({ t: 'error', error: 'device', detail: HIDDEN_FILE });
+    expect(container.textContent).not.toContain('It can take a moment to start.');
+    expect(starts()).toBe(true);
+    await app.emit({ t: 'error', error: 'device', detail: OTHER_VERSION });
+    expect(container.textContent).not.toContain('It can take a moment to start.');
+    expect(starts()).toBe(false);
+  });
+
   it('says on Linux that the agent needs X11', async () => {
     const app = await openScreen();
     const alert = async (why: string) => {

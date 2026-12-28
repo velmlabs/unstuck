@@ -539,10 +539,10 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
             {phoneState === 'unauthorized' ? NOT_ALLOWED : 'The phone does not answer. Trying to connect again.'}
           </strong>
         )}
-        {!isLive && !underWay && !isUnplugged ? (
+        {!isLive && !underWay && !isUnplugged && !isOtherVersion(error) ? (
           <div className="between">
             <span className="muted">
-              {isPhone ? 'This phone' : 'Computer use'} is not {status ? 'ready' : 'running'}. It can take a moment to start.
+              {isPhone ? 'This phone' : 'Computer use'} is not {status ? 'ready' : 'running'}.{isHiddenLost(error) ? null : ' It can take a moment to start.'}
             </span>
             {settings ? (
               <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void change(() => api.set(settings))}>
