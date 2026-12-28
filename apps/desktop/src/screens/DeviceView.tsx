@@ -162,7 +162,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
 
   const phoneAnswers = useCallback(() => devicesApi.phoneAnswers(device.id), [devicesApi, device.id]);
   // A copy looks for the phone itself.
-  const phoneState = usePhoneLost(bridge, isPhone && underWay && isLive && isSeen && !inSettings && state.files?.state !== 'copying', phoneAnswers);
+  const phoneState = usePhoneLost(bridge, isPhone && (underWay || isTaken) && isLive && isSeen && !inSettings && state.files?.state !== 'copying', phoneAnswers);
 
   const isIn = isActive && wantsHands;
   /** The picture got the keyboard once. After that the person decides who has it. */
