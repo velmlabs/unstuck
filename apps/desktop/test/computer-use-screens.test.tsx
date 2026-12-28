@@ -498,6 +498,7 @@ describe('This computer on the Devices page', () => {
         'the page says so and how many',
         'Check the screen of the phone',
         'The rest of a text is only lost when you click Give back now',
+        "when the 10 minutes of a takeover without a task, or of the agent's question, are over",
       ])
         expect(guide).toContain(words);
     });
