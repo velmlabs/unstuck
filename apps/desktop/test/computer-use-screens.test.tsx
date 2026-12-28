@@ -2132,7 +2132,10 @@ describe('Taking over a phone', () => {
     const { app, say } = await takeOver();
     await press('a');
     await click('Give back');
-    await wait(2000);
+    // The picture can stand still while letters arrive, as in an app that allows no pictures.
+    await wait(20_000);
+    expect(app.sent.filter((m) => m.t === 'needs_you_answer')).toHaveLength(1);
+    expect(container.textContent).toContain('Your text is still being typed on the phone. If you give back now, the rest of it is lost.');
     app.sent.length = 0;
     await click('Give back now');
     expect(app.sent.filter((m) => m.t !== 'mouse')).toEqual([{ t: 'stop_agent' }]);
@@ -2377,8 +2380,11 @@ describe('Taking over a phone', () => {
     expect(container.textContent).toContain('Your text is still being typed on the phone. The agent goes on once all of it has arrived. A long text can take minutes.');
     for (const label of ['Done now', 'Give back now']) expect(button(label)).toBeUndefined();
     expect(app.sent.some((m) => m.t === 'needs_you_answer')).toBe(false);
-    await say({ t: 'focus', kind: 'text' }, { t: 'focus', kind: 'text' });
+    // Nothing changes on the phone, and the engine is still at it.
+    await wait(20_000);
     expect(app.sent.filter((m) => m.t === 'needs_you_answer')).toEqual([{ t: 'needs_you_answer', id: 'q', outcome: 'done' }]);
+    expect(button('Finishing…')!.disabled).toBe(true);
+    expect(container.textContent).toContain('The agent goes on once all of it has arrived. A long text can take minutes.');
     await say(closed('q'), phoneStatus('agent', { goal: 'share', watching: true }));
     // The engine takes the rest before the answer, and says itself what was lost.
     expect(alertText()).toBeNull();

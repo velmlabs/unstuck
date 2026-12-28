@@ -91,7 +91,7 @@ export interface CuState {
   resuming: 'resume' | 'give back' | null;
   /** The id of the takeover that ends with Done once what the person typed has arrived. */
   answering: string | null;
-  /** One of the two waits for what the person typed, and has for a moment. */
+  /** One of the two waits for what the person typed, and has for a moment. With `answering` until the takeover has ended. */
   stillTyping: boolean;
   /** The pause of the goal came from taking over, not from Pause. */
   pausedByTakeover: boolean;
@@ -359,7 +359,7 @@ export interface CuBridge {
   /** Once the input has arrived. Whatever needs the pause again calls it off. */
   resume(how?: 'resume' | 'give back'): Promise<void>;
   /** Ends the wait of `resume` or `answer` for what was typed. The rest of it is lost, but not after a question of the agent. */
-  giveBackNow(): void;
+  giveBackNow(): Promise<void>;
   /** Gives the person the device: at once without a goal, else by pausing it. Not again while that is under way. */
   takeOver(): Promise<void>;
   /** What the person does on the live picture, in order. Never fails: what was typed must not get into a message about it. */
@@ -441,6 +441,8 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   let isTyping = false;
   /** A pause was ended without knowing that. An engine that knows what was lost says so before the takeover ends. */
   let isUnsure = false;
+  /** The person gives the device back without a goal, whatever was typed. */
+  let isDropping = false;
   /** Somebody waits until the device has done all input. */
   let waitingForInput: { heard(event: CuEvent): void; end(isDone: boolean): void } | null = null;
   /** A resume that waits for the input. */
@@ -512,7 +514,8 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
 
   function stopAnswering(): void {
     if (state.answering === null) return;
-    setState({ ...state, answering: null });
+    setState({ ...state, answering: null, stillTyping: false });
+    isDropping = false;
     waitingForInput?.end(false);
   }
 
@@ -551,7 +554,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
           clearTimeout(quiet);
           clearTimeout(moment);
           waitingForInput = null;
-          if (state.stillTyping) setState({ ...state, stillTyping: false });
+          if (state.stillTyping && state.answering === null) setState({ ...state, stillTyping: false });
           if (watchingInput) {
             watchingInput = false;
             sayWatchAgain();
@@ -612,14 +615,26 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
   async function doneOnceTyped(id: string): Promise<void> {
     if (state.answering !== null) return;
     setState({ ...state, answering: id });
-    const isDone = await inputDone();
-    if (state.answering !== id) return;
-    // The engine takes Done after all input from before, and says itself what was lost. Only a stop drops the rest, and
-    // that would end a goal too.
-    const drops = !isDone && !hasGoal();
-    isUnsure = drops;
+    await inputDone();
+    if (state.answering !== id || isDropping) return;
     try {
-      await transport.send(drops ? { t: 'stop_agent' } : { t: 'needs_you_answer', id, outcome: 'done' });
+      // The engine takes it after all input from before, and says itself what was lost.
+      await transport.send({ t: 'needs_you_answer', id, outcome: 'done' });
+      isTyping = false;
+    } catch (e) {
+      stopAnswering();
+      throw e;
+    }
+  }
+
+  async function giveBackNow(): Promise<void> {
+    // Only a stop drops what waits in the engine, also after Done, and that would end a goal too.
+    if (state.answering === null || hasGoal()) return waitingForInput?.end(false);
+    if (isDropping) return;
+    isDropping = isUnsure = true;
+    waitingForInput?.end(false);
+    try {
+      await transport.send({ t: 'stop_agent' });
       isTyping = false;
     } catch (e) {
       isUnsure = false;
@@ -773,7 +788,7 @@ export function createCuBridge(transport: CuTransport, { controlsPicture = true,
     stopCopy: () => transport.send({ t: 'stop_copy' }),
     pause: () => pause(false),
     resume,
-    giveBackNow: () => waitingForInput?.end(false),
+    giveBackNow,
 
     askApps: () => ask('appsAsked', 'apps'),
     takeOver,

@@ -613,7 +613,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
               {mustArrive ? 'The agent goes on once all of it has arrived. A long text can take minutes.' : 'If you give back now, the rest of it is lost.'}
             </span>
             {mustArrive ? null : (
-              <button type="button" className="btn btn-sm" onClick={bridge.giveBackNow}>
+              <button type="button" className="btn btn-sm" onClick={() => void send(bridge.giveBackNow)}>
                 Give back now
               </button>
             )}
