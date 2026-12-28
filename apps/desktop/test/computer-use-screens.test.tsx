@@ -473,13 +473,14 @@ describe('This computer on the Devices page', () => {
       const guide = readFileSync('../../docs/computer-use.md', 'utf8').replaceAll(/[*`]/g, '');
       for (const words of [
         'What you did not allow stays hidden',
-        'also after a restart or an update of Unstuck, and after you removed the phone and added it again',
+        'In a text box that also holds after a restart or an update of Unstuck, and after you removed the phone and added it again',
         '30 days after it was last seen',
         'nobody can work out from it what you copied',
         'how long the text is and where it stands',
         'can guess such names and words',
         'If the box has changed in the meantime, all of it stays hidden',
-        'Empty the box to end that',
+        'on the same page or in the same chat',
+        'Text that stood anywhere else on a screen can come up again',
         'fewer than 8 letters and digits',
         'Only your account on this computer can open it',
         'Leave it out of your backups all the same',
