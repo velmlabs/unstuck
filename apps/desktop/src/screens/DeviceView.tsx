@@ -110,7 +110,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
   const isReady = status?.state === 'ready';
   const isLive = status !== null && status.state !== 'offline';
   // The engine of a phone that is only unplugged goes on looking for it.
-  const isUnplugged = isPhone && status?.state === 'offline' && !underWay && (!error || (error.error === 'device' && !isHiddenLost(error)));
+  const isUnplugged = isPhone && status?.state === 'offline' && !underWay && (!error || (error.error === 'device' && !isHiddenLost(error) && !isOtherVersion(error)));
   const canWrite = !underWay && !busy && Boolean(settings?.apps.length);
   const isPaused = Boolean(status?.paused);
   const isTaken = isLive && status.takeover;
@@ -917,14 +917,18 @@ interface CuErrorProps {
   onOpenSettings?: () => void;
 }
 
-/** The engine has no code for it, only this sentence (computer-use/core/src/told.rs). */
-const isNotAllowed = (error: CuState['error']) =>
-  error?.error === 'device' && error.detail.includes('the phone has not allowed this computer yet; its owner has to accept that on the phone');
+/** The engine has no codes for these, only sentences (computer-use/core/src/told.rs and marks.rs). */
+const saysOfDevice = (error: CuState['error'], words: string) => error?.error === 'device' && error.detail.includes(words);
+
+const isNotAllowed = (error: CuState['error']) => saysOfDevice(error, 'the phone has not allowed this computer yet; its owner has to accept that on the phone');
 const NOT_ALLOWED = 'This phone has not allowed this computer yet. Unlock the phone and tap Allow on it.';
 
-/** In its own words, as for `isNotAllowed` (computer-use/core/src/marks.rs). */
 const HIDDEN_LOST = 'what has to stay hidden on this device cannot be read or stored';
-const isHiddenLost = (error: CuState['error']) => error?.error === 'device' && error.detail.includes(HIDDEN_LOST);
+const isHiddenLost = (error: CuState['error']) => saysOfDevice(error, HIDDEN_LOST);
+
+/** Its parts came from two versions of Unstuck, such as when an update was put in while it ran. Nothing is broken or lost. */
+const isOtherVersion = (error: CuState['error']) => saysOfDevice(error, 'the driver on the device is of another version than plan6');
+const UPDATE = "Quit Unstuck and open it again. If that doesn't help, install the newest version of Unstuck again.";
 
 function HiddenLost({ says, hidden }: { says: string; hidden: NonNullable<CuState['error']>['hidden'] }) {
   const file = hidden?.file;
@@ -941,10 +945,9 @@ function HiddenLost({ says, hidden }: { says: string; hidden: NonNullable<CuStat
           to hide.
         </>
       ) : (
-        // It can also be that the engine and the phone driver don't fit together, and then nothing there is broken.
+        // Nobody knows that a file is broken: it can also be the folder, or that the driver doesn't take what the engine kept.
         <>
-          You must be able to read and change this folder and the files in it, and there must be free disk space. Quit Unstuck and open it again. If that doesn&apos;t help, install the
-          newest version of Unstuck again.
+          You must be able to read and change this folder and the files in it, and there must be free disk space. {UPDATE}
         </>
       )}
     </Alert>
@@ -960,6 +963,13 @@ const NO_X11: Record<string, string> = {
 
 function CuError({ error, phone, onOpenSettings }: CuErrorProps) {
   if (isHiddenLost(error)) return <HiddenLost says={error.detail} hidden={error.hidden} />;
+  if (isOtherVersion(error)) {
+    return (
+      <Alert>
+        <strong>A part of Unstuck is of another version, so the agent can&apos;t use this {phone ? 'phone' : 'computer'}.</strong> {UPDATE}
+      </Alert>
+    );
+  }
   let message: ReactNode;
   const why = error.why ?? [];
   const missing = why.flatMap((name) => MAC_PERMISSIONS[name] ?? []);

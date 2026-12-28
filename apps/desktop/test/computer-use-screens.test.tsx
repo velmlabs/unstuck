@@ -444,7 +444,7 @@ describe('This computer on the Devices page', () => {
       await app.emit(hiddenError({ hidden, why: ['wayland'], log: '/x/runs' }));
       expectHidden(alertText());
       // The engine named no file: nobody knows that one is broken, so nothing is to be deleted.
-      await app.emit(hiddenError({ hidden: { folder: '/data/state' } }));
+      await app.emit(hiddenError({ detail: HIDDEN, hidden: { folder: '/data/state' } }));
       expect(alertText()).toContain("Quit Unstuck and open it again. If that doesn't help, install the newest version of Unstuck again.");
       expect(alertText()).not.toMatch(/delete|damaged/i);
       expect(alertText()).toContain('It is about a file in this folder:/data/state');
@@ -457,17 +457,17 @@ describe('This computer on the Devices page', () => {
 
     it('says the same when a goal ended with it, once', async () => {
       const app = await openScreen();
-      const over = result({ ok: false, confirmed: false, text: `lost the connection: ${HIDDEN}` });
+      const over = result({ ok: false, confirmed: false, text: `lost the connection: ${HIDDEN_FILE}` });
       const shown = () => container.querySelector('[data-testid="cu-result"]')!.textContent;
       await app.emit({ ...over, hidden } as unknown as CuEvent);
-      expect(shown()).toContain(`lost the connection: ${HIDDEN}`);
+      expect(shown()).toContain(`lost the connection: ${HIDDEN_FILE}`);
       expectHidden(alertText());
       await app.emit(hiddenError({ hidden }));
       expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
       // Over when the device can be used again, and not back when it is lost for another reason.
       await app.emit({ ...status('ready') } as CuEvent);
       expect(alertText()).toBeNull();
-      expect(shown()).toContain(`lost the connection: ${HIDDEN}`);
+      expect(shown()).toContain(`lost the connection: ${HIDDEN_FILE}`);
       await app.emit({ ...status('offline') } as CuEvent);
       expect(alertText()).toBeNull();
     });
@@ -506,7 +506,24 @@ describe('This computer on the Devices page', () => {
     it('goes by the words of the engine', () => {
       expect(readFileSync('../../docs/computer-use.md', 'utf8')).not.toContain('work out parts of what you copied');
       expect(readFileSync('../../computer-use/core/src/marks.rs', 'utf8')).toContain(`const BROKEN: &str = "${HIDDEN}"`);
+      expect(readFileSync('../../computer-use/core/src/told.rs', 'utf8')).toContain(`const LIST: &str = "${HIDDEN_FILE}"`);
     });
+  });
+
+  it('says that Unstuck needs an update when its parts do not fit together, and nothing of deleting', async () => {
+    expect(readFileSync('../../computer-use/core/src/told.rs', 'utf8')).toContain(`"${OTHER_VERSION}"`);
+    const app = await openScreen();
+    const says = `A part of Unstuck is of another version, so the agent can't use this computer. ${UPDATE}`;
+    for (const more of [{}, { log: '/x/runs' }, { why: ['wayland'] }]) {
+      await app.emit({ t: 'error', error: 'device', detail: OTHER_VERSION, ...more } as CuEvent);
+      expect(alertText()).toBe(says);
+    }
+    await app.emit({ ...status('ready') } as CuEvent);
+    expect(alertText()).toBeNull();
+    // When a goal ends with it, the engine says it again after the result (`gone` in computer-use/core/src/host.rs).
+    await app.emit(result({ ok: false, confirmed: false, text: `lost the connection: ${OTHER_VERSION}` }));
+    await app.emit({ t: 'error', error: 'device', detail: OTHER_VERSION });
+    expect(alertText()).toBe(says);
   });
 
   it('says on Linux that the agent needs X11', async () => {
@@ -641,16 +658,21 @@ const box = (label: string) =>
 const tick = (label: string) => act(async () => box(label)!.click());
 const alertText = () => container.querySelector('[role="alert"]')?.textContent ?? null;
 const HIDDEN = 'what has to stay hidden on this device cannot be read or stored, so the agent does not look at it';
-const MARKS_FILE = '/data <b>/computer-use-state/a';
+/** With the file, for which the engine never says the folder. */
+const HIDDEN_FILE = `${HIDDEN}: the file all.marks is damaged, missing or cannot be written`;
+const MARKS_FILE = '/data <b>/computer-use-state/all.marks';
 const hidden = { folder: '/data <b>/computer-use-state', file: MARKS_FILE };
-const hiddenError = (more: object) => ({ t: 'error', error: 'device', detail: HIDDEN, ...more }) as CuEvent;
+const hiddenError = (more: object) => ({ t: 'error', error: 'device', detail: HIDDEN_FILE, ...more }) as CuEvent;
 const expectHidden = (text: string | null | undefined) => {
-  expect(text).toContain('What has to stay hidden on this device cannot be read or stored, so the agent does not look at it.');
+  expect(text).toContain('What has to stay hidden on this device cannot be read or stored, so the agent does not look at it: the file all.marks is damaged, missing or cannot be written. It is about this file:');
   expect(text).toContain(MARKS_FILE);
   expect(text).toContain('You must be able to read and change this file and its folder, and there must be free disk space.');
   expect(text).toContain("If that doesn't help, a file there is damaged or missing. First remove from your apps what you copied and did not allow. Then delete all files in its folder and start again");
   for (const other of ["can't see or control", 'X11', 'real_error', "can't be reached", 'not connected', 'cable']) expect(text).not.toContain(other);
 };
+/** What the engine says of a driver that does not fit it. */
+const OTHER_VERSION = 'the driver on the device is of another version than plan6';
+const UPDATE = "Quit Unstuck and open it again. If that doesn't help, install the newest version of Unstuck again.";
 const NO_PROGRAM = 'Computer use is not part of this build yet.';
 const PRIVACY =
   'Text and pictures of your screen, and copied text when a goal needs it, are sent to the model services shown in Settings: Cloudflare and TypeSafe by default.';
@@ -2341,6 +2363,24 @@ describe('Taking over a phone', () => {
     expect(container.textContent).not.toContain('This phone is not connected');
     await say(phoneStatus('agent', { goal: 'share' }), hiddenError({ hidden }));
     expectHidden(alertText());
+  });
+
+  it('says on the page of a phone that Unstuck needs an update', async () => {
+    const { say } = await openPhone();
+    const says = `A part of Unstuck is of another version, so the agent can't use this phone. ${UPDATE}`;
+    await say({ t: 'error', error: 'device', detail: OTHER_VERSION }, phoneStatus('offline'));
+    expect(alertText()).toBe(says);
+    expect(container.textContent).not.toMatch(/not connected|cable|plan6/);
+    await say(phoneStatus('agent', { goal: 'share' }), { t: 'error', error: 'device', detail: `lost the connection: ${OTHER_VERSION}` });
+    expect(alertText()).toBe(says);
+  });
+
+  it('keeps the lines apart when it says why a goal got stuck', async () => {
+    const { say } = await openPhone();
+    await say(result({ ok: false, confirmed: false, text: 'the agent is stuck: Nothing on this screen matches "Swap".\nNOTE: the screen changed' }));
+    const text = container.querySelector('[data-testid="cu-result"] .cu-text')!;
+    expect(text.textContent).toBe('the agent is stuck: Nothing on this screen matches "Swap".\nNOTE: the screen changed');
+    expect(readFileSync('src/styles.css', 'utf8')).toMatch(/\.device-result \.cu-text \{\s*white-space: pre-line;/);
   });
 
   it('says what was lost in the words of the engine, also when it was no letter', async () => {

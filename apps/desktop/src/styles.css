@@ -1128,6 +1128,11 @@ body {
   overflow-wrap: anywhere;
 }
 
+/* Why a goal ended can be several lines. */
+.device-result .cu-text {
+  white-space: pre-line;
+}
+
 .started-by {
   gap: 0.3em;
   align-self: flex-start;
