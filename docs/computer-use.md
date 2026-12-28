@@ -12,6 +12,7 @@ It is all on one page: **Devices**. **This computer** is the first device; the o
 - **Windows** 10 or 11: nothing to allow.
 - **Linux:** only with X11, not with Wayland. Unstuck says so when it finds no X11. There is no Linux installer; build it yourself.
 - **"The agent can't see or control this computer":** Unstuck says what is missing when it knows. Otherwise the reason is in the log, in the folder that Unstuck names there: `~/Library/Application Support/sh.unstuck.desktop/computer-use/runs` on macOS, `%APPDATA%\sh.unstuck.desktop\computer-use\runs` on Windows, `~/.local/share/sh.unstuck.desktop/computer-use/runs` on Linux. Open the newest file that has a number as its name, and look for `real_error`. The log also holds your goals and what was on the screen, so don't send all of it to anyone.
+- **"What has to stay hidden on this device cannot be read or stored":** the agent doesn't use the device then, because it could see something that [you didn't allow](#what-stays-hidden). The page names the file or its folder. Make it readable for you, or free some disk space. **Damaged** means that there is something in the file that Unstuck can't make sense of, or that the file `key` is gone; then nobody can tell any more what has to be hidden. In that case, first remove from your apps what you copied and did not allow. Then delete `key` and all files that end in `.marks` in that folder, and start again.
 
 ## Add a phone
 
@@ -53,7 +54,7 @@ Click **Take over** to use the phone with your mouse and keyboard. If the agent 
 
 - Press **Escape** twice to leave the picture with your keyboard. Once is **Back** on the phone.
 - **Copy and paste:** Ctrl+C and Ctrl+X (Cmd on a Mac) copy and cut on the phone. Ctrl+V or Cmd+V pastes what you copied on this computer, not what you copied on the phone.
-- Click **Give back** when you are done. If the agent was at work, it goes on. Unstuck first waits until what you typed has arrived. A long text can take minutes in some apps; the page says that it is still being typed, and **Give back now** ends that, but the rest of the text is lost. If nothing changes on the phone for 15 seconds, Unstuck gives it back without waiting any longer, and the page tells you to check the text.
+- Click **Give back** when you are done. If the agent was at work, it goes on. Unstuck first waits until what you typed has arrived. A long text can take minutes in some apps; the page says that it is still being typed, and **Give back now** ends that. If the agent was at work, the rest of the text is then lost; otherwise it still arrives first. If nothing changes on the phone for 15 seconds, Unstuck gives it back without waiting any longer, and the page can tell you: "Check the screen of the phone." When letters, keys or taps were lost, such as when the connection broke, the page says so and how many it may be.
 - If you leave the page while you have the phone during a task, the agent stays paused until you come back and click **Resume**.
 - Without a task under way, a takeover ends by itself after 10 minutes. After you take over during a task, the agent waits until you give the phone back.
 
@@ -184,7 +185,7 @@ All of them start with `unstuck desktop`.
 
 ## Remove a phone
 
-Choose the phone, open **Settings** and click **Remove this phone**. A task that is under way ends, and the phone's activity, its pictures and what you always allowed there are deleted on this computer. Your apps and data on the phone stay, and so do [files that were copied](#turn-it-off-and-remove-the-copies), on both sides. Then turn off USB debugging on the phone.
+Choose the phone, open **Settings** and click **Remove this phone**. A task that is under way ends, and the phone's activity, its pictures and what you always allowed there are deleted on this computer. [What stays hidden](#what-stays-hidden) there is kept. Your apps and data on the phone stay, and so do [files that were copied](#turn-it-off-and-remove-the-copies), on both sides. Then turn off USB debugging on the phone.
 
 ## What leaves this computer
 
@@ -203,6 +204,14 @@ All of this can include names, messages and anything else that is on the screen.
 **Nothing of this goes to Unstuck:** no goal, text, picture or sound, and no question of the agent or your answer. When [an agent of yours](#let-your-agent-use-this-computer) starts a goal, the goal, its progress and its result travel between that agent and this computer, encrypted with the device key. Unstuck Cloud can't read them. It keeps a record of each goal (which computer, when it began and ended, and whether the free allowance or a credit paid for it) and of the connection (its API key, its times and how much data went through). Questions show on this computer only, not as an alert on your phone.
 
 These stay on this computer: the live picture, and the logs and pictures of questions, until you click **Delete logs and pictures** in the device's settings. What you [always allowed](#allow-something-for-good) stays there too, with the texts that were saved or sent that way, until you remove it and then delete the logs again. The agent keeps no notes about you or your apps from one goal to the next.
+
+### What stays hidden
+
+**What you did not allow stays hidden.** When a step brought up something that you had copied, the agent doesn't get to see it. If you then answer no, or if an agent's goal did it, which never gets such a text, it stays hidden from the agent in that app, also after a restart or an update of Unstuck, and after you removed the phone and added it again. A phone that was reset to factory settings is a new one.
+
+- **Until when:** until the text box where it was is shown again without it. When Unstuck can't see that, for example because the text was scrolled away, it ends 30 days after it was last seen.
+- **The same text** is hidden everywhere in that app until then, also where you wrote it yourself.
+- **What is stored:** hashes of the text and the secret key they were made with, never the text itself. They are in the folder `computer-use-state`, which is on this computer in `~/Library/Application Support/sh.unstuck.desktop` on macOS, `%APPDATA%\sh.unstuck.desktop` on Windows and `~/.local/share/sh.unstuck.desktop` on Linux. **Delete logs and pictures** and removing a phone leave it there. If you delete it yourself, the agent can see what was hidden.
 
 ## What it can't do
 

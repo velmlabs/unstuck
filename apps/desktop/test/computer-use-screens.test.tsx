@@ -452,6 +452,24 @@ describe('This computer on the Devices page', () => {
       }
     });
 
+    it('is in the guide', () => {
+      const guide = readFileSync('../../docs/computer-use.md', 'utf8').replaceAll(/[*`]/g, '');
+      for (const words of [
+        'What you did not allow stays hidden',
+        'also after a restart or an update of Unstuck, and after you removed the phone and added it again',
+        '30 days after it was last seen',
+        'never the text itself',
+        'computer-use-state',
+        '%APPDATA%\\sh.unstuck.desktop',
+        'What has to stay hidden on this device cannot be read or stored',
+        'first remove from your apps what you copied and did not allow',
+        'Damaged means',
+        'the page says so and how many',
+        'Check the screen of the phone',
+      ])
+        expect(guide).toContain(words);
+    });
+
     it('goes by the words of the engine', () => {
       expect(readFileSync('../../computer-use/core/src/marks.rs', 'utf8')).toContain(`const BROKEN: &str = "${HIDDEN}"`);
     });
