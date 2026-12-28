@@ -1571,12 +1571,15 @@ describe('Devices page', () => {
     it('says so as soon as adb does, with Stop, and is as before when the phone answers', async () => {
       const { asked, say } = await atWork();
       asked.mockResolvedValue('offline');
+      await loaded();
       await wait(7900);
       expect(asked).not.toHaveBeenCalled();
+      expect(liveBadge()).toBe('Live');
       await wait(200);
       expect(asked.mock.calls).toEqual([['phone-a']]);
       expect(isLost()).toBe(true);
       expect(button('Stop')!.disabled).toBe(false);
+      expect(liveBadge()).toBe('Last picture');
       await wait(3000);
       expect(asked).toHaveBeenCalledTimes(2);
       expect(isLost()).toBe(true);
@@ -2137,6 +2140,26 @@ describe('Taking over a phone', () => {
     expect(alertText()).toContain('Up to 1800 letters were not typed.');
     expect(container.textContent).not.toContain('still being typed');
     expect(button('Take over')!.disabled).toBe(false);
+  });
+
+  it('says that the phone is gone without a goal as soon as during one, and does not call its picture live', async () => {
+    const { app, say, draw } = await takeOver();
+    const lost = () => container.textContent!.includes('The phone does not answer. Trying to connect again.');
+    app.devices.api.phoneAnswers.mockResolvedValue('offline');
+    await draw(3);
+    expect(liveBadge()).toBe('Live');
+    await wait(7900);
+    expect(lost()).toBe(false);
+    await wait(200);
+    expect(lost()).toBe(true);
+    expect(liveBadge()).toBe('Last picture');
+    await draw(4);
+    expect(lost()).toBe(false);
+    expect(liveBadge()).toBe('Live');
+    await wait(8000);
+    expect(lost()).toBe(true);
+    await say(closed('mine', 'cancelled'), phoneStatus('offline'));
+    expect(lost()).toBe(false);
   });
 
   it('gives the keyboard to the picture also when a click does not focus a button, but not away from a goal', async () => {

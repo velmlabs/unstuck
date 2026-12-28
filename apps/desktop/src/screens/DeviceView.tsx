@@ -401,6 +401,8 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
     );
   }
 
+  // Known sooner than the picture gets too old.
+  const shownBadge = badge && phoneState !== 'ready' ? 'Last picture' : badge;
   let screenTitle: ReactNode = null;
   let screen: ReactNode = null;
   if (isPhone) {
@@ -654,7 +656,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
       {screenTitle ? (
         <div className="device-view-bar">
           {screenTitle}
-          {badge ? <span className={badge === 'Live' ? 'live-badge' : 'live-badge live-badge-old'}>{badge}</span> : null}
+          {shownBadge ? <span className={shownBadge === 'Live' ? 'live-badge' : 'live-badge live-badge-old'}>{shownBadge}</span> : null}
         </div>
       ) : null}
       {screen ? <div className="device-view-screen">{screen}</div> : null}

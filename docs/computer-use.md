@@ -41,7 +41,7 @@ With USB debugging on, every computer you allowed can control the phone. Turn it
 Choose a phone to see its screen. For this computer, turn on **Show live picture**.
 
 - **Live:** the picture is new. The next one comes soon after something changes on the screen, also while the agent thinks.
-- **Last picture:** the agent is at work and no new picture has come for 15 seconds, so what you see can be old.
+- **Last picture:** the agent is at work and no new picture has come for 15 seconds, or the phone does not answer, so what you see can be old.
 - **Waiting for the picture…** or **Not connected** over the picture: it is old. It comes back by itself when the phone does. After you unplug a phone it can take up to about 45 seconds until this shows.
 
 Pictures are only made while you look: not when you are on another page or the window is hidden.
