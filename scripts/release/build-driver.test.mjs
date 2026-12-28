@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { parse } from 'yaml';
 import { buildDriver, findBash, isDriver } from './build-driver.mjs';
+import { sourceOf } from './computer-use-source.mjs';
 
 const root = path.resolve(import.meta.dirname, '../..');
 const made = [];
@@ -23,7 +24,7 @@ function driver(body) {
 const makes = (text) => `printf '${text}' > bin/driver.jar`;
 const GOOD = makes('PK\\003\\004 classes.dex');
 const runs = () => fs.readFileSync(path.join(dir, 'runs'), 'utf8').split('\n').length - 1;
-const build = (more) => buildDriver({ dir, out, javac: 'true', log: () => {}, ...more });
+const build = (more) => buildDriver({ dir, out, source: 'one', javac: 'true', log: () => {}, ...more });
 
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'build driver-'));
@@ -38,15 +39,16 @@ describe('buildDriver', () => {
     expect(fs.readFileSync(out, 'latin1')).toBe(JAR);
   });
 
-  it('builds again only when a source is newer', () => {
+  it('builds again when it was made from something else, however old those files are', () => {
     driver(GOOD);
     build();
     build();
     expect(runs()).toBe(1);
-    const later = new Date(Date.now() + 5000);
-    fs.utimesSync(path.join(dir, 'src/plan6/Driver.java'), later, later);
-    build();
+    expect(fs.readFileSync(`${out}.source`, 'utf8')).toBe('one');
+    fs.utimesSync(path.join(dir, 'src/plan6/Driver.java'), new Date(0), new Date(0));
+    build({ source: 'two' });
     expect(runs()).toBe(2);
+    expect(fs.readFileSync(`${out}.source`, 'utf8')).toBe('two');
   });
 
   it('says what to install when there is no JDK', () => {
@@ -60,8 +62,9 @@ describe('buildDriver', () => {
     driver('exit 3');
     fs.mkdirSync(path.dirname(out), { recursive: true });
     fs.writeFileSync(out, JAR);
+    fs.writeFileSync(`${out}.source`, 'one');
     expect(() => build()).toThrow(/build\.sh failed/);
-    expect(fs.existsSync(out)).toBe(false);
+    expect(fs.existsSync(out) || fs.existsSync(`${out}.source`)).toBe(false);
   });
 
   it('takes the bash of Git on Windows, and says so when there is none', () => {
@@ -106,6 +109,35 @@ it('runs from the command line', () => {
   expect(() => execFileSync(process.execPath, [cli], { stdio: 'pipe' })).toThrow(/usage/);
 });
 
+describe('sourceOf', () => {
+  const put = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true });
+    fs.writeFileSync(path.join(dir, file), text);
+  };
+
+  it('changes with everything that the engine and the driver are built from, and with nothing else', () => {
+    const files = ['Cargo.lock', 'core/src/run/pick.rs', 'desktop/driver/src/guard.rs', 'android/driver/src/plan6/Guard.java', 'android/driver/build.sh'];
+    for (const file of files) put(file, 'a\nb\n');
+    const seen = new Set([sourceOf(dir)]);
+    for (const file of files) seen.add((put(file, 'other'), sourceOf(dir)));
+    expect(seen.size).toBe(files.length + 1);
+    const now = sourceOf(dir);
+    for (const file of ['README.md', 'android/driver/bin/driver.jar', 'target/x', 'android/driver/lib/r8.jar']) put(file, 'x');
+    expect(sourceOf(dir)).toBe(now);
+    fs.renameSync(path.join(dir, 'core/src/run/pick.rs'), path.join(dir, 'core/src/run/other.rs'));
+    expect(sourceOf(dir)).not.toBe(now);
+  });
+
+  it('is the same on Windows, where lines can end in another way', () => {
+    put('core/src/a.rs', 'a\nb\n');
+    const before = sourceOf(dir);
+    put('core/src/a.rs', 'a\r\nb\r\n');
+    expect(sourceOf(dir)).toBe(before);
+  });
+
+  it('is of the engine in this repository', () => expect(sourceOf()).toMatch(/^[\da-f]{64}$/));
+});
+
 describe('the desktop release', () => {
   const { jobs } = parse(fs.readFileSync(path.join(root, '.github/workflows/desktop.yml'), 'utf8'));
   const at = (job, text) => jobs[job].steps.findIndex((s) => `${s.name} ${s.uses} ${s.run}`.includes(text));
@@ -114,6 +146,8 @@ describe('the desktop release', () => {
     expect(at('engines', 'build-driver.mjs release/engines/driver.jar')).toBeGreaterThan(0);
     expect(at('engines', 'build-driver.mjs')).toBeLessThan(at('engines', 'upload-artifact'));
     const staged = at('build', 'cp release/engines/driver.jar apps/desktop/src-tauri/binaries/driver.jar');
+    // The app is not built when this is not what its engine was built from (src-tauri/build_source.rs).
+    expect(at('build', 'cp release/engines/driver.jar.source apps/desktop/src-tauri/binaries/driver.jar.source')).toBe(staged);
     expect(staged).toBeGreaterThan(at('build', 'download-artifact'));
     expect(staged).toBeLessThan(at('build', 'exec tauri build'));
   });

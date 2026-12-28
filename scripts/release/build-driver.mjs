@@ -7,6 +7,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { sourceOf } from './computer-use-source.mjs';
 
 const DRIVER_DIR = path.resolve(import.meta.dirname, '../../computer-use/android/driver');
 
@@ -30,14 +31,14 @@ export function findBash(platform = process.platform, gitPath = () => execFileSy
   throw new Error('The phone driver (driver.jar) needs the bash of Git for Windows to build. Install it from https://gitforwindows.org.');
 }
 
-/** Builds the driver, unless the one from last time is newer than its sources, and copies it to `out`. No older one stays there when it fails. */
-export function buildDriver({ out, dir = DRIVER_DIR, javac = 'javac', bash = findBash, log = console.log }) {
-  fs.rmSync(out, { force: true });
+/** Builds the driver, unless the one from last time was made from the same `source`, and copies it to `out`. No older one stays there when it fails. */
+export function buildDriver({ out, dir = DRIVER_DIR, source = sourceOf(), javac = 'javac', bash = findBash, log = console.log }) {
+  for (const file of [out, `${out}.source`]) fs.rmSync(file, { force: true });
   const jar = path.join(dir, 'bin', 'driver.jar');
   const script = path.join(dir, 'build.sh');
-  const sources = fs.readdirSync(path.join(dir, 'src'), { recursive: true }).map((f) => path.join(dir, 'src', f));
-  const changed = Math.max(...[script, ...sources].map((f) => fs.statSync(f).mtimeMs));
-  if (!isDriver(jar) || fs.statSync(jar).mtimeMs < changed) {
+  // Not by the times of the files: a copy of a newer version can bring older ones.
+  const madeFrom = `${jar}.source`;
+  if (!isDriver(jar) || !fs.existsSync(madeFrom) || fs.readFileSync(madeFrom, 'utf8') !== source) {
     try {
       execFileSync(javac, ['-version'], { stdio: 'pipe' });
     } catch {
@@ -45,7 +46,7 @@ export function buildDriver({ out, dir = DRIVER_DIR, javac = 'javac', bash = fin
     }
     const program = bash();
     // build.sh can end well without having built anything: an older file must not pass for a new one.
-    fs.rmSync(jar, { force: true });
+    for (const file of [jar, madeFrom]) fs.rmSync(file, { force: true });
     try {
       // By its name alone: build.sh looks for its folder in the path, and does not expect that of Windows.
       execFileSync(program, ['build.sh'], { cwd: dir, stdio: 'inherit' });
@@ -53,9 +54,11 @@ export function buildDriver({ out, dir = DRIVER_DIR, javac = 'javac', bash = fin
       throw new Error(`${script} failed (${e.message}). It needs bash, curl, sha256sum and, the first time, the internet.`);
     }
     if (!isDriver(jar)) throw new Error(`${script} left no usable driver.jar`);
+    fs.writeFileSync(madeFrom, source);
   }
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.copyFileSync(jar, out);
+  fs.copyFileSync(madeFrom, `${out}.source`);
   log(`phone driver -> ${out}`);
 }
 

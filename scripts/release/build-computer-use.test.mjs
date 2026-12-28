@@ -122,11 +122,12 @@ describe.skipIf(process.platform === 'win32')('buildComputerUse', () => {
     return file;
   }
   const makes = (text, ext = '') => `mkdir -p "$7/$5/release"; for p in plan6 plan6-desktop; do printf '${text}' > "$7/$5/release/$p${ext}"; done`;
-  const build = (body, more) => buildComputerUse({ dir, out, cargo: cargo(body), rustc: rustc(), triple: LINUX, log: () => {}, ...more });
+  const build = (body, more) => buildComputerUse({ dir, out, source: 'one', cargo: cargo(body), rustc: rustc(), triple: LINUX, log: () => {}, ...more });
 
   it('puts both programs where Tauri looks for them, with their notices', () => {
     build(`[ "$1 $2 $3 $4" = "build --release --locked --target" ] || exit 9\n${makes('new')}`);
     for (const file of staged()) expect(fs.readFileSync(file, 'utf8')).toBe('new');
+    expect(fs.readFileSync(path.join(out, 'plan6.source'), 'utf8')).toBe('one');
     expect(fs.readFileSync(path.join(out, NOTICES), 'utf8')).toMatch(/plan6-desktop[\s\S]*Rust's standard library[\s\S]*The Rust Project/);
   });
 

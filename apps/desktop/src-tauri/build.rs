@@ -55,6 +55,8 @@ const COMMANDS: &[&str] = &[
     "devices_only_keyed",
 ];
 
+mod build_source;
+
 /// What a debug build can do without: the phone driver, and the computer-use engine with its notices.
 const DRIVER: &str = "driver.jar";
 const ENGINE: [&str; 2] = ["plan6", "plan6-desktop"];
@@ -66,7 +68,9 @@ const NOTICES: &str = "computer-use-notices.txt";
 fn allow_missing_computer_use() {
     // The folder, so that a file that comes later is noticed. The browser engine is in it too.
     println!("cargo:rerun-if-changed=binaries");
+    let fits = build_source::fits(std::path::Path::new("binaries"));
     if !std::env::var("PROFILE").is_ok_and(|p| p == "debug") {
+        assert!(fits, "{}", build_source::OTHER);
         return;
     }
     let target = std::env::var("TARGET").unwrap();
@@ -81,7 +85,11 @@ fn allow_missing_computer_use() {
         .and_then(|c| serde_json::from_str(&c).ok())
         .unwrap_or_else(|| serde_json::json!({}));
     let mut missing = Vec::new();
-    if !there(DRIVER) {
+    let has_other = there(DRIVER) && !fits;
+    if has_other {
+        println!("cargo:warning={}", build_source::OTHER);
+    }
+    if !there(DRIVER) || has_other {
         missing.push(DRIVER.to_string());
         config["bundle"]["resources"][format!("binaries/{DRIVER}")] = serde_json::Value::Null;
     }

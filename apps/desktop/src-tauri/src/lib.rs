@@ -1,5 +1,8 @@
 pub mod adb;
 pub mod auth;
+#[cfg(test)]
+#[path = "../build_source.rs"]
+mod build_source;
 pub mod cloud;
 pub mod computer_use;
 pub mod crypto;

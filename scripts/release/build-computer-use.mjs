@@ -6,10 +6,12 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { sourceOf } from './computer-use-source.mjs';
 
 const ENGINE_DIR = path.resolve(import.meta.dirname, '../../computer-use');
 export const PROGRAMS = ['plan6', 'plan6-desktop'];
 export const NOTICES = 'computer-use-notices.txt';
+const SOURCE = 'plan6.source';
 
 /** How cargo builds for `triple`. */
 export function buildEnv(triple, env = process.env) {
@@ -86,10 +88,10 @@ export function notices(metadata) {
 }
 
 /** Builds both programs from this commit and puts them and the notices into `out`. Nothing older stays there when it fails. */
-export function buildComputerUse({ triple, out, dir = ENGINE_DIR, cargo = 'cargo', rustc = 'rustc', log = console.log }) {
+export function buildComputerUse({ triple, out, dir = ENGINE_DIR, source = sourceOf(), cargo = 'cargo', rustc = 'rustc', log = console.log }) {
   const ext = triple.includes('windows') ? '.exe' : '';
   const staged = PROGRAMS.map((name) => path.join(out, `${name}-${triple}${ext}`));
-  for (const file of [...staged, path.join(out, NOTICES)]) fs.rmSync(file, { force: true });
+  for (const file of [...staged, path.join(out, NOTICES), path.join(out, SOURCE)]) fs.rmSync(file, { force: true });
   const target = path.join(dir, 'target');
   let metadata;
   let sysroot;
@@ -109,6 +111,7 @@ export function buildComputerUse({ triple, out, dir = ENGINE_DIR, cargo = 'cargo
     log(`computer-use engine -> ${staged[i]}`);
   });
   fs.writeFileSync(path.join(out, NOTICES), text);
+  fs.writeFileSync(path.join(out, SOURCE), source);
 }
 
 /* v8 ignore start -- the entry point; its proof is the release workflow */

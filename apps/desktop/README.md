@@ -36,7 +36,9 @@ Tauri 2 desktop app (`sh.unstuck.desktop`) that hosts the `unstuck-engine deskto
 - **Phone driver**: `driver.jar`, the program that the computer-use engine puts on an Android phone, goes into the app's
   resources. The same command builds it from `computer-use/android/driver` into `src-tauri/binaries/driver.jar`; that
   needs bash (on Windows that of Git), curl, `sha256sum` and a JDK (11 or newer). `pnpm desktop:dev` goes on without it when it can't be built, and phones are
-  then not part of the app; an installer is never built without it. adb is not shipped. How people use it:
+  then not part of the app; an installer is never built without it. The engine refuses a driver of another version, so both
+  builds write beside their files what they were made from (`driver.jar.source`, `plan6.source`). When those differ, an
+  installer is not built, and a debug build goes on without phones: run the command again. adb is not shipped. How people use it:
   [docs/computer-use.md](../../docs/computer-use.md).
 - **Computer-use engine**: `plan6` and `plan6-desktop` (`computer-use/`, a Cargo workspace of its own) go beside the
   app's program, as external binaries like the engine; the app looks for the first there, and that one for the second.

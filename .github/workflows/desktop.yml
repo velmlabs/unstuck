@@ -149,6 +149,7 @@ jobs:
             codesign --force -s - "$dest"
           fi
           cp release/engines/driver.jar apps/desktop/src-tauri/binaries/driver.jar
+          cp release/engines/driver.jar.source apps/desktop/src-tauri/binaries/driver.jar.source
       # Native: it uses the system's own libraries for the screen and the mouse. The same Rust as in computer-use.yml.
       - name: Build the computer-use engine (this commit)
         shell: bash
