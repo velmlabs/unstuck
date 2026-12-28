@@ -301,6 +301,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
       {sendError ? <Alert>{sendError}</Alert> : null}
       {settingsError ? <Alert>{settingsError}</Alert> : null}
       {error && !isUnplugged ? <CuError error={error} phone={isPhone} onOpenSettings={openSettings} /> : null}
+      {result && !result.ok && result.text.includes(HIDDEN_LOST) && !isHiddenLost(error) ? <HiddenLost says={result.text} hidden={result.hidden} /> : null}
       {state.notKept === null ? null : (
         <Alert>
           <div className="between">
@@ -917,22 +918,20 @@ const isNotAllowed = (error: CuState['error']) =>
 const NOT_ALLOWED = 'This phone has not allowed this computer yet. Unlock the phone and tap Allow on it.';
 
 /** In its own words, as for `isNotAllowed` (computer-use/core/src/marks.rs). */
-const isHiddenLost = (error: CuState['error']) =>
-  error?.error === 'device' && error.detail.includes('what has to stay hidden on this device cannot be read or stored');
+const HIDDEN_LOST = 'what has to stay hidden on this device cannot be read or stored';
+const isHiddenLost = (error: CuState['error']) => error?.error === 'device' && error.detail.includes(HIDDEN_LOST);
 
-function HiddenLost({ error }: { error: NonNullable<CuState['error']> }) {
-  const { folder, file } = error.hidden ?? {};
-  let where: ReactNode = null;
-  if (file) where = ' It is this file:';
-  else if (folder) where = ' It is a file in this folder:';
+function HiddenLost({ says, hidden }: { says: string; hidden: NonNullable<CuState['error']>['hidden'] }) {
+  const file = hidden?.file;
+  const place = file ?? hidden?.folder;
   return (
     <Alert>
-      <strong>{asSentence(error.detail)}</strong>
-      {where}
-      {file ?? folder ? <code className="error-detail">{file ?? folder}</code> : null}
-      {file ? 'Make this file' : 'Make the files there'} readable for you, or free some disk space. If {file ? 'it' : 'one'} is damaged, first
-      remove from your apps what you copied and did not allow. Then delete <code>key</code> and all files that end in <code>.marks</code> there,
-      and start again: after that, the agent no longer knows what to hide.
+      <strong>{asSentence(says.slice(says.indexOf(HIDDEN_LOST)))}</strong>
+      {place ? ` It is about ${file ? 'this file' : 'a file in this folder'}:` : null}
+      {place ? <code className="error-detail">{place}</code> : null}
+      Make {file ? 'this file' : 'the files there'} readable for you, or free some disk space. If that doesn&apos;t help, a file there is damaged.
+      First remove from your apps what you copied and did not allow. Then delete all files in {file ? 'its' : 'that'} folder and start again: after
+      that, the agent no longer knows what to hide.
     </Alert>
   );
 }
@@ -945,7 +944,7 @@ const NO_X11: Record<string, string> = {
 };
 
 function CuError({ error, phone, onOpenSettings }: CuErrorProps) {
-  if (isHiddenLost(error)) return <HiddenLost error={error} />;
+  if (isHiddenLost(error)) return <HiddenLost says={error.detail} hidden={error.hidden} />;
   let message: ReactNode;
   const why = error.why ?? [];
   const missing = why.flatMap((name) => MAC_PERMISSIONS[name] ?? []);

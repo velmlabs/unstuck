@@ -97,6 +97,7 @@ impl Home {
         app.manage(Places {
             home: home.clone(),
             app_data: app.data_dir.clone(),
+            state: app.data_dir.join("computer-use-state"),
         });
         Self(home)
     }

@@ -2368,7 +2368,10 @@ pub(crate) mod tests {
             let mut c = rig();
             start(&mut c, from, "goal-0001");
             let text = format!("lost the connection: {}, so x", cu_hidden::BROKEN);
-            let over = c.engine_event(&result(false, &text));
+            let mut over = result(false, &text);
+            over["hidden"] = json!({ "folder": "/secret/state" });
+            let over = c.engine_event(&over);
+            assert!(said(&over, from)[0]["hidden"].is_null());
             let says = if says.is_empty() { &text } else { says };
             assert_eq!(said(&over, from)[0]["text"], says);
         }

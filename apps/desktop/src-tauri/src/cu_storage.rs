@@ -296,6 +296,8 @@ pub fn at_once<T: Sync, U: Send>(items: &[T], work: impl Fn(&T) -> U + Sync) -> 
 pub struct Places {
     pub home: PathBuf,
     pub app_data: PathBuf,
+    /// Where the engines keep what they hide.
+    pub state: PathBuf,
 }
 
 /// Decides how paths are read and compared. An argument, so that the rules of each are tested on all of them.
@@ -1095,6 +1097,9 @@ pub(crate) mod tests {
             let places = Places {
                 home: root.join("people/me"),
                 app_data: root.join("programs/unstuck/data"),
+                state: root
+                    .join("programs/unstuck/data")
+                    .join("computer-use-state"),
             };
             fs::create_dir_all(&places.home).unwrap();
             fs::create_dir_all(&places.app_data).unwrap();
@@ -1235,6 +1240,7 @@ pub(crate) mod tests {
         let places = Places {
             home,
             app_data: computer.places.app_data.clone(),
+            state: computer.places.app_data.join("computer-use-state"),
         };
         assert_eq!(check_folder(&pictures, &places), Ok(pictures));
     }
@@ -1271,11 +1277,13 @@ pub(crate) mod tests {
             let places = Places {
                 home: home.into(),
                 app_data: computer.places.app_data.clone(),
+                state: computer.places.app_data.join("computer-use-state"),
             };
             assert_eq!(check_folder(&pictures, &places), refused(NO_FOLDER));
             let places = Places {
                 home: computer.places.home.clone(),
                 app_data: home.into(),
+                state: Path::new(home).join("computer-use-state"),
             };
             assert_eq!(check_folder(&pictures, &places), refused(NO_FOLDER));
         }
@@ -1362,6 +1370,9 @@ pub(crate) mod tests {
             // A home folder from the system may end with a separator.
             home: link.join("people/me/"),
             app_data: link.join("programs/unstuck/data"),
+            state: link
+                .join("programs/unstuck/data")
+                .join("computer-use-state"),
         };
         for (folder, message) in [
             (ssh, KEYS),
@@ -1891,6 +1902,7 @@ pub(crate) mod tests {
         let places = Places {
             home: computer.root.join("people/nobody"),
             app_data: computer.places.app_data.clone(),
+            state: computer.places.app_data.join("computer-use-state"),
         };
         let photos = computer.outside("drive/photos");
         assert_eq!(check_folder(&photos, &places), refused(NO_FOLDER));
@@ -2049,6 +2061,7 @@ pub(crate) mod tests {
         let places = Places {
             home,
             app_data: computer.places.app_data.clone(),
+            state: computer.places.app_data.join("computer-use-state"),
         };
         assert_eq!(check_folder(&pictures, &places), Ok(pictures));
         let other = computer.outside("AppData/Local/other");

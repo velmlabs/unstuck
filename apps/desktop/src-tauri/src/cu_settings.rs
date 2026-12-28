@@ -530,7 +530,7 @@ pub(crate) fn no_goal(under_way: bool) -> Result<(), String> {
 /// everything stays as it was. Switching off always works, but wrong settings that come with it are not kept. Blocks.
 fn change(
     next: &CuSettings,
-    data_dir: &Path,
+    (data_dir, state): (&Path, PathBuf),
     program: Option<PathBuf>,
     manager: &ComputerUseManager,
     keys: impl FnOnce() -> Vec<(String, String)>,
@@ -564,7 +564,7 @@ fn change(
         serial: None,
         blocked: cu_blocked::here,
         log: Some(runs_dir(&engine_dir(data_dir, HERE))),
-        state: cu_hidden::state_dir(data_dir),
+        state,
     };
     // Reading the keys can take a while.
     no_goal(!manager.begin_restart())?;
@@ -692,6 +692,7 @@ pub(crate) fn change_in_app<R: Runtime>(
     let engines = app.state::<CuEngines>();
     let manager = engines.engine(HERE);
     let data_dir = data_dir(app)?;
+    let state = cu_hidden::state_dir(app)?;
     change_shared(
         next,
         &data_dir,
@@ -699,7 +700,7 @@ pub(crate) fn change_in_app<R: Runtime>(
         |next| {
             change(
                 next,
-                &data_dir,
+                (&data_dir, state.clone()),
                 installed_program(),
                 &manager,
                 || app.state::<SecretsState>().model_key_env(),
@@ -1208,7 +1209,7 @@ pub(crate) mod tests {
         let keys = || vec![("CLOUDFLARE_API_TOKEN".to_string(), "sk-secret".to_string())];
         let result = change(
             next,
-            dir,
+            (dir, dir.join("state")),
             program.map(PathBuf::from),
             manager,
             keys,
@@ -1239,7 +1240,7 @@ pub(crate) mod tests {
         assert_eq!(started.program, Path::new("plan6"));
         assert_eq!(started.args, ["--config", file.to_str().unwrap(), "host"]);
         assert_eq!(started.env[0].1, "sk-secret");
-        assert_eq!(started.state, folder.0.join("computer-use-state"));
+        assert_eq!(started.state, folder.0.join("state"));
         assert_eq!(load(&folder.0), on(&["TextEdit"]));
         for name in ["computer-use/plan6.toml", "computer-use.json"] {
             let text = std::fs::read_to_string(folder.0.join(name)).unwrap();
@@ -1359,7 +1360,7 @@ pub(crate) mod tests {
         let set = |keys: &dyn Fn()| {
             change(
                 &on(&["TextEdit"]),
-                &folder.0,
+                (&folder.0, folder.0.join("state")),
                 Some("plan6".into()),
                 &manager,
                 || {

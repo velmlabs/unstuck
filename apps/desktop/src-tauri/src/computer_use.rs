@@ -71,13 +71,14 @@ pub struct CuSpawn {
     pub blocked: fn() -> Vec<&'static str>,
     /// The folder with the engine's log, for the person to look into when `blocked` knows nothing.
     pub log: Option<PathBuf>,
-    /// Where it keeps what it hides, from `state_dir` in cu_hidden.rs. Not in `env`, whose values are taken out of errors.
+    /// Where it keeps what it hides: `state_dir` in cu_hidden.rs. Not in `env`, whose values are taken out of errors.
     pub state: PathBuf,
 }
 
 impl CuSpawn {
     /// The one place where an engine is started from, so that none uses the folder of its own default.
     pub(crate) fn command(&self) -> Command {
+        cu_hidden::prepare(&self.state);
         let mut command = Command::new(&self.program);
         command
             .args(&self.args)
@@ -1139,12 +1140,15 @@ fn keep_running(
 
 /// The engine says of an error of the device only that there was one. This goes to the windows of this computer.
 fn with_reason(mut ev: Value, spawn: &CuSpawn) -> Value {
-    if ev["t"] == "error" && ev["error"] == "device" {
-        let detail = ev["detail"].as_str();
-        if detail.is_some_and(|detail| detail.contains(cu_hidden::BROKEN)) {
-            ev["hidden"] = cu_hidden::reason(&spawn.state);
-            return ev;
-        }
+    let is_error = ev["t"] == "error" && ev["error"] == "device";
+    let says = match () {
+        () if is_error => ev["detail"].as_str(),
+        () if ev["t"] == "result" && ev["ok"] == false => ev["text"].as_str(),
+        () => None,
+    };
+    if says.is_some_and(|says| says.contains(cu_hidden::BROKEN)) {
+        ev["hidden"] = cu_hidden::reason(&spawn.state);
+    } else if is_error {
         let why = (spawn.blocked)();
         if !why.is_empty() {
             ev["why"] = json!(why);
@@ -1461,7 +1465,7 @@ mod tests {
     fn the_app_adds_which_file_of_what_is_hidden_is_broken() {
         let state = crate::test_app::state().join("broken");
         std::fs::create_dir_all(&state).unwrap();
-        std::fs::write(state.join("key"), "short").unwrap();
+        std::fs::create_dir_all(state.join("key")).unwrap();
         let spawn = CuSpawn {
             blocked: || vec!["wayland"],
             log: Some("/x/runs".into()),
@@ -1476,6 +1480,14 @@ mod tests {
             told, error,
             "neither what is known of the screen nor the log"
         );
+        // A disk that gets full ends a goal with it.
+        let mut over =
+            json!({ "t": "result", "ok": false, "text": format!("lost the connection: {detail}") });
+        let told = with_reason(over.clone(), &spawn);
+        over["hidden"] = error["hidden"].clone();
+        assert_eq!(told, over);
+        let other = json!({ "t": "result", "ok": false, "text": "lost the connection" });
+        assert_eq!(with_reason(other.clone(), &spawn), other);
         let _ = std::fs::remove_dir_all(&state);
     }
 

@@ -74,6 +74,10 @@ impl Drop for TestApp {
     fn drop(&mut self) {
         self.state::<CuEngines>().stop_all(Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(&self.data_dir);
+        // On Windows another one.
+        if let Ok(local) = self.path().app_local_data_dir() {
+            let _ = std::fs::remove_dir_all(local);
+        }
     }
 }
 

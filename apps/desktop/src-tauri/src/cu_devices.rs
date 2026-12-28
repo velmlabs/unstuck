@@ -342,6 +342,7 @@ pub(crate) fn places<R: Runtime>(app: &AppHandle<R>) -> Result<Places, String> {
         // Without one no folder is allowed, and phones without folders still work.
         home: app.path().home_dir().unwrap_or_default(),
         app_data: data_dir(app)?,
+        state: cu_hidden::state_dir(app)?,
     })
 }
 
@@ -444,7 +445,7 @@ fn phone_spawn(
         },
         &phone.storage.usable_media(places),
     )?;
-    spawn(phone, &file, "host", tools, path, keys(), data_dir)
+    spawn(phone, &file, "host", tools, path, keys(), &places.state)
 }
 
 /// Writes `copy.toml` and says how to copy the shared folder. `None` when nothing is shared. The error can hold a path, so
@@ -479,7 +480,7 @@ fn copy_job(
     };
     Ok(Some(Job {
         // It asks no model, so it gets no keys.
-        spawn: spawn(phone, &file, "files", tools, path, vec![], &places.app_data)?,
+        spawn: spawn(phone, &file, "files", tools, path, vec![], &places.state)?,
         sides: Arc::new(sides),
         record,
     }))
@@ -492,7 +493,7 @@ fn spawn(
     tools: Tools,
     path: Option<OsString>,
     env: Vec<(String, String)>,
-    data_dir: &Path,
+    state: &Path,
 ) -> Result<CuSpawn, String> {
     // The engine calls `adb` by its name.
     let folder = tools.adb.parent().map(PathBuf::from);
@@ -507,7 +508,7 @@ fn spawn(
         serial: Some(phone.serial.clone()),
         blocked: Vec::new,
         log: None,
-        state: cu_hidden::state_dir(data_dir),
+        state: state.into(),
     })
 }
 
@@ -1194,6 +1195,7 @@ pub(crate) mod tests {
             Places {
                 home: self.0.with_file_name(format!("home of {name}")),
                 app_data: self.0.clone(),
+                state: self.0.join("computer-use-state"),
             }
         }
 

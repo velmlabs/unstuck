@@ -75,7 +75,8 @@ export interface CuState {
   /** That was asked for and has not begun yet. */
   takeoverAsked: boolean;
   activity: { at: number; text: string }[];
-  result: Extract<Plan6ToApp, { t: 'result' }> | null;
+  /** `hidden` as in `error`. */
+  result: (Extract<Plan6ToApp, { t: 'result' }> & Pick<Found, 'hidden'>) | null;
   apps: Plan6App[];
   /**
    * `why`: what Rust found out about an error of the device, such as `wayland`. `log`: the folder with the log, when it found
@@ -158,11 +159,16 @@ const withActivity = (state: CuState, at: number, text: string): CuState => ({
 });
 
 /** The engine doesn't send it, so its messages don't name it. */
+function hiddenOf(event: CuEvent): Pick<Found, 'hidden'> {
+  const { hidden } = event as { hidden?: { folder?: unknown; file?: unknown } };
+  if (typeof hidden?.folder !== 'string') return {};
+  return { hidden: { folder: hidden.folder, ...(typeof hidden.file === 'string' ? { file: hidden.file } : {}) } };
+}
+
 function whyOf(event: CuEvent): Found {
-  const { why, log, hidden } = event as { why?: unknown; log?: unknown; hidden?: { folder?: unknown; file?: unknown } };
-  if (typeof hidden?.folder === 'string') {
-    return { hidden: { folder: hidden.folder, ...(typeof hidden.file === 'string' ? { file: hidden.file } : {}) } };
-  }
+  const { why, log } = event as { why?: unknown; log?: unknown };
+  const lost = hiddenOf(event);
+  if (lost.hidden) return lost;
   if (Array.isArray(why) && why.length > 0) return { why: why.map(String) };
   return typeof log === 'string' ? { log } : {};
 }
@@ -215,7 +221,7 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
     case 'result':
       return {
         ...state,
-        result: event,
+        result: { ...event, ...hiddenOf(event) },
         error: state.error && ENDS_WITH_RESULT.includes(state.error.error) ? null : state.error,
         goalSent: false,
       };

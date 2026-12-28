@@ -444,12 +444,26 @@ describe('This computer on the Devices page', () => {
       await app.emit(hiddenError({ hidden, why: ['wayland'], log: '/x/runs' }));
       expectHidden(alertText());
       await app.emit(hiddenError({ hidden: { folder: '/data/state' } }));
-      expect(alertText()).toContain('It is a file in this folder:/data/state');
-      expect(alertText()).toContain('Make the files there readable for you, or free some disk space. If one is damaged,');
+      expect(alertText()).toContain('It is about a file in this folder:/data/state');
+      expect(alertText()).toContain('Make the files there readable for you, or free some disk space. If that doesn');
       for (const wrong of [undefined, 7, {}, { folder: 7 }]) {
         await app.emit(hiddenError({ hidden: wrong }));
         expect(alertText()).toContain('What has to stay hidden on this device');
       }
+    });
+
+    it('says the same when a goal ended with it, once', async () => {
+      const app = await openScreen();
+      const over = result({ ok: false, confirmed: false, text: `lost the connection: ${HIDDEN}` });
+      const shown = () => container.querySelector('[data-testid="cu-result"]')!.textContent;
+      await app.emit({ ...over, hidden } as unknown as CuEvent);
+      expect(shown()).toContain(`lost the connection: ${HIDDEN}`);
+      expectHidden(alertText());
+      await app.emit(hiddenError({ hidden }));
+      expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
+      // Over with the next goal, or when the device can be used again.
+      await app.emit({ ...status('ready') } as CuEvent, result());
+      expect(alertText()).toBeNull();
     });
 
     it('is in the guide', () => {
@@ -458,12 +472,14 @@ describe('This computer on the Devices page', () => {
         'What you did not allow stays hidden',
         'also after a restart or an update of Unstuck, and after you removed the phone and added it again',
         '30 days after it was last seen',
-        'never the text itself',
+        'Whoever can read this folder may be able to work out parts of what you copied',
+        'Only your account on this computer can open it',
+        'Leave it out of your backups',
         'computer-use-state',
-        '%APPDATA%\\sh.unstuck.desktop',
+        '%LOCALAPPDATA%\\sh.unstuck.desktop',
         'What has to stay hidden on this device cannot be read or stored',
         'first remove from your apps what you copied and did not allow',
-        'Damaged means',
+        'delete all files in that folder',
         'the page says so and how many',
         'Check the screen of the phone',
       ])
@@ -607,15 +623,14 @@ const box = (label: string) =>
 const tick = (label: string) => act(async () => box(label)!.click());
 const alertText = () => container.querySelector('[role="alert"]')?.textContent ?? null;
 const HIDDEN = 'what has to stay hidden on this device cannot be read or stored, so the agent does not look at it';
-const MARKS_FILE = '/data <b>/computer-use-state/a.marks';
+const MARKS_FILE = '/data <b>/computer-use-state/a';
 const hidden = { folder: '/data <b>/computer-use-state', file: MARKS_FILE };
 const hiddenError = (more: object) => ({ t: 'error', error: 'device', detail: HIDDEN, ...more }) as CuEvent;
 const expectHidden = (text: string | null | undefined) => {
   expect(text).toContain('What has to stay hidden on this device cannot be read or stored, so the agent does not look at it.');
   expect(text).toContain(MARKS_FILE);
   expect(text).toContain('Make this file readable for you, or free some disk space.');
-  expect(text).toContain('If it is damaged, first remove from your apps what you copied and did not allow');
-  expect(text).toContain('delete key and all files that end in .marks there');
+  expect(text).toContain("If that doesn't help, a file there is damaged. First remove from your apps what you copied and did not allow. Then delete all files in its folder and start again");
   for (const other of ["can't see or control", 'X11', 'real_error', "can't be reached", 'not connected', 'cable']) expect(text).not.toContain(other);
 };
 const NO_PROGRAM = 'Computer use is not part of this build yet.';

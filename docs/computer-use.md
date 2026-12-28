@@ -12,7 +12,7 @@ It is all on one page: **Devices**. **This computer** is the first device; the o
 - **Windows** 10 or 11: nothing to allow.
 - **Linux:** only with X11, not with Wayland. Unstuck says so when it finds no X11. There is no Linux installer; build it yourself.
 - **"The agent can't see or control this computer":** Unstuck says what is missing when it knows. Otherwise the reason is in the log, in the folder that Unstuck names there: `~/Library/Application Support/sh.unstuck.desktop/computer-use/runs` on macOS, `%APPDATA%\sh.unstuck.desktop\computer-use\runs` on Windows, `~/.local/share/sh.unstuck.desktop/computer-use/runs` on Linux. Open the newest file that has a number as its name, and look for `real_error`. The log also holds your goals and what was on the screen, so don't send all of it to anyone.
-- **"What has to stay hidden on this device cannot be read or stored":** the agent doesn't use the device then, because it could see something that [you didn't allow](#what-stays-hidden). The page names the file or its folder. Make it readable for you, or free some disk space. **Damaged** means that there is something in the file that Unstuck can't make sense of, or that the file `key` is gone; then nobody can tell any more what has to be hidden. In that case, first remove from your apps what you copied and did not allow. Then delete `key` and all files that end in `.marks` in that folder, and start again.
+- **"What has to stay hidden on this device cannot be read or stored":** the agent doesn't use the device then, because it could see something that [you didn't allow](#what-stays-hidden). The page names the file or its folder. Make it readable for you, or free some disk space. If that doesn't help, a file there is **damaged**: it is there, but Unstuck can't tell from it any more what has to be hidden. In that case, first remove from your apps what you copied and did not allow. Then delete all files in that folder, and start again.
 
 ## Add a phone
 
@@ -211,7 +211,7 @@ These stay on this computer: the live picture, and the logs and pictures of ques
 
 - **Until when:** until the text box where it was is shown again without it. When Unstuck can't see that, for example because the text was scrolled away, it ends 30 days after it was last seen.
 - **The same text** is hidden everywhere in that app until then, also where you wrote it yourself.
-- **What is stored:** hashes of the text and the secret key they were made with, never the text itself. They are in the folder `computer-use-state`, which is on this computer in `~/Library/Application Support/sh.unstuck.desktop` on macOS, `%APPDATA%\sh.unstuck.desktop` on Windows and `~/.local/share/sh.unstuck.desktop` on Linux. **Delete logs and pictures** and removing a phone leave it there. If you delete it yourself, the agent can see what was hidden.
+- **What is stored:** not the text, but hashes of its letters and the secret key they were made with. **Whoever can read this folder may be able to work out parts of what you copied.** Only your account on this computer can open it. Leave it out of your backups, and don't send it to anyone. It is the folder `computer-use-state`, on this computer in `~/Library/Application Support/sh.unstuck.desktop` on macOS, `%LOCALAPPDATA%\sh.unstuck.desktop` on Windows and `~/.local/share/sh.unstuck.desktop` on Linux. **Delete logs and pictures** and removing a phone leave it there. If you delete it yourself, the agent can see what was hidden.
 
 ## What it can't do
 
