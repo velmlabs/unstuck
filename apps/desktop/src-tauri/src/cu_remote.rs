@@ -2367,7 +2367,10 @@ pub(crate) mod tests {
         for (from, says) in [("a", RESULT_PERMITTED), ("p", "")] {
             let mut c = rig();
             start(&mut c, from, "goal-0001");
-            let text = format!("lost the connection: {}, so x", cu_hidden::BROKEN);
+            let text = format!(
+                "lost the connection: {}, so x: the file key is damaged",
+                cu_hidden::BROKEN
+            );
             let mut over = result(false, &text);
             over["hidden"] = json!({ "folder": "/secret/state" });
             let over = c.engine_event(&over);

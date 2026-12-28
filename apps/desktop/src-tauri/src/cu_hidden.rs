@@ -7,8 +7,8 @@ use std::{thread::JoinHandle, time::Duration};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, Runtime};
 
-/// How the engine says that it cannot read or store that (computer-use/core/src/marks.rs). It names the file only in its
-/// log and on its error output, since an agent could get to read what it says.
+/// How the engine says that it cannot read or store that (computer-use/core/src/marks.rs). It may name the file after it,
+/// but never the folder.
 pub(crate) const BROKEN: &str = "what has to stay hidden on this device cannot be read or stored";
 
 /// The same for the engines of all devices, as they know a phone again after it was removed and added. It is outside of
@@ -49,32 +49,26 @@ pub(crate) fn prepare(_state: &Path) {
     );
 }
 
-/// For the person: the folder and, if it is known, the file that is broken. The engine names it in `said`, a line from its
-/// error output. Without that line it is one that cannot be opened.
-pub(crate) fn reason(state: &Path, said: Option<&str>) -> Value {
+/// For the person: the folder and, if it is known, the file that is broken. `says` is the sentence of the engine. When that
+/// names none, it is one that cannot be opened.
+pub(crate) fn reason(state: &Path, says: &str) -> Value {
     let shown = |path: &Path| path.to_string_lossy().into_owned();
     let mut told = json!({ "folder": shown(state) });
-    let file = match said {
-        Some(said) => named(state, said),
-        None => cannot_be_opened(state),
-    };
+    let file = named(says).map(|name| state.join(name));
+    let file = file.or_else(|| cannot_be_opened(state));
     if let Some(file) = file {
         told["file"] = shown(&file).into();
     }
     told
 }
 
-/// By the path alone, as the words can change. The names that the engine gives its files are plain ones.
-fn named(state: &Path, said: &str) -> Option<PathBuf> {
-    let within = format!("{}{}", state.display(), std::path::MAIN_SEPARATOR);
+/// The names that the engine gives its files are plain ones.
+fn named(says: &str) -> Option<String> {
+    let (_, about) = says.split_once(BROKEN)?;
     let is_in_name = |c: &char| c.is_ascii_alphanumeric() || "._-".contains(*c);
-    let name: String = said
-        .split_once(&within)?
-        .1
-        .chars()
-        .take_while(is_in_name)
-        .collect();
-    (!name.is_empty()).then(|| state.join(name))
+    let name = about.split_once("the file ")?.1.chars();
+    let name: String = name.take_while(is_in_name).collect();
+    (!name.is_empty()).then_some(name)
 }
 
 fn cannot_be_opened(state: &Path) -> Option<PathBuf> {
@@ -108,50 +102,51 @@ mod tests {
         }
     }
 
+    /// As the engine says it (computer-use/core/src/told.rs).
+    fn says_of(name: &str) -> String {
+        format!("{BROKEN}, so the agent does not look at it: the file {name} is damaged, missing or cannot be written")
+    }
+
     #[test]
-    fn the_person_is_told_the_folder_and_a_file_that_cannot_be_opened() {
+    fn the_person_is_told_the_folder_and_the_file_that_the_engine_names() {
         let folder = Folder::new("told");
         let shown = |path: &Path| path.to_str().unwrap().to_string();
-        let only_folder = json!({ "folder": shown(&folder.0) });
-        assert_eq!(reason(&folder.0, None), only_folder);
-        let none = folder.0.join("none");
-        assert_eq!(reason(&none, None), json!({ "folder": shown(&none) }));
-        // What is in a file is only the engine's.
-        std::fs::write(folder.0.join("a"), "damaged?").unwrap();
-        assert_eq!(reason(&folder.0, None), only_folder);
-        let file = folder.0.join("b");
-        std::fs::create_dir(&file).unwrap();
-        assert_eq!(
-            reason(&folder.0, None),
-            json!({ "folder": shown(&folder.0), "file": shown(&file) })
-        );
-        // The engine knows better. In whatever words: only the path counts.
+        let expect =
+            |name: &str| json!({ "folder": shown(&folder.0), "file": shown(&folder.0.join(name)) });
         for name in ["key", "all.marks"] {
-            let file = shown(&folder.0.join(name));
-            for said in [
-                format!(
-                    "plan6: {BROKEN}: {file}: it is missing. Delete all in {} and",
-                    folder.0.display()
-                ),
-                format!("{file} is odd"),
-            ] {
-                assert_eq!(reason(&folder.0, Some(&said))["file"], file, "{said}");
-            }
+            let says = says_of(name);
+            assert_eq!(reason(&folder.0, &says), expect(name));
+            let over = format!("lost the connection to the file x: {says}");
+            assert_eq!(reason(&folder.0, &over), expect(name));
         }
     }
 
     #[test]
-    fn no_file_is_named_when_the_engine_names_none() {
+    fn a_file_that_the_engine_does_not_name_is_one_that_cannot_be_opened() {
         let folder = Folder::new("unnamed");
-        std::fs::write(folder.0.join("key"), "x").unwrap();
-        let shown = folder.0.display();
-        for said in [
-            format!(
-                "{BROKEN}: the driver does not understand them; delete the files in {shown} and"
-            ),
-            format!("{BROKEN}: {shown}{}", std::path::MAIN_SEPARATOR),
-        ] {
-            assert!(reason(&folder.0, Some(&said))["file"].is_null(), "{said}");
+        let shown = |path: &Path| path.to_str().unwrap().to_string();
+        let only_folder = json!({ "folder": shown(&folder.0) });
+        // Also when the engine says it in other words some day.
+        let says = [
+            BROKEN.into(),
+            format!("{BROKEN}: the file"),
+            format!("{BROKEN}: all.marks"),
+        ];
+        // What is in a file is only the engine's.
+        std::fs::write(folder.0.join("a"), "damaged?").unwrap();
+        for says in &says {
+            assert_eq!(reason(&folder.0, says), only_folder, "{says}");
+        }
+        let none = folder.0.join("none");
+        assert_eq!(reason(&none, BROKEN), json!({ "folder": shown(&none) }));
+        let file = folder.0.join("lock");
+        std::fs::create_dir(&file).unwrap();
+        for says in &says {
+            assert_eq!(
+                reason(&folder.0, says),
+                json!({ "folder": shown(&folder.0), "file": shown(&file) }),
+                "{says}"
+            );
         }
     }
 
@@ -160,6 +155,10 @@ mod tests {
         let engine = include_str!("../../../../computer-use/core/src/marks.rs");
         assert!(engine.contains(&format!("const BROKEN: &str = \"{BROKEN}")));
         assert!(engine.contains("var(\"PLAN6_STATE\")"));
+        let told = include_str!("../../../../computer-use/core/src/told.rs");
+        for name in ["key", "all.marks"] {
+            assert!(told.contains(&says_of(name)), "{name}");
+        }
     }
 
     #[cfg(unix)]
