@@ -376,17 +376,40 @@ impl Tools {
         if let Some(tools) = app.try_state::<Self>() {
             return Ok(tools.inner().clone());
         }
-        let program = installed_program().ok_or(NO_PROGRAM)?;
-        let driver = installed_driver(app).ok_or(NO_DRIVER)?;
-        // One from elsewhere is for people who work on it.
-        if std::env::var_os(DRIVER_VARIABLE).is_none() {
-            check_driver(&driver, option_env!("UNSTUCK_DRIVER_SHA256"))?;
-        }
+        let parts = Parts::find(app);
+        let program = parts.program.ok_or(NO_PROGRAM)?;
+        let driver = parts.driver.ok_or(NO_DRIVER)?;
+        check_driver(&driver, parts.driver_hash)?;
         Ok(Self {
             program,
             driver,
             adb: adb::find().ok_or(NO_ADB)?,
         })
+    }
+}
+
+/// What is installed, before anything is checked.
+#[cfg_attr(test, derive(Clone))]
+struct Parts {
+    program: Option<PathBuf>,
+    driver: Option<PathBuf>,
+    /// None when any driver will do.
+    driver_hash: Option<&'static str>,
+}
+
+impl Parts {
+    fn find<R: Runtime>(app: &AppHandle<R>) -> Self {
+        #[cfg(test)]
+        if let Some(parts) = app.try_state::<Self>() {
+            return parts.inner().clone();
+        }
+        // A driver from elsewhere is for people who work on it.
+        let is_own = std::env::var_os(DRIVER_VARIABLE).is_none();
+        Self {
+            program: installed_program(),
+            driver: installed_driver(app),
+            driver_hash: option_env!("UNSTUCK_DRIVER_SHA256").filter(|_| is_own),
+        }
     }
 }
 
@@ -1651,6 +1674,19 @@ pub(crate) mod tests {
         std::fs::remove_file(&driver).unwrap();
         assert_eq!(check_driver(&driver, Some(abc)), Err(OTHER_DRIVER.into()));
         assert!(!OTHER_DRIVER.to_lowercase().contains("delete"));
+    }
+
+    #[test]
+    fn a_phone_gets_no_engine_with_a_driver_of_another_version() {
+        let app = TestApp::new("other-driver");
+        let driver = app.data_dir.join(DRIVER);
+        std::fs::write(&driver, "abd").unwrap();
+        app.manage(Parts {
+            program: Some(app.data_dir.join("plan6")),
+            driver: Some(driver),
+            driver_hash: Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        });
+        assert_eq!(Tools::find(&app).err(), Some(OTHER_DRIVER.into()));
     }
 
     #[test]
