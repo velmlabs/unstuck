@@ -610,6 +610,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
           <div className="between">
             <span>
               <strong role="status">Your text is still being typed on the phone.</strong>{' '}
+              {state.nothingChanges ? 'Nothing on the screen has changed for a while. ' : null}
               {mustArrive ? 'The agent goes on once all of it has arrived. A long text can take minutes.' : 'If you give back now, the rest of it is lost.'}
             </span>
             {mustArrive ? null : (

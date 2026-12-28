@@ -497,6 +497,7 @@ describe('This computer on the Devices page', () => {
         'Only if that does not help',
         'the page says so and how many',
         'Check the screen of the phone',
+        'The rest of a text is only lost when you click Give back now',
       ])
         expect(guide).toContain(words);
     });
@@ -2299,7 +2300,11 @@ describe('Taking over a phone', () => {
     await choose('Brand A');
     expect(button('Giving back…')!.disabled).toBe(true);
     expect(app.sent.filter((m) => m.t === 'resume')).toEqual([]);
+    expect(container.textContent).not.toContain('Nothing on the screen');
     await wait(14_000);
+    expect(app.sent.filter((m) => m.t === 'resume')).toEqual([]);
+    expect(container.textContent).toContain('Your text is still being typed on the phone. Nothing on the screen has changed for a while. If you give back now, the rest of it is lost.');
+    await click('Give back now');
     expect(app.sent.filter((m) => m.t === 'resume')).toHaveLength(1);
     expect(button('Giving back…')).toBeDefined();
     await say(working);
