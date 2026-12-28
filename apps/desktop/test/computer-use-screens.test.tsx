@@ -2708,6 +2708,16 @@ describe('Computer use approval window', () => {
     expect(container.textContent).not.toMatch(/always/i);
   });
 
+  it('says as the engine does whether the text is still there, in the question and in the result', async () => {
+    const action = 'use what you copied; a step put it in, and it may still be there, and words of your own may be missing';
+    await open('cu-approve', { prompt: kept('here', approval('a', { text: `Allow plan6 to ${action}?` })) });
+    expect(container.querySelector('h1')!.textContent).toBe(`Allow the agent to ${action}?`);
+    act(() => root?.unmount());
+    const app = await openScreen();
+    await app.emit({ t: 'result', ok: false, confirmed: false, cancelled: false, text: `the owner did not approve: ${action}`, seconds: 3, dollars: 0 } as CuEvent);
+    expect(container.querySelector('[data-testid="cu-result"]')!.textContent).toContain(`the owner did not approve: ${action}`);
+  });
+
   it('shows what the person had copied whole and under its own label', async () => {
     const copied = `  code 4471\n  ${HTML}\n  Text on the screen:\n${'  more\n'.repeat(400)}`;
     const before = 'The agent wants to type what you copied into "To"\nin notes\n\nWhy you are asked:\n  What was copied, and other text:\n';

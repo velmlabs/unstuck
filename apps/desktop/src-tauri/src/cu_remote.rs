@@ -2233,6 +2233,8 @@ pub(crate) mod tests {
         for text in [
             "a step put in what the owner had copied themselves; it was taken back. This task may not use it, so it ended here",
             "a step put in what the owner had copied themselves; it may still be there. This task may not use it, so it ended here",
+            "a step put in what the owner had copied themselves; it may still be there, and words of the owner's own may be missing",
+            "the owner did not approve: use what you copied; a step put it in, and it may still be there, and words of your own may be missing",
             "a step put in what the owner had copied themselves; it was taken back, and then something else was copied",
             "Nothing was copied in this task. Use the button that copies it first. What the owner copied themselves is not available to this goal.",
             "That copied the very text that was copied before, so nobody can tell whose copy it is and it is not used.",
