@@ -464,8 +464,11 @@ describe('This computer on the Devices page', () => {
       expectHidden(alertText());
       await app.emit(hiddenError({ hidden }));
       expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
-      // Over with the next goal, or when the device can be used again.
-      await app.emit({ ...status('ready') } as CuEvent, result());
+      // Over when the device can be used again, and not back when it is lost for another reason.
+      await app.emit({ ...status('ready') } as CuEvent);
+      expect(alertText()).toBeNull();
+      expect(shown()).toContain(`lost the connection: ${HIDDEN}`);
+      await app.emit({ ...status('offline') } as CuEvent);
       expect(alertText()).toBeNull();
     });
 
@@ -489,6 +492,9 @@ describe('This computer on the Devices page', () => {
         'What has to stay hidden on this device cannot be read or stored',
         'first remove from your apps what you copied and did not allow',
         'delete all files in that folder',
+        'A file that is named can be in order',
+        'First free some disk space, make the file readable for you and start Unstuck again',
+        'Only if that does not help',
         'the page says so and how many',
         'Check the screen of the phone',
       ])

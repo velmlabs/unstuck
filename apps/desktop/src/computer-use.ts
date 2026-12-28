@@ -75,7 +75,7 @@ export interface CuState {
   /** That was asked for and has not begun yet. */
   takeoverAsked: boolean;
   activity: { at: number; text: string }[];
-  /** `hidden` as in `error`. */
+  /** `hidden` as in `error`, until the device can be used again. */
   result: (Extract<Plan6ToApp, { t: 'result' }> & Pick<Found, 'hidden'>) | null;
   apps: Plan6App[];
   /**
@@ -194,6 +194,7 @@ export function reduceCuEvent(state: CuState, event: CuEvent): CuState {
         ...(owner !== undefined ? { startedBy: owner } : {}),
         status: event,
         error: over ? null : state.error,
+        ...(event.state === 'ready' && state.result?.hidden ? { result: { ...state.result, hidden: undefined } } : {}),
         // No result and no apps will come.
         goalSent: gone ? false : state.goalSent,
         appsAsked: gone ? false : state.appsAsked,

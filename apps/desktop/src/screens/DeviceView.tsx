@@ -301,7 +301,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
       {sendError ? <Alert>{sendError}</Alert> : null}
       {settingsError ? <Alert>{settingsError}</Alert> : null}
       {error && !isUnplugged ? <CuError error={error} phone={isPhone} onOpenSettings={openSettings} /> : null}
-      {result && !result.ok && result.text.includes(HIDDEN_LOST) && !isHiddenLost(error) ? <HiddenLost says={result.text} hidden={result.hidden} /> : null}
+      {result?.hidden && !isHiddenLost(error) ? <HiddenLost says={result.text} hidden={result.hidden} /> : null}
       {state.notKept === null ? null : (
         <Alert>
           <div className="between">
