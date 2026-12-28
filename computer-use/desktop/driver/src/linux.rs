@@ -14,7 +14,7 @@ impl System {
         if std::env::var("DISPLAY").is_err() { return Err("there is no X11 desktop here (DISPLAY is not set). With Wayland, choose an Xorg session at the sign-in screen, or use a separate desktop".into()); }
         if std::env::var("XDG_SESSION_TYPE").is_ok_and(|t| t == "wayland") { return Err("this desktop runs on Wayland, which does not say where windows are. Choose an Xorg session at the sign-in screen, or use a separate desktop".into()); }
         let (x, n) = x11rb::connect(None).map_err(|e| format!("cannot reach the desktop: {e}"))?; let root = x.setup().roots[n].root; let mut names = HashMap::new();
-        for a in ["_NET_ACTIVE_WINDOW", "_NET_WM_PID", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP", "WM_STATE", "CLIPBOARD", "TARGETS", "PLAN6_CLIP", "INCR", "x-kde-passwordManagerHint"] { names.insert(a, x.intern_atom(false, a.as_bytes()).map_err(say)?.reply().map_err(say)?.atom); }
+        for a in ["_NET_ACTIVE_WINDOW", "_NET_WM_PID", "_NET_WM_NAME", "UTF8_STRING", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DESKTOP", "WM_STATE", "CLIPBOARD", "TARGETS", "PLAN6_CLIP", "INCR", "TIMESTAMP", "x-kde-passwordManagerHint"] { names.insert(a, x.intern_atom(false, a.as_bytes()).map_err(say)?.reply().map_err(say)?.atom); }
         let began = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |t| t.as_micros() as u64);
         let copies = (|| { x.xfixes_query_version(5, 0).map_err(say)?.reply().map_err(say)?; x.xfixes_select_selection_input(root, names["CLIPBOARD"], SelectionEventMask::SET_SELECTION_OWNER | SelectionEventMask::SELECTION_WINDOW_DESTROY | SelectionEventMask::SELECTION_CLIENT_CLOSE).map_err(say)?.check().map_err(say)?; Ok(began) })();
         Ok(System { x, root, names, notices: None, copies, by: None })
@@ -61,6 +61,12 @@ impl System {
     pub fn stamp(&mut self) -> Result<(u64, Option<u32>), String> { self.x.get_input_focus().map_err(say)?.reply().map_err(say)?; /* by now every change so far has arrived */ while self.event()?.is_some() {} let n = self.copies.clone()?;
         // An app in a box of its own, such as a Flatpak, has another number inside than outside. So both windows are asked for in the same way.
         let by = self.by.map(|p| match self.front().ok().flatten() { Some(f) if self.whose(f as Window) == Some(p) => self.number(f as Window, "_NET_WM_PID").unwrap_or(p), _ => p }); Ok((n, by))
+    }
+    /// The window that has it, and when it took it, by the clock of the X server.
+    pub fn copy(&mut self) -> Option<u64> {
+        let of = self.x.get_selection_owner(self.names["CLIPBOARD"]).ok()?.reply().ok()?.owner; if of == x11rb::NONE { return None; }
+        let w = self.x.generate_id().ok()?; self.x.create_window(0, w, self.root, 0, 0, 1, 1, 0, WindowClass::INPUT_ONLY, 0, &x11rb::protocol::xproto::CreateWindowAux::new()).ok()?; let t = self.ask_clip(w, "TIMESTAMP"); let _ = self.x.destroy_window(w); let _ = self.x.flush();
+        let t = u32::from_ne_bytes(t.ok()?.get(..4)?.try_into().ok()?); (t != 0).then_some((of as u64) << 32 | t as u64)
     }
     fn ask_clip(&mut self, w: Window, what: &str) -> Result<Vec<u8>, String> {
         let to = self.names["PLAN6_CLIP"]; self.x.convert_selection(w, self.names["CLIPBOARD"], self.names[what], to, x11rb::CURRENT_TIME).map_err(say)?; self.x.flush().map_err(say)?; let end = std::time::Instant::now() + Duration::from_secs(2);

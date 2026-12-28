@@ -12,7 +12,7 @@ fn act(q: &Value) -> Option<Act> {
 /// As our driver prints it: without what is empty or false.
 fn show(s: &Screen) -> Value { let mut v = json!(s); for e in v["elements"].as_array_mut().unwrap() { e.as_object_mut().unwrap().retain(|_, v| !(v == "" || v == false || v.is_null())); } v }
 fn main() {
-    let c = Config::parse(&std::fs::read_to_string(std::env::args().nth(1).expect("settings file")).unwrap()).unwrap(); let mut p = connect(&c).unwrap(); println!("{}", json!({"ready": true, "protocol": 1}));
+    let c = Config::parse(&std::fs::read_to_string(std::env::args().nth(1).expect("settings file")).unwrap()).unwrap(); let mut p = connect(&c).unwrap(); println!("{}", json!({"ready": true, "protocol": 1, "hides": 3}));
     for l in std::io::stdin().lock().lines() {
         let q: Value = serde_json::from_str(&l.unwrap()).unwrap_or(json!({"cmd": "broken"})); let n = q["screen"].as_u64().unwrap_or(0);
         let r = match q["cmd"].as_str() {

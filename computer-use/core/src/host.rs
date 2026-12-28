@@ -139,6 +139,7 @@ impl Far for Link {
     fn ready(&self) -> bool { let n = self.now(); n.sent - n.drawn < AHEAD || n.last.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) }
     fn picture(&mut self, size: [i32; 2], jpeg: &[u8]) { use base64::Engine; self.draw(size, &base64::engine::general_purpose::STANDARD.encode(jpeg)); }
     fn show(&mut self, v: Value) { self.say(&v); }
+    fn unwritten(&mut self) -> usize { let mut n = self.now(); let k = hands::unwritten(&n.events); n.events.clear(); k }
     fn end(self: Box<Self>, _: &str, _: Option<Value>) {}
 }
 /// A question that is open, or a pause.
@@ -155,6 +156,7 @@ impl Far for Asked {
     fn painted(&self) -> bool { self.link.painted() }
     fn picture(&mut self, size: [i32; 2], jpeg: &[u8]) { self.link.picture(size, jpeg) }
     fn show(&mut self, v: Value) { self.link.show(v) }
+    fn unwritten(&mut self) -> usize { self.link.unwritten() }
     fn end(mut self: Box<Self>, how: &str, _: Option<Value>) { self.close(how); }
 }
 impl Drop for Asked { fn drop(&mut self) { if self.id.is_some() || self.link.now().held { self.close("cancelled"); } } }

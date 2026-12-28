@@ -195,6 +195,8 @@ impl Session {
     pub fn forget_screen(&mut self) { self.screen = Screen::default(); self.shot_size = None; self.waved.clear(); self.looked.clear(); self.typed.clear(); self.unsure.clear(); }
 }
 
+/// So often the same trouble may come up before the agent takes another way, asks for help or ends.
+const VAIN: usize = 4;
 impl Agent<'_> {
     /// For an outside agent: what is on screen. Blocks while the owner has to act.
     pub fn look(&mut self, st: &mut Session, picture: bool) -> Res<(Screen, Option<Shot>)> {
@@ -277,6 +279,8 @@ impl Agent<'_> {
         let (mut plans, mut steps, mut refused, mut first) = (0, 0, 0, false); let mut expected = false; // the planner saw the permission window
         let mut known = self.memory.as_ref().map_or(String::new(), |m| m.known(goal, self.rules)); if !known.is_empty() { self.note(json!({"known": known.lines().collect::<Vec<_>>()})); }
         let mut stuck: HashMap<(String, String, String), usize> = HashMap::new(); let mut asked_help = false; let mut rescued = false;
+        // The same on a page that changes by itself, such as one with a clock: how often each trouble came since something new was done.
+        let mut vain: HashMap<String, usize> = HashMap::new(); let mut trouble: Option<String> = None; let mut news: HashSet<String> = HashSet::new();
         loop {
             self.keep(st); self.go_on()?; self.rolls(st);
             if self.guard(st)? { continue; }
@@ -296,8 +300,9 @@ impl Agent<'_> {
                 if std::mem::take(&mut st.moved) { why += MOVED; }
                 if !st.open.is_empty() { why += &format!("\nIMPORTANT: this was already done and may well have worked: {}. Never do it again; an error message does not prove that it failed. If the result is not visible here, leave this screen (close messages, go back) and look where it would appear, such as the feed, a list or the owner's own profile. If it is truly not there, use the app's own retry button if it shows one, otherwise `give_up`.", st.open.join("; ")); }
                 let n = stuck.entry((why.clone(), st.screen.app.clone(), st.screen.lines())).or_insert(0); *n += 1;
-                if *n == 3 { // the same trouble on the same screen: thinking again will not help
-                    if !std::mem::replace(&mut rescued, true) { let n = self.rescue(st)?; stuck.clear(); why = format!("This did not work three times: {why}\nSo {n}. Look at the screen and take another way than before: another element, a menu, a shortcut, the search, or another order of steps."); continue; }
+                let again = trouble.take().map_or(0, |t| { let n = vain.entry(t).or_insert(0); *n += 1; *n });
+                if *n == 3 || again == VAIN { // the same trouble on the same screen, or again and again without anything new: thinking again will not help
+                    vain.clear(); if !std::mem::replace(&mut rescued, true) { let n = self.rescue(st)?; stuck.clear(); why = format!("This did not work three times: {why}\nSo {n}. Look at the screen and take another way than before: another element, a menu, a shortcut, the search, or another order of steps."); continue; }
                     if asked_help { return Err(format!("the agent is stuck: {why}")); }
                     asked_help = true; let ask = format!("the agent is stuck and needs help on the {}: {}", st.screen.kind.word(), short(&why)); self.hand_over(st, &ask)?; stuck.clear(); why = format!("The owner helped on the {}. Look at the screen again.", st.screen.kind.word()); continue;
                 }
@@ -326,9 +331,9 @@ impl Agent<'_> {
             let next = self.step(goal, step, first, st)?; let next = if st.screen.theirs { self.brought_up(st)? } else { next }; if first { first = false; st.judging = false; }
             match next {
                 Next::On(n) => { st.retries = 0; self.went(kind, &n, st); if let Some(knew) = st.let_go.take() { speak::sent_already(&mut plan, knew); }
-                if !n.is_empty() { self.note(json!({"did": n})); st.done.push(n); } }
-                Next::Again(s) => { st.retries += 1; if st.retries > 4 { plan.clear(); st.retries = 0; why = format!("The screen kept changing during the step {text}."); } else { plan.push_front(s); } }
-                Next::Replan(w) => { self.note(json!({"replan": w})); known.clear(); /* it did not go as remembered, so only the screen counts now */ why = w; plan.clear(); st.retries = 0; }
+                if !n.is_empty() { self.note(json!({"did": n})); if news.insert(n.clone()) { vain.clear(); } st.done.push(n); } }
+                Next::Again(s) => { st.retries += 1; if st.retries > 4 { plan.clear(); st.retries = 0; why = format!("The screen kept changing during the step {text}."); trouble = Some(why.clone()); } else { plan.push_front(s); } }
+                Next::Replan(w) => { self.note(json!({"replan": w})); known.clear(); /* it did not go as remembered, so only the screen counts now */ trouble = Some(w.chars().filter(|c| !c.is_numeric()).collect()); why = w; plan.clear(); st.retries = 0; }
                 Next::End(mut o) => {
                     // Whoever forgot to end the recording still wants it.
                     if st.rolling.is_some() { let (Next::On(n) | Next::Replan(n)) = self.captured("", st)? else { unreachable!() }; self.note(json!({"did": n})); if let Outcome::Done { summary, .. } = &mut o { *summary = format!("{summary} ({n})"); } }

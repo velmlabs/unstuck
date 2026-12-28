@@ -18,7 +18,7 @@ final class Tools {
         EditText place = box("Address"), link = box("Link"); l.addView(place); l.addView(link);
         LinearLayout date = m.box(true); NumberPicker d = wheel("Day", 1, 31, 5, null), mo = wheel("Month", 0, 11, 0, MONTHS), y = wheel("Year", 1950, 2030, 2026, null); for (NumberPicker p : new NumberPicker[]{d, mo, y}) date.addView(p, new LinearLayout.LayoutParams(0, m.dp(130), 1)); l.addView(date);
         LinearLayout b = m.box(true); b.addView(m.text("Brightness", 15, false)); SeekBar bright = new SeekBar(m); bright.setMax(100); bright.setProgress(50); b.addView(bright, m.grow()); l.addView(b);
-        cut = m.text("", 14, false); l.addView(m.text("Trim video", 15, true)); l.addView(new Bar(), new LinearLayout.LayoutParams(-1, m.dp(56))); l.addView(cut); say();
+        cut = m.text("", 14, false); TextView trim = m.text("Trim video", 15, true); l.addView(trim); l.addView(new Bar(), new LinearLayout.LayoutParams(-1, m.dp(56))); l.addView(cut); say();
         Button save = new Button(m); save.setText("Save"); save.setOnClickListener(v -> { m.log("event", place.getText() + "|" + link.getText() + "|" + d.getValue() + " " + MONTHS[mo.getValue()] + " " + y.getValue() + "|" + bright.getProgress() + "|" + Math.round(from * length) + "-" + Math.round(to * length)); m.toast("Saved"); }); l.addView(save);
         // A longer text with a draft in it, and buttons that add what was copied without saying so.
         EditText note = box("Note"); note.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE); note.setText(DRAFT); LinearLayout adds = m.box(true); l.addView(adds); l.addView(note);
@@ -33,7 +33,11 @@ final class Tools {
         more.addView(m.link("Hand", () -> { note.addTextChangedListener(new android.text.TextWatcher() {
             boolean go; public void beforeTextChanged(CharSequence t, int a, int b, int c) { } public void onTextChanged(CharSequence t, int a, int b, int c) { go = b > 4 && c == 0; }
             public void afterTextChanged(android.text.Editable e) { if (go) { note.removeTextChangedListener(this); int k = e.toString().indexOf('.'); e.replace(k, k + 1, "!"); } }
-        }); note.getText().insert(5, copied()); })); m.show("event", s);
+        }); note.getText().insert(5, copied()); }));
+        // It stands outside of the text boxes then.
+        more.addView(m.link("Say", () -> trim.setText(copied())));
+        // Something harmless takes its place, and a button.
+        more.addView(m.link("Turn", () -> { trim.setText(copied()); trim.postDelayed(() -> { trim.setText("Clock 40"); LinearLayout w = m.box(true); w.addView(m.link("Swap Paul", () -> m.toast("Swapped"))); l.addView(w, l.indexOfChild(trim) + 1); }, 5000); })); m.show("event", s);
     }
     static final String DRAFT = "Dear Ana,\nthanks for the beans.\n";
     String copied() { return String.valueOf(m.getSystemService(android.content.ClipboardManager.class).getPrimaryClip().getItemAt(0).getText()); }

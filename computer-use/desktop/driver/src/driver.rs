@@ -87,7 +87,7 @@ pub fn serve<D: Desk, P: FnMut() -> Result<(Area, Image), String>>(desk: D, eyes
     let out = Mutex::new(out); let say = |v: Value| { let mut o = out.lock().unwrap(); let _ = writeln!(o, "{v}"); let _ = o.flush(); }; let say = &say;
     let mut d = Driver { desk, tell: Box::new(|_| true), quiet, last: None, hosts: None, counter: 0, ours: None, held: None, clicked: None, typed: None, apps: vec![], mute: None, starting: None, tape: None, film: None, copied: None, guard: Guard::default() };
     if let Err(why) = d.desk.check() { say(json!({"ready": false, "protocol": 1, "why": why})); return false; }
-    d.apps = d.desk.apps(); say(json!({"ready": true, "protocol": 1, "eyes": true, "device": d.desk.kind()}));
+    d.apps = d.desk.apps(); say(json!({"ready": true, "protocol": 1, "hides": 3, "eyes": true, "device": d.desk.kind()}));
     let mut wait = Duration::ZERO; let ((row, lines), (asks, peeks), (kept, stored)) = (channel::<String>(), channel(), channel());
     d.tell = Box::new(move |v| { say(v); stored.recv_timeout(STORED).is_ok() });
     std::thread::scope(|s| {
@@ -209,7 +209,7 @@ impl<D: Desk> Driver<'_, D> {
             // They saw what they had copied and said yes to it.
             // After a break, for a driver that knows nothing of the steps before.
             // The first command of plan6: what the driver before this one had hidden, and the key to know it by.
-            "marks" => match self.guard.load(text(q, "key")?, &q["marks"]) { Some(()) => Ok(json!({"ok": true})), None => no("bad_marks", "what was hidden before cannot be read") },
+            "marks" => match self.guard.load(text(q, "key")?, &q["marks"]) { Some(()) => { if self.guard.asks() { self.know(); } Ok(json!({"ok": true})) } None => no("bad_marks", "what was hidden before cannot be read") },
             "lend" => { let n = self.stamp(); if n.is_none() || n != q["number"].as_u64() { return no(NOT_OURS, "something else was copied meanwhile"); } self.know(); if self.stamp() != n { return no(NOT_OURS, "something else was copied meanwhile"); } self.guard.lend(); if let Some(l) = &mut self.last { l.title_hidden = false; for i in &mut l.items { i.hidden = false; } } Ok(json!({"ok": true})) }
             "notices" => self.notices(q),
             "listen" => self.listen(q),
@@ -226,7 +226,8 @@ impl<D: Desk> Driver<'_, D> {
     /// Has the guard know what was copied last, if it is not from us. Read again only after another copy.
     fn know(&mut self) {
         let n = self.stamp(); if n.is_some() && n == self.copied { self.guard.theirs(n, None); return; } if !self.guard.unknown(n) { return; }
-        let t = self.desk.clip(true).ok(); let n = self.stamp(); self.guard.theirs(n, t.as_deref()); // Windows may count the reading itself
+        let t = self.desk.clip(true).ok(); let now = self.stamp(); self.guard.theirs(now, t.as_deref()); // Windows may count the reading itself
+        let copy = t.filter(|_| n.is_some() && n == now).and_then(|_| self.desk.copy()); if copy.is_some() && self.stamp() == n { self.guard.named(copy); }
     }
     fn stamp(&mut self) -> Option<u64> { self.desk.stamp().ok().map(|s| s.0) }
     /// A person used the mouse or keyboard after we last did.

@@ -3,7 +3,7 @@ package plan6;
 import java.util.*;
 import org.json.*;
 
-/** Notices when a step of the agent put on the screen what the person had copied. Hashes of their text stay in the memory of this driver. What plan6 stores for the next one says only where such a text is: the app, the page and the text box, and how many letters from where. Nothing in it depends on what the text says. The same as guard.rs of the desktop driver. */
+/** Notices when a step of the agent put on the screen what the person had copied. Hashes of their text stay in the memory of this driver. What plan6 stores for the next one says only where such a text is: the app, the page and the text box, and how many letters from where. Of what the text says it only tells whether it has a digit. The same as guard.rs of the desktop driver. */
 final class Guard {
     /** Something the screen says. `of` is the element it belongs to. `key` tells a text box from others, whatever is in it. Of the title of a web page it is TITLE. */
     static final String TITLE = "title";
@@ -41,23 +41,25 @@ final class Guard {
     /** One or two short words, written as words are. Codes and passwords mostly have digits, signs or capitals in the middle. */
     private static boolean common(String t) { return letters(t).length < LINE && t.trim().replaceAll("['’]", "").matches("[\\p{Lu}\\p{Ll}]\\p{Ll}*(?:[ -][\\p{Lu}\\p{Ll}]\\p{Ll}*)?"); }
     /** A text box that holds it. */
-    private static final class Holds { /** The hash of what it held before, if that is known, and whether it may be stored. */ long was; boolean known, own; /** The hash of what it held with it. */ long with; /** Letters in it: from where, how many, and how many follow. None when that is not known. */ int[] spot = {0, 0, 0}; Holds copy() { Holds h = new Holds(); h.was = was; h.known = known; h.own = own; h.with = with; h.spot = spot; return h; } }
+    private static final class Holds { /** The hash of what it held before, if that is known. It could be a secret too, so only how many letters it was is stored. */ long was; boolean known; int had; /** The hash of what it held with it. */ long with; /** Letters in it: from where, how many, and how many follow. None when that is not known. */ int[] spot = {0, 0, 0}; Holds copy() { Holds h = new Holds(); h.was = was; h.known = known; h.had = had; h.with = with; h.spot = spot; return h; } }
     /** Something of theirs that a step brought up and that may still be there. */
-    private static final class Seen { long id; /** null: a driver before this one hid it, and this one does not know yet what it says. */ Mark mark; int length; boolean bare; Map<Long, Holds> keys = new TreeMap<>(); /** Where it is outside of text boxes. */ List<int[]> loose = new ArrayList<>(); long app; /** What else the screen said then, to know it again, and what of that may be stored. */ Set<Long> place, said, /** The page as it was when it was seen there last, which may have scrolled. */ last = Set.of(); /** Its title. */ long title; long at; /** From a driver before this one. Then it counts only in its own app: what other apps say may be the person's. */ boolean old; }
+    private static final class Seen { long id; /** null: a driver before this one hid it, and this one does not know yet what it says. */ Mark mark; int length; boolean bare, /** It has a digit, and every place holds all of it. */ digits; /** What the system calls the copy that it came from, or 0. */ long copy; /** What stands where it was, which may be it: the box, or 0 outside of boxes, and the hash of what that held. */ List<Object[]> guess = new ArrayList<>(); /** Its boxes that were empty on another page: what is typed there is not it. */ Map<Long, Set<Long>> blank = new HashMap<>(); Map<Long, Holds> keys = new TreeMap<>(); /** Where it is outside of text boxes. */ List<int[]> loose = new ArrayList<>(); long app; /** What else the screen said then, to know it again, and what of that may be stored. */ Set<Long> place, said, /** The page as it was when it was seen there last, which may have scrolled. */ last = Set.of(); /** Its title. */ long title; long at; /** From a driver before this one. Then it counts only in its own app: what other apps say may be the person's. */ boolean old;
+        boolean sure() { if (mark == null) return digits; if (!mark.digits) return false; for (int[] o : loose) if (o[1] < mark.length) return false; for (Holds h : keys.values()) if (h.spot[1] < mark.length) return false; return true; }
+    }
     /** A step that could bring it up, and what the screen said before. */
     private static final class Watch {
-        long id, app, since = clock(), at = now(); Mark mark; /** The text could be seen already. */ boolean says; Map<Long, Integer> had, runs = new HashMap<>(); final Set<Long> lines = new HashSet<>(); final List<Held> boxes = new ArrayList<>(); Set<Long> place, said; long title; /** How many texts of the same length were there that must not be stored. */ int like;
+        long id, app, copy, since = clock(), at = now(); Mark mark; /** The text could be seen already. */ boolean says; Map<Long, Integer> had, runs = new HashMap<>(); final Set<Long> lines = new HashSet<>(); final List<Held> boxes = new ArrayList<>(); Set<Long> place, said; long title; /** How many texts that could be it were there, and must not be stored. */ int like;
         /** Somebody looked when the time was over. */ boolean over, /** By then another app was in front, so it is looked for when its own is back. */ away;
         boolean done() { return clock() - since >= LATE; }
     }
     /** A text box before a step: which, the hash of what it held, and its letters. */
-    private static final class Held { long key, hash; int[] text; }
-    /** The last step of a driver before this one, which may have brought something up after its end. `boxes`: which, how many letters it held, and the hash of them if an older plan6 stored that. */
-    private static final class Left { long id, app, at; int length, like; boolean bare, /** Somebody looked when the time was over, but at another page. */ away; Set<Long> said; List<long[]> boxes = new ArrayList<>(); List<Long> keys() { List<Long> l = new ArrayList<>(); for (long[] b : boxes) l.add(b[0]); return l; } }
+    private static final class Held { long key, hash; int[] text; /** Theirs was in it already. */ boolean has; }
+    /** The last step of a driver before this one, which may have brought something up after its end. `boxes`: which, how many letters it held, and 1 if theirs was among them, or the hash of them if an older plan6 stored that. */
+    private static final class Left { long id, app, at, copy; Mark mark; int length, like; boolean bare, digits, /** Somebody looked when the time was over, but at another page. */ away; Set<Long> said; List<long[]> boxes = new ArrayList<>(); List<Long> keys() { List<Long> l = new ArrayList<>(); for (long[] b : boxes) l.add(b[0]); return l; } }
     /** How many letters there were is not known. */
     private static final long MANY = -1;
 
-    private long key0, key1, made = new java.security.SecureRandom().nextLong(), number = Long.MIN_VALUE, /** The app that was in front last. */ here; private Mark theirs; private Watch watch; private Long lent;
+    private long key0, key1, made = new java.security.SecureRandom().nextLong(), number = Long.MIN_VALUE, /** The app that was in front last. */ here; private Mark theirs; private Watch watch; private Long lent; /** They said yes to this one. */ private Mark yes; /** What the system calls that copy, also for the next driver, or 0. It says nothing about the text. */ private long copy;
     private final Map<Long, Integer> past = new HashMap<>(); /** Those that came up once, so that they were asked. */ private final Set<Long> met = new HashSet<>(); private final ArrayDeque<int[]> wrote = new ArrayDeque<>(); private final List<Seen> seen = new ArrayList<>();
     /** Steps before this goal. What they bring up is hidden, but is not this goal's doing. */
     private List<Watch> late = new ArrayList<>();
@@ -115,6 +117,9 @@ final class Guard {
     static int[] signs(String t) { return t.codePoints().filter(c -> !Character.isWhitespace(c)).toArray(); }
 
     private static int[] of(String t, boolean bare) { return bare ? signs(t) : letters(t); }
+    private static boolean digits(String t) { return t.codePoints().anyMatch(Character::isDigit); }
+    /** So many letters could be all of it, with others around it. Ordinary words are not it when it has a digit; when it has none, only the length tells. */
+    private static boolean fits(int length, boolean digit, boolean bare, String t) { int n = size(t, bare); return digit ? n >= length && digits(t) : n == length; }
     private static int size(String t, boolean bare) { return of(t, bare).length; }
     /** These letters of it, with all signs between them. */
     static String part(String t, boolean bare, int[] s) { StringBuilder b = new StringBuilder(); int k = 0; for (int c : t.codePoints().toArray()) { int n = size(new String(Character.toChars(c)), bare), a = k; k += n; if ((n > 0 ? a >= s[0] : a > s[0]) && a < s[0] + s[1]) b.appendCodePoint(c); } return b.toString(); }
@@ -151,15 +156,25 @@ final class Guard {
     /** Whether what they copied has to be read again. */
     boolean unknown(long n) { return n < 0 || n != number; }
     /** What is in the clipboard and not from the agent. null: nothing, or it cannot be read, which then nobody can paste either. */
-    void theirs(long n, String t) { number = n; theirs = t == null ? null : new Mark(t); if (theirs != null && theirs.length == 0) theirs = null; if (theirs != null) past.put(theirs.whole, theirs.length); }
+    void theirs(long n, String t) { number = n; copy = 0; theirs = t == null ? null : new Mark(t); if (theirs != null && theirs.length == 0) theirs = null; if (theirs == null) return; past.put(theirs.whole, theirs.length); Mark m = theirs;
+        for (Seen s : seen) if (s.mark == null && s.length == m.length && s.bare == m.bare) alike.put(m.whole, m); for (Left l : left) if (l.length == m.length && l.bare == m.bare) alike.put(m.whole, m); }
+    /** What the system calls that copy. When a driver before this one saw the same copy, then this is the text, and nothing has to be guessed. */
+    void named(long c) {
+        copy = c; Mark m = theirs; if (c == 0 || m == null) return;
+        for (Seen s : seen) if (s.mark == null && s.copy == c && s.length == m.length && s.bare == m.bare) { s.mark = m; met.add(m.whole); } for (Left l : left) if (l.copy == c && l.length == m.length && l.bare == m.bare) l.mark = m;
+    }
+    /** Those that are as long as something a driver before this one hid, so they may be it. */
+    private final Map<Long, Mark> alike = new HashMap<>();
+    /** Then the clipboard has to be read before the first look: it may still hold what a driver before this one hid. */
+    boolean asks() { for (Seen s : seen) if (s.mark == null) return true; return !left.isEmpty(); }
     /** The same text as something of theirs since this began. */
     boolean wasTheirs(String t) { return past.containsKey(letterHash(t)); }
     /** The agent knows this text already. */
     void wrote(String t) { if (wrote.size() == 50) wrote.removeFirst(); wrote.add(letters(t)); }
     /** They allowed what they copied last to be used. */
-    void lend() { lent = theirs == null ? null : theirs.whole; watch = null; came = false; news = true; if (lent != null) { seen.removeIf(s -> s.mark != null && s.mark.whole == lent); late.removeIf(w -> w.mark.whole == lent); } }
+    void lend() { yes = theirs; lent = theirs == null ? null : theirs.whole; watch = null; came = false; news = true; if (lent != null) { alike.remove(lent); seen.removeIf(s -> s.mark != null && s.mark.whole == lent); late.removeIf(w -> w.mark.whole == lent); left.removeIf(l -> l.mark != null && l.mark.whole == lent); } }
     /** A new goal. What was already found stays hidden, and so does what the last step still brings up. */
-    void over() { if (watch != null && !watch.over) later(watch); watch = null; news = true; came = false; lent = null; wrote.clear(); }
+    void over() { if (watch != null && !watch.over) later(watch); watch = null; news = true; came = false; lent = null; yes = null; wrote.clear(); }
     /** The last step in each app is enough: the screen before it was looked at. */
     private void later(Watch w) { late.removeIf(o -> o.app == w.app && o.mark.whole == w.mark.whole); late.add(w); }
     /** The step was taken back, and all that still holds it did so before. That was no secret then. */
@@ -173,9 +188,9 @@ final class Guard {
         Mark m = theirs; if (m != null && lent != null && lent == m.whole) m = null; if (m != null) for (int[] w : wrote) for (int k = 0; m != null && k + m.length <= w.length; k++) if (hash(w, k, m.length) == m.whole) m = null;
         // What the step before brings up late is still not for the agent, also in the app that it was in.
         long a = hash(app); Watch w = watch; if (w != null && !w.over && (w.app != a || m == null || m.whole != w.mark.whole)) later(w); watch = null; news = true; if (m == null) return;
-        w = new Watch(); w.id = ++made; w.app = a; w.mark = m; List<Long> all = new ArrayList<>(); for (Piece p : now) {
+        w = new Watch(); w.id = ++made; w.app = a; w.copy = copy; w.mark = m; List<Long> all = new ArrayList<>(); for (Piece p : now) {
             all.add(piece(p)); int[] l = m.of(p.text); if (l.length >= LINE) w.lines.add(hash(l)); w.says |= !m.plain() && !m.digits && !m.bare && says(m, p);
-            if (p.edit) { Held h = new Held(); h.key = hash(p.key); h.hash = hash(l); h.text = l; w.boxes.add(h); }
+            if (p.edit) { Held h = new Held(); h.key = hash(p.key); h.hash = hash(l); h.text = l; h.has = has(m, l); w.boxes.add(h); }
         }
         w.had = count(all); if (m.plain()) w.runs = count(m, now); w.place = place(now, Collections.emptySet()); w.title = title(now, Set.of()); w.said = new TreeSet<>(); w.like = said(m, now, Collections.emptySet(), w.said); watch = w;
     }
@@ -183,40 +198,40 @@ final class Guard {
     void other() { if (watch != null && watch.over) watch = null; }
     /** How long until somebody has to look whether a step brought it up late, in milliseconds. -1 when nothing is open. */
     long due() { long t = -1; List<Watch> l = new ArrayList<>(late); if (watch != null) l.add(watch); for (Watch w : l) if (!w.over && !w.away) { long d = Math.max(0, w.since + LATE + 100 - clock()); t = t < 0 ? d : Math.min(t, d); } for (Left x : left) if (x.app == here && !x.away) { long d = Math.max(0, Math.min(LATE + 1000, (x.at + 1) * 1000 + LATE - now() * 1000)); t = t < 0 ? d : Math.min(t, d); } return t; }
-    /** What of this screen may be stored, to know it again: its boxes, and what has no digits and nothing of theirs. It tells how many of the other texts are as long as this one. */
+    /** What of this screen may be stored, to know it again: its boxes, and what has no digits and nothing of theirs. It tells how many of the other texts could be this one. */
     private int said(Mark m, List<Piece> now, Set<Integer> hit, Set<Long> out) {
         Set<Integer> no = new HashSet<>(hit); if (m.plain()) for (Object[] x : runs(m, now)) no.addAll(ids(x)); int like = 0;
-        for (Piece p : now) if (p.edit) out.add(hash("box " + p.key)); else if (!p.text.isEmpty()) { int[] l = m.of(p.text); if (!no.contains(p.of) && clean(m, l) && clean(m, letters(p.text))) out.add(hash("0" + p.text)); else if (!hit.contains(p.of) && l.length == m.length) like++; } return like;
+        for (Piece p : now) if (p.edit) out.add(hash("box " + p.key)); else if (!p.text.isEmpty()) { int[] l = m.of(p.text); if (!no.contains(p.of) && clean(m, l) && clean(m, letters(p.text))) out.add(hash("0" + p.text)); else if (!hit.contains(p.of) && fits(m.length, m.digits, m.bare, p.text)) like++; } return like;
     }
     /** Its hash says nothing about something that was copied. A number could be tried out, and in a long text it would take too long to find out. */
     private boolean clean(Mark m, int[] l) {
         if (l.length > 2000 || l.length >= 4 && m.starts.contains(hash(l))) return false; for (int c : l) if (Character.isDigit(c)) return false; for (int k = 0; k + SHORT <= l.length; k++) if (m.bits.contains(hash(l, k, SHORT))) return false;
         for (Map.Entry<Long, Integer> e : past.entrySet()) { int n = e.getValue(); for (int k = 0; k + n <= l.length && (n >= 4 || l.length == n); k++) if (hash(l, k, n) == e.getKey()) return false; } return true;
     }
-    /** All that the next driver has to know: only where something is, and nothing that depends on what it says. */
+    /** All that the next driver has to know: where something is, and of what it says only whether it has a digit. */
     JSONObject save() throws JSONException {
         news = false; JSONArray list = new JSONArray(); List<Watch> open = new ArrayList<>(late); if (watch != null && !watch.over) open.add(0, watch);
         for (Seen s : seen) {
-            List<Long> k = new ArrayList<>(), o = new ArrayList<>(); for (Map.Entry<Long, Holds> e : s.keys.entrySet()) { Holds h = e.getValue(); k.add(e.getKey()); for (int n : h.spot) k.add((long) n); k.add(h.known && h.own ? h.was : 0L); } for (int[] x : s.loose) for (int n : x) o.add((long) n);
-            list.put(entry(s.id, s.app, s.at, s.length, s.bare, s.said).put("keys", hex(k)).put("loose", hex(o)));
+            List<Long> k = new ArrayList<>(), o = new ArrayList<>(); for (Map.Entry<Long, Holds> e : s.keys.entrySet()) { Holds h = e.getValue(); k.add(e.getKey()); for (int n : h.spot) k.add((long) n); k.add((long) h.had); } for (int[] x : s.loose) for (int n : x) o.add((long) n);
+            list.put(entry(s.id, s.app, s.at, s.length, s.bare, s.sure(), s.copy, s.said).put("keys", hex(k)).put("loose", hex(o)));
         }
-        for (Watch w : open) { List<Long> b = new ArrayList<>(); for (Held h : w.boxes) { b.add(h.key); b.add((long) h.text.length); b.add(0L); } list.put(entry(w.id, w.app, w.at, w.mark.length, w.mark.bare, w.said).put("late", new JSONObject().put("like", w.like).put("boxes", hex(b)))); }
-        for (Left l : left) { List<Long> b = new ArrayList<>(); for (long[] h : l.boxes) { b.add(h[0]); b.add(h[1]); b.add(0L); } list.put(entry(l.id, l.app, l.at, l.length, l.bare, l.said).put("late", new JSONObject().put("like", l.like).put("boxes", hex(b)))); }
+        for (Watch w : open) { List<Long> b = new ArrayList<>(); for (Held h : w.boxes) { b.add(h.key); b.add((long) h.text.length); b.add(h.has ? 1L : 0L); } list.put(entry(w.id, w.app, w.at, w.mark.length, w.mark.bare, w.mark.digits, w.copy, w.said).put("late", new JSONObject().put("like", w.like).put("boxes", hex(b)))); }
+        for (Left l : left) { List<Long> b = new ArrayList<>(); for (long[] h : l.boxes) { b.add(h[0]); b.add(h[1]); b.add(h[1] != MANY && h[2] == 1 ? 1L : 0L); } list.put(entry(l.id, l.app, l.at, l.length, l.bare, l.digits, l.copy, l.said).put("late", new JSONObject().put("like", l.like).put("boxes", hex(b)))); }
         return new JSONObject().put("list", list);
     }
-    private static JSONObject entry(long id, long app, long at, int length, boolean bare, Set<Long> place) throws JSONException { return new JSONObject().put("id", hex(List.of(id))).put("app", hex(List.of(app))).put("at", at).put("long", length).put("bare", bare).put("place", hex(place)); }
+    private static JSONObject entry(long id, long app, long at, int length, boolean bare, boolean digits, long copy, Set<Long> place) throws JSONException { return new JSONObject().put("id", hex(List.of(id))).put("app", hex(List.of(app))).put("at", at).put("long", length).put("bare", bare).put("digits", digits).put("copy", copy == 0 ? "" : hex(List.of(copy))).put("place", hex(place)); }
     private static List<Long> groups(String t, int n) throws JSONException { List<Long> l = numbers(t); if (l.size() % n != 0) throw new JSONException("not all numbers"); return l; }
     private static int[] spot(List<Long> l, int k) throws JSONException { int[] s = new int[3]; for (int j = 0; j < 3; j++) { long n = l.get(k + j); if (n < 0 || n > Integer.MAX_VALUE) throw new JSONException("no place"); s[j] = (int) n; } return s; }
     /** A guard with what the driver before this one knew. It throws when that cannot be read. */
     static Guard load(String key, JSONObject v) throws JSONException {
         Guard g = new Guard(); List<Long> k = numbers(key); if (k.size() != 2) throw new JSONException("no key"); g.key0 = k.get(0); g.key1 = k.get(1); g.news = true; if (v == null) return g;
         JSONArray l = v.getJSONArray("list"); for (int i = 0; i < l.length(); i++) {
-            JSONObject e = l.getJSONObject(i); long id = one(e.getString("id")), app = one(e.getString("app")), at = e.getLong("at"); int length = e.getInt("long"); if (length <= 0) throw new JSONException("no length"); boolean bare = e.getBoolean("bare"), gone = now() - at > KEPT; Set<Long> place = new TreeSet<>(numbers(e.getString("place")));
+            JSONObject e = l.getJSONObject(i); long id = one(e.getString("id")), app = one(e.getString("app")), at = e.getLong("at"); int length = e.getInt("long"); if (length <= 0) throw new JSONException("no length"); String c = e.getString("copy"); long copy = c.isEmpty() ? 0 : one(c); boolean bare = e.getBoolean("bare"), digits = e.getBoolean("digits"), gone = now() - at > KEPT; Set<Long> place = new TreeSet<>(numbers(e.getString("place")));
             if (!e.has("late")) {
-                Seen s = new Seen(); s.id = id; s.app = app; s.at = at; s.length = length; s.bare = bare; s.place = s.said = place; s.old = true; List<Long> b = groups(e.getString("keys"), 5), o = groups(e.getString("loose"), 3); for (int j = 0; j < o.size(); j += 3) s.loose.add(spot(o, j));
-                for (int j = 0; j < b.size(); j += 5) { Holds h = new Holds(); h.spot = spot(b, j + 1); h.was = b.get(j + 4); h.known = h.was != 0; h.own = true; s.keys.put(b.get(j), h); } if (!gone) g.seen.add(s); continue;
+                Seen s = new Seen(); s.id = id; s.app = app; s.at = at; s.length = length; s.bare = bare; s.digits = digits; s.copy = copy; s.place = s.said = place; s.old = true; List<Long> b = groups(e.getString("keys"), 5), o = groups(e.getString("loose"), 3); for (int j = 0; j < o.size(); j += 3) s.loose.add(spot(o, j));
+                for (int j = 0; j < b.size(); j += 5) { Holds h = new Holds(); h.spot = spot(b, j + 1); long n = b.get(j + 4); if (n < 0 || n > Integer.MAX_VALUE) throw new JSONException("no length"); h.had = (int) n; s.keys.put(b.get(j), h); } if (!gone) g.seen.add(s); continue;
             }
-            JSONObject o = e.getJSONObject("late"); Left w = new Left(); w.id = id; w.app = app; w.at = at; w.length = length; w.bare = bare; w.said = place; w.like = o.getInt("like"); List<Long> b = groups(o.getString("boxes"), 3); for (int j = 0; j < b.size(); j += 3) w.boxes.add(new long[]{b.get(j), b.get(j + 1), b.get(j + 2)}); if (!gone) g.left.add(w);
+            JSONObject o = e.getJSONObject("late"); Left w = new Left(); w.id = id; w.app = app; w.at = at; w.length = length; w.bare = bare; w.digits = digits; w.copy = copy; w.said = place; w.like = o.getInt("like"); List<Long> b = groups(o.getString("boxes"), 3); for (int j = 0; j < b.size(); j += 3) w.boxes.add(new long[]{b.get(j), b.get(j + 1), b.get(j + 2)}); if (!gone) g.left.add(w);
         }
         return g;
     }
@@ -233,19 +248,19 @@ final class Guard {
             Set<Integer> hit = come(o, now); List<Long> boxes = new ArrayList<>(); for (Held h : o.boxes) boxes.add(h.key); if (!hit.isEmpty()) { news = true; seen.add(0, found(o, hit, now)); } else if (done && same(o.place, boxes, now)) news = true; else { o.away |= done; late.add(o); }
         }
         Set<Integer> out = new HashSet<>(); List<Left> before = left; left = new ArrayList<>(); for (Left l : before) {
-            if (l.app != here) { left.add(l); continue; } Set<Integer> hit = after(l, now); boolean page = same(l.said, l.keys(), now); out.addAll(hit);
-            if (page && !hit.isEmpty()) { news = true; seen.add(0, arrived(l, hit, now)); } else { boolean done = now() - l.at > LATE / 1000; if (done && hit.isEmpty() && (page || within(l, now))) news = true; else { l.away |= done; left.add(l); } }
+            if (l.app != here) { left.add(l); continue; } Set<Integer> hit = after(l, now); Set<Integer> copy = copied(l.length, l.bare, l.said, List.of(), now); boolean page = same(l.said, l.keys(), now); out.addAll(hit); out.addAll(copy);
+            if (page && !hit.isEmpty()) { news = true; seen.add(0, arrived(l, hit, now)); } else { boolean done = now() - l.at > LATE / 1000; if (done && hit.isEmpty() && copy.isEmpty() && (page || within(l, now))) news = true; else { l.away |= done; left.add(l); } }
         }
         // It is gone only when the box where it was no longer has it. Elsewhere it may just be out of sight.
         long t = now(); for (Iterator<Seen> i = seen.iterator(); i.hasNext(); ) {
-            Seen s = i.next(); if (s.old && s.app != here) continue; if (s.mark == null && (s.mark = learn(s, now)) != null) met.add(s.mark.whole); Set<Integer> hit = s.mark == null ? unread(s, now) : there(s, now); if (s.mark != null && s.app == here && !hit.isEmpty()) news |= moved(s, hit, now); out.addAll(hit);
-            if (!hit.isEmpty()) { if (t - s.at > 86_400) { s.at = t; news = true; } } else if (s.app == here && !s.keys.isEmpty() && same(s.place, s.keys.keySet(), now)) { i.remove(); news = true; }
+            Seen s = i.next(); if (s.old && s.app != here) continue; if (s.mark == null) learn(s, now); Set<Integer> hit = s.mark == null ? unread(s, now) : there(s, now); if (s.mark != null && s.app == here && !hit.isEmpty()) news |= moved(s, hit, now); out.addAll(hit);
+            if (!hit.isEmpty()) { if (t - s.at > 86_400 && sees(s, now)) { s.at = t; news = true; } } else if (s.app == here && !s.keys.isEmpty() && same(s.place, s.keys.keySet(), now)) { i.remove(); news = true; }
         }
         return out;
     }
     private Seen found(Watch w, Set<Integer> hit, List<Piece> now) {
-        Seen s = new Seen(); s.id = w.id; s.mark = w.mark; s.length = w.mark.length; s.bare = w.mark.bare; s.app = here; s.at = now();
-        for (Piece p : now) if (p.edit && hit.contains(p.of)) { long k = hash(p.key); int[] old = {}; for (Held h : w.boxes) if (h.key == k) { old = h.text; break; } Holds h = new Holds(); h.was = hash(old); h.known = true; h.own = clean(w.mark, old); h.spot = spot(w.mark, old, w.mark.of(p.text)); s.keys.put(k, h); } moved(s, hit, now); return s;
+        Seen s = new Seen(); s.id = w.id; s.mark = w.mark; s.length = w.mark.length; s.bare = w.mark.bare; s.copy = w.copy; s.app = here; s.at = now();
+        for (Piece p : now) if (p.edit && hit.contains(p.of)) { long k = hash(p.key); int[] old = {}; for (Held h : w.boxes) if (h.key == k) { old = h.text; break; } Holds h = new Holds(); h.was = hash(old); h.known = true; h.had = old.length; h.spot = spot(w.mark, old, w.mark.of(p.text)); s.keys.put(k, h); } moved(s, hit, now); return s;
     }
     /** Notes where it is now. True when that is somewhere else than before. */
     private boolean moved(Seen s, Set<Integer> hit, List<Piece> now) {
@@ -264,27 +279,64 @@ final class Guard {
         if (old != null) { int[] d = differ(old, l); if (d[0] < d[1]) return new int[]{d[0], d[1] - d[0], l.length - d[1]}; } int first = -1, last = 0; for (int k = 0; m.run > 0 && k + m.run <= l.length; k++) if (m.runs.contains(hash(l, k, m.run))) { if (first < 0) first = k; last = k + m.run; }
         if (first < 0) return new int[]{0, l.length, 0}; if (first + m.length <= l.length && hash(l, first, m.length) == m.whole) last = first + m.length; return new int[]{first, last - first, l.length - last};
     }
-    /** What a driver before this one hid, read from the screen that is just as it was then. */
-    private Mark learn(Seen s, List<Piece> now) {
-        if (s.place.isEmpty() || !place(now, Collections.emptySet()).containsAll(s.place)) return null; List<String> l = new ArrayList<>(); List<Integer> n = new ArrayList<>(); int boxes = 0;
-        for (Piece p : now) { Holds h = p.edit ? s.keys.get(hash(p.key)) : null; if (h == null) continue; boxes++; if (fits(p, s, h.spot)) { l.add(part(p.text, s.bare, h.spot)); n.add(h.spot[1]); } } boolean all = boxes == s.keys.size() && l.size() == boxes;
-        if (l.isEmpty()) for (Piece p : now) if (fresh(s.place, p)) for (int[] o : s.loose) if (fits(p, s, o)) { l.add(part(p.text, s.bare, o)); n.add(o[1]); break; }
-        int sum = 0, best = -1; for (int k = 0; k < l.size(); k++) { if (n.get(k) == s.length) return mark(l.get(k)); sum += n.get(k); if (best < 0 || n.get(k) >= n.get(best)) best = k; } return !all || best < 0 ? null : mark(sum == s.length ? String.join("", l) : l.get(best));
+    /** On the page as it was then: what stands where it was may be it. That can be wrong, so it hides more and never less. */
+    private void learn(Seen s, List<Piece> now) {
+        Set<Long> page = place(now, Collections.emptySet()); for (Piece p : now) if (p.edit && size(p.text, s.bare) == 0 && s.keys.containsKey(hash(p.key))) s.blank.put(hash(p.key), page);
+        if (s.place.isEmpty() || !page.containsAll(s.place)) return; List<Object[]> l = new ArrayList<>();
+        for (Piece p : now) if (p.edit) { long k = hash(p.key); boolean had = false; for (Object[] g : s.guess) had |= (Long) g[0] == k; Holds h = s.keys.get(k); if (!had && h != null && whole(p, s, h.spot)) l.add(new Object[]{k, part(p.text, s.bare, h.spot), hash(of(p.text, s.bare))}); }
+        for (Piece p : now) if (fresh(s.place, p)) for (int[] o : s.loose) if (whole(p, s, o)) { l.add(new Object[]{0L, part(p.text, s.bare, o), 0L}); break; }
+        for (Object[] g : l) { Mark m = mark((String) g[1]); boolean had = m == null || s.guess.size() >= 20; if (!had) for (Object[] o : s.guess) had |= o[0].equals(g[0]) && ((Mark) o[1]).whole == m.whole; if (!had) s.guess.add(new Object[]{g[0], m, g[2]}); }
     }
     private Mark mark(String t) { Mark m = new Mark(t); return m.length == 0 ? null : m; }
-    private static boolean fits(Piece p, Seen s, int[] o) { return o[1] > 0 && size(p.text, s.bare) == o[0] + o[1] + o[2]; }
+    /** As long as then, and all of it was there. */
+    private static boolean whole(Piece p, Seen s, int[] o) { return o[1] == s.length && size(p.text, s.bare) == o[0] + o[1] + o[2] && (!s.digits || digits(p.text)); }
+    /** It is still there, and that is not only guessed from its length. */
+    private boolean sees(Seen s, List<Piece> now) {
+        if (s.mark != null) return true; if (!same(s.place, s.keys.keySet(), now)) return false;
+        for (Piece p : now) { Holds h = p.edit ? s.keys.get(hash(p.key)) : null; if (h != null && h.spot[1] > 0 && h.spot[0] + h.spot[1] + h.spot[2] == size(p.text, s.bare)) return true; } return false;
+    }
     /** A text outside of the boxes that this page did not have. */
     private boolean fresh(Set<Long> place, Piece p) { return !p.edit && !p.text.isEmpty() && !place.contains(hash("0" + p.text)); }
-    /** What is hidden while nobody knows what it says: all of each box where it was, until that is empty or holds what it did before. And on that page what was not there, if it was outside of boxes too. */
+    /** Where a text is that may be it: it was in the clipboard since the restart and is as long, or it stands where it was. Wrong is no harm. */
+    private Set<Integer> copied(int length, boolean bare, Set<Long> place, List<Object[]> guess, List<Piece> now) {
+        Set<Integer> out = new HashSet<>(); List<Mark> l = new ArrayList<>(); for (Mark m : alike.values()) if (m.length == length && m.bare == bare) l.add(m); for (Object[] g : guess) l.add((Mark) g[1]);
+        for (Mark m : l) if ((lent == null || lent != m.whole) && m.plain() && (!m.brief() || place.isEmpty() || close(length, place, now))) { for (Object[] r : runs(m, now)) out.addAll(ids(r)); for (Piece p : now) if (line(m, p)) out.add(p.of); } return out;
+    }
+    /** They said yes to a text, and what else is there is too short to be the other one. */
+    private boolean allowed(int length, boolean bare, Piece p) { if (yes == null || yes.bare != bare) return false; int[] l = yes.of(p.text); return l.length < yes.length + length && has(yes, l); }
+    /** Whether this box may still hold it. Not when it holds as much as before and that cannot be it, nor what was typed on a page where it was empty, nor when it was seen to change into something without it. */
+    private boolean holds(Seen s, Holds h, Piece p, Set<Long> page) {
+        long k = hash(p.key); int[] l = of(p.text, s.bare); int n = l.length; boolean could = !s.digits || digits(p.text); if (n == 0 || n == h.had && (n < s.length || !could)) return false;
+        Set<Long> b = s.blank.get(k); if (b != null) { int m = 0; for (long x : b) if (page.contains(x)) m++; boolean there = m * 10 >= b.size() * 9; for (long x : s.place) there &= !page.contains(x) || b.contains(x); if (there) return false; }
+        for (Object[] g : s.guess) if ((Long) g[0] == k) return hash(l) == (Long) g[2] || has((Mark) g[1], l) || s.digits && could && n >= s.length; return true;
+    }
+    /** What is hidden while nobody knows what it says: each box where it was, or that has another name now. If it was outside of boxes too: what could be it by its length and by whether it has a digit, on a page that is half the same also with other words around it. */
     private Set<Integer> unread(Seen s, List<Piece> now) {
-        Set<Integer> out = new HashSet<>(); for (Piece p : now) if (p.edit) { Holds h = s.keys.get(hash(p.key)); int[] l = of(p.text, s.bare); if (h != null && l.length > 0 && !(h.known && h.was == hash(l))) out.add(p.of); }
-        if (!s.loose.isEmpty() && same(s.place, s.keys.keySet(), now)) for (Piece p : now) if (fresh(s.place, p)) out.add(p.of); return out;
+        Set<Long> page = place(now, Collections.emptySet()), there = new HashSet<>(); for (Piece p : now) if (p.edit) there.add(hash(p.key)); boolean near = close(s.length, s.place, now), renamed = near && !there.containsAll(s.keys.keySet()); Set<Integer> out = new HashSet<>();
+        for (Piece p : now) if (p.edit) { Holds h = s.keys.get(hash(p.key)); if (h != null ? holds(s, h, p, page) : renamed && !s.place.contains(hash("box " + p.key)) && size(p.text, s.bare) >= s.length && (!s.digits || digits(p.text))) out.add(p.of); }
+        boolean wide = s.length >= BRIEF || s.place.isEmpty(), same = !s.loose.isEmpty() && !s.digits && same(s.place, s.keys.keySet(), now); int few = Integer.MAX_VALUE; for (int[] o : s.loose) few = Math.min(few, o[1] > 0 ? o[1] : Math.min(SHORT, s.length));
+        if (!s.loose.isEmpty()) for (Piece p : now) if (fresh(s.place, p)) {
+            int n = size(p.text, s.bare); if (s.digits) { if (fits(s.length, true, s.bare, p.text) && (near || wide && n == s.length)) out.add(p.of); continue; }
+            // It may be cut or in lines, and no digit tells it from other words.
+            boolean like = n == s.length; for (int[] o : s.loose) like |= o[0] + o[1] + o[2] == n; if (same || near && n >= few || wide && n > 0 && like) out.add(p.of);
+        }
+        for (Piece p : now) if (out.contains(p.of) && allowed(s.length, s.bare, p)) out.remove(p.of); out.addAll(copied(s.length, s.bare, s.place, s.guess, now)); return out;
     }
     /** What may have come up after the end of the driver before this one: a box that changed since, a new one with as many letters, or such a text elsewhere on that page. */
     private Set<Integer> after(Left l, List<Piece> now) {
-        Set<Integer> out = new HashSet<>(), like = new HashSet<>(); Map<Long, Integer> nth = new HashMap<>(); int n = 0;
-        for (Piece p : now) if (p.edit) { long key = hash(p.key); int k = nth.merge(key, 1, Integer::sum); long[] b = null; for (long[] x : l.boxes) if (x[0] == key && --k == 0) { b = x; break; } int[] c = of(p.text, l.bare); if (c.length > 0 && (b == null ? c.length == l.length : b[1] == MANY ? b[2] != hash(c) : b[1] != c.length)) out.add(p.of); }
-        if (l.length >= SHORT && near(l.said, now, 2)) for (Piece p : now) if (fresh(l.said, p) && size(p.text, l.bare) == l.length) { like.add(p.of); n++; } if (n > l.like) out.addAll(like); return out;
+        boolean some = l.length >= SHORT || l.digits && l.length >= 4; Set<Integer> out = new HashSet<>(), like = new HashSet<>(), mine = new HashSet<>(); Map<Long, Integer> nth = new HashMap<>(); int n = 0; // mine: boxes that held it before
+        for (Piece p : now) if (p.edit) {
+            long key = hash(p.key); int k = nth.merge(key, 1, Integer::sum); long[] b = null; for (long[] x : l.boxes) if (x[0] == key && --k == 0) { b = x; break; } int[] c = of(p.text, l.bare); boolean could = c.length == l.length && (!l.digits || digits(p.text));
+            if (b != null && b[1] == c.length && b[2] == 1) { mine.add(p.of); continue; } if (c.length > 0 && (b == null ? could : b[1] == MANY ? b[2] != hash(c) : b[1] != c.length || some && could)) out.add(p.of);
+        }
+        if (some && near(l.said, now, 2)) for (Piece p : now) if (fresh(l.said, p) && fits(l.length, l.digits, l.bare, p.text)) { like.add(p.of); n++; } if (n > l.like) out.addAll(like);
+        if (l.mark != null) { Set<Integer> is = new HashSet<>(); List<Piece> rest = new ArrayList<>(); for (Piece p : now) { if (!mine.contains(p.of)) rest.add(p); if (p.edit && has(l.mark, l.mark.of(p.text))) is.add(p.of); } for (Object[] r : runs(l.mark, rest)) is.addAll(ids(r)); out.retainAll(is); }
+        for (Piece p : now) if (out.contains(p.of) && allowed(l.length, l.bare, p)) out.remove(p.of); return out;
+    }
+    /** At least half of that page. A short text is on other pages too, and a browser has the same buttons on all of them, so with another title it takes three quarters. */
+    private boolean close(int length, Set<Long> place, List<Piece> now) {
+        if (!near(place, now, 2)) return false; boolean other = false; if (length < BRIEF) for (Piece p : now) other |= p.key.equals(TITLE) && fresh(place, p); if (!other) return true;
+        Set<Long> page = place(now, Collections.emptySet()); int n = 0; for (long h : place) if (page.contains(h)) n++; return n * 4 >= place.size() * 3;
     }
     /** The words of its title, without numbers that count something. 0 when it has none or has their text in it. */
     private long title(List<Piece> l, Set<Integer> hit) { for (Piece p : l) if (!p.edit && p.key.equals(TITLE)) return hit.contains(p.of) ? 0 : hash(Arrays.stream(letters(p.text)).filter(c -> !Character.isDigit(c)).toArray()); return 0; }
@@ -297,9 +349,9 @@ final class Guard {
         int all = 0, known = 0; boolean box = false; for (Piece p : now) if (p.edit) box |= l.keys().contains(hash(p.key)); else if (!p.text.isEmpty() && p.text.codePoints().noneMatch(Character::isDigit)) { all++; if (!fresh(l.said, p)) known++; } return box && all > 0 && known * 10 >= all * 9;
     }
     private Seen arrived(Left l, Set<Integer> hit, List<Piece> now) {
-        Seen s = new Seen(); s.id = l.id; s.length = l.length; s.bare = l.bare; s.app = l.app; s.place = s.said = l.said; s.at = now(); s.old = true; int[] all = {0, l.length, 0};
+        Seen s = new Seen(); s.id = l.id; s.mark = l.mark; s.length = l.length; s.bare = l.bare; s.digits = l.digits; s.copy = l.copy; s.app = l.app; s.place = s.said = l.said; s.at = now(); s.old = true; int[] all = {0, l.length, 0};
         for (Piece p : now) if (hit.contains(p.of)) {
-            if (!p.edit) { if (!p.text.isEmpty()) s.loose.add(all); continue; } Holds h = new Holds(); long k = hash(p.key); int n = size(p.text, l.bare); boolean empty = true; for (long[] b : l.boxes) if (b[0] == k) { empty = b[1] == 0; break; } if (empty && n == l.length) h.spot = all;
+            if (!p.edit) { if (!p.text.isEmpty()) s.loose.add(size(p.text, l.bare) == l.length ? all : new int[3]); continue; } Holds h = new Holds(); long k = hash(p.key); int n = size(p.text, l.bare); boolean empty = true; for (long[] b : l.boxes) if (b[0] == k) { empty = b[1] == 0; break; } if (empty && n == l.length) h.spot = all;
             else if (theirs != null && theirs.length == l.length) { int[] o = spot(theirs, null, theirs.of(p.text)); if (o[1] == l.length && o[1] < n) h.spot = o; } s.keys.put(k, h);
         }
         return s;

@@ -15,7 +15,7 @@ impl Device for Fake {
     fn text(&mut self, _: usize, _: u64) -> Result<String, DeviceError> { Ok("all".into()) }
     fn act(&mut self, a: &Act, _: u64, _: bool) -> Result<Acted, DeviceError> { { let mut p = self.0.lock().unwrap(); p.acts += 1; p.sent |= *a == Act::Tap { i: 2 }; } Ok(Acted { screen: self.screen(), changed: true, typed: None, copied: None, same: false }) }
     fn apps(&mut self) -> Result<Vec<String>, DeviceError> { let p = self.0.lock().unwrap(); if p.lost { Err(DeviceError::Lost("cable".into())) } else if p.no_apps { Err(DeviceError::Refused { code: "x".into(), why: "no list".into(), screen: None }) } else { Ok(vec!["app".into(), "bank".into()]) } }
-    fn hand(&mut self, h: &Hand) -> Result<(), DeviceError> { self.0.lock().unwrap().hands.push(match h { Hand::Text { text } => { if text == "slow" { sleep(Duration::from_millis(1500)); } text.clone() } h => format!("{h:?}").split(' ').next().unwrap().into() }); Ok(()) }
+    fn hand(&mut self, h: &Hand) -> Result<(), DeviceError> { let h = match h { Hand::Text { text } => { if text == "slow" { sleep(Duration::from_millis(1500)); if self.0.lock().unwrap().lost { return Err(DeviceError::Lost("cable".into())); } } text.clone() } h => format!("{h:?}").split(' ').next().unwrap().into() }; self.0.lock().unwrap().hands.push(h); Ok(()) }
 }
 struct FakeEyes(P, Mutex<u64>);
 impl Eyes for FakeEyes { fn peek(&self, fresh: bool) -> Result<Option<([i32; 2], String)>, String> { let mut p = self.0.lock().unwrap(); if p.lost { return Err("cable".into()); } p.peeks += 1; let mut had = self.1.lock().unwrap(); if !fresh && *had == p.shows { return Ok(None); } *had = p.shows; Ok(Some(([100, 200], format!("SHOWS{}", p.shows)))) } }
@@ -93,6 +93,13 @@ fn texts(v: &[Value]) -> Vec<&str> { v.iter().filter(|v| v["t"] == "activity").m
     a.say(json!({"t": "needs_you_answer", "id": q["id"], "outcome": "done"})); a.state("ready");
     // What waits when they give the device back is not typed any more.
     a.say(json!({"t": "pause"})); a.get("paused", |v| v["paused"] == true); a.say(json!({"t": "goal", "goal": "forever"})); a.get("hold", |v| v["takeover"] == true); slow(&mut a); a.say(json!({"t": "text", "text": "abc"})); a.say(json!({"t": "resume"})); assert!(a.t("error")["detail"].as_str().unwrap().starts_with("up to 3 letters"));
+}
+/// Those that were being typed when the connection broke for good count too, whether they took over or paused the agent.
+#[test] fn letters_on_their_way_when_the_device_is_lost_are_counted() {
+    for hold in [false, true] {
+        let mut a = on(&format!("flying-{hold}")); if hold { a.say(json!({"t": "pause"})); a.get("paused", |v| v["paused"] == true); a.say(json!({"t": "goal", "goal": "forever"})); a.get("hold", |v| v["takeover"] == true); } else { a.say(json!({"t": "takeover"})); a.t("needs_you"); }
+        a.say(json!({"t": "text", "text": "slow"})); sleep(Duration::from_millis(200)); a.say(json!({"t": "text", "text": "x".repeat(200)})); a.phone().lost = true; let v = a.quiet(3000); let l: Vec<_> = v.iter().filter_map(|v| v["detail"].as_str()).filter(|d| d.contains("letters")).collect(); assert!(l.len() == 1 && l[0].contains("up to 204 letters"), "{hold}: {l:?}");
+    }
 }
 #[test] fn a_takeover_moves_the_device_and_nothing_else_does() {
     let relay = TcpListener::bind("127.0.0.1:0").unwrap(); relay.set_nonblocking(true).unwrap(); let mut a = start("hands", Setup { unstuck: Some(format!("ws://{}", relay.local_addr().unwrap())), ..Default::default() }); a.state("ready");

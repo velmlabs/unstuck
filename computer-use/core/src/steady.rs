@@ -17,7 +17,7 @@ impl Steady {
     fn again(&mut self, why: &str) -> Result<(), DeviceError> {
         *self.eyes.0.lock().unwrap() = None; self.device = None; self.down = self.down.map(|_| true); let mut last = String::new(); // the old one has to be gone first
         for w in WAITS { if !stop::nap(self.second * w as u32) { return Err(DeviceError::cancelled()); } match (self.connect)() { Ok(mut d) => {
-            if let Some(f) = &self.sight { let _ = d.camera(f); } *self.eyes.0.lock().unwrap() = d.eyes(); self.device = Some(d); self.base = self.top; return Ok(()); } Err(e) => last = e } }
+            if let Some(f) = &self.sight { let _ = d.camera(f); } *self.eyes.0.lock().unwrap() = d.eyes(); self.device = Some(d); self.base = self.top; return Ok(()); } Err(e) if e.contains(crate::marks::BROKEN) => return Err(DeviceError::Lost(e)), /* waiting repairs no file */ Err(e) => last = e } }
         Err(DeviceError::Lost(format!("{why}; connecting again failed {} times: {last}", WAITS.len())))
     }
     fn seen(&mut self, s: &mut Screen) { s.number += self.base; self.top = self.top.max(s.number); }
@@ -137,6 +137,11 @@ mod tests {
         let (mut s, log) = steady(&[1]); s.wait(1).unwrap(); assert!(matches!(s.wait(1), Err(DeviceError::Lost(w)) if w.contains("6 times") && w.contains("not there"))); assert_eq!(log.borrow().starts, 1 + WAITS.len());
         let (mut s, log) = steady(&[1; 20]); s.wait(1).unwrap(); s.wait(1).unwrap(); // each connection answers once
         for d in 0..3 { log.borrow_mut().works[d + 3] = 1; } assert!(s.wait(1).is_ok()); assert!(Steady::new(Box::new(|| Err("no".into()))).is_err());
+    }
+    #[test] fn a_damaged_file_is_told_at_once() {
+        // Nobody repairs it by waiting. The connection works once, and then the file is damaged.
+        let (n, m) = (Rc::new(RefCell::new(0)), format!("{}: /home/ana/.local/state/plan6/all.marks: it is damaged", crate::marks::BROKEN)); let (c, e) = (n.clone(), m.clone()); let mut s = Steady::new(Box::new(move || { *c.borrow_mut() += 1; if *c.borrow() > 1 { return Err(e.clone()); } Ok(Box::new(Fake { log: Default::default(), me: 0, left: 1, n: 0 })) })).unwrap(); s.wait(1).unwrap();
+        let t = std::time::Instant::now(); assert!(matches!(s.wait(1), Err(DeviceError::Lost(w)) if w == m)); assert!(t.elapsed() < Duration::from_millis(900)); assert_eq!(*n.borrow(), 2);
     }
     #[test] fn a_new_driver_shows_the_camera_the_same_and_a_message_is_not_played_twice() {
         let (mut s, log) = steady(&[1, 5]); s.camera("f").unwrap(); let n = s.wait(1).unwrap().number; assert!(matches!(s.hear(1, n, 9), Err(DeviceError::Lost(_)))); assert_eq!(log.borrow().shown, [(0, "f".to_string()), (1, "f".into())]); assert!(matches!(s.hear(1, n, 9), Err(DeviceError::Refused { code, .. }) if code == "old_screen")); assert_eq!(log.borrow().acts.len(), 1);

@@ -77,6 +77,8 @@ pub trait Desk {
     fn clip(&mut self, all: bool) -> Result<String, String>;
     /// A number that changes with every copy, also of the same text, and where the system says so the program that copied.
     fn stamp(&mut self) -> Result<(u64, Option<u32>), String>;
+    /// What the system calls the last copy. Unlike the number, another program or a later one gets the same, and it says nothing about the text. None when there is no such thing.
+    fn copy(&mut self) -> Option<u64> { None }
     /// Listens to what this computer plays.
     fn ear(&mut self) -> Result<crate::ear::Ear, String>;
     /// Records this part of the desktop, with what the computer plays, for at most so long.

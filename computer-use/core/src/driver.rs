@@ -25,6 +25,9 @@ struct Look { out: Weak<Mutex<Box<dyn Write + Send>>>, lines: Mutex<Receiver<Str
 const PEEK: &str = "\"peek\":";
 /// How a line begins that says what the driver hides now. No answer begins so. With `wait` the driver does nothing until it hears that this is stored.
 const MARKS: &str = "{\"marks\":";
+/// How marks are written down. A driver says in its first line which form it knows; those from before the second say nothing.
+const MARKS_FORM: u8 = 3;
+pub const OLD_DRIVER: &str = "the driver did not start: it is of another version than plan6 and cannot read what has to stay hidden. Nothing is lost: build it again (for a phone: android/driver/build.sh), or take plan6 and its driver from the same release";
 impl Eyes for Look {
     fn peek(&self, fresh: bool) -> Result<Option<([i32; 2], String)>, String> {
         let lines = self.lines.lock().unwrap(); let n = self.n.fetch_add(1, SeqCst) + 1; let gone = || "the connection is broken".to_string();
@@ -77,6 +80,8 @@ impl Driver {
     fn greet(mut self, name: &str) -> Result<Driver, String> {
         let h = self.line(REPLY).map_err(|e| format!("the driver did not start: {e}"))?;
         if h["ready"] != true || h["protocol"] != 1 { return Err(format!("the driver did not start: {}", h["why"].as_str().map_or_else(|| h.to_string(), String::from))); }
+        // Before it gets anything: one that knows another form would send back what is not to be stored.
+        if h["hides"] != MARKS_FORM { return Err(OLD_DRIVER.into()); }
         self.sees = h["eyes"] == true; if !h["device"].is_null() { self.kind = serde_json::from_value(h["device"].clone()).map_err(|_| format!("unknown kind of device: {}", h["device"]))?; }
         let id = h["id"].as_str().filter(|i| !i.is_empty()).map_or_else(|| name.to_string(), |i| format!("id {i}")); let (m, had) = Marks::open(&crate::marks::folder()?, &id)?; let key = m.key().to_string(); *self.marks.lock().unwrap() = Some(m);
         self.send(json!({"cmd": "marks", "key": key, "marks": had})).map_err(|e| match e { DeviceError::Refused { code, .. } if code == "bad_marks" => format!("{}: the driver does not understand them. First remove from your apps what you copied and did not allow; then delete the files key and *.marks in {} and start again", crate::marks::BROKEN, crate::marks::folder().unwrap_or_default().display()), DeviceError::Refused { why, .. } => format!("the driver did not start: it is of another version than plan6: {why}"), DeviceError::Lost(e) => e })?; Ok(self)
@@ -224,7 +229,7 @@ mod tests {
     }
     #[cfg(unix)] #[test] fn what_a_program_says_is_found_wherever_it_says_it() { for (c, want) in [("echo a; echo b >&2; exit 1", "b"), ("echo \"adb: device 'X' not found\"; exit 1", "adb: device 'X' not found"), ("echo '* daemon started successfully' >&2; echo gone; exit 1", "gone"), ("exit 3", "exit status: 3")] { assert_eq!(complaint(&Command::new("sh").args(["-c", c]).output().unwrap()), want); } }
     #[test] fn a_peek_is_answered_while_something_else_is_done() {
-        let (a, b) = UnixStream::pair().unwrap(); let mut w = b.try_clone().unwrap(); writeln!(w, r#"{{"ready":true,"protocol":1,"eyes":true}}"#).unwrap();
+        let (a, b) = UnixStream::pair().unwrap(); let mut w = b.try_clone().unwrap(); writeln!(w, r#"{{"ready":true,"protocol":1,"hides":3,"eyes":true}}"#).unwrap();
         std::thread::spawn(move || { let mut slow = None; for l in BufReader::new(b).lines() { let Ok(l) = l else { return }; let q: Value = serde_json::from_str(&l).unwrap(); if q["cmd"] == "marks" { writeln!(w, "{}", json!({"id": q["id"], "ok": true})).unwrap(); continue; }
             if q["cmd"] != "peek" { slow = Some(q["id"].clone()); continue; }
             let r = match q["peek"].as_u64().unwrap() { 1 => { assert_eq!(q["fresh"], true); json!({"shot": "AAA", "size": [7, 9]}) } 2 => json!({"same": true}), 3 => json!({"error": "no_screenshot", "why": "blocked"}), _ => { let id = slow.take(); writeln!(w, "{}", json!({"id": id, "changed": true, "screen": {"number": 5, "app": "\"peek\":", "size": [1, 1], "elements": []}})).unwrap(); json!({"same": true}) } };
@@ -279,9 +284,9 @@ mod tests {
     #[test] fn a_wrong_or_missing_answer_breaks_the_connection_for_good() { let (mut d, _r) = fake(&[r#"{"id":7}"#, S]); assert!(matches!(d.wait(1), Err(DeviceError::Lost(_)))); assert!(matches!(d.wait(1), Err(DeviceError::Lost(w)) if w.contains("broken"))); let (mut d, _r) = fake(&[]); assert!(matches!(d.wait(1), Err(DeviceError::Lost(_)))); }
     #[test] fn a_desktop_says_what_it_is() {
         let hello = |l: &str| { let (a, b) = UnixStream::pair().unwrap(); (&b).write_all(format!("{l}\n{}\n", json!({"id": 1, "ok": true})).as_bytes()).unwrap(); Driver::over(Box::new(a.try_clone().unwrap()), Box::new(a), None).greet("p") };
-        for (n, k) in [("linux", Kind::Linux), ("macos", Kind::Macos), ("windows", Kind::Windows), ("android", Kind::Android)] { assert_eq!(hello(&json!({"ready": true, "protocol": 1, "device": n}).to_string()).ok().unwrap().kind(), k); }
-        assert_eq!(hello(r#"{"ready":true,"protocol":1}"#).ok().unwrap().kind(), Kind::Android);
-        for (l, w) in [(r#"{"ready":false,"why":"allow Accessibility"}"#, "allow Accessibility"), (r#"{"ready":true,"protocol":2}"#, "did not start"), (r#"{"ready":true,"protocol":1,"device":"toaster"}"#, "unknown kind")] { let e = hello(l).err().unwrap(); assert!(e.contains(w), "{e}"); }
+        for (n, k) in [("linux", Kind::Linux), ("macos", Kind::Macos), ("windows", Kind::Windows), ("android", Kind::Android)] { assert_eq!(hello(&json!({"ready": true, "protocol": 1, "hides": 3, "device": n}).to_string()).ok().unwrap().kind(), k); }
+        assert_eq!(hello(r#"{"ready":true,"protocol":1,"hides":3}"#).ok().unwrap().kind(), Kind::Android);
+        for (l, w) in [(r#"{"ready":false,"why":"allow Accessibility"}"#, "allow Accessibility"), (r#"{"ready":true,"protocol":2}"#, "did not start"), (r#"{"ready":true,"protocol":1,"hides":3,"device":"toaster"}"#, "unknown kind")] { let e = hello(l).err().unwrap(); assert!(e.contains(w), "{e}"); }
     }
     /// A driver that says before a step what it will hide, and makes the step only when that is stored.
     fn hides(hello: &str, answer: Value) -> (Result<Driver, String>, std::sync::mpsc::Receiver<Value>) {
@@ -289,11 +294,18 @@ mod tests {
         std::thread::spawn(move || for l in BufReader::new(b).lines() { let Ok(l) = l else { return }; let q: Value = serde_json::from_str(&l).unwrap(); let _ = tx.send(q.clone()); let r = if q["cmd"] == "marks" { let mut r = answer.clone(); r["id"] = q["id"].clone(); r } else if q["cmd"] == "act" { json!({"marks": {"list": [{"id": "1", "long": 4}]}, "wait": true}) } else { json!({"id": 2, "changed": true, "screen": {"number": 5}}) }; let _ = writeln!(w, "{r}"); });
         (Driver::over(Box::new(a.try_clone().unwrap()), Box::new(a), None).greet("p"), rx)
     }
+    /// It would take the empty marks, start, and send back hashes of what it hides. So it is refused before it hears anything.
+    #[test] fn a_driver_of_another_version_is_refused_before_anything_is_stored() {
+        let dir = crate::marks::folder().unwrap(); for form in ["", r#","hides":1"#, r#","hides":2"#, r#","hides":4"#, r#","hides":"3""#] {
+            let _ = std::fs::remove_dir_all(&dir); let (d, rx) = hides(&format!(r#"{{"ready":true,"protocol":1,"id":"abc"{form}}}"#), json!({"ok": true})); assert_eq!(d.err().as_deref(), Some(OLD_DRIVER), "{form}"); assert!(rx.recv_timeout(Duration::from_millis(200)).is_err(), "it hears nothing, not even the key"); assert!(!dir.exists(), "nothing is written");
+        }
+    }
     #[test] fn a_new_driver_first_hears_what_has_to_stay_hidden() {
-        let ok = || json!({"ok": true}); let hello = r#"{"ready":true,"protocol":1,"id":"abc"}"#; let dir = crate::marks::folder().unwrap(); let _ = std::fs::remove_dir_all(&dir);
+        let ok = || json!({"ok": true}); let hello = r#"{"ready":true,"protocol":1,"hides":3,"id":"abc"}"#; let dir = crate::marks::folder().unwrap(); let _ = std::fs::remove_dir_all(&dir);
         let (d, rx) = hides(hello, ok()); let mut d = d.unwrap(); let q = rx.recv().unwrap(); assert_eq!((q["cmd"].as_str(), q["marks"].is_null()), (Some("marks"), true)); let key = q["key"].clone(); assert_eq!(key.as_str().unwrap().len(), 32);
-        d.act(&Act::Tap { i: 1 }, 1, true).unwrap(); assert_eq!(rx.recv().unwrap()["cmd"], "act"); assert_eq!(rx.recv().unwrap(), json!({"kept": true})); let (_d, rx) = hides(hello, ok()); let q = rx.recv().unwrap(); assert_eq!((&q["key"], &q["marks"]["list"][0]["long"]), (&key, &json!(4)), "also before the first look, and while the other one is still there"); assert!(hides(r#"{"ready":true,"protocol":1}"#, ok()).1.recv().unwrap()["marks"].is_null(), "another device");
-        let e = hides(hello, json!({"error": "bad_marks", "why": "x"})).0.err().unwrap(); assert!(e.contains(crate::marks::BROKEN) && e.contains(dir.to_str().unwrap())); assert!(hides(hello, json!({"error": "bad_request", "why": "unknown cmd"})).0.err().unwrap().contains("another version"));
+        d.act(&Act::Tap { i: 1 }, 1, true).unwrap(); assert_eq!(rx.recv().unwrap()["cmd"], "act"); assert_eq!(rx.recv().unwrap(), json!({"kept": true})); let (_d, rx) = hides(hello, ok()); let q = rx.recv().unwrap(); assert_eq!((&q["key"], &q["marks"]["list"][0]["long"]), (&key, &json!(4)), "also before the first look, and while the other one is still there"); assert!(hides(r#"{"ready":true,"protocol":1,"hides":3}"#, ok()).1.recv().unwrap()["marks"].is_null(), "another device");
+        let e = hides(hello, json!({"error": "bad_marks", "why": "x"})).0.err().unwrap(); assert!(e.contains(crate::marks::BROKEN) && e.contains(dir.to_str().unwrap()));
+        assert!(hides(hello, json!({"error": "bad_request", "why": "unknown cmd"})).0.err().unwrap().contains("another version"));
         let f = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).find(|p| p.extension().is_some_and(|e| e == "marks")).unwrap(); std::fs::write(&f, "{").unwrap(); while rx.try_recv().is_ok() {} let e = d.act(&Act::Tap { i: 1 }, 1, true).err().unwrap(); assert!(matches!(&e, DeviceError::Lost(w) if w.contains(crate::marks::BROKEN)), "{e:?}"); assert_eq!(hides(hello, ok()).1.try_recv().ok(), None, "nothing is asked of a driver then"); assert!(hides(hello, ok()).0.is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -322,7 +334,7 @@ mod tests {
     }
     #[test] fn desktops_are_started_by_name_or_program() {
         assert!(Driver::desktop(&DesktopConfig::Container { name: "--rm".into() }, None).err().unwrap().contains("bad desktop name")); let e = Driver::desktop(&DesktopConfig::Here { quiet: 5 }, Some("/nowhere/plan6-desktop")).err().unwrap(); assert!(e.contains("/nowhere") && e.contains("cargo build"), "{e}");
-        let p = std::env::temp_dir().join(format!("plan6-fake-desktop-{}", std::process::id())); std::fs::write(&p, "#!/bin/sh\n[ \"$1 $2\" = '--quiet 7' ] && echo '{\"ready\":true,\"protocol\":1,\"device\":\"linux\"}' && read q && echo '{\"id\":1,\"ok\":true}'\ncat >/dev/null\n").unwrap(); use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let p = std::env::temp_dir().join(format!("plan6-fake-desktop-{}", std::process::id())); std::fs::write(&p, "#!/bin/sh\n[ \"$1 $2\" = '--quiet 7' ] && echo '{\"ready\":true,\"protocol\":1,\"hides\":3,\"device\":\"linux\"}' && read q && echo '{\"id\":1,\"ok\":true}'\ncat >/dev/null\n").unwrap(); use std::os::unix::fs::PermissionsExt; std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(Driver::desktop(&DesktopConfig::Here { quiet: 7 }, p.to_str()).ok().unwrap().kind(), Kind::Linux); assert!(Driver::desktop(&DesktopConfig::Here { quiet: 8 }, p.to_str()).is_err()); let _ = std::fs::remove_file(p); assert!(good_name("desk1") && !good_name("a b") && !good_name("")); assert!(beside().to_str().unwrap().contains("plan6-desktop"));
     }
     #[test] fn one_that_is_just_ending_is_waited_for() {

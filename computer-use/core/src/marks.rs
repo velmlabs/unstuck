@@ -24,16 +24,29 @@ impl Marks {
     /// For this device, and what is known about it so far. The driver names the device in a way that stays the same.
     pub fn open(dir: &Path, device: &str) -> Result<(Marks, Value), String> {
         private(dir).map_err(|e| told(&dir.join("key"), e))?; let _lock = lock(dir)?; let (key, signed) = key(dir)?; let name = name(&key, device);
-        let mut all = read(dir, &key, signed)?; let first = older(dir, &key, &mut all, &name)?; if !signed { save(dir, &key, &all)?; let p = dir.join("key"); write(&p, format!("{key}{SIGNED}").as_bytes()).map_err(|e| told(&p, e))?; } let mut list = all.get(&name).cloned().unwrap_or(json!([])); for e in list.as_array_mut().into_iter().flatten() { if let Some(f) = first.iter().find(|f| f["id"] == e["id"]) { *e = f.clone(); } }
+        let mut all = read(dir, &key, signed)?; let first = older(dir, &key, &mut all, &name)?; if !signed { save(dir, &key, &all)?; let p = dir.join("key"); write(&p, format!("{key}{SIGNED}").as_bytes()).map_err(|e| told(&p, e))?; }
+        let mut changed = false; for e in all.values_mut().filter_map(Value::as_array_mut).flatten() { changed |= newer(e, true); } if changed { save(dir, &key, &all)?; } let mut list = all.get(&name).cloned().unwrap_or(json!([])); for e in list.as_array_mut().into_iter().flatten() { if let Some(f) = first.iter().find(|f| f["id"] == e["id"]) { *e = f.clone(); newer(e, false); } }
         let had = if list == json!([]) { Value::Null } else { json!({"list": list}) }; Ok((Marks { dir: dir.into(), mine: ids(&had), key, name }, had))
     }
     pub fn key(&self) -> &str { &self.key }
     /// What the driver hides now, on the disk before this returns.
     pub fn store(&mut self, now: &Value) -> Result<(), String> {
         let _lock = lock(&self.dir)?; let f = self.dir.join(ALL); if key(&self.dir)?.0 != self.key { return Err(told(&f, STRANGE)); } let mut all = read(&self.dir, &self.key, true)?; let list = now["list"].as_array().ok_or_else(|| told(&f, "the driver sent no list"))?; let mine = ids(now);
-        let new: Vec<Value> = all.get(&self.name).and_then(Value::as_array).into_iter().flatten().filter(|e| e["id"].as_str().is_none_or(|i| !self.mine.contains(i) && !mine.contains(i))).chain(list).cloned().collect();
+        let new: Vec<Value> = all.get(&self.name).and_then(Value::as_array).into_iter().flatten().filter(|e| e["id"].as_str().is_none_or(|i| !self.mine.contains(i) && !mine.contains(i))).chain(list).filter_map(known).collect();
         if new.is_empty() { all.remove(&self.name); } else { all.insert(self.name.clone(), json!(new)); } save(&self.dir, &self.key, &all)?; self.mine = mine; Ok(())
     }
+}
+/// The fields that say where something is. Whatever else a driver sends is not stored, because it could tell what the text says.
+fn known(e: &Value) -> Option<Value> {
+    let only = |v: &Value, f: &[&str]| -> Option<Value> { Some(v.as_object()?.iter().filter(|(k, _)| f.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect::<Map<_, _>>().into()) };
+    let mut e = only(e, &["id", "app", "at", "long", "bare", "place", "keys", "loose", "late", "digits", "copy"])?; if !e["late"].is_null() { e["late"] = only(&e["late"], &["like", "boxes"])?; } Some(e)
+}
+/// Up to be7886f nothing said whether the text has a digit, and the last number of a box was the hash of what it held before. That can be a password, so it goes away. True when this was such an entry.
+fn newer(e: &mut Value, wipe: bool) -> bool {
+    let Some(m) = e.as_object_mut().filter(|m| !m.contains_key("digits")) else { return false }; let clear = |v: &mut Value, n: usize| if let Some(t) = v.as_str().filter(|t| t.is_ascii()) { *v = json!(t.as_bytes().chunks(n).map(|c| String::from_utf8_lossy(&c[..c.len().min(n - 16)]).to_string() + &"0".repeat(16)).collect::<String>()); };
+    if let Some(k) = m.get_mut("keys") { clear(k, 80); }
+    if let Some(b) = m.get_mut("late").and_then(|l| l.get_mut("boxes")).filter(|_| wipe) { clear(b, 48); }
+    m.insert("digits".into(), json!(false)); m.insert("copy".into(), json!("")); true
 }
 /// Behind the key once there is such a file, so that nobody takes it for nothing when it is gone.
 const SIGNED: &str = " signed\n";
@@ -100,7 +113,7 @@ fn private(dir: &Path) -> std::io::Result<()> { std::fs::create_dir_all(dir)?; o
 mod tests {
     use super::*;
     fn dir(n: &str) -> PathBuf { let d = std::env::temp_dir().join(format!("plan6-marks-{n}-{}", std::process::id())); let _ = std::fs::remove_dir_all(&d); d }
-    fn e(id: &str) -> Value { json!({"id": id, "long": 4}) }
+    fn e(id: &str) -> Value { json!({"id": id, "long": 4, "digits": false, "copy": ""}) }
     fn sent(list: &[Value]) -> Value { json!({"list": list}) }
     #[test] fn it_is_kept_for_the_next_connection_and_for_the_owner_only() {
         let d = dir("kept"); let (mut m, had) = Marks::open(&d, "phone A").unwrap(); assert!(had.is_null()); m.store(&sent(&[e("1"), e("2")])).unwrap(); m.store(&sent(&[e("2"), e("3")])).unwrap();
@@ -113,15 +126,27 @@ mod tests {
         let d = dir("two"); let (mut a, _) = Marks::open(&d, "p").unwrap(); let (mut b, _) = Marks::open(&d, "p").unwrap(); let (mut c, _) = Marks::open(&d, "q").unwrap(); a.store(&sent(&[e("1")])).unwrap(); b.store(&sent(&[e("2")])).unwrap(); c.store(&sent(&[e("3")])).unwrap(); b.store(&sent(&[])).unwrap(); assert_eq!(Marks::open(&d, "p").unwrap().1, sent(&[e("1")])); assert_eq!(Marks::open(&d, "q").unwrap().1, sent(&[e("3")])); std::fs::remove_dir_all(d).unwrap();
     }
     #[test] fn what_cannot_be_read_is_never_taken_for_nothing() {
-        let d = dir("bad"); let (mut m, _) = Marks::open(&d, "p").unwrap(); m.store(&sent(&[e("1")])).unwrap(); let f = d.join(ALL); let good = std::fs::read(&f).unwrap(); let no = |m: &mut Marks| { for e in [Marks::open(&d, "p").err().unwrap(), m.store(&sent(&[])).err().unwrap_or_else(|| BROKEN.into())] { assert!(e.contains(BROKEN)); assert_eq!(crate::told::device(&e), BROKEN); assert_eq!(crate::told::begin(&e), BROKEN); } };
+        let d = dir("bad"); let (mut m, _) = Marks::open(&d, "p").unwrap(); m.store(&sent(&[e("1")])).unwrap(); let f = d.join(ALL); let good = std::fs::read(&f).unwrap(); let no = |m: &mut Marks| { for e in [Marks::open(&d, "p").err().unwrap(), m.store(&sent(&[])).err().unwrap_or_else(|| BROKEN.into())] { assert!(e.contains(BROKEN)); assert!(crate::told::device(&e).starts_with(BROKEN)); assert!(crate::told::begin(&e).starts_with(BROKEN)); } };
         for b in ["", "{", "[]", "{\"a\":1}"] { std::fs::write(&f, b).unwrap(); no(&mut m); } std::fs::remove_file(&f).unwrap(); std::fs::create_dir(&f).unwrap(); no(&mut m); std::fs::remove_dir(&f).unwrap(); std::fs::write(&f, good).unwrap(); assert!(m.store(&json!({})).is_err()); assert!(Marks::open(&d, "p").is_ok());
         std::fs::write(d.join("key"), "short").unwrap(); assert!(Marks::open(&d, "p").is_err()); std::fs::remove_file(d.join("key")).unwrap(); assert!(Marks::open(&d, "p").err().unwrap().contains("missing"), "a new key would forget them all"); std::fs::remove_dir_all(d).unwrap();
         let f = dir("file"); std::fs::write(&f, "").unwrap(); assert!(Marks::open(&f, "p").is_err()); std::fs::remove_file(f).unwrap(); crate::told::real();
     }
+    /// Up to be7886f the hash of what a box held before was stored, which can be a password too.
+    #[test] fn a_hash_from_an_older_plan6_goes_away() {
+        let d = dir("was"); let (m, _) = Marks::open(&d, "p").unwrap(); let k = |n: &str| format!("{}{}{:016x}{}{n}", "a".repeat(16), "0".repeat(16), 4, "0".repeat(16)); let old = json!({m.name.clone(): [{"id": "1", "app": "b", "at": 1, "long": 4, "bare": false, "place": "", "keys": k(&"d".repeat(16)), "loose": ""}], "other": [{"id": "2", "keys": k(&"e".repeat(16))}, {"id": "3", "late": {"like": 0, "boxes": format!("{}{:016x}{}", "a".repeat(16), 4, "c".repeat(16))}}]});
+        save(&d, m.key(), old.as_object().unwrap()).unwrap(); let (_, had) = Marks::open(&d, "p").unwrap(); let e = &had["list"][0]; assert_eq!((&e["keys"], &e["digits"], &e["copy"]), (&json!(k(&"0".repeat(16))), &json!(false), &json!(""))); let t = std::fs::read_to_string(d.join(ALL)).unwrap(); for x in ["dddd", "eeee", "cccc"] { assert!(!t.contains(x), "{t}"); }
+        // How many letters it held may stay.
+        let (mut m, _) = Marks::open(&d, "p").unwrap(); m.store(&sent(&[json!({"id": "1", "digits": true, "copy": "f".repeat(16), "keys": k(&format!("{:016x}", 9))})])).unwrap(); let e = Marks::open(&d, "p").unwrap().1["list"][0].clone(); assert_eq!((&e["keys"], &e["digits"], &e["copy"]), (&json!(k(&format!("{:016x}", 9))), &json!(true), &json!("f".repeat(16)))); std::fs::remove_dir_all(d).unwrap();
+    }
+    #[test] fn only_known_fields_are_stored() {
+        let d = dir("fields"); let (mut m, _) = Marks::open(&d, "p").unwrap(); let seen = json!({"id": "1", "app": "a", "at": 9, "long": 4, "bare": true, "digits": true, "copy": "", "place": "b", "keys": "c", "loose": "d"}); let late = json!({"id": "2", "app": "a", "at": 9, "long": 4, "bare": true, "digits": true, "copy": "", "place": "b", "late": {"like": 1, "boxes": "e"}});
+        let (mut s, mut l) = (seen.clone(), late.clone()); s["mark"] = json!("HASH"); l["mark"] = json!("HASH"); l["late"]["runs"] = json!("HASH"); let mut v = sent(&[s, l, json!("HASH")]); v["new"] = json!({"HASH": 1}); m.store(&v).unwrap();
+        assert!(!std::fs::read_to_string(d.join(ALL)).unwrap().contains("HASH")); assert_eq!(Marks::open(&d, "p").unwrap().1, sent(&[seen, late])); std::fs::remove_dir_all(d).unwrap();
+    }
     /// Somebody, or a program that cleans up or restores a backup, changed the folder.
     #[test] fn what_is_missing_or_does_not_belong_together_is_said() {
         let d = dir("swapped"); let (mut m, _) = Marks::open(&d, "p").unwrap(); let f = d.join(ALL); assert!(f.exists(), "from the first moment on, so that it can be missed"); let none = std::fs::read(&f).unwrap(); m.store(&sent(&[e("1")])).unwrap(); let (good, key) = (std::fs::read_to_string(&f).unwrap(), std::fs::read_to_string(d.join("key")).unwrap());
-        let no = |why: &str, m: &mut Marks| { let w = Marks::open(&d, "p").err().unwrap_or_else(|| panic!("{why}: not noticed")); assert!(w.contains(BROKEN) && w.contains(why), "{why}: {w}"); assert_eq!(crate::told::begin(&w), BROKEN); assert!(m.store(&sent(&[e("2")])).is_err(), "{why}: also while it runs"); };
+        let no = |why: &str, m: &mut Marks| { let w = Marks::open(&d, "p").err().unwrap_or_else(|| panic!("{why}: not noticed")); assert!(w.contains(BROKEN) && w.contains(why), "{why}: {w}"); assert!(crate::told::begin(&w).starts_with(BROKEN)); assert!(m.store(&sent(&[e("2")])).is_err(), "{why}: also while it runs"); };
         std::fs::remove_file(&f).unwrap(); no("it is missing", &mut m); let list = good.lines().nth(1).unwrap();
         for t in ["{}".to_string(), good.replace(list, "{}"), good.replace("\"1\"", "\"2\""), list.to_string()] { std::fs::write(&f, t).unwrap(); no("does not belong", &mut m); } std::fs::write(&f, &good).unwrap(); assert!(Marks::open(&d, "p").is_ok());
         for k in ["00112233445566778899aabbccddeeff".to_string(), key.replace(&key[..32], "00112233445566778899aabbccddeeff")] { std::fs::write(d.join("key"), k).unwrap(); no("does not belong", &mut m); } std::fs::write(d.join("key"), &key).unwrap(); assert_eq!(Marks::open(&d, "p").unwrap().1, sent(&[e("1")]));
@@ -133,7 +158,7 @@ mod tests {
         let d = dir("older"); let (m, _) = Marks::open(&d, "p").unwrap(); std::fs::remove_file(d.join(ALL)).unwrap(); std::fs::write(d.join("key"), m.key()).unwrap(); let n = |x: char| x.to_string().repeat(16); let mark = json!({"long": 7, "run": 6, "digits": true, "bare": false, "common": false, "runs": n('1'), "starts": n('2'), "bits": n('3')});
         let v = json!({"list": [{"id": n('a'), "mark": n('4'), "app": n('b'), "at": 9, "place": n('c'), "keys": n('d') + &n('5') + &n('6')}, {"id": n('e'), "mark": n('4'), "app": n('b'), "at": 9, "place": n('7'), "late": {"says": false, "had": n('8'), "runs": "", "lines": "", "boxes": n('d') + &n('9') + &n('0')}}, {"id": n('f'), "mark": n('4'), "app": n('b'), "at": 9, "place": n('7'), "late": {"says": false, "had": "", "runs": "", "lines": "", "boxes": ""}}], "new": {n('4'): mark}}).to_string();
         let p = d.join(format!("{}.marks", name(m.key(), "p"))); let q = d.join(format!("{}.marks", name(m.key(), "q"))); for f in [&p, &q] { std::fs::write(f, &v).unwrap(); } std::fs::write(d.join("x.new"), &v).unwrap();
-        let (_, had) = Marks::open(&d, "p").unwrap(); let e = |id: char, place: String| json!({"id": n(id), "app": n('b'), "at": 9, "long": 7, "bare": false, "place": place}); let mut seen = e('a', n('c')); seen["keys"] = json!(n('d') + &"0".repeat(64)); seen["loose"] = json!("0".repeat(48)); let mut late = e('e', String::new()); late["late"] = json!({"like": 0, "boxes": n('d') + &n('f') + &n('9')}); assert_eq!(had, sent(&[seen, late]));
+        let (_, had) = Marks::open(&d, "p").unwrap(); let e = |id: char, place: String| json!({"id": n(id), "app": n('b'), "at": 9, "long": 7, "bare": false, "digits": false, "copy": "", "place": place}); let mut seen = e('a', n('c')); seen["keys"] = json!(n('d') + &"0".repeat(64)); seen["loose"] = json!("0".repeat(48)); let mut late = e('e', String::new()); late["late"] = json!({"like": 0, "boxes": n('d') + &n('f') + &n('9')}); assert_eq!(had, sent(&[seen, late]));
         let mut names: Vec<_> = std::fs::read_dir(&d).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect(); names.sort(); assert_eq!(names, [ALL, "key", "lock"], "also of a device that is not here now"); let t = std::fs::read_to_string(d.join(ALL)).unwrap(); for x in "12345678 9".replace(' ', "").chars() { assert!(!t.contains(&n(x)), "{x}: {t}"); } assert_eq!(Marks::open(&d, "q").unwrap().1["list"].as_array().unwrap().len(), 2);
         for bad in [v.replace(&n('d'), "zz"), v.replace("\"long\":7", "\"long\":0"), v.replace("\"new\"", "\"old\""), "{".into()] { std::fs::write(&p, bad).unwrap(); assert!(Marks::open(&d, "p").err().unwrap().contains(BROKEN)); } std::fs::remove_dir_all(d).unwrap();
     }

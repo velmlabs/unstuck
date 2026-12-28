@@ -3,7 +3,7 @@ use crate::desk::*;
 use std::{ffi::OsStr, os::windows::ffi::OsStrExt, path::{Path, PathBuf}, time::Duration};
 use windows::{core::{Interface, BOOL, PCWSTR, PWSTR}, Win32::{
     Foundation::{CloseHandle, HGLOBAL, HWND, LPARAM, RECT}, Storage::Packaging::Appx::GetApplicationUserModelId, Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE},
-    System::{DataExchange::{CloseClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW}, Memory::{GlobalLock, GlobalSize, GlobalUnlock}, Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ}, SystemInformation::GetTickCount, Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION}},
+    System::{DataExchange::{CloseClipboard, GetClipboardData, GetClipboardOwner, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW}, Memory::{GlobalLock, GlobalSize, GlobalUnlock}, Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, STGM_READ}, SystemInformation::{GetTickCount, GetTickCount64}, Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION}},
     UI::{Input::KeyboardAndMouse::{GetLastInputInfo, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, LASTINPUTINFO, VIRTUAL_KEY}, Shell::{BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, IShellLinkW, SHGetKnownFolderItem, ShellExecuteW, ShellLink, KF_FLAG_DEFAULT, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING}, WindowsAndMessaging::*}}};
 
 pub const KIND: &str = "windows";
@@ -42,6 +42,8 @@ impl System {
         let n = unsafe { GetClipboardSequenceNumber() }; if n == 0 { return Err("Windows does not say what was copied when".into()); }
         let mut pid = 0; if let Ok(w) = unsafe { GetClipboardOwner() } { unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) }; } Ok((n as u64, Some(pid)))
     }
+    /// Counts from the start of Windows on, so that belongs to it, to the minute.
+    pub fn copy(&mut self) -> Option<u64> { let n = self.stamp().ok()?.0; let up = unsafe { GetTickCount64() } / 1000; let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs(); Some(((now.checked_sub(up)? + 30) / 60) << 32 ^ n) }
     pub fn clip(&mut self, all: bool) -> Result<String, String> {
         const TEXT: u32 = 13; let say = |e: windows::core::Error| e.to_string();
         unsafe {

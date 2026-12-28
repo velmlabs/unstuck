@@ -72,7 +72,7 @@ def pixels(b64):
     """(width, height, is it black at x, y)"""
     f = f"{D}/p.jpg"; open(f, "wb").write(base64.b64decode(b64)); o = subprocess.run(["convert", f, "rgb:-"], stdout=subprocess.PIPE, check=True).stdout; w, h = map(int, subprocess.run(["identify", "-format", "%w %h", f], stdout=subprocess.PIPE).stdout.split()); return w, h, lambda x, y: max(o[(y * w + x) * 3:][:3]) < 25
 
-def test_hello(d): assert d.hello == {"ready": True, "protocol": 1, "eyes": True, "device": "linux"}, d.hello
+def test_hello(d): assert d.hello == {"ready": True, "protocol": 1, "hides": 3, "eyes": True, "device": "linux"}, d.hello
 def test_without_a_desktop_it_says_why(d):
     for env, w in (({"DISPLAY": ""}, "DISPLAY"), ({"XDG_SESSION_TYPE": "wayland"}, "Wayland"), ({"DISPLAY": ":9999"}, "cannot reach")):
         e = {**os.environ, **env}; e = {k: v for k, v in e.items() if v}; p = subprocess.run([BIN], env=e, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE); h = json.loads(p.stdout); assert not h["ready"] and w in h["why"] and p.returncode == 1, h

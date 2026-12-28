@@ -79,7 +79,7 @@ public final class Driver {
             swept(); Driver d = new Driver(); d.told = out; long wait = 0; new Thread(Camera::start, "camera").start();
             // Android hands over the windows a moment after connecting, and some apps (Instagram) only then prepare their texts.
             for (long end = SystemClock.uptimeMillis() + 3000; d.look().items.isEmpty() && SystemClock.uptimeMillis() < end; ) Thread.sleep(100);
-            out.println(new JSONObject().put("ready", true).put("protocol", 1).put("eyes", true).put("android", android.os.Build.VERSION.SDK_INT).put("model", android.os.Build.MODEL).put("id", name()));
+            out.println(new JSONObject().put("ready", true).put("protocol", 1).put("hides", 3).put("eyes", true).put("android", android.os.Build.VERSION.SDK_INT).put("model", android.os.Build.MODEL).put("id", name()));
             // Whoever watches gets pictures also while something else is being done, so those questions do not wait in the same row.
             java.util.concurrent.BlockingQueue<String> row = new java.util.concurrent.LinkedBlockingQueue<>(), peeks = new java.util.concurrent.LinkedBlockingQueue<>(); String over = "";
             new Thread(() -> { try { BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)); for (String l; (l = in.readLine()) != null; ) if (!l.trim().isEmpty()) (l.contains("\"peek\":") ? peeks : l.startsWith("{\"kept\":") ? d.kept : row).add(l); } catch (java.io.IOException e) { System.err.println("could not read: " + e); } row.add(over); }, "read").start();
@@ -158,7 +158,7 @@ public final class Driver {
             // They saw what they had copied and allowed it.
             // After a break, for a driver that knows nothing of the steps before.
             // The first command of plan6: what the driver before this one had hidden, and the key to know it by.
-            case "marks": try { guard = Guard.load(q.getString("key"), q.isNull("marks") ? null : q.getJSONObject("marks")); return new JSONObject().put("ok", true); } catch (JSONException e) { throw new Refused("bad_marks", "what was hidden before cannot be read"); }
+            case "marks": try { guard = Guard.load(q.getString("key"), q.isNull("marks") ? null : q.getJSONObject("marks")); if (guard.asks()) know(); return new JSONObject().put("ok", true); } catch (JSONException e) { throw new Refused("bad_marks", "what was hidden before cannot be read"); }
             case "lend": { long n = stamp(); if (n <= 0 || n != q.optLong("number", -1)) throw new Refused("not_yours", "something else was copied meanwhile"); know(); if (stamp() != n) throw new Refused("not_yours", "something else was copied meanwhile"); guard.lend(); look(); return new JSONObject().put("ok", true); }
             case "apps": return new JSONObject().put("apps", new JSONArray(apps()));
             case "hand": hand(q); return new JSONObject().put("ok", true);
@@ -179,7 +179,7 @@ public final class Driver {
             case "down": lift(); point(q); down = press(finger); break;
             case "move": if (down != 0) { point(q); send(motion(down, now, MotionEvent.ACTION_MOVE, finger.x, finger.y)); } break;
             case "up": if (down != 0) { point(q); lift(); } break;
-            case "key": { String k = q.getString("key"); if (k.matches("ctrl_[acvxz]")) combo(KeyEvent.keyCodeFromString("KEYCODE_" + k.substring(5).toUpperCase(Locale.ROOT))); else { int c = handKey(k); long t = SystemClock.uptimeMillis(); row(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, c, 0), new KeyEvent(t, t, KeyEvent.ACTION_UP, c, 0)); } break; }
+            case "key": { String k = q.getString("key"); if (k.matches("ctrl_[acvxz]")) combo(KeyEvent.keyCodeFromString("KEYCODE_" + k.substring(5).toUpperCase(Locale.ROOT))); else { int c = handKey(k); long t = SystemClock.uptimeMillis(); row(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, c, 0), new KeyEvent(t, t, KeyEvent.ACTION_UP, c, 0)); } wrote = SystemClock.uptimeMillis(); break; }
             case "text": write(q.getString("text")); break;
             default: throw new Refused("bad_request", "unknown kind");
         }
@@ -226,7 +226,7 @@ public final class Driver {
             wrote = SystemClock.uptimeMillis(); return;
         }
         // Signs that no keyboard has, such as emoji. The whole text is written anew then, so it has to be known with what was typed just before.
-        if (SystemClock.uptimeMillis() - wrote < 1500) { String was = null; for (int k = 0; k < 10; k++) { SystemClock.sleep(120); fresh(); AccessibilityNodeInfo x = typing(ui.getRootInActiveWindow(), 0); String is = x == null ? "" : str(x.getText()) + x.getTextSelectionStart(); if (is.equals(was)) break; was = is; } }
+        if (SystemClock.uptimeMillis() - wrote < 1500) { String was = null; for (int k = 0, same = 0; k < 12 && same < 3; k++) { SystemClock.sleep(120); fresh(); AccessibilityNodeInfo x = typing(ui.getRootInActiveWindow(), 0); String is = x == null ? "" : str(x.getText()) + x.getTextSelectionStart(); same = is.equals(was) ? same + 1 : 0; was = is; } }
         fresh(); AccessibilityNodeInfo root = ui.getRootInActiveWindow(), n = typing(root, 0);
         if (n == null) throw new Refused("not_editable", "no text box is selected");
         if (n.isPassword()) throw new Refused("password", "a password box takes only ordinary letters, digits and signs here");
@@ -234,7 +234,13 @@ public final class Driver {
         if (a < 0 || b < 0 || a > had.length() || b > had.length()) a = b = had.length(); if (a > b) { int c = a; a = b; b = c; }
         Bundle v = new Bundle(); v.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, had.substring(0, a) + t + had.substring(b));
         if (!n.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, v)) throw new Refused("not_editable", "the text box did not take the text");
-        Bundle s = new Bundle(); s.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, a + t.length()); s.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, a + t.length()); n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, s);
+        // A browser says yes at once and does it later. A letter typed meanwhile would come before it, and then the cursor jumps away from that letter. So wait for the text, and then for the cursor.
+        String now = v.getCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE).toString(); int to = a + t.length(); long end = SystemClock.uptimeMillis() + 1500;
+        // Some boxes change what they are given and never hold just this.
+        while (n.refresh() && !str(n.getText()).equals(now) && SystemClock.uptimeMillis() < end) { SystemClock.sleep(25); fresh(); }
+        if (n.getTextSelectionStart() == to && n.getTextSelectionEnd() == to) return;
+        Bundle s = new Bundle(); s.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, to); s.putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, to); if (!n.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, s)) return;
+        do { SystemClock.sleep(25); fresh(); } while (n.refresh() && (n.getTextSelectionStart() != to || n.getTextSelectionEnd() != to) && SystemClock.uptimeMillis() < end);
     }
 
     // ---- reading ----
@@ -243,7 +249,7 @@ public final class Driver {
 
     List<String> said(String app) { List<String> l = new ArrayList<>(); synchronized (brief) { for (String[] b : brief) if (b[0].equals(app)) l.add(b[1]); } return l; }
     /** Has the guard know what was copied last, if it is not from us. Read again only after another copy. */
-    void know() { long n = stamp(); if (n > 0 && n == copied) { guard.theirs(n, null); return; } if (!guard.unknown(n)) return; String t = null; try { t = clerk("all").getString("text"); } catch (Exception e) { } guard.theirs(n, t); }
+    void know() { long n = stamp(); if (n > 0 && n == copied) { guard.theirs(n, null); return; } if (!guard.unknown(n)) return; String t = null; try { t = clerk("all").getString("text"); } catch (Exception e) { } guard.theirs(n, t); if (t != null && n > 0 && stamp() == n) guard.named(n); }
     /** Takes back what a step of ours pasted, if that is certain to change nothing else: only in text boxes whose text before is known. True when they hold that again. A box that a person changed meanwhile is left alone. */
     boolean undo(Screen was) throws Exception {
         if (!last.app.equals(was.app)) return false; List<Item> bad = new ArrayList<>(), old = new ArrayList<>();
@@ -376,6 +382,8 @@ public final class Driver {
         for (AccessibilityWindowInfo w : ui.getWindows()) {
             AccessibilityNodeInfo r = w.getType() == AccessibilityWindowInfo.TYPE_SYSTEM ? w.getRoot() : null; if (r == null || !card(r, 0) || stamp() != copied) continue;
             for (AccessibilityNodeInfo b : r.findAccessibilityNodeInfosByViewId("com.android.systemui:id/dismiss_button")) if (b.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { gone(); return true; }
+            // Android 17 has no button for it. It is swiped away.
+            for (AccessibilityNodeInfo b : r.findAccessibilityNodeInfosByViewId("com.android.systemui:id/clipboard_preview")) { Rect c = new Rect(); b.getBoundsInScreen(c); if (c.isEmpty() || !b.isVisibleToUser()) continue; touch(new Point(c.centerX(), c.centerY()), new Point(size.x - 20, c.centerY()), 150); gone(); return true; }
         }
         return false;
     }
@@ -418,6 +426,14 @@ public final class Driver {
         return last.items.get(k - 1);
     }
 
+    /** So little of a button can be seen that a browser gives the touch to a bigger one beside it. */
+    boolean sliver(Item i) { return i.tap && !i.edit && Math.min(i.box.width(), i.box.height()) < Math.min(size.x, size.y) / 30; }
+    /** Brings it into view, as a person would. It has to be the very same button then, with the same words. */
+    Item shown(Item w) throws Refused {
+        String app = last.app; if (!w.node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.getId())) return w;
+        settle(1500); if (last.app.equals(app)) for (Item i : last.items) if (i.node.equals(w.node) && i.kind.equals(w.kind) && i.text.equals(w.text) && i.label.equals(w.label)) return i;
+        throw new Refused("old_screen", "that element moved or is gone");
+    }
     JSONObject act(JSONObject q) throws Exception {
         String kind = q.getString("kind");
         if (last == null || q.optInt("screen", -1) != last.number) throw new Refused("old_screen", "the screen has changed since it was read");
@@ -429,6 +445,7 @@ public final class Driver {
         synchronized (brief) { brief.clear(); }
         if (want != null) { Item now = null; for (Item i : last.items) if (i.layer == want.layer && i.key().equals(want.key())) { now = i; break; }
             if (now == null) throw new Refused("old_screen", "that element moved or is gone"); want = now; }
+        if (want != null && kind.equals("tap") && sliver(want)) want = shown(want);
         number = last.number;
         // The keyboard may offer what the person copied, and one touch would type it.
         if (want == null && q.has("x") && last.keyboard && q.getInt("y") >= last.keyboardTop) throw new Refused("covered", "the keyboard is at that point; hide_keyboard first");
@@ -441,7 +458,9 @@ public final class Driver {
         Boolean typed = null; JSONObject said = null;
         switch (kind) {
             case "tap": case "long": {
-                Point p = point(q, want); if (want != null) uncovered(want, p);
+                Point p = point(q, want); if (want != null) try { uncovered(want, p); } catch (Refused e) { if (!unbar(want, p)) throw e; uncovered(want, p); }
+                // Still only a sliver: a touch could reach the bigger one beside it, so the button itself is told. Android 16's browser does nothing then, which is better than the wrong button.
+                if (want != null && kind.equals("tap") && sliver(want) && want.node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) break;
                 touch(p, p, kind.equals("long") ? 800 : 60); break; }
             case "record": { if (want == null) throw new Refused("bad_request", "record needs an element"); Point p = point(q, want); uncovered(want, p); said = record(p, q.optString("file"), q.optBoolean("hold")); break; }
             case "type": typed = type(want, q.getString("text")); break;
@@ -518,6 +537,17 @@ public final class Driver {
     Point point(JSONObject q, Item i) throws Exception {
         if (i != null) { Rect r = new Rect(i.box); if (!r.intersect(0, 0, size.x, size.y)) throw new Refused("off_screen", "that element is outside the screen"); return new Point(r.centerX(), r.centerY()); }
         int x = q.getInt("x"), y = q.getInt("y"); if (x < 0 || y < 0 || x >= size.x || y >= size.y) throw new Refused("off_screen", "outside the screen"); return new Point(x, y);
+    }
+    /** Since Android 17 the bar with Paste stays open over a text box, and takes the touches around it too. It goes away when the cursor moves, which then goes back. True when it was that and nothing else moved. */
+    boolean unbar(Item i, Point p) throws Exception {
+        AccessibilityWindowInfo bar = null; for (AccessibilityWindowInfo w : ui.getWindows()) { Rect b = new Rect(); w.getBoundsInScreen(b); if (w.getLayer() > i.layer && b.contains(p.x, p.y)) { boolean is = false; for (Item x : last.items) is |= x.layer == w.getLayer() && x.id.contains("floating_toolbar"); if (bar != null || !is) return false; bar = w; } }
+        AccessibilityNodeInfo n = ui.findFocus(AccessibilityNodeInfo.FOCUS_INPUT); if (bar == null || n == null || !n.isEditable() || n.isShowingHintText()) return false; int at = n.getTextSelectionStart(), most = str(n.getText()).length(); if (at < 0 || at != n.getTextSelectionEnd() || most == 0) return false;
+        for (int k : at > 0 ? new int[]{KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT} : new int[]{KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_LEFT}) { long t = SystemClock.uptimeMillis(); row(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, k, 0), new KeyEvent(t, t, KeyEvent.ACTION_UP, k, 0)); SystemClock.sleep(50); }
+        for (int k = 0; k < 10; k++) {
+            boolean there = false; for (AccessibilityWindowInfo w : ui.getWindows()) there |= w.getId() == bar.getId(); if (there) { SystemClock.sleep(50); continue; }
+            Rect was = new Rect(i.box), now = new Rect(); if (!i.node.refresh()) return false; i.node.getBoundsInScreen(now); int layer = bar.getLayer(); last.windows.removeIf(w -> (int) w[0] == layer); return now.contains(was);
+        }
+        return false;
     }
     /** Refuse to tap something that is under the keyboard or another window: the touch would land on that instead. */
     void uncovered(Item i, Point p) throws Refused {
@@ -927,7 +957,10 @@ public final class Driver {
 
     void start(String... more) throws Exception {
         List<String> a = new ArrayList<>(Arrays.asList("am", "start", "-W")); a.addAll(Arrays.asList(more));
-        String o = run(a.toArray(new String[0])); if (o.contains("Error")) throw new Refused("not_opened", o.trim());
+        String o = run(a.toArray(new String[0]));
+        // Aborted: nothing was opened. When too many pages of an app lie on each other, Android removes them all instead, and then there is room.
+        if (o.contains("unknown error code 102")) o = run(a.toArray(new String[0]));
+        if (o.contains("Error")) throw new Refused("not_opened", o.trim());
     }
     /** Runs one of Android's own commands. Arguments are passed as they are; there is no shell. */
     static String run(String... a) throws Exception {

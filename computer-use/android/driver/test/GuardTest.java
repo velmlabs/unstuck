@@ -11,6 +11,53 @@ public final class GuardTest {
     static List<Guard.Piece> page(String title, String... l) { List<Guard.Piece> out = screen(l); if (!title.isEmpty()) out.add(new Guard.Piece(99, title, false, Guard.TITLE)); return out; }
     static void is(Object a, Object b, String why) { if (!Objects.equals(a, b)) throw new AssertionError(why + ": " + a + ", not " + b); }
     static final Set<Integer> NONE = Set.of(), BOX = Set.of(1);
+    static Guard came(String t, String... l) throws JSONException { Guard g = first(t); g.before(screen(l), "a"); String[] b = Arrays.copyOf(l, l.length + 1); b[l.length] = t; is(g.look(screen(b), "a"), Set.of(l.length), t); return restart(g); }
+    /** It stood outside of a text box. Then a break or a restart, and the page has moved, or another one is open. */
+    static void outside() throws JSONException {
+        String t = "hunter2secret", x = "something else"; String[] page = {"Ana", "Send", "Back", "Call"};
+        Object[][] same = {{new String[]{"Size", "Old", "You: hunter2secret"}, Set.of(2)}, {new String[]{"Chats", "Ana: hunter2secret, ok?", "Bob: see you"}, Set.of(1)}};
+        for (Object[] c : same) { Guard g = came(t, page); g.theirs(1, t); is(g.look(screen((String[]) c[0]), "a"), c[1], "still in the clipboard"); is(g.look(screen((String[]) c[0]), "b"), NONE, "another app"); }
+        Guard k = came(t, page); k.theirs(1, t); k.theirs(2, x); is(k.look(screen("Chats", "Ana: hunter2secret, ok?"), "a"), BOX, "still known after the next copy");
+        Object[][] other = {{new String[]{"Ana", "Back", "Ok", t, "Size"}, Set.of(3)}, {new String[]{"Ana", "Call", "Ok", "You: hunter2secret, 12:45"}, Set.of(3)}, {new String[]{"Chats", "Bob", t}, Set.of(2)}, {new String[]{"Chats", "Bob", "see you"}, NONE}};
+        for (Object[] c : other) { Guard g = came(t, page); for (int n = 0; n < 2; n++) { g.theirs(2, x); is(g.look(screen((String[]) c[0]), "a"), c[1], "something else was copied: " + String.join(" ", (String[]) c[0])); g = restart(g); } }
+        Guard g = came(t, page); g.theirs(2, x); is(g.look(screen("Ana", "Send", "Back", "Call", "0123456789abc", t), "a"), Set.of(4, 5), "another text is as long"); is(g.look(screen("Chats", t), "a"), BOX, "still not known");
+        for (String s : new String[]{"4711", t}) { g = came(s, "12:45:10"); g.theirs(2, x); is(g.look(screen("12:46:10", s), "a"), BOX, s + ": nothing to know the page by"); }
+        g = came("4711", page); g.theirs(1, "4711"); is(g.look(screen("Paper", "Printed 4711"), "a"), NONE, "a short one elsewhere"); is(g.look(screen("Ana", "Back", "Ok", "You: 4711"), "a"), Set.of(3), "a short one there");
+        g = came(t, page); g.theirs(1, t); g.lend(); is(g.look(screen("Size", "You: hunter2secret"), "a"), NONE, "allowed");
+        String[] bad = {"Ana", ">", "Send", "You: hunter2secret"}; g = first(t); g.before(screen("Ana", ">", "Send"), "a"); JSONObject v = g.save(); v.getJSONArray("list").getJSONObject(0).put("at", Guard.now() - 20); g = Guard.load(KEY, v); g.theirs(1, t);
+        is(g.look(screen(bad), "a"), Set.of(3), "it came after the break"); is(g.look(screen("Chats", "Ana: hunter2secret"), "a"), BOX, "also on another page"); is(g.look(screen(bad), "a"), Set.of(3), "as long as it can be seen"); is(g.look(screen("Ana", ">", "Send", "Ok"), "a"), NONE, "gone");
+    }
+    // The cases that Unstuck found, the same as in guard.rs. A page is its title and what it says.
+    static final String[] P = {"Chat - Rina", "Rina", "Send", "Attach", "Call", "Back", "hello there"}, Q = {"Chat", "Rina", "Send", "Call", "hello"}; static final String T = "hunter2secret"; static String[] l(String... x) { return x; }
+    /** The boxes: a name, what it holds, and so on. */
+    static List<Guard.Piece> pieces(String[] l, String[] more, String... boxes) { List<Guard.Piece> v = new ArrayList<>(); v.add(new Guard.Piece(99, l[0], false, Guard.TITLE)); for (int k = 1; k < l.length; k++) v.add(new Guard.Piece(v.size(), l[k], false, "")); for (String x : more) v.add(new Guard.Piece(v.size(), x, false, "")); for (int k = 0; k < boxes.length; k += 2) v.add(new Guard.Piece(v.size(), boxes[k + 1], true, boxes[k])); return v; }
+    /** What of a page is not hidden. */
+    static List<String> shown(Guard g, List<Guard.Piece> l) { Set<Integer> h = g.look(l, "a"); List<String> o = new ArrayList<>(); for (Guard.Piece p : l) if (!p.text.isEmpty() && !h.contains(p.of)) o.add(p.text); return o; }
+    static void all(Guard g, List<Guard.Piece> l, String why) { List<String> o = new ArrayList<>(); for (Guard.Piece p : l) if (!p.text.isEmpty()) o.add(p.text); for (int n = 0; n < 2; n++) is(shown(g, l), o, why); }
+    static void not(Guard g, List<Guard.Piece> l, String x, String why) { for (int n = 0; n < 2; n++) is(shown(g, l).contains(x), false, why); }
+    /** A step brought it up, then a restart. The clipboard is as it was, or the system does not say so, or it holds something else. */
+    static Guard after(int c, String t, List<Guard.Piece> was, List<Guard.Piece> with) throws JSONException { Guard g = Guard.load(KEY, null); g.theirs(5, t); g.named(77); g.before(was, "a"); if (with != null) is(g.look(with, "a").isEmpty(), false, t); g = restart(g); is(g.asks(), true, "read it"); g.theirs(1, c == 2 ? "something else" : t); g.named(c == 0 ? 77 : c == 1 ? 0 : 78); return g; }
+    static Guard q(int c) throws JSONException { return after(c, T, pieces(Q, l(), "m", ""), pieces(Q, l(T), "m", "")); }
+    static void cases() throws JSONException {
+        String you = "You: " + T, pin = "PIN 4711 for Ana", own = "ownwordshere1", how = "how are you", hi = "hi " + T, pre = "Preview " + T;
+        for (int c = 0; c < 3; c++) {
+            Guard g = after(c, T, pieces(P, l(), "m", ""), pieces(P, l(T), "m", "")); shown(g, pieces(P, l("Confirm orders"), "m", "")); not(g, pieces(P, l("Confirm orders", T), "m", ""), T, "B1b " + c);
+            g = after(c, T, pieces(P, l(how), "a", "", "b", ""), pieces(P, l(how), "a", T, "b", T)); not(g, pieces(P, l(how), "a", own, "b", T), T, "B1c " + c);
+            g = after(c, T, pieces(P, l(how), "a", ""), pieces(P, l(how, pre), "a", T)); not(g, pieces(P, l(how, pre), "a", own), pre, "B1d " + c);
+            g = after(c, "the PIN is 4711", pieces(P, l("ready")), pieces(P, l("the PIN is 4711"))); shown(g, pieces(P, l("Confirm order"))); not(g, pieces(P, l("the PIN is 4711")), "the PIN is 4711", "B1a " + c);
+            g = after(c, "the PIN is 4711", pieces(l("Notes", "Say", "Less", "ready"), l()), pieces(l("Notes", "Say", "Less", "the PIN is 4711"), l())); is(shown(g, pieces(l("(1) Notes", "the PIN is 4711"), l("ok thanks", "Shall we meet tomorrow", "I will bring the cake", "See you"))), List.of("(1) Notes", "ok thanks", "Shall we meet tomorrow", "I will bring the cake", "See you"), "B2a " + c);
+            all(after(c, "4711", pieces(P, l(), "m", ""), pieces(P, l("4711"), "m", "")), pieces(Arrays.copyOf(P, 5), l("Shall we meet tomorrow?", "Okay", "Yes", "Delete"), "m", ""), "B2b " + c);
+            all(q(c), pieces(Q, l("Open settings", "Ok", "Delete message", "Friday morning", "Buy milk soon"), "m", ""), "B2c " + c); all(q(c), pieces(l("Shop", "Cart", "Confirm orders"), l()), "B2d " + c);
+            for (int look = 0; c < 2 && look < 2; look++) { g = q(c); List<Guard.Piece> l = pieces(Q, l(T, you), "m", ""); if (look == 1) g.look(l, "a"); g.lend(); all(g, l, "B2f " + c); }
+            for (String x : l("Clock 40", "Swap Paul")) all(after(c, pin, pieces(Q, l()), pieces(Q, l(pin))), pieces(Q, l(x)), "E1 " + c);
+            g = after(c, T, pieces(Q, l(), "m", "my draft 1"), pieces(Q, l(), "m", "my draft 1" + T)); String[] tom = {"Chat", "Tom", "Send", "Call", "bye"}; shown(g, pieces(tom, l(), "m", "")); for (int n = 0; n < 2; n++) is(shown(g, pieces(tom, l(), "m", "all my own words")).contains("all my own words"), true, "D1 " + c); not(g, pieces(Q, l(), "m", "my draft 1" + T), "my draft 1" + T, "D1, back " + c);
+            not(after(c, T, pieces(P, l(how), "msg", ""), pieces(P, l(how), "msg", hi)), pieces(P, l(how), "message", hi), hi, "D3a " + c); not(after(c, T, pieces(P, l(), "m", ""), null), pieces(P, l(you), "m", ""), you, "D3b, a label " + c); not(after(c, T, pieces(P, l(), "m", own), null), pieces(P, l(), "m", T), T, "D3b, a box " + c); not(after(c, "4711", pieces(P, l(), "m", ""), null), pieces(P, l("4711"), "m", ""), "4711", "D3b, a PIN " + c);
+        }
+        Guard g = q(2); JSONObject v = g.save(); long old = Guard.now() - 29 * 86_400; v.getJSONArray("list").getJSONObject(0).put("at", old); for (int n = 0; n < 3; n++) { g = Guard.load(KEY, v); g.theirs(1, "something else"); g.look(pieces(l("Shop", "Cart", "Confirm orders", "0123456789abc"), l()), "a"); v = g.save(); is(v.getJSONArray("list").getJSONObject(0).getLong("at"), old, "B2e"); }
+        for (String[] c : new String[][]{{"something else", "correcthorse"}, {T, "the blue door"}}) { g = first(c[0]); g.before(pieces(l("Site", "Login"), l(), "pw", c[1]), "a"); g.look(pieces(l("Site", "Login"), l(), "pw", c[0]), "a"); Set<Long> n = stored(g.save()); g.before(pieces(l("Site", "Login"), l(), "pw", c[0]), "a"); n.addAll(stored(g.save())); for (String x : l(c[1], "0" + c[1], "1" + c[1])) is(n.contains(g.hash(x)) || n.contains(g.letterHash(x)), false, "D2 " + c[1]); }
+        // Their own draft had as many letters, and what it said is not stored. So it stays hidden until the box is empty.
+        g = first("Jakarta"); g.before(screen("Ana", ">Dear Ana", "Send"), "a"); g.look(screen("Ana", ">Jakarta", "Send"), "a"); g = restart(g); is(g.look(screen("Ana", ">Dear Ana", "Send"), "a"), BOX, "as long"); g.look(screen("Ana", ">", "Send"), "a"); is(g.look(screen("Ana", ">Dear Ana", "Send"), "a"), NONE, "it was empty");
+    }
     static Guard first(String copied) throws JSONException { Guard g = Guard.load(KEY, null); g.theirs(1, copied); return g; }
     /** The driver ends, and another one gets what plan6 stored. */
     static Guard restart(Guard g) throws JSONException {
@@ -46,11 +93,12 @@ public final class GuardTest {
         List<String> two = new ArrayList<>(); for (String t : new String[]{"the PIN is 4711", "his age is 0815"}) { g = first(t); g.before(screen("Note", t, ">Dear Ana "), "a"); g.look(screen("Note", t, ">Dear Ana " + t), "a"); g.before(screen("Note", t, ">Dear Ana "), "a"); v = g.save(); two.add(v.toString().replaceAll("\"(id|at)\":\"?[0-9a-f]+\"?", "")); } is(two.get(0), two.get(1), "the same whatever the letters are");
         String huge = "some words of 9 letters or so. ".repeat(10_000); g = first(huge); g.before(screen("Note", ">hi "), "a"); g.look(screen("Note", ">hi " + huge), "a"); is(g.save().toString().length() < 1000, true, "a long one takes no more room");
         // A box stays hidden as a whole while nobody knows what it says.
-        for (String t : new String[]{"4711", "hunter2secret", "Jakarta", "the PIN is 4711"}) {
+        for (String t : new String[]{"4711", "hunter2secret", "Surabaya", "the PIN is 4711"}) {
             for (String now : new String[]{">Dear Ana " + t + " and more", ">Hi " + t, ">" + t.substring(0, 3), ">own words of theirs"}) { g = first(t); g.before(screen("Ana", ">Dear Ana ", "Send"), "a"); g.look(screen("Ana", ">Dear Ana " + t, "Send"), "a"); g = restart(g); is(g.look(screen("Ana", now, "Send"), "a"), BOX, now); g = restart(g); is(g.look(screen("Ana", now, "Send"), "a"), BOX, now + ", once more"); is(g.look(screen("Ana", ">Dear Ana ", "Send"), "a"), NONE, t + ": just as before"); is(kept(g), 0, now); }
             g = first(t); g.before(screen("Ana", ">", "Send"), "a"); g.look(screen("Ana", ">" + t, "Send"), "a"); g = restart(g); is(g.look(screen("Bob", ">", "Send"), "a"), NONE, "another chat"); is(g.look(screen("Ana", ">" + t, "Send"), "a"), BOX, t + ": it was in the other chat"); is(g.look(screen("Ana", ">my own", "Send"), "a"), NONE, t + ": and now it is known");
         }
         g = first("hunter2secret"); g.before(screen("Ana", ">", "Send"), "a"); g.look(screen("Ana", ">hunter2secret", "Send"), "a"); String[] sent = {"Ana", ">", "Send", "hunter2secret"}; is(g.look(screen(sent), "a"), Set.of(3), "sent"); g = restart(g); is(g.look(screen(sent), "a"), Set.of(3), "sent, then a restart"); is(g.look(screen("Chats", "Ana: hunter2secret"), "a"), BOX, "known again");
+        outside(); cases();
         g = first("4938"); g.before(screen("Code", ">", ">", ">", ">"), "a"); g.look(screen("Code", ">4", ">9", ">3", ">8"), "a"); g = restart(g); is(g.look(screen("Code", ">4", ">9", ">3", ">8"), "a"), Set.of(1, 2, 3, 4), "a box for each digit"); is(Guard.part("Dear Ana, it's 47-11!", false, new int[]{7, 7, 0}), "it's 47-11", "letters of it"); is(Guard.part("👍 👍ok", true, new int[]{1, 2, 1}), "👍o", "signs of it");
         // What came after the end is known by the change.
         String code = "the code for the door is 4711 and more"; Object[][] came = {{new String[]{"Note", ">hi ", "x"}, NONE}, {new String[]{"Note", ">", "x"}, NONE}, {new String[]{"Note", ">hi the code f", "x"}, BOX}, {new String[]{"Note", ">hi ", "x", code}, Set.of(3)}, {new String[]{"Note", ">hi ", "x", "another line"}, NONE}, {new String[]{"Paste here", ">thecodeforthedooris4711andmore"}, BOX}};

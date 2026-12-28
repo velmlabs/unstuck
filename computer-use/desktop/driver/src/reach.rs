@@ -113,6 +113,7 @@ impl Desk for Here {
     }
     fn clip(&mut self, all: bool) -> Result<String, String> { self.system()?.clip(all) }
     fn stamp(&mut self) -> Result<(u64, Option<u32>), String> { self.system()?.stamp() }
+    fn copy(&mut self) -> Option<u64> { self.system().ok()?.copy() }
     fn ear(&mut self) -> Result<crate::ear::Ear, String> { self.system()?.ear() }
     #[cfg(not(target_os = "macos"))] fn film(&mut self, a: &Area, ms: u64, sound: bool) -> Result<Box<dyn Film>, String> { self.system()?.film(a, ms, sound) }
     fn notices(&mut self, may: May) -> Result<Told, String> { self.system()?.notices(may) }

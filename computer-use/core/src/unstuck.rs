@@ -31,6 +31,8 @@ pub trait Far {
     fn painted(&self) -> bool { false }
     fn picture(&mut self, size: [i32; 2], jpeg: &[u8]);
     fn show(&mut self, v: Value);
+    /// How many letters still wait. They are forgotten.
+    fn unwritten(&mut self) -> usize { 0 }
     /// `status` is one of Unstuck's: resolved, answered, cancelled, timed_out.
     fn end(self: Box<Self>, status: &str, answer: Option<Value>);
 }

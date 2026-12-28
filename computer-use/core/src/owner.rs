@@ -95,7 +95,7 @@ impl Files {
             if let Some(n) = over { far.remove(n); }
         }
         if got.is_none() && Instant::now() >= end { how.0 = "timed_out"; }
-        for (mut s, mut hands) in far { if let Some(p) = &mut phone { if gone.is_none() { gone = hands.lift(&mut **p).err(); } } hands.tell(&mut *s); s.end(how.0, how.1.clone()); }
+        for (mut s, mut hands) in far { if let Some(p) = &mut phone { if gone.is_none() { gone = hands.lift(&mut **p).err(); } } hands.last(&mut *s); s.end(how.0, how.1.clone()); }
         let _ = std::fs::remove_file(ask); let _ = std::fs::remove_file(answer); self.silent = got.is_none();
         gone.filter(|e| !e.is_cancelled()).map_or(Ok(got), |e| Err(words(e)))
     }
@@ -119,8 +119,8 @@ impl Owner for Files {
     fn pause_point(&mut self, phone: &mut dyn Device) -> Result<bool, String> {
         let paused = |me: &Self| me.dir.join("paused").exists() && !me.stopped(); if !paused(self) { return Ok(false); }
         let Some(mut far) = self.host.as_ref().map(|h| h.hold()) else { while paused(self) { sleep(Duration::from_millis(100)); } return Ok(true) }; let mut hands = Hands::default();
-        while paused(self) { match far.poll(Duration::from_millis(50)) { Some(Event::Input(i)) => hands.input(phone, i), _ => hands.tick(phone, &mut far) }.map_err(words)?; }
-        let r = hands.lift(phone); hands.tell(&mut far); r.map(|_| true).map_err(words)
+        let mut r = Ok(()); while r.is_ok() && paused(self) { r = match far.poll(Duration::from_millis(50)) { Some(Event::Input(i)) => hands.input(phone, i), _ => hands.tick(phone, &mut far) }; }
+        let r = r.and_then(|_| hands.lift(phone)); hands.last(&mut far); r.map(|_| true).map_err(words)
     }
     fn unanswered(&self) -> bool { self.silent }
     fn stopped(&self) -> bool { Files::stop(self).came() }

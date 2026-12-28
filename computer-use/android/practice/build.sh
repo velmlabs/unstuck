@@ -9,7 +9,7 @@ get apksig.jar c070ed1394629d74641aa0906f60b2ffa1ee77e6366a1f93437f59717b1aeb89 
 [ -f lib/practice.p12 ] || keytool -genkeypair -keystore lib/practice.p12 -storetype PKCS12 -storepass practice -alias k -keyalg RSA -keysize 2048 -validity 9999 -dname CN=practice 2>/dev/null
 L=../driver/lib; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT; mkdir "$T/c"
 lib/aapt2 link -I $L/android.jar --manifest AndroidManifest.xml -o "$T/a.apk"
-javac -nowarn -Xlint:-options --release 11 -cp $L/android.jar -d "$T/c" src/plan6/practice/*.java 2>&1 | grep -v -e '^Note' -e '^Picked' || true
+javac -nowarn -Xlint:-options --release 11 -cp $L/android.jar -d "$T/c" src/plan6/practice/*.java 2>&1 | { grep -v -e '^Note' -e '^Picked' || true; }
 find "$T/c" -name '*.class' -print0 | xargs -0 java -cp $L/r8.jar com.android.tools.r8.D8 --min-api 26 --lib $L/android.jar --output "$T" 2>&1 | grep -iE '^error|failed' && exit 1
 (cd "$T" && jar uf a.apk classes.dex)
 java -cp lib/apksig.jar Sign.java lib/practice.p12 "$T/a.apk" bin/practice.apk 2>&1 | grep -v '^Picked' || true

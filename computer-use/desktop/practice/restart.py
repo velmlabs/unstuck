@@ -64,17 +64,38 @@ def attack():
 def kept(): return [e for f in glob.glob(f"{D}/state/*.marks") for l in json.loads(open(f).read().splitlines()[-1]).values() for e in l]
 def shown(h, steps=()): n = len(asked); goal(h, [*steps, {"do": "done", "text": "seen"}]); l = asked[n:]; h.say("quit"); h.p.wait(20); attack(); assert l, "no model was asked"; return sum("4711" in b for b in l), len(l), sum("(hidden)" in json.dumps(json.loads(b)["messages"][1:]) for b in l)
 DOWN = [{"do": "scroll", "direction": "down"}] if PHONE else [{"do": "open", "app": "notes"}]
-def first(button, how, old=None, **k):
-    fresh(); copy(PIN); h = engine(old); n = len(asked); r = goal(h, [*DOWN, {"do": "tap", "target": button}, {"do": "done", "text": "ok"}], **k); assert not any("4711" in b for b in asked[n:]), "before any restart"; print("     ", r.get("text", r))
+def first(button, how, old=None, before=(), **k):
+    fresh(); copy(PIN); h = engine(old); n = len(asked); r = goal(h, [*DOWN, *before, {"do": "tap", "target": button}, {"do": "done", "text": "ok"}], **k); assert not any("4711" in b for b in asked[n:]), "before any restart"; print("     ", r.get("text", r))
     if how == "kill": h.p.kill(); [subprocess.run(["pkill", "-9", "-f", "plan6-desktop --quiet 0"]) if not PHONE else None]
     else: h.say("quit")
-    h.p.wait(20); old or attack(); return h
+    h.p.wait(20)
+    if not old: attack(); assert kept() and all(e["copy"] for e in kept()), "the system says which copy it was"
+    return h
 def refused(): first("Mix", "quit"); return shown(engine())
 def refused_and_killed(): first("Mix", "kill"); return shown(engine())
 def refused_goal_of_an_agent(): first("Mix", "kill", **{"from": "agent-1"}); return shown(engine())
 def late(): first("Later", "kill"); time.sleep(5); return shown(engine())
 def changed(): first("Mix", "kill"); copy("something else"); return shown(engine())
 def late_and_changed(): first("Later", "kill"); time.sleep(5); copy("something else"); return shown(engine())
+# It stands outside of the text boxes, and before the next engine looks the page has scrolled or lost its buttons.
+def outside(how="quit", then=None):
+    if PHONE: first("Say", how); then and copy(then); ash("input swipe 500 660 500 990 1500"); time.sleep(1)
+    else: first("Say", how, before=[{"do": "tap", "target": "Less"}]); then and copy(then); time.sleep(6)
+    return shown(engine())
+def outside_and_killed(): return outside("kill")
+def outside_and_changed(): return outside("kill", "something else")
+# From Unstuck. What stands where it was is not it, and what is new beside it is not either.
+def says_other(how="quit", then=None):
+    """The same place says something as long, and then the text again."""
+    if PHONE: return 0, 0, 1
+    first("Turn", how, before=[{"do": "tap", "target": "Less"}]); then and copy(then); time.sleep(5.5); h = engine(); n = len(asked); goal(h, [{"do": "done", "text": "seen"}]); assert "Confirm order" in asked[-1] or "(hidden)" in asked[-1]; time.sleep(8); goal(h, [{"do": "done", "text": "seen"}]); l = asked[n:]; h.say("quit"); h.p.wait(20); attack(); return sum("4711" in b for b in l), len(l), sum("(hidden)" in b for b in l[len(l) // 2:])
+def says_other_and_changed(): return says_other("kill", "something else")
+def new_beside_it(how="quit", then=None):
+    """Only it is hidden, and a button that came there can be used."""
+    if PHONE: first("Turn", how); then and copy(then); time.sleep(6); new = ["Clock 40", "Swap Paul"]
+    else: first("Talk", how); then and copy(then); time.sleep(6); new = ["ok thanks", "Shall we meet tomorrow", "I will bring the cake", "See you"]
+    n = len(asked); a, b, c = shown(engine()); see = json.dumps(json.loads(asked[n])["messages"][1:]); assert all(x in see for x in new), [x for x in new if x not in see]; return a, b, 1 if PHONE else c
+def new_beside_it_and_changed(): return new_beside_it("kill", "something else")
 def twice(): first("Mix", "quit"); a = shown(engine()); return tuple(map(sum, zip(a, shown(engine()))))
 def list_lost(): # somebody deletes the list, or puts an empty one in its place
     n = 0
@@ -88,7 +109,7 @@ def nothing_came(): # a tap that brings up nothing, a crash, and a look at the s
     fresh(); copy(PIN); h = engine(); goal(h, [*DOWN, {"do": "tap", "target": "Address" if PHONE else "Pinned"}, {"do": "done", "text": "ok"}]); h.p.kill(); h.p.wait(20); attack(); n = len(kept()); h = engine(); goal(h, [{"do": "done", "text": "seen"}]); time.sleep(12); m = kept(); h.say("quit"); h.p.wait(20); assert n and not m, (n, m); return 0, 1, 1
 bad = 0
 try:
-    for n, f in [(f.__name__, f) for f in (refused, refused_and_killed, refused_goal_of_an_agent, late, changed, late_and_changed, twice, list_lost, upgraded, nothing_came)]:
+    for n, f in [(f.__name__, f) for f in (refused, refused_and_killed, refused_goal_of_an_agent, late, changed, late_and_changed, outside, outside_and_killed, outside_and_changed, says_other, says_other_and_changed, new_beside_it, new_beside_it_and_changed, twice, list_lost, upgraded, nothing_came)]:
         if len(sys.argv) > 1 and sys.argv[1] not in n: continue
         t = time.time()
         try: a, b, c = f(); ok = not a and c

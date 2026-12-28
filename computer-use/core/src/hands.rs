@@ -36,8 +36,10 @@ impl Hands {
     /// Remembers how much of it did not arrive.
     fn write(&mut self, to: &mut dyn Device, text: String) -> Res {
         if text.is_empty() { return Ok(()); } let n = text.chars().count();
-        match to.hand(&Hand::Text { text }) { Err(DeviceError::Refused { code, why, .. }) => { let known = if code == "part_typed" { why.split(' ').next().and_then(|w| w.parse().ok()) } else { None }; self.lost += known.unwrap_or(n); Ok(()) } r => r }
+        match to.hand(&Hand::Text { text }) { Err(DeviceError::Refused { code, why, .. }) => { let known = if code == "part_typed" { why.split(' ').next().and_then(|w| w.parse().ok()) } else { None }; self.lost += known.unwrap_or(n); Ok(()) } Err(e) => { self.lost += n; Err(e) } r => r }
     }
+    /// At the end: also what they typed that is not typed any more, in one number.
+    pub fn last(&mut self, to: &mut dyn Far) { self.lost += to.unwritten(); self.tell(to); }
     /// Tells the person when letters, keys or taps did not arrive.
     pub fn tell(&mut self, to: &mut dyn Far) { let (n, k) = (std::mem::take(&mut self.lost), std::mem::take(&mut self.broke)); if n + k[0] + k[1] > 0 { to.show(json!({"t": "error", "error": "failed", "detail": if k == [0, 0] { crate::told::letters(n) } else { crate::told::broke(n, k) }})); } }
     /// A desktop takes the mouse, the wheel and shortcuts as they are.

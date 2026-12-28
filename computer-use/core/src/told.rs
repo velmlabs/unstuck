@@ -22,10 +22,14 @@ pub fn files(real: &str) -> &'static str {
 }
 const AWAY: &[&str] = &["device '", "device \"", "device not found", "no devices", "offline", "unauthorized", "no such container", "is not running", "cannot connect", "failed to connect", "connection refused", "connection reset", "daemon", "closed", "broken pipe", "adb", "unreachable", "timed out"];
 
+/// The same as `BROKEN`, with the file that is to blame. Its folder has the owner's name in it.
+const LIST: &str = "what has to stay hidden on this device cannot be read or stored, so the agent does not look at it: the file all.marks is damaged, missing or cannot be written";
+const KEY: &str = "what has to stay hidden on this device cannot be read or stored, so the agent does not look at it: the file key is damaged, missing or cannot be written";
 /// Why the connection to the device broke or could not be made.
 pub fn device(real: &str) -> &'static str {
-    tell(real, &["the connection is broken", "the connection was made again", "the connection broke while you showed it; please show it again", "another agent is already using this device", crate::marks::BROKEN], &[
-        (&["paused for its owner"], "it is paused for its owner"), (&["unauthorized"], "the phone has not allowed this computer yet; its owner has to accept that on the phone"), (&["no answer", "timed out", "does not answer"], "the device did not answer in time"),
+    if let Some((_, e)) = real.split_once(crate::marks::BROKEN) { let f = e.trim_start_matches(':').split(": ").next().unwrap_or_default().trim(); for (n, s) in [("all.marks", LIST), ("key", KEY)] { if f.ends_with(&format!("/{n}")) || f.ends_with(&format!("\\{n}")) { return tell(real, &[], &[], s); } } }
+    tell(real, &["the connection is broken", "the connection was made again", "the connection broke while you showed it; please show it again", "another agent is already using this device", LIST, KEY, crate::marks::BROKEN], &[
+        (&["paused for its owner"], "it is paused for its owner"), (&["another version than plan6"], "the driver on the device is of another version than plan6"), (&["unauthorized"], "the phone has not allowed this computer yet; its owner has to accept that on the phone"), (&["no answer", "timed out", "does not answer"], "the device did not answer in time"),
         (&["lacks a permission", "permission"], "a permission is missing on the device"), (AWAY, "the device cannot be reached; it may be off or not connected"), (&["did not start", "build it with", "build.sh", "protocol"], "the driver on the device did not start")], "the device reported an error")
 }
 
@@ -75,15 +79,20 @@ pub fn ended(why: &str) -> String { const P: &str = "planning model: "; match wh
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn a_damaged_state_file_is_named_without_its_folder() {
+        for f in ["all.marks", "key"] { let e = device(&format!("{}: /home/ana/.local/state/plan6/{f}: it is damaged. If so, delete the files key and *.marks in /home/ana", crate::marks::BROKEN)); assert!(e.contains(crate::marks::BROKEN) && e.contains(&format!("the file {f} ")) && !e.contains("ana"), "{e}"); assert_eq!(device(e), e); }
+        assert_eq!(device(&format!("{}: there is no home folder", crate::marks::BROKEN)), crate::marks::BROKEN); real();
+    }
+    use crate::driver::OLD_DRIVER;
     #[test] fn the_real_text_stays_here() {
         real(); let adb = "adb: device 'R58N30XYZ12' not found"; for t in [files(adb), device(adb), &refusal("no_recording", adb), &refusal("made up", adb), model(adb)] { assert!(!t.contains("R58N") && !t.is_empty(), "{t}"); } assert_eq!(real(), [adb]); assert!(real().is_empty());
         assert_eq!((files(adb), device("error: device unauthorized. R58N")), ("the device cannot be reached just now", "the phone has not allowed this computer yet; its owner has to accept that on the phone"));
-        assert_eq!(files("there is not enough free space on the phone: it needs 105 MB and has 3 MB"), "there is not enough free space"); assert_eq!(files("/home/ana/x: No such file or directory"), "a file or folder is missing"); assert_eq!(files("whatever /home/ana"), "it did not work");
+        assert_eq!(files("there is not enough free space on the phone: it needs 105 MB and has 3 MB"), "there is not enough free space"); assert_eq!(files("/home/ana/x: No such file or directory"), "a file or folder is missing"); assert_eq!(files("whatever /home/ana"), "it did not work"); assert_eq!(device(OLD_DRIVER), "the driver on the device is of another version than plan6");
         assert_eq!(model("answered 401: account 12ab at https://x"), "its key or address in the settings does not work, so trying again changes nothing"); assert_eq!(ended("planning model: answered 500: secret"), "planning model: it could not be reached"); assert_eq!(ended("the owner did not approve: tap"), "the owner did not approve: tap");
         assert_eq!(refusal("no_app", "/home/ana/app: no such file"), "that app is not installed or cannot be opened"); assert_eq!(refusal("covered", "the keyboard covers that element"), "the keyboard covers that element");
     }
     #[test] fn a_sentence_told_again_stays_the_same_and_is_not_written_down() {
-        real(); for e in ["x", "device 'A' not found", "no answer", "permission", "unauthorized", "no space", "the driver did not start: x"] { let (f, d) = (files(e), device(e)); real(); assert_eq!((files(f), device(d)), (f, d)); assert!(real().is_empty()); assert_eq!(device(&format!("lost the connection: {d}")), d); real(); }
+        real(); for e in ["x", "device 'A' not found", "no answer", "permission", "unauthorized", "no space", "the driver did not start: x", OLD_DRIVER] { let (f, d) = (files(e), device(e)); real(); assert_eq!((files(f), device(d)), (f, d)); assert!(real().is_empty()); assert_eq!(device(&format!("lost the connection: {d}")), d); real(); }
         for k in 0..50 { files(&format!("e{k}")); } assert_eq!(real().len(), MOST);
     }
 }

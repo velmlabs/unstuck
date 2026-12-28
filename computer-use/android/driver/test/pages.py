@@ -6,6 +6,9 @@ PAGES = {
     "/year": '<title>News</title><h1>Tone</h1><p>Printed in 2026</p><p>Read more</p>',
     "/bring": '<title>Shop</title><h1>Tone</h1><style>h1{margin:0;font-size:12px}button{width:30%;padding:8px 0}</style><button onmousedown="event.preventDefault()" onclick="u.textContent=t.value.toUpperCase()">Keep</button><p id=u></p><input id=t aria-label=Own value="PIN 4711 for Ana"><input id=b aria-label=Box value="Dear "><textarea id=l aria-label=Long>Dear </textarea><p id=o>-</p>' + "".join(f'<button onclick="{j}">{n}</button>' for n, j in {"Insert": "b.focus();document.execCommand('insertText',false,t.value)", "Stuck": "l.value+=t.value", "Mix": "l.value+=t.value+' and my own words'", "Show": "o.textContent=t.value.toUpperCase()", "Late": "setTimeout(()=>o.textContent=t.value,2500)", "Clear": "o.textContent='-';b.value=l.value='Dear '"}.items()),
     "/copy": '<h1>Tone</h1><input id=t aria-label=Own value="PIN 1234"><input id=l aria-label=Link value="https://x.y/9"><button onclick="l.select();document.execCommand(\'copy\');l.blur()" style="margin-left:45%">Copy link</button><button style="margin-left:45%">Other</button>',
+    # A page that always has something to do, as many real ones: what it is asked for waits, but keys come first.
+    "/busy": '<h1>New post</h1><input placeholder=Title onfocus="setInterval(()=>{let t=performance.now();while(performance.now()-t<40);},50)">',
+    "/loud": '<h1>New post</h1><input placeholder=Title oninput="let c=this.selectionStart;this.value=this.value.toUpperCase();this.setSelectionRange(c,c)">',
     "/new": '<h1>New post</h1><form method=post action=/post><input name=t placeholder=Title><textarea name=b placeholder=Body></textarea><button>Publish</button></form>',
     "/login": '<h1>Sign in</h1><input placeholder=Username><input type=password placeholder=Password value=hunter2><button>Log in</button>',
     "/long": "<h1>Long list</h1>" + "".join(f"<p>Row {i}</p>" for i in range(200)),

@@ -37,11 +37,12 @@ class Phone:
     def ask(self, cmd, **k): self.send((json.dumps({"id": 7, "cmd": cmd, **k}) + "\n").encode()); r = self.line(); assert r["id"] == 7, r; return r
     def look(self, **k): return self.ask("look", **k)["screen"]
     def page(self, path):
-        r = self.ask("act", kind="link", app=APP, url=WEB + path + "?" + str(time.time()), screen=self.look()["number"]); assert "error" not in r, r
+        url = WEB + path + "?" + str(time.time()); r = self.ask("act", kind="link", app=APP, url=url, screen=self.look()["number"]); assert "error" not in r, r
         end = time.time() + 8
         while time.time() < end:
             s = self.look()
-            if any(e.get("text", "").startswith(("New post", "Sign in", "Long list", "Jump", "Clock", "Dead", "Fingers", "Picky", "Tone", "Test blog")) for e in s["elements"]): return s
+            if any(e.get("text", "").startswith(("New post", "Sign in", "Long list", "Jump", "Clock", "Dead", "Fingers", "Picky", "Tone", "Test blog")) for e in s["elements"]) and all(e["text"] == url for e in s["elements"] if e.get("ref") == "url_field"):
+                return self.ask("wait", ms=1500)["screen"] # not the page before, and not while it still slides in
             time.sleep(0.1)
         raise AssertionError(f"{path} did not load: {s}")
     def close(self): (self.p.stdin.close(), self.p.wait(20)) if WIRE else self.p.kill() if SERIAL else self.s.close()
@@ -52,7 +53,7 @@ def find(s, **k):
     raise AssertionError(f"no {k} in {[(e['kind'], e.get('text'), e.get('hint')) for e in s['elements']]}")
 def has(s, text): return any(e.get("text") == text for e in s["elements"])
 
-def test_hello(p): assert p.hello["ready"] and p.hello["protocol"] == 1, p.hello
+def test_hello(p): assert p.hello["ready"] and p.hello["protocol"] == 1 and p.hello["hides"] == 3, p.hello
 def test_bad_requests_do_not_kill_it(p):
     p.send(b"not json\n"); assert p.line()["error"] == "failed"
     assert p.ask("nope")["error"] == "bad_request"; assert p.look()["number"] > 0
@@ -99,6 +100,13 @@ def test_says_when_nothing_changed(p):
     s = p.page("/dead"); p.ask("wait"); s = p.look(); r = p.ask("act", kind="tap", i=find(s, text="Nothing")["i"], screen=s["number"])
     if r["changed"]: s = r["screen"]; r = p.ask("act", kind="tap", i=find(s, text="Nothing")["i"], screen=s["number"])  # the first tap may only move the focus
     assert r["changed"] is False, r
+def test_a_link_opens_although_android_clears_a_full_app_away(p): # each page lies on the one before, and at a weight of 300 (a page counts 1, its window 1) Android removes them all instead of opening the next
+    if WIRE: return
+    sh = lambda c: subprocess.run([f"{ROOT}/android/runtime/ash", NAME, c], capture_output=True, text=True).stdout; pages = lambda: int(sh(f"dumpsys activity activities | grep -c 'Hist .*{APP}'"))
+    one = f"am start -a android.intent.action.VIEW -d {WEB}/dead?$k.$n -p {APP} >/dev/null 2>&1"; sh(f"am force-stop {APP}; for k in 1 2 3 4; do (n=0; while [ $n -lt 70 ]; do {one}; n=$((n+1)); done) & done; wait"); time.sleep(2); n = pages(); assert 270 <= n <= 281, n
+    for _ in range(12): p.page("/dead")
+    if p.hello["android"] < 34: print(f"      this Android clears nothing away: {pages()} pages"); return
+    assert pages() < 12, "Android did not clear it away, so this tested nothing"
 def test_scrolling_skips_nothing_and_does_not_wait_for_every_move(p):
     s = p.page("/long"); rows = lambda s: [int(e["text"][4:]) for e in s["elements"] if e.get("text", "").startswith("Row ")]; took = []
     for _ in range(4):
@@ -106,7 +114,7 @@ def test_scrolling_skips_nothing_and_does_not_wait_for_every_move(p):
     assert sorted(took)[1] < (4 if WIRE else 2), took # Appium reads the screen more slowly
 def test_scrolls(p): s = p.page("/long"); r = p.ask("act", kind="scroll", dir="down", screen=s["number"]); assert not has(r["screen"], "Row 0"), [e.get("text") for e in r["screen"]["elements"]][:5]; r = p.ask("act", kind="scroll", dir="up", screen=r["screen"]["number"]); assert has(r["screen"], "Row 0")
 def test_passwords_hidden_and_refused(p):
-    s = p.page("/login"); e = next(e for e in s["elements"] if e.get("password")); assert "hunter2" not in json.dumps(s) and "•" not in json.dumps(s), s
+    p.page("/login"); p.ask("wait"); s = p.look(); e = next(e for e in s["elements"] if e.get("password")); assert "hunter2" not in json.dumps(s) and "•" not in json.dumps(s), s
     assert p.ask("act", kind="type", i=e["i"], text="x", screen=s["number"])["error"] == "password"; r = p.ask("text", i=e["i"], screen=s["number"]); assert r["error"] == "password" and "hunter2" not in json.dumps(r), r
 def hand(p, kind, **k): r = p.ask("hand", kind=kind, **k); assert r.get("ok"), r
 def press(p, e): l, t, r, b = e["box"]; at = dict(x=(l + r) // 2, y=(t + b) // 2); hand(p, "down", **at); hand(p, "up", **at); time.sleep(0.6)
@@ -114,6 +122,14 @@ def test_hands_tap_type_and_press_keys(p):
     if WIRE: return
     s = p.page("/new"); press(p, find(s, hint="Title")); assert p.look()["keyboard"]
     hand(p, "text", text="Kopi 1"); hand(p, "text", text=" ☕é"); hand(p, "text", text="x"); hand(p, "key", key="backspace"); time.sleep(0.4); assert has(p.look(), "Kopi 1 ☕é"), p.look()
+def test_a_letter_right_after_a_sign_lands_behind_it(p):
+    """Putting the cursor behind an emoji can take a browser a moment. The next letter must not get there first."""
+    if WIRE: return
+    for n in range(6):
+        s = p.page("/busy"); press(p, find(s, hint="Title")); hand(p, "text", text="Kopi"); [hand(p, "key", key="left") for _ in range(2)]
+        hand(p, "text", text="☕é"); hand(p, "text", text="xy"); hand(p, "key", key="backspace"); time.sleep(1.2); v = find(p.look(), hint="Title")["text"]; assert v == "Ko☕éxpi", (n, v)
+    # A box that changes what it is given never holds what was typed, and is not waited for long.
+    s = p.page("/loud"); press(p, find(s, hint="Title")); t = time.time(); hand(p, "text", text="kopi ☕"); assert time.time() - t < 4, time.time() - t; time.sleep(0.5); assert find(p.look(), hint="Title")["text"] == "KOPI ☕"
 def test_hands_type_fast_and_in_order(p):
     s = p.page("/copy"); boxes = {h: find(s, hint=h)["box"] for h in ("Own", "Link")}
     def tap(h): l, t, r, b = boxes[h]; at = dict(x=r - 30, y=(t + b) // 2); hand(p, "down", **at); hand(p, "up", **at) # nothing waits after it
@@ -201,7 +217,9 @@ def test_the_screen_is_seen_while_something_is_done(p):
     if WIRE: return
     s = p.page("/tick"); p.send(b'{"id": 1, "cmd": "wait", "ms": 3000}\n'); t = time.time(); seen = []; n = 0
     while time.time() - t < 2.5:
-        n += 1; p.send(json.dumps({"cmd": "peek", "peek": n, "fresh": n == 1}).encode() + b"\n"); r = p.line(); assert r.get("peek") == n, r.keys(); assert "error" not in r, r; seen.append(r); time.sleep(0.1)
+        n += 1; p.send(json.dumps({"cmd": "peek", "peek": n, "fresh": n == 1}).encode() + b"\n"); r = p.line()
+        if r.get("id") == 1 and r.get("settled"): p.send(b'{"id": 1, "cmd": "wait", "ms": 3000}\n'); r = p.line() # the clock stood still for a moment, as it can on a busy computer
+        assert r.get("peek") == n, r.keys(); assert "error" not in r, r; seen.append(r); time.sleep(0.1)
     assert seen[0]["size"] == s["size"] and max(seen[0]["shot_size"]) <= 1280 and base64.b64decode(seen[0]["shot"])[:3] == b"\xff\xd8\xff"; assert len({r["shot"] for r in seen if "shot" in r}) > 5, len(seen); assert p.line()["id"] == 1
     p.page("/dead"); time.sleep(1); r = []
     for k in range(4): p.send(json.dumps({"cmd": "peek", "peek": k, "fresh": k == 3}).encode() + b"\n"); r.append(p.line())
@@ -315,10 +333,10 @@ def test_late_after_another_step_and_after_a_restart_it_is_hidden_too(p):
     if WIRE: return
     p.ask("marks", key="0" * 32); p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); copy = lambda: ([p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")], time.sleep(0.5), p.ask("act", kind="hide_keyboard", screen=p.look()["number"]))
     tap(hint="Own"); time.sleep(0.5); copy(); p.ask("wait"); shown = lambda s: [e for e in s["elements"] if "4711" in json.dumps(e) and e.get("hint") != "Own" and e.get("label") != "Own"]
-    r = tap(text="Late"); assert not r["screen"].get("theirs"); r = p.ask("act", kind="scroll", dir="down", screen=r["screen"]["number"]); assert not r["screen"].get("theirs") and not shown(r["screen"]), "too slow for this test"; time.sleep(3); s = p.look(); assert s.get("theirs") is True and not shown(s), s
+    time.sleep(CARD(p)); r = tap(text="Late"); assert "error" not in r and not r["screen"].get("theirs"), r; r = p.ask("act", kind="scroll", dir="down", screen=r["screen"]["number"]); assert not r["screen"].get("theirs") and not shown(r["screen"]), "too slow for this test"; time.sleep(3); s = p.look(); assert s.get("theirs") is True and not shown(s), s
     p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); s = p.look(); assert "4711" not in json.dumps(s) and not s.get("theirs"), "it is still in that app, so it stays hidden"
     # A common word on the screen ends nothing.
-    p.ask("marks", key="0" * 32); p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="Jakarta"); time.sleep(0.5); copy(); assert p.ask("clip").get("text") == "Jakarta"
+    p.ask("marks", key="0" * 32); p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="Jakarta"); time.sleep(0.5); copy(); assert p.ask("clip").get("text") == "Jakarta"; time.sleep(CARD(p))
     for b in ("Show", "Insert", "Late"):
         if b == "Late": p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
         r = tap(text=b); assert "error" not in r and not r["screen"].get("theirs"), (b, r)
@@ -326,15 +344,16 @@ def test_late_after_another_step_and_after_a_restart_it_is_hidden_too(p):
 def test_a_short_text_is_hidden_only_on_its_page(p):
     if WIRE: return
     p.ask("marks", key="0" * 32); p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="2026"); time.sleep(0.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
-    r = tap(text="Show"); assert r["screen"].get("theirs"), r; p.ask("forget"); s = p.look(); assert "(hidden)" in [e.get("text") for e in s["elements"]] and not [e for e in s["elements"] if e.get("text") == "2026" and not e.get("edit")], s
+    time.sleep(CARD(p)); r = tap(text="Show"); assert r["screen"].get("theirs"), r; p.ask("forget"); s = p.look(); assert "(hidden)" in [e.get("text") for e in s["elements"]] and not [e for e in s["elements"] if e.get("text") == "2026" and not e.get("edit")], s
     p.page("/year"); s = p.ask("wait") and p.look(); assert find(s, text="Printed in 2026") and not s.get("theirs"), s
+CARD = lambda p: 8 if p.hello["android"] == 33 or p.hello["android"] >= 37 else 1 # there the card about what a person copied covers buttons for some seconds
 def test_marked_words_come_back_that_share_letters_with_the_paste(p): # needs android/practice/bin/practice.apk on the phone
     if WIRE: return
     draft = "Dear Ana,\nthanks for the beans.\n"; note = lambda s: [e for e in s["elements"] if e.get("edit")][-1]; p.ask("marks", key="0" * 32)
     for cursor, how, text in ((False, "Swap", "Aunt 4711"), (True, "Swap", "4711 for Lea"), (False, "Neat", 'Ask "the door" 1234567'), (True, "Neat", "Ask 1234567 for Lea"), (False, "Blend", "Aunt 4711")):
-        p.ask("forget"); photogram(p, "event"); subprocess.run([f"{ROOT}/android/runtime/ash", NAME, f"am start -n plan6.practice/.Main --es copy '{text}'"], capture_output=True); time.sleep(1); p.ask("wait"); s = p.look()
+        p.ask("forget"); photogram(p, "event"); subprocess.run([f"{ROOT}/android/runtime/ash", NAME, f"am start -n plan6.practice/.Main --es copy '{text}'"], capture_output=True); time.sleep(CARD(p)); p.ask("wait"); s = p.look()
         for _ in range(4):
-            if any(e.get("text") == how for e in s["elements"]): break
+            if any(e.get("text") == how for e in s["elements"]) and "beans" in json.dumps(s): break
             s = p.ask("act", kind="scroll", dir="down", screen=s["number"])["screen"]
         if cursor: p.ask("act", kind="tap", i=note(s)["i"], screen=s["number"]); time.sleep(0.5); s = p.ask("act", kind="hide_keyboard", screen=p.look()["number"])["screen"]
         r = p.ask("act", kind="tap", i=find(s, text=how)["i"], screen=s["number"]); s = r["screen"]; assert s.get("theirs") and "4711" not in json.dumps(r) and "1,234" not in json.dumps(r), (how, text, r); assert (s.get("undone", False), s.get("lost", False)) == (how != "Blend", how == "Blend"), (how, text, note(s))
@@ -342,11 +361,11 @@ def test_marked_words_come_back_that_share_letters_with_the_paste(p): # needs an
 KEY = "00112233445566778899aabbccddeeff"
 def test_a_new_driver_goes_on_hiding(p): # needs android/practice/bin/practice.apk on the phone
     if WIRE: return
-    def copy(t): subprocess.run([f"{ROOT}/android/runtime/ash", NAME, f"am start -n plan6.practice/.Main --es copy '{t}'"], capture_output=True); time.sleep(1); p.ask("wait")
+    def copy(t): subprocess.run([f"{ROOT}/android/runtime/ash", NAME, f"am start -n plan6.practice/.Main --es copy '{t}'"], capture_output=True); time.sleep(CARD(p)); p.ask("wait")
     def first(button):
         assert p.ask("marks", key=KEY).get("ok"); p.marks = Phone.marks; photogram(p, "event"); copy("the PIN is 4711"); s = p.look()
         for _ in range(4):
-            if any(e.get("text") == button for e in s["elements"]): break
+            if any(e.get("text") == button for e in s["elements"]) and "beans" in json.dumps(s): break
             s = p.ask("act", kind="scroll", dir="down", screen=s["number"])["screen"]
         return p.ask("act", kind="tap", i=find(s, text=button)["i"], screen=s["number"])
     def after(wait=0): # the driver ends, and what plan6 kept goes to the next one

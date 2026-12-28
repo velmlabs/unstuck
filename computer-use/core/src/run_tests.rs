@@ -33,6 +33,7 @@ impl App {
             "code" => vec![b(1, "Enter the code we sent"), b(2, "Next")],
             "notify" | "photos" => vec![b(1, if self.page == "notify" { "Allow App to send you notifications?" } else { "Allow App to access photos?" }), Element { id: "permission_allow_button".into(), ..b(2, "Allow") }, Element { id: "permission_deny_button".into(), ..b(5, "Don’t allow") }],
             "offer" => vec![b(1, "Save your login info?"), b(2, "Save"), b(5, "Not now")],
+            "clock" => { self.lent.push(0); let slow = if self.fault == "slowly" { 12 } else { 1 }; vec![b(1, &format!("Clock {}", self.lent.len() / slow)), b(4, "Next")] }
             "story" => vec![b(1, "The first…"), b(2, "more")],
             "story, all" => vec![Element { length: Some(41), ..b(1, "The first line") }],
             "story, end" => vec![b(1, "and its end."), b(2, "more"), b(3, "The second story is here")],
@@ -408,6 +409,10 @@ fn blocked(fault: &'static str) -> T { t("home", vec![vec![open(), step(Do::Tap,
 #[test] fn a_frozen_app_gets_time() { let mut t = blocked("freeze"); assert_eq!(t.go(), done(true)); assert_eq!((t.posts(), t.plans.why.len()), (1, 1)); }
 #[test] fn an_app_that_keeps_closing_is_not_opened_forever() { let p = || vec![step(Do::Tap, "Next", ""), step(Do::Tap, "Next", "")]; let mut t = t("form", (0..12).map(|_| p()).collect()).fault("loop"); assert!(stopped(&t.go(), "stuck")); assert_eq!(t.boss.handed, 1); assert!(t.app.0.borrow().acts.iter().filter(|a| matches!(a, Act::Open { .. })).count() <= 5); }
 #[test] fn a_tap_without_effect_is_not_repeated_forever() { let mut t = t("form", vec![vec![step(Do::Tap, "Next", ""), step(Do::Tap, "Next", ""), step(Do::Tap, "Next", "")], vec![step(Do::GiveUp, "", "x")]]); t.go(); assert_eq!(t.app.0.borrow().acts.len(), 2); assert!(t.plans.why[1].contains("nothing changed")); }
+/// Something on the page changes at every look, so it is never the same screen. What it needs is not there, and what it does before that is always the same.
+#[test] fn a_goal_that_gets_nowhere_ends_although_the_page_changes() {
+    for (fault, before) in [("", vec![]), ("", vec![step(Do::Wait, "", "")]), ("slowly", vec![]), ("slowly", vec![step(Do::Wait, "", "")])] { let p = || { let mut l = before.clone(); l.push(step(Do::Tap, "Swap Paul", "")); l }; let mut t = t("clock", (0..40).map(|_| p()).collect()).fault(fault); t.rules.max_plans = 40; let r = t.go(); assert!(stopped(&r, "stuck"), "{r:?} {:#?}", t.plans.why); assert_eq!(t.boss.handed, 1); assert!(t.plans.why.len() <= 14, "{}", t.plans.why.len()); }
+}
 #[test] fn the_owner_is_asked_when_it_is_stuck() { let p = || vec![step(Do::Tap, "Nowhere", "")]; let mut t = t("form", (0..12).map(|_| p()).collect()); assert!(stopped(&t.go(), "stuck")); assert_eq!(t.boss.handed, 1); assert!(t.plans.why.len() <= 11, "{}", t.plans.why.len()); }
 
 // ---- finding things in the picture ----

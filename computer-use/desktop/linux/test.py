@@ -86,7 +86,7 @@ def test_forgetting_deletes_it(): script("stop.sh", N, "--forget"); assert run(E
 
 bad = 0; d = None
 try:
-    t = time.time(); print(script("start.sh", N).stdout.strip(), f"({time.time() - t:.0f} s)"); d = Driver(); assert d.hello == {"ready": True, "protocol": 1, "device": "linux"}, d.hello; d.quiet()
+    t = time.time(); print(script("start.sh", N).stdout.strip(), f"({time.time() - t:.0f} s)"); d = Driver(); assert d.hello == {"ready": True, "protocol": 1, "hides": 3, "eyes": True, "device": "linux"}, d.hello; d.quiet()
     for n, f in [x for x in globals().items() if x[0].startswith("test_")]:
         t = time.time()
         try: f(*([d] if f.__code__.co_argcount else [])); print(f"ok    {n[5:]} ({time.time() - t:.1f} s)", flush=True)

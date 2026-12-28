@@ -37,6 +37,7 @@ impl Desk for Fake {
     fn unheard(&mut self) { self.0.borrow_mut().notes = None; }
     fn clip(&mut self, all: bool) -> Result<String, String> { match self.0.borrow().clip.clone().unwrap_or(Ok(String::new())) { Ok(t) => Ok(t.strip_prefix("secret:").map_or(Ok(t.clone()), |s| if all { Ok(s.to_string()) } else { Err("secret".to_string()) })?), e => e } }
     fn stamp(&mut self) -> Result<(u64, Option<u32>), String> { let mut w = self.0.borrow_mut(); if w.sick == Some("stamp") { return Err("no number".into()); } if let Some((t, d)) = w.late { if !w.done.is_empty() && w.used.is_some_and(|u| u.elapsed() > d) { w.late = None; w.clip = Some(Ok(t.into())); w.copies += 1; } } Ok((w.copies, w.by)) }
+    fn copy(&mut self) -> Option<u64> { Some(self.0.borrow().copies + 1000) }
     fn idle(&mut self) -> Duration { let w = self.0.borrow(); let ours = w.used.map_or(Duration::MAX, |t| t.elapsed()); if w.restless { return Duration::ZERO; } w.idle.map_or(ours, |i| i.min(ours)) }
 }
 fn win(id: u64, pid: u32, area: Area, class: &str) -> Win { Win { id, pid, area, title: format!("w{id}"), class: class.into() } }
@@ -190,7 +191,7 @@ fn none() -> Peek { Box::new(|| Err("no picture".into())) }
 }
 #[test] fn it_talks_in_lines_until_the_end() {
     let f = world(); let mut out = vec![]; let q = "{\"id\":1,\"cmd\":\"look\"}\n\nnot json\n{\"id\":\"b\",\"cmd\":\"hand\",\"kind\":\"down\",\"x\":1,\"y\":1}\n{\"id\":3,\"cmd\":\"act\",\"kind\":\"tap\",\"i\":1,\"screen\":99}\n"; assert!(serve(f.clone(), none, Duration::ZERO, q.as_bytes(), &mut out));
-    let l: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect(); assert_eq!(l[0], json!({"ready": true, "protocol": 1, "eyes": true, "device": "linux"})); assert_eq!((&l[1]["id"], &l[2]["error"], &l[3]["id"], &l[4]["error"]), (&json!(1), &json!("failed"), &json!("b"), &json!("old_screen"))); assert!(l[4]["screen"]["number"].is_u64());
+    let l: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect(); assert_eq!(l[0], json!({"ready": true, "protocol": 1, "eyes": true, "hides": 3, "device": "linux"})); assert_eq!((&l[1]["id"], &l[2]["error"], &l[3]["id"], &l[4]["error"]), (&json!(1), &json!("failed"), &json!("b"), &json!("old_screen"))); assert!(l[4]["screen"]["number"].is_u64());
     assert_eq!(f.0.borrow().done.last(), Some(&Input::Up(Button::Left)), "no button stays pressed"); let mut out = vec![]; f.0.borrow_mut().sick = Some("check"); assert!(!serve(f, none, Duration::ZERO, "".as_bytes(), &mut out)); assert!(String::from_utf8(out).unwrap().contains("give permission"));
 }
 #[test] fn an_app_s_own_name_comes_first() { let a = |n: &[&str]| App { names: n.iter().map(|s| s.to_string()).collect(), start: vec![] }; let l = [a(&["files-settings", "files"]), a(&["files", "File Manager"])]; assert_eq!(known(&l, "Files").unwrap().names[0], "files"); assert_eq!(known(&l, "file manager").unwrap().names[0], "files"); assert_eq!((called(&l, " FILES "), called(&l, "Else")), ("files".to_string(), "Else".to_string())); assert!(known(&l, "x").is_none()); }
@@ -349,6 +350,12 @@ fn pasted(t: &str, edit: bool, change: impl Fn(&mut World)) -> (Fake, Driver<'st
     told.borrow_mut().push((json!({"marks": d.guard.save()}), 0)); let late = told.borrow()[0].0.clone(); for (v, _) in told.borrow().iter() { last = v["marks"].clone(); } assert!(!last.to_string().contains("PIN"));
     // Its end is known, or only that the step was made; and by now they copied something else.
     for m in [last, late["marks"].clone()] { copies(&f, "other words"); let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key, "marks": m})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(!r.to_string().contains("4711") && r.to_string().contains("(hidden)") && r["screen"]["theirs"].is_null(), "{r}"); }
+}
+/// It stands outside of the text boxes, and after the break the first look finds another page, where it says more.
+#[test] fn the_first_look_after_a_break_knows_what_is_in_the_clipboard() {
+    let key = "00112233445566778899aabbccddeeff"; let f = world(); copies(&f, "the PIN is 4711"); f.0.borrow_mut().pasting = Some(("the PIN is 4711".into(), 4, false)); let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key})).unwrap(); act(&mut d, json!({"kind": "tap", "i": 1})).unwrap(); let m = d.guard.save();
+    for (k, n) in f.0.borrow_mut().nodes.iter_mut().enumerate() { if k == 4 { n.name = "You wrote: the PIN is 4711, ok?".into(); } else if !n.name.is_empty() { n.name = format!("other {k}"); } }
+    let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key, "marks": m})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(!r.to_string().contains("4711") && r.to_string().contains("(hidden)"), "{r}");
 }
 #[test] fn the_app_that_started_us_is_never_read_or_used() {
     let f = world(); f.0.borrow_mut().hosts = vec![3, 7]; let mut d = on(&f); let r = go(&mut d, json!({"cmd": "look", "shot": true})).unwrap(); let s = &r["screen"]; assert_eq!((s["app"].as_str(), s["title"].as_str(), s["elements"].as_array().unwrap().len()), (Some(""), Some(""), 0)); assert!(!s.to_string().contains("Hello") && !s.to_string().contains("w1"));
