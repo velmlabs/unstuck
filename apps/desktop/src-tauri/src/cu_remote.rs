@@ -12,6 +12,7 @@ use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
 
 use crate::computer_use::HERE;
+use crate::cu_hidden;
 use crate::cu_permits;
 use crate::devices::DeviceKind;
 use crate::sidecar::MAX_LINE_BYTES;
@@ -898,8 +899,11 @@ impl RemoteControl {
         let text = m["text"].as_str();
         if running.answered || running.refused || running.undecided {
             for_agent["text"] = RESULT_ANSWERED.into();
-        } else if text.is_some_and(|text| running.tells_of_permission(text) || tells_a_place(text))
-        {
+        } else if text.is_some_and(|text| {
+            running.tells_of_permission(text)
+                || tells_a_place(text)
+                || text.contains(cu_hidden::BROKEN)
+        }) {
             for_agent["text"] = RESULT_PERMITTED.into();
         } else if text.is_some_and(|text| running.tells_of_copied(text)) {
             // As the engine says it. A goal that was reached did not end there, and must not be done again.
@@ -2357,6 +2361,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_agent_is_not_told_of_what_is_kept_hidden() {
+        for (from, says) in [("a", RESULT_PERMITTED), ("p", "")] {
+            let mut c = rig();
+            start(&mut c, from, "goal-0001");
+            let text = format!("lost the connection: {}, so x", cu_hidden::BROKEN);
+            let over = c.engine_event(&result(false, &text));
+            let says = if says.is_empty() { &text } else { says };
+            assert_eq!(said(&over, from)[0]["text"], says);
+        }
+    }
+
+    #[test]
     fn an_agent_gets_no_path_and_no_serial() {
         let told = |text: &str| {
             let mut c = rig();
@@ -2686,7 +2702,7 @@ pub(crate) mod tests {
     /// Only the windows of this computer get to know why it cannot be used.
     #[test]
     fn an_agent_does_not_hear_what_is_wrong_with_the_computer() {
-        let told = json!({ "t": "error", "error": "device", "detail": "secret 1", "why": ["secret 2"], "log": "/secret/runs",
+        let told = json!({ "t": "error", "error": "device", "detail": "secret 1", "why": ["secret 2"], "log": "/secret/runs", "hidden": { "folder": "/secret/state" },
             "real_error": "secret 3" });
         let real = json!({ "t": "real_error", "real_error": "secret 4" });
         let secret = |m: &Value| m.to_string().contains("secret");

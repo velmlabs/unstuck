@@ -2,14 +2,13 @@
 //! program says holds names of files and folders: it is for the person only and never goes into a log.
 
 use std::collections::BTreeMap;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::adb::without_console;
 use crate::computer_use::{hide_serial, lock, read_lines, signal, CuSpawn, DRAIN, KILL_WAIT, POLL};
 use crate::sidecar::{exit_detail, remember_stderr};
 
@@ -234,17 +233,11 @@ enum Said {
 }
 
 fn start(spawn: &CuSpawn) -> std::io::Result<(Tree, Receiver<Said>)> {
-    let mut command = Command::new(&spawn.program);
+    let mut command = spawn.command();
     command
-        .args(&spawn.args)
-        .envs(spawn.env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(path) = &spawn.path {
-        command.env("PATH", path);
-    }
-    without_console(&mut command);
     let mut tree = Tree::start(&mut command)?;
     let child = tree.program();
     let (tx, said) = sync_channel(64);
@@ -561,6 +554,7 @@ pub(crate) mod tests {
                 serial: Some("SERIAL1".into()),
                 blocked: Vec::new,
                 log: None,
+                state: crate::test_app::state(),
             }
         }
 

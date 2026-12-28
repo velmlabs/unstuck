@@ -6,6 +6,7 @@ pub mod crypto;
 mod cu_blocked;
 pub mod cu_copy;
 pub mod cu_devices;
+mod cu_hidden;
 pub mod cu_link;
 mod cu_permits;
 pub mod cu_remote;

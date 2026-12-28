@@ -15,6 +15,7 @@ use tauri::{AppHandle, Manager, Runtime};
 use crate::adb::{self, PhoneState};
 use crate::computer_use::{tell, tell_again, ComputerUseManager, CuEngines, CuSpawn, Files, HERE};
 use crate::cu_copy::{sides::Both, Job};
+use crate::cu_hidden;
 use crate::cu_link;
 use crate::cu_settings::{
     self, alone_in_background, change_in_app, data_dir, engine_dir, engine_media, find_file,
@@ -443,7 +444,7 @@ fn phone_spawn(
         },
         &phone.storage.usable_media(places),
     )?;
-    spawn(phone, &file, "host", tools, path, keys())
+    spawn(phone, &file, "host", tools, path, keys(), data_dir)
 }
 
 /// Writes `copy.toml` and says how to copy the shared folder. `None` when nothing is shared. The error can hold a path, so
@@ -478,7 +479,7 @@ fn copy_job(
     };
     Ok(Some(Job {
         // It asks no model, so it gets no keys.
-        spawn: spawn(phone, &file, "files", tools, path, vec![])?,
+        spawn: spawn(phone, &file, "files", tools, path, vec![], &places.app_data)?,
         sides: Arc::new(sides),
         record,
     }))
@@ -491,6 +492,7 @@ fn spawn(
     tools: Tools,
     path: Option<OsString>,
     env: Vec<(String, String)>,
+    data_dir: &Path,
 ) -> Result<CuSpawn, String> {
     // The engine calls `adb` by its name.
     let folder = tools.adb.parent().map(PathBuf::from);
@@ -505,6 +507,7 @@ fn spawn(
         serial: Some(phone.serial.clone()),
         blocked: Vec::new,
         log: None,
+        state: cu_hidden::state_dir(data_dir),
     })
 }
 
@@ -1478,6 +1481,28 @@ pub(crate) mod tests {
         assert!(others.iter().all(|o| o.exists()));
     }
 
+    /// It knows the phone again, and must go on hiding what was refused there.
+    #[test]
+    fn what_the_engines_hide_outlives_a_phone_and_the_logs() {
+        let folder = Folder::agreed("outlives");
+        let id = folder.add("A", "Phone").unwrap();
+        let state = folder.prepare(&folder.phone(&id)).unwrap().state;
+        std::fs::create_dir_all(&state).unwrap();
+        for name in ["key", "a.marks"] {
+            std::fs::write(state.join(name), name).unwrap();
+        }
+        remove(&folder.0, &id, || {}).unwrap();
+        tidy(&folder.0);
+        // More than any clean-up deletes.
+        let _ = std::fs::remove_dir_all(engine_dir(&folder.0, HERE));
+        for name in ["key", "a.marks"] {
+            assert_eq!(std::fs::read_to_string(state.join(name)).unwrap(), name);
+        }
+        let again = folder.add("A", "Phone").unwrap();
+        assert_ne!(again, id);
+        assert_eq!(folder.prepare(&folder.phone(&again)).unwrap().state, state);
+    }
+
     #[test]
     fn the_engine_of_a_phone_gets_its_own_file_folder_apps_and_adb() {
         let folder = Folder::agreed("toml");
@@ -1537,6 +1562,7 @@ pub(crate) mod tests {
         assert_eq!(spawn.args, ["--config", file.to_str().unwrap(), "host"]);
         assert_eq!(spawn.env[0].1, "sk-secret");
         assert_eq!(spawn.serial.as_deref(), Some("emulator-5554"));
+        assert_eq!(spawn.state, folder.0.join("computer-use-state"));
         let path: Vec<_> = std::env::split_paths(&spawn.path.unwrap()).collect();
         assert_eq!(path, [folder.0.join("sdk"), "/usr/bin".into()]);
     }
@@ -2008,6 +2034,7 @@ pub(crate) mod tests {
                 // It asks no model.
                 assert!(spawn.env.is_empty());
                 assert_eq!(spawn.serial.as_deref(), Some("SERIAL1"));
+                assert_eq!(spawn.state, self.0.join("computer-use-state"));
                 let path: Vec<_> = std::env::split_paths(&spawn.path.unwrap()).collect();
                 assert_eq!(path, [self.0.join("sdk"), "/usr/bin".into()]);
                 file
@@ -2277,11 +2304,7 @@ pub(crate) mod tests {
             .write_copy(&id)
             .unwrap()
             .expect("something is shared");
-        let read = |file: &Path| {
-            let mut plan6 = std::process::Command::new(&program);
-            plan6.arg("--config").arg(file).arg("unfinished");
-            plan6.current_dir(&folder.0).output().unwrap()
-        };
+        let read = |file: &Path| crate::test_app::reads(&program, &folder.0, file);
         for file in [&engine, &copy] {
             let read = read(file);
             assert!(read.status.success(), "{read:?}");
@@ -2929,9 +2952,7 @@ pub(crate) mod tests {
                 continue;
             };
             for file in [folder.of(&id).join("plan6.toml"), copy] {
-                let mut plan6 = std::process::Command::new(&program);
-                plan6.arg("--config").arg(file).arg("unfinished");
-                let read = plan6.output().unwrap();
+                let read = crate::test_app::reads(&program, &folder.0, &file);
                 assert!(read.status.success(), "{read:?}");
             }
         }

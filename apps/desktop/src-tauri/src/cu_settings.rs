@@ -14,6 +14,7 @@ use crate::computer_use::{ComputerUseManager, CuEngines, CuSpawn, HERE};
 use crate::cu_blocked;
 use crate::cu_copy::record::{self, Record};
 use crate::cu_devices;
+use crate::cu_hidden;
 use crate::cu_link;
 use crate::cu_permits;
 use crate::cu_storage::Checked;
@@ -563,6 +564,7 @@ fn change(
         serial: None,
         blocked: cu_blocked::here,
         log: Some(runs_dir(&engine_dir(data_dir, HERE))),
+        state: cu_hidden::state_dir(data_dir),
     };
     // Reading the keys can take a while.
     no_goal(!manager.begin_restart())?;
@@ -996,9 +998,7 @@ pub(crate) mod tests {
         for (name, text) in all_written(&on(&["TextEdit"]), &folder.0) {
             let file = folder.0.join("read.toml");
             std::fs::write(&file, text).unwrap();
-            let mut plan6 = std::process::Command::new(&program);
-            plan6.arg("--config").arg(file).arg("unfinished");
-            let read = plan6.output().unwrap();
+            let read = crate::test_app::reads(&program, &folder.0, &file);
             assert!(read.status.success(), "{name}: {read:?}");
         }
     }
@@ -1239,6 +1239,7 @@ pub(crate) mod tests {
         assert_eq!(started.program, Path::new("plan6"));
         assert_eq!(started.args, ["--config", file.to_str().unwrap(), "host"]);
         assert_eq!(started.env[0].1, "sk-secret");
+        assert_eq!(started.state, folder.0.join("computer-use-state"));
         assert_eq!(load(&folder.0), on(&["TextEdit"]));
         for name in ["computer-use/plan6.toml", "computer-use.json"] {
             let text = std::fs::read_to_string(folder.0.join(name)).unwrap();

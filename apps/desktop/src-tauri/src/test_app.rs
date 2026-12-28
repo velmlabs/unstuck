@@ -77,6 +77,23 @@ impl Drop for TestApp {
     }
 }
 
+/// For what an engine of a test keeps, so that none uses the folder of the person who runs the tests.
+pub fn state() -> PathBuf {
+    std::env::temp_dir().join(format!("unstuck-test-state-{}", std::process::id()))
+}
+
+/// The engine from `computer-use`, only to read a settings file. `dir` is of the test.
+pub fn reads(
+    program: &std::path::Path,
+    dir: &std::path::Path,
+    file: &std::path::Path,
+) -> std::process::Output {
+    let mut plan6 = std::process::Command::new(program);
+    plan6.arg("--config").arg(file).arg("unfinished");
+    plan6.env("PLAN6_STATE", dir.join("state"));
+    plan6.current_dir(dir).output().unwrap()
+}
+
 /// The stand-in for the engine of computer use.
 pub fn stand_in() -> CuSpawn {
     let fake = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-plan6.mjs");
@@ -88,6 +105,7 @@ pub fn stand_in() -> CuSpawn {
         serial: None,
         blocked: Vec::new,
         log: None,
+        state: state(),
     }
 }
 

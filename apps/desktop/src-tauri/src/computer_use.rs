@@ -20,6 +20,7 @@ use tauri::{AppHandle, Emitter, EventTarget, Manager, Runtime, State};
 use crate::adb::without_console;
 use crate::cu_copy::{Copies, CopyError};
 use crate::cu_devices;
+use crate::cu_hidden;
 use crate::cu_link::{self, CuRemote};
 use crate::cu_permits::{self, Ask, Said};
 use crate::cu_settings::{self, restart_in_background, GOAL_UNDER_WAY};
@@ -70,6 +71,24 @@ pub struct CuSpawn {
     pub blocked: fn() -> Vec<&'static str>,
     /// The folder with the engine's log, for the person to look into when `blocked` knows nothing.
     pub log: Option<PathBuf>,
+    /// Where it keeps what it hides, from `state_dir` in cu_hidden.rs. Not in `env`, whose values are taken out of errors.
+    pub state: PathBuf,
+}
+
+impl CuSpawn {
+    /// The one place where an engine is started from, so that none uses the folder of its own default.
+    pub(crate) fn command(&self) -> Command {
+        let mut command = Command::new(&self.program);
+        command
+            .args(&self.args)
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .env("PLAN6_STATE", &self.state);
+        if let Some(path) = &self.path {
+            command.env("PATH", path);
+        }
+        without_console(&mut command);
+        command
+    }
 }
 
 /// A panic elsewhere must not take the manager down with it.
@@ -1121,6 +1140,11 @@ fn keep_running(
 /// The engine says of an error of the device only that there was one. This goes to the windows of this computer.
 fn with_reason(mut ev: Value, spawn: &CuSpawn) -> Value {
     if ev["t"] == "error" && ev["error"] == "device" {
+        let detail = ev["detail"].as_str();
+        if detail.is_some_and(|detail| detail.contains(cu_hidden::BROKEN)) {
+            ev["hidden"] = cu_hidden::reason(&spawn.state);
+            return ev;
+        }
         let why = (spawn.blocked)();
         if !why.is_empty() {
             ev["why"] = json!(why);
@@ -1172,17 +1196,11 @@ enum Output {
 
 /// Starts the program and the threads at its pipes, each of which ends with its pipe.
 fn start_program(run: &Run, spawn: &CuSpawn) -> std::io::Result<Receiver<Output>> {
-    let mut command = Command::new(&spawn.program);
+    let mut command = spawn.command();
     command
-        .args(&spawn.args)
-        .envs(spawn.env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(path) = &spawn.path {
-        command.env("PATH", path);
-    }
-    without_console(&mut command);
     let mut child = command.spawn()?;
     let (output_tx, output) = sync_channel(64);
     let (input, commands) = sync_channel(MAX_WAITING_COMMANDS);
@@ -1418,6 +1436,47 @@ mod tests {
             reports.record(&result);
             assert!(!reports.goal_under_way(), "{state}, then result");
         }
+    }
+
+    #[test]
+    fn every_engine_is_told_where_to_keep_what_it_hides() {
+        if !has_node() {
+            return;
+        }
+        let state = crate::test_app::state().join("ünd so");
+        let spawn = CuSpawn {
+            args: ["-p", "process.env.PLAN6_STATE"].map(String::from).into(),
+            env: vec![("PLAN6_STATE".into(), "/other".into())],
+            state: state.clone(),
+            ..stand_in()
+        };
+        let said = spawn.command().output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&said.stdout).trim(),
+            state.to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn the_app_adds_which_file_of_what_is_hidden_is_broken() {
+        let state = crate::test_app::state().join("broken");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("key"), "short").unwrap();
+        let spawn = CuSpawn {
+            blocked: || vec!["wayland"],
+            log: Some("/x/runs".into()),
+            state: state.clone(),
+            ..stand_in()
+        };
+        let detail = format!("{}, so the agent does not look at it", cu_hidden::BROKEN);
+        let mut error = device_error(&detail);
+        let told = with_reason(error.clone(), &spawn);
+        error["hidden"] = json!({ "folder": state, "file": state.join("key") });
+        assert_eq!(
+            told, error,
+            "neither what is known of the screen nor the log"
+        );
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     #[test]
@@ -2025,6 +2084,7 @@ mod tests {
             serial: None,
             blocked: Vec::new,
             log: None,
+            state: crate::test_app::state(),
         }
     }
 
@@ -2455,6 +2515,7 @@ mod tests {
                 serial: None,
                 blocked: Vec::new,
                 log: None,
+                state: crate::test_app::state(),
             },
             move |attempt| {
                 let _ = pause_tx.send(attempt);
@@ -2518,6 +2579,7 @@ mod tests {
                 serial: None,
                 blocked: Vec::new,
                 log: None,
+                state: crate::test_app::state(),
             },
             move |attempt| {
                 let _ = tx.send(attempt);
