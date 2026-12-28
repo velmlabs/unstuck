@@ -9,9 +9,9 @@ use tauri::async_runtime::block_on;
 use tauri::Listener;
 
 #[cfg(target_os = "linux")]
-use super::super::tests::real_engine;
+use super::super::tests::{adb_of, real_engine};
 #[cfg(unix)]
-use super::super::tests::{adb_of, has_node, Page};
+use super::super::tests::{has_node, Page};
 use super::super::tests::{save_phone, save_storage, PHONE};
 use super::*;
 use crate::computer_use::{lock, CU_EVENT_NAME};
@@ -1188,7 +1188,7 @@ fn the_engine_starts_again_only_for_media_folders() {
     page.next("result");
 }
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn the_last_copy_is_forgotten_with_the_folder() {
     if !has_node() {
