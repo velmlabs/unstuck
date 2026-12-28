@@ -45,7 +45,7 @@ public final class Driver {
         /** Short messages that hold it. */ Set<String> mute = new HashSet<>();
         /** All words, for the guard. */
         List<Guard.Piece> pieces(List<String> said) {
-            List<Guard.Piece> l = new ArrayList<>(); for (int k = 0; k < items.size(); k++) { Item i = items.get(k); l.add(new Guard.Piece(k, i.text, i.edit, i.edit ? i.kind + '|' + i.label + '|' + i.hint + '|' + i.id : "")); for (String t : new String[]{i.label, i.hint}) if (!t.isEmpty()) l.add(new Guard.Piece(k, t, false, "")); }
+            List<Guard.Piece> l = new ArrayList<>(); for (int k = 0; k < items.size(); k++) { Item i = items.get(k); l.add(new Guard.Piece(k, i.text, i.edit, i.edit ? i.kind + '|' + i.label + '|' + i.hint + '|' + i.id : i.kind.equals("WebView") && !i.text.isEmpty() ? Guard.TITLE : "")); for (String t : new String[]{i.label, i.hint}) if (!t.isEmpty()) l.add(new Guard.Piece(k, t, false, "")); }
             for (int k = 0; k < said.size(); k++) l.add(new Guard.Piece(-1 - k, said.get(k), false, "")); return l;
         }
         String print() { StringBuilder b = new StringBuilder(app).append(locked); for (Item i : items) b.append('\n').append(i.all()); return b.toString(); }
@@ -254,13 +254,17 @@ public final class Driver {
         fresh(); List<String> held = new ArrayList<>(), before = new ArrayList<>(); for (int k = 0; k < bad.size(); k++) { held.add(holds(bad.get(k))); before.add(old.get(k).text); } List<int[]> put = guard.put(before, held); if (put == null) return false;
         // In a longer text only what was put in is taken out, where that works: bold words and pictures stay. Not where it took the place of other words, which would then be missing.
         for (int k = 0; k < bad.size(); k++) if (bad.get(k).node.isMultiLine() && bad.get(k).node.isFocused() && !before.get(k).isEmpty() && held.get(k).length() == before.get(k).length() + put.get(k)[1]) cut(bad.get(k), held.get(k), before.get(k), put.get(k));
-        // Some apps take a space away with it. Undo would bring back what was put in, so the old text is written again.
-        boolean keys = false; fresh(); for (int k = 0; k < bad.size(); k++) if (!holds(bad.get(k)).equals(before.get(k)) && Arrays.equals(Guard.loose(holds(bad.get(k))), Guard.loose(before.get(k)))) { write(bad.get(k), before.get(k)); keys = true; }
+        // Some apps take a space away with it. Undo would bring back what was put in, so the old text is written again. Any other change, also of a sign or a capital, is from a person.
+        boolean keys = false; fresh(); for (int k = 0; k < bad.size(); k++) if (!holds(bad.get(k)).equals(before.get(k)) && spaced(holds(bad.get(k)), before.get(k))) { write(bad.get(k), before.get(k)); keys = true; }
         if (!keys && bad.size() == 1 && bad.get(0).node.isFocused() && !back(bad, old)) { if (!holds(bad.get(0)).equals(held.get(0))) return false; keys = true; combo(KeyEvent.KEYCODE_Z); for (int k = 0; k < 8 && !back(bad, old); k++) SystemClock.sleep(60); }
-        // Undo can take more than it should, or nothing.
-        if (!back(bad, old)) { for (int k = 0; k < bad.size(); k++) { if (!keys && !holds(bad.get(k)).equals(held.get(k)) && !holds(bad.get(k)).equals(before.get(k))) return false; write(bad.get(k), before.get(k)); } for (int k = 0; k < 8 && !back(bad, old); k++) SystemClock.sleep(60); }
+        // Undo can take more than it should, or nothing. A text with something new in it is from a person.
+        if (!back(bad, old)) { for (int k = 0; k < bad.size(); k++) { String n = holds(bad.get(k)), o = before.get(k); if (!n.equals(held.get(k)) && !n.equals(o) && !(keys && (spaced(n, o) || less(n, o)))) return false; write(bad.get(k), before.get(k)); } for (int k = 0; k < 8 && !back(bad, old); k++) SystemClock.sleep(60); }
         boolean ok = back(bad, old); settle(1500); for (Item i : last.items) if (i.hidden) { boolean had = false; for (Item o : was.items) had |= !o.hidden && (o.kind + o.text + o.label + o.hint).equals(i.kind + i.text + i.label + i.hint); ok &= had; } if (ok && last.mute.isEmpty()) { guard.undone(); look(); return true; } return false;
     }
+    /** They differ only in their spaces and line ends. */
+    static boolean spaced(String a, String b) { return a.replaceAll("\\s", "").equals(b.replaceAll("\\s", "")); }
+    /** It is the old text with one piece missing. */
+    static boolean less(String now, String old) { int most = Math.min(old.length(), now.length()), from = 0, end = 0; while (from < most && old.charAt(from) == now.charAt(from)) from++; while (end < most && old.charAt(old.length() - 1 - end) == now.charAt(now.length() - 1 - end)) end++; return from + end >= now.length(); }
     static void write(Item i, String t) { Bundle b = new Bundle(); b.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, t); i.node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, b); }
     static String spot(Item i) { return i.kind + '|' + i.label + '|' + i.hint + '|' + i.id; }
     /** Whether one of these text boxes, which it was put into, does not have all of what it held before. */

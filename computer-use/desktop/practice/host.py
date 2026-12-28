@@ -5,7 +5,7 @@ import argparse, base64, json, os, queue, re, subprocess, sys, tempfile, threadi
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from bench import BIN, ROOT, SHARE, Desk
 class App:
     log = [] # both directions, in order
-    def __init__(self, cfg, env): self.p = subprocess.Popen([BIN, "--config", cfg, "host"], cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE); self.q = queue.Queue(); self.all = []; threading.Thread(target=lambda: [self.q.put(json.loads(l)) for l in self.p.stdout], daemon=True).start()
+    def __init__(self, cfg, env, bin=None): self.p = subprocess.Popen([bin or BIN, "--config", cfg, "host"], cwd=ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE); self.q = queue.Queue(); self.all = []; threading.Thread(target=lambda: [self.q.put(json.loads(l)) for l in self.p.stdout], daemon=True).start()
     def say(self, t, **k): self.log.append(("app", {"t": t, **k})); self.p.stdin.write((json.dumps({"t": t, **k}) + "\n").encode()); self.p.stdin.flush()
     def get(self, f, sec=30):
         """The next message that fits. Draws the pictures on the way."""

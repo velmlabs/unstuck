@@ -1,4 +1,4 @@
-//! Notices when a step of the agent put on the screen what the person had copied. Of their text only hashes are kept, made with a secret key. plan6 stores them for the next driver, and the key never leaves the computer that it runs on except into the memory of a driver.
+//! Notices when a step of the agent put on the screen what the person had copied. Hashes of their text stay in the memory of this driver. What plan6 stores for the next one says only where such a text is: the app, the page and the text box, and how many letters from where. Nothing in it depends on what the text says.
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, hash::{BuildHasher, Hasher, RandomState}, rc::Rc, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 
@@ -14,6 +14,8 @@ const SHORT: usize = 6;
 const RUN: usize = 24;
 /// Or so many, when all that something says is a part of it.
 const LINE: usize = 16;
+/// A text that is shorter, such as a year or a PIN, is on other pages too, so once they were asked about it, it is hidden only in the box and on the page where it came up.
+const BRIEF: usize = 8;
 /// How long after its step a text may come up, while other steps follow.
 const LATE: Duration = Duration::from_secs(10);
 /// So long something stays hidden that nobody has seen to be gone, in seconds.
@@ -22,9 +24,8 @@ const KEPT: u64 = 30 * 86_400;
 /// What was copied: the hash of all, and of each run of letters.
 struct Mark { long: usize, run: usize, whole: u64, runs: HashSet<u64>, /** Its beginnings, which is what a box for short texts keeps. */ starts: HashSet<u64>, /** Runs of `SHORT`, to know single lines of it. */ bits: HashSet<u64>, /** With its signs, and so for its beginnings, because a box can take only a part. */ exact: u64, cuts: HashSet<u64>, /** Without any punctuation, which apps change: how long, the hash, and those of its beginnings. */ loose: (usize, u64, HashSet<u64>), digits: bool, bare: bool, /** A word such as "Jakarta", which many screens say by themselves. */ common: bool }
 impl Mark {
-    fn of(&self, t: &str) -> Vec<char> { if self.bare { signs(t) } else { letters(t) } }
-    fn save(&self) -> Value { let h = |s: &HashSet<u64>| hex(s.iter().copied()); json!({"long": self.long, "run": self.run, "digits": self.digits, "bare": self.bare, "common": self.common, "runs": h(&self.runs), "starts": h(&self.starts), "bits": h(&self.bits)}) }
-    fn load(whole: u64, v: &Value) -> Option<Mark> { let n = |k: &str| v[k].as_u64().filter(|n| *n > 0).map(|n| n as usize); let s = |k: &str| Some(unhex(&v[k])?.into_iter().collect::<HashSet<_>>()); Some(Mark { long: n("long")?, run: n("run")?, whole, runs: s("runs")?, starts: s("starts")?, bits: s("bits")?, digits: v["digits"].as_bool()?, bare: v["bare"].as_bool()?, common: v["common"].as_bool()?, exact: 0, cuts: HashSet::new(), loose: (0, 0, HashSet::new()) }) }
+    fn of(&self, t: &str) -> Vec<char> { of(t, self.bare) }
+    fn brief(&self) -> bool { self.plain() && self.long < BRIEF }
     /// It counts wherever it comes up, not only in a text box that took exactly it.
     fn plain(&self) -> bool { !self.common && (self.long >= SHORT || self.long >= 4 && self.digits) }
 }
@@ -32,12 +33,23 @@ impl Mark {
 fn common(t: &str) -> bool {
     let l: Vec<&str> = t.trim().split([' ', '-']).collect(); letters(t).len() < LINE && l.len() <= 2 && l.iter().all(|w| { let mut c = w.chars().filter(|c| !matches!(c, '\'' | '’')); c.next().is_some_and(|c| c.is_lowercase() || c.is_uppercase()) && c.all(char::is_lowercase) })
 }
+/// Letters in something that the screen says: from where, how many, and how many follow. None when that is not known.
+#[derive(Clone, Copy, PartialEq, Default)]
+struct Spot { from: usize, n: usize, rest: usize }
+impl Spot { fn all(&self) -> usize { self.from + self.n + self.rest } }
+/// A text box that holds it.
+#[derive(Clone, PartialEq)]
+struct Holds { /** The hash of what it held before, if that is known, and whether it may be stored. */ was: Option<u64>, own: bool, /** The hash of what it held with it. */ with: u64, spot: Spot }
 /// Something of theirs that a step brought up and that may still be there.
-struct Seen { id: u64, mark: Rc<Mark>, /** The text boxes, and the hashes of what they held before and with it. */ keys: HashMap<u64, (u64, u64)>, app: u64, /** What else the screen said then, to know it again. */ place: Vec<u64>, at: u64, /** From a driver before this one. Then it counts only in its own app: what other apps say may be the person's. */ old: bool }
+struct Seen { id: u64, /** None: a driver before this one hid it, and this one does not know yet what it says. */ mark: Option<Rc<Mark>>, long: usize, bare: bool, keys: HashMap<u64, Holds>, /** Where it is outside of text boxes. */ loose: Vec<Spot>, app: u64, /** What else the screen said then, to know it again, and what of that may be stored. */ place: Vec<u64>, said: Vec<u64>, /** The page as it was when it was seen there last, which may have scrolled, and its title. */ last: Vec<u64>, title: u64, at: u64, /** From a driver before this one. Then it counts only in its own app: what other apps say may be the person's. */ old: bool }
 /// A step that could bring it up, and what the screen said before.
-struct Watch { id: u64, mark: Rc<Mark>, app: u64, since: Instant, at: u64, /** The text could be seen already. */ says: bool, had: HashMap<u64, i32>, runs: HashMap<u64, i32>, lines: HashSet<u64>, boxes: Vec<Held>, place: Vec<u64>, old: bool, /** Somebody looked when the time was over. */ over: bool, /** By then another app was in front, so it is looked for when its own is back. */ away: bool }
-/// A text box before a step: which, the hash of what it held, how often it held all of the copied text, and in this driver also the letters.
-struct Held { key: u64, hash: u64, times: usize, text: Option<Vec<char>> }
+struct Watch { id: u64, mark: Rc<Mark>, app: u64, since: Instant, at: u64, /** The text could be seen already. */ says: bool, had: HashMap<u64, i32>, runs: HashMap<u64, i32>, lines: HashSet<u64>, boxes: Vec<Held>, said: Vec<u64>, /** How many texts of the same length were there that must not be stored. */ like: usize, /** Somebody looked when the time was over. */ over: bool, /** By then another app was in front, so it is looked for when its own is back. */ away: bool, place: Vec<u64>, title: u64 }
+/// A text box before a step: which, the hash of what it held, and its letters.
+struct Held { key: u64, hash: u64, text: Vec<char> }
+/// The last step of a driver before this one, which may have brought something up after its end. `boxes`: which, how many letters it held, and the hash of them if an older plan6 stored that.
+struct Left { id: u64, app: u64, at: u64, long: usize, bare: bool, said: Vec<u64>, like: usize, boxes: Vec<[u64; 3]>, /** Somebody looked when the time was over, but at another page. */ away: bool }
+/// How many letters there were is not known.
+const MANY: u64 = u64::MAX;
 /// The secret of the hashes.
 struct Key(u64, u64);
 impl Default for Key { fn default() -> Key { let r = RandomState::new(); Key(r.hash_one(1), r.hash_one(2)) } }
@@ -46,16 +58,19 @@ fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.a
 fn hex(l: impl IntoIterator<Item = u64>) -> Value { json!(l.into_iter().map(|n| format!("{n:016x}")).collect::<String>()) }
 fn unhex(v: &Value) -> Option<Vec<u64>> { let t = v.as_str()?.as_bytes(); if t.len() % 16 != 0 { return None; } t.chunks(16).map(|c| u64::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect() }
 fn one(v: &Value) -> Option<u64> { match unhex(v)?[..] { [n] => Some(n), _ => None } }
-/// Each number as often as it counts.
-fn many(m: &HashMap<u64, i32>) -> Value { hex(m.iter().flat_map(|(h, n)| std::iter::repeat_n(*h, (*n).max(0) as usize))) }
+fn groups<const N: usize>(v: &Value) -> Option<Vec<[u64; N]>> { let l = unhex(v)?; if l.len() % N != 0 { return None; } l.chunks(N).map(|c| c.try_into().ok()).collect() }
 fn count(l: impl IntoIterator<Item = u64>) -> HashMap<u64, i32> { let mut m = HashMap::new(); for h in l { *m.entry(h).or_default() += 1; } m }
 #[derive(Default)]
-pub struct Guard { salt: Key, ids: RandomState, made: u64, /** Something changed that the next driver has to know. */ pub news: bool, /** Texts that plan6 has already. */ told: HashSet<u64>, /** Steps before this goal, or of the driver before. What they bring up is hidden, but is not this goal's doing. */ late: Vec<Watch>, /** The app that was in front last. */ here: u64, /** What they copied last, and the number of that copy. */ theirs: Option<(Option<u64>, Option<Rc<Mark>>)>, /** Every text of theirs so far. */ past: HashSet<u64>, /** What the agent typed itself. */ wrote: Vec<Vec<char>>, /** The last step, and what must not come up now. */ watch: Option<Watch>, seen: Vec<Seen>, /** They said yes to this one. */ lent: Option<u64>, /** A step brought it up, and nobody has dealt with that yet. */ pub came: bool }
+pub struct Guard { salt: Key, ids: RandomState, made: u64, /** Something changed that the next driver has to know. */ pub news: bool, /** Steps before this goal. What they bring up is hidden, but is not this goal's doing. */ late: Vec<Watch>, /** The same of the driver before. */ left: Vec<Left>, /** The app that was in front last. */ here: u64, /** What they copied last, and the number of that copy. */ theirs: Option<(Option<u64>, Option<Rc<Mark>>)>, /** Every text of theirs so far, and how long it is. */ past: HashMap<u64, usize>, /** Those that came up once, so that they were asked. */ met: HashSet<u64>, /** What the agent typed itself. */ wrote: Vec<Vec<char>>, /** The last step, and what must not come up now. */ watch: Option<Watch>, seen: Vec<Seen>, /** They said yes to this one. */ lent: Option<u64>, /** A step brought it up, and nobody has dealt with that yet. */ pub came: bool }
 
 /// Only letters and digits, so that another way of writing it makes no difference.
 fn letters(t: &str) -> Vec<char> { t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() }
 /// For what has no letters, such as an emoji.
 fn signs(t: &str) -> Vec<char> { t.chars().filter(|c| !c.is_whitespace()).collect() }
+fn of(t: &str, bare: bool) -> Vec<char> { if bare { signs(t) } else { letters(t) } }
+fn size(t: &str, bare: bool) -> usize { of(t, bare).len() }
+/// These letters of it, with all signs between them.
+fn part(t: &str, bare: bool, s: &Spot) -> String { let mut k = 0; t.chars().filter(|c| { let n = size(c.encode_utf8(&mut [0; 4]), bare); let a = k; k += n; if n > 0 { a >= s.from && a < s.from + s.n } else { a > s.from && a < s.from + s.n } }).collect() }
 /// With all signs, only without spaces and dashes, which apps add by themselves.
 fn strict(t: &[char]) -> Vec<char> { t.iter().filter(|c| !c.is_whitespace() && **c != '-').flat_map(|c| c.to_lowercase()).collect() }
 /// Only what no app changes when it takes a text: curly quotes, dashes, dots and commas in numbers, and spaces are left out, an emoji is not.
@@ -78,24 +93,27 @@ impl Guard {
     /// It is the same screen, or nearly, and has all these boxes. Something can also just be scrolled away.
     fn same(&self, place: &[u64], mut boxes: impl Iterator<Item = u64>, l: &[Piece]) -> bool {
         let now: HashSet<u64> = self.place(l, &HashSet::new()).into_iter().collect(); let there: HashSet<u64> = l.iter().filter(|p| p.edit).map(|p| self.t(&p.key)).collect();
-        boxes.all(|b| there.contains(&b)) && !place.is_empty() && place.iter().filter(|h| now.contains(h)).count() * 10 >= place.len() * 9
+        let mut any = !place.is_empty(); boxes.all(|b| { any = true; there.contains(&b) }) && any && place.iter().filter(|h| now.contains(h)).count() * 10 >= place.len() * 9
     }
     /// The last step in each app is enough: the screen before it was looked at.
-    fn later(&mut self, w: Watch) { self.late.retain(|o| o.old || (o.app, o.mark.whole) != (w.app, w.mark.whole)); self.late.push(w); }
+    fn later(&mut self, w: Watch) { self.late.retain(|o| (o.app, o.mark.whole) != (w.app, w.mark.whole)); self.late.push(w); }
     pub fn hash(&self, t: &str) -> u64 { let l = letters(t); self.h(if l.is_empty() { signs(t) } else { l }) }
     /// Whether what they copied has to be read again.
     pub fn unknown(&self, number: Option<u64>) -> bool { number.is_none() || self.theirs.as_ref().is_none_or(|t| t.0 != number) }
     /// What is in the clipboard and not from the agent. None: nothing, or it cannot be read, which then nobody can paste either.
     pub fn theirs(&mut self, number: Option<u64>, text: Option<&str>) {
-        let t = text.unwrap_or_default(); let s = strict(&t.chars().collect::<Vec<_>>()); let mut l = letters(t); let bare = l.is_empty(); if bare { l = signs(t); } let run = if l.len() < SHORT { l.len() } else { (l.len() * 6 / 10).clamp(SHORT, RUN) };
-        self.theirs = Some((number, (!l.is_empty()).then(|| Rc::new(Mark { long: l.len(), run, whole: self.h(&l), runs: l.windows(run).map(|w| self.h(w)).collect(), starts: (4..=l.len().min(RUN)).map(|n| self.h(&l[..n])).collect(), bits: l.windows(SHORT).map(|w| self.h(w)).collect(), exact: self.h(&s), cuts: (1..=s.len().min(300)).map(|n| self.h(&s[..n])).collect(), loose: { let l = loose(&t.chars().collect::<Vec<_>>()); (l.len(), self.h(&l), self.starts(&l)) }, digits: l.iter().any(|c| c.is_numeric()), bare, common: common(t) })))); if let Some(m) = self.theirs.as_ref().and_then(|t| t.1.as_ref()) { self.past.insert(m.whole); }
+        self.theirs = Some((number, text.and_then(|t| self.mark(t)))); if let Some(m) = self.theirs.as_ref().and_then(|t| t.1.as_ref()) { self.past.insert(m.whole, m.long); }
+    }
+    fn mark(&self, t: &str) -> Option<Rc<Mark>> {
+        let s = strict(&t.chars().collect::<Vec<_>>()); let mut l = letters(t); let bare = l.is_empty(); if bare { l = signs(t); } let run = if l.len() < SHORT { l.len() } else { (l.len() * 6 / 10).clamp(SHORT, RUN) };
+        (!l.is_empty()).then(|| Rc::new(Mark { long: l.len(), run, whole: self.h(&l), runs: l.windows(run).map(|w| self.h(w)).collect(), starts: (4..=l.len().min(RUN)).map(|n| self.h(&l[..n])).collect(), bits: l.windows(SHORT).map(|w| self.h(w)).collect(), exact: self.h(&s), cuts: (1..=s.len().min(300)).map(|n| self.h(&s[..n])).collect(), loose: { let l = loose(&t.chars().collect::<Vec<_>>()); (l.len(), self.h(&l), self.starts(&l)) }, digits: l.iter().any(|c| c.is_numeric()), bare, common: common(t) }))
     }
     /// The same text as something of theirs since this began.
-    pub fn was_theirs(&self, t: &str) -> bool { self.past.contains(&self.hash(t)) }
+    pub fn was_theirs(&self, t: &str) -> bool { self.past.contains_key(&self.hash(t)) }
     /// The agent knows this text already.
     pub fn wrote(&mut self, t: &str) { if self.wrote.len() == 50 { self.wrote.remove(0); } self.wrote.push(letters(t)); }
     /// They allowed what they copied last to be used.
-    pub fn lend(&mut self) { self.lent = self.theirs.as_ref().and_then(|t| t.1.as_ref()).map(|m| m.whole); self.watch = None; self.came = false; self.news = true; let l = self.lent; self.seen.retain(|s| Some(s.mark.whole) != l); self.late.retain(|w| Some(w.mark.whole) != l); }
+    pub fn lend(&mut self) { self.lent = self.theirs.as_ref().and_then(|t| t.1.as_ref()).map(|m| m.whole); self.watch = None; self.came = false; self.news = true; let l = self.lent; self.seen.retain(|s| l.is_none() || s.mark.as_ref().map(|m| m.whole) != l); self.late.retain(|w| Some(w.mark.whole) != l); }
     /// A new goal. What was already found stays hidden, and so does what the last step still brings up.
     pub fn over(&mut self) { if let Some(w) = self.watch.take().filter(|w| !w.over) { self.later(w); } self.news = true; self.came = false; self.lent = None; self.wrote.clear(); }
     /// Before a step: from now on it must not come up.
@@ -106,31 +124,37 @@ impl Guard {
         let id = self.id(); self.watch = m.map(|m| self.watching(id, m, &now, app)); self.news = true;
     }
     fn watching(&self, id: u64, m: Rc<Mark>, now: &[Piece], app: &str) -> Watch {
-        let words = !m.plain() && !m.digits && !m.bare; let boxes = now.iter().filter(|p| p.edit).map(|p| { let l = m.of(&p.text); Held { key: self.t(&p.key), hash: self.h(&l), times: l.windows(m.long).filter(|w| self.h(w) == m.whole).count(), text: Some(l) } }).collect();
+        let (said, like) = self.said(&m, now, &HashSet::new()); let words = !m.plain() && !m.digits && !m.bare; let boxes = now.iter().filter(|p| p.edit).map(|p| { let l = m.of(&p.text); Held { key: self.t(&p.key), hash: self.h(&l), text: l } }).collect();
         Watch { id, app: self.t(app), since: Instant::now(), at: self::now(), says: words && now.iter().any(|p| self.says(&m, p)), had: count(now.iter().map(|p| self.piece(p))), runs: if m.plain() { count(self.runs(&m, &now.iter().collect::<Vec<_>>()).into_iter().map(|r| r.0)) } else { HashMap::new() },
-            lines: now.iter().map(|p| m.of(&p.text)).filter(|l| l.len() >= LINE).map(|l| self.h(l)).collect(), boxes, place: self.place(now, &HashSet::new()), old: false, over: false, away: false, mark: m }
+            lines: now.iter().map(|p| m.of(&p.text)).filter(|l| l.len() >= LINE).map(|l| self.h(l)).collect(), boxes, place: self.place(now, &HashSet::new()), title: self.title(now, &HashSet::new()), said, like, over: false, away: false, mark: m }
     }
     /// Before a step that brings up nothing itself. What the one before did can still come.
     pub fn other(&mut self) { if self.watch.as_ref().is_some_and(|w| w.over) { self.watch = None; } }
     /// How long until somebody has to look whether a step brought it up late. None when nothing is open.
-    pub fn due(&self) -> Option<Duration> { self.watch.iter().chain(self.late.iter().filter(|w| !w.old)).filter(|w| !w.over && !w.away).map(|w| (LATE + Duration::from_millis(100)).saturating_sub(w.since.elapsed())).min() }
-    /// All that the next driver has to know, and nothing that anyone could read. Texts that were given before are left out.
+    pub fn due(&self) -> Option<Duration> { self.watch.iter().chain(&self.late).filter(|w| !w.over && !w.away).map(|w| (LATE + Duration::from_millis(100)).saturating_sub(w.since.elapsed())).chain(self.left.iter().filter(|l| l.app == self.here && !l.away).map(|l| Duration::from_secs((l.at + LATE.as_secs() + 1).saturating_sub(self::now()).min(LATE.as_secs() + 1)))).min() }
+    /// What of this screen may be stored, to know it again: its boxes, and what has no digits and nothing of theirs. And how many of the other texts are as long as this one.
+    fn said(&self, m: &Mark, now: &[Piece], hit: &HashSet<usize>) -> (Vec<u64>, usize) {
+        let mut no: HashSet<usize> = hit.clone(); if m.plain() { no.extend(self.runs(m, &now.iter().collect::<Vec<_>>()).into_iter().flat_map(|r| r.1)); } let (mut v, mut like) = (vec![], 0);
+        for p in now { if p.edit { v.push(self.t(&format!("box {}", p.key))); } else if !p.text.is_empty() { let l = m.of(&p.text); if !no.contains(&p.of) && self.clean(m, &l) && self.clean(m, &letters(&p.text)) { v.push(self.t(&format!("0{}", p.text))); } else if !hit.contains(&p.of) && l.len() == m.long { like += 1; } } } v.sort(); v.dedup(); (v, like)
+    }
+    /// Its hash says nothing about something that was copied. A number could be tried out, and in a long text it would take too long to find out.
+    fn clean(&self, m: &Mark, l: &[char]) -> bool {
+        l.len() <= 2000 && !l.iter().any(|c| c.is_numeric()) && !(l.len() >= 4 && m.starts.contains(&self.h(l))) && !(l.len() >= SHORT && l.windows(SHORT).any(|w| m.bits.contains(&self.h(w)))) && !self.past.iter().any(|(h, n)| if *n < 4 { l.len() == *n && self.h(l) == *h } else { *n <= l.len() && l.windows(*n).any(|w| self.h(w) == *h) })
+    }
+    /// All that the next driver has to know: only where something is, and nothing that depends on what it says.
     pub fn save(&mut self) -> Value {
-        self.news = false; let mut new = serde_json::Map::new(); let marks: Vec<Rc<Mark>> = self.seen.iter().map(|s| s.mark.clone()).chain(self.watch.iter().filter(|w| !w.over).chain(&self.late).map(|w| w.mark.clone())).collect();
-        let had = std::mem::take(&mut self.told); for m in marks { if self.told.insert(m.whole) && !had.contains(&m.whole) { new.insert(format!("{:016x}", m.whole), m.save()); } }
-        let list: Vec<Value> = self.seen.iter().map(|s| json!({"id": hex([s.id]), "mark": hex([s.mark.whole]), "app": hex([s.app]), "at": s.at, "place": hex(s.place.iter().copied()), "keys": hex(s.keys.iter().flat_map(|(k, h)| [*k, h.0, h.1]))}))
-            .chain(self.watch.iter().filter(|w| !w.over).chain(&self.late).map(|w| json!({"id": hex([w.id]), "mark": hex([w.mark.whole]), "app": hex([w.app]), "at": w.at, "place": hex(w.place.iter().copied()), "late": {"says": w.says, "had": many(&w.had), "runs": many(&w.runs), "lines": hex(w.lines.iter().copied()), "boxes": hex(w.boxes.iter().flat_map(|b| [b.key, b.hash, b.times as u64]))}}))).collect();
-        json!({"list": list, "new": new})
+        self.news = false; let e = |id: u64, app: u64, at: u64, long: usize, bare: bool, place: &[u64]| json!({"id": hex([id]), "app": hex([app]), "at": at, "long": long, "bare": bare, "place": hex(place.iter().copied())}); let spot = |s: &Spot| [s.from as u64, s.n as u64, s.rest as u64];
+        let mut list: Vec<Value> = self.seen.iter().map(|s| { let mut v = e(s.id, s.app, s.at, s.long, s.bare, &s.said); let mut k: Vec<_> = s.keys.iter().collect(); k.sort_by_key(|k| k.0); v["keys"] = hex(k.into_iter().flat_map(|(k, h)| { let [a, b, c] = spot(&h.spot); [*k, a, b, c, h.was.filter(|_| h.own).unwrap_or(0)] })); v["loose"] = hex(s.loose.iter().flat_map(spot)); v }).collect();
+        list.extend(self.watch.iter().filter(|w| !w.over).chain(&self.late).map(|w| { let mut v = e(w.id, w.app, w.at, w.mark.long, w.mark.bare, &w.said); v["late"] = json!({"like": w.like, "boxes": hex(w.boxes.iter().flat_map(|b| [b.key, b.text.len() as u64, 0]))}); v }));
+        list.extend(self.left.iter().map(|l| { let mut v = e(l.id, l.app, l.at, l.long, l.bare, &l.said); v["late"] = json!({"like": l.like, "boxes": hex(l.boxes.iter().flat_map(|b| [b[0], b[1], 0]))}); v })); json!({"list": list})
     }
     /// What the driver before this one knew. None when it cannot be read.
     pub fn load(&mut self, key: &str, v: &Value) -> Option<()> {
         let [a, b] = unhex(&json!(key))?[..] else { return None }; *self = Guard { salt: Key(a, b), news: true, ..Default::default() }; if v.is_null() { return Some(()); }
-        let mut marks = HashMap::new(); for (k, m) in v["new"].as_object()? { let m = Mark::load(one(&json!(k))?, m)?; self.told.insert(m.whole); marks.insert(m.whole, Rc::new(m)); }
         for e in v["list"].as_array()? {
-            let (id, mark, app, at, place) = (one(&e["id"])?, marks.get(&one(&e["mark"])?)?.clone(), one(&e["app"])?, e["at"].as_u64()?, unhex(&e["place"])?); if now().saturating_sub(at) > KEPT { continue; } let l = &e["late"];
-            if l.is_null() { let k = unhex(&e["keys"])?; if k.len() % 3 != 0 { return None; } self.seen.push(Seen { id, mark, app, at, place, keys: k.chunks(3).map(|k| (k[0], (k[1], k[2]))).collect(), old: true }); continue; }
-            let b = unhex(&l["boxes"])?; if b.len() % 3 != 0 { return None; } let empty = self.h([]); let boxes = b.chunks(3).map(|b| Held { key: b[0], hash: b[1], times: b[2] as usize, text: (b[1] == empty).then(Vec::new) }).collect();
-            self.late.push(Watch { id, mark, app, at, place, since: Instant::now(), says: l["says"].as_bool()?, had: count(unhex(&l["had"])?), runs: count(unhex(&l["runs"])?), lines: unhex(&l["lines"])?.into_iter().collect(), boxes, old: true, over: false, away: false });
+            let (id, app, at, place) = (one(&e["id"])?, one(&e["app"])?, e["at"].as_u64()?, unhex(&e["place"])?); let (long, bare) = (e["long"].as_u64().filter(|n| *n > 0)? as usize, e["bare"].as_bool()?); let spot = |s: &[u64]| -> Option<Spot> { if s.iter().any(|n| *n > u32::MAX as u64) { return None; } Some(Spot { from: s[0] as usize, n: s[1] as usize, rest: s[2] as usize }) }; let gone = now().saturating_sub(at) > KEPT;
+            if e["late"].is_null() { let keys = groups::<5>(&e["keys"])?.iter().map(|k| Some((k[0], Holds { was: Some(k[4]).filter(|w| *w != 0), own: true, with: 0, spot: spot(&k[1..4])? }))).collect::<Option<_>>()?; let loose = groups::<3>(&e["loose"])?.iter().map(|s| spot(s)).collect::<Option<_>>()?; if !gone { self.seen.push(Seen { id, mark: None, long, bare, keys, loose, app, said: place.clone(), last: vec![], title: 0, place, at, old: true }); } }
+            else { let l = Left { id, app, at, long, bare, said: place, like: e["late"]["like"].as_u64()? as usize, boxes: groups(&e["late"]["boxes"])?, away: false }; if !gone { self.left.push(l); } }
         }
         Some(())
     }
@@ -138,7 +162,7 @@ impl Guard {
     pub fn undone(&mut self) { self.seen.pop(); self.news = true; }
     /// Where what was found last was put into these text boxes: for each the place and the length. None when anything else changed there too, which is a person's.
     pub fn put(&self, old: &[Vec<char>], now: &[Vec<char>]) -> Option<Vec<(usize, usize)>> {
-        let m = &self.seen.last()?.mark; let is = |t: &[char]| { let l = strict(t); !l.is_empty() && { let h = self.h(&l); h == m.exact || l.len() <= 300 && m.cuts.contains(&h) } }; let (mut out, mut all, mut each) = (vec![], vec![], true);
+        let m = self.seen.last()?.mark.as_ref()?; let is = |t: &[char]| { let l = strict(t); !l.is_empty() && { let h = self.h(&l); h == m.exact || l.len() <= 300 && m.cuts.contains(&h) } }; let (mut out, mut all, mut each) = (vec![], vec![], true);
         for (a, b) in old.iter().zip(now) {
             let from = a.iter().zip(b).take_while(|(x, y)| x == y).count(); let end = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count(); let more = b.len().saturating_sub(a.len());
             // The same letters next to it can make the place unclear, so each is tried. Without one it took the place of what was marked.
@@ -155,27 +179,91 @@ impl Guard {
         })
     }
     /// Whether a step could still bring something up in the app in front.
-    pub fn open(&self) -> bool { self.watch.is_some() || self.late.iter().any(|w| !w.old && w.app == self.here) }
+    pub fn open(&self) -> bool { self.watch.is_some() || self.late.iter().any(|w| w.app == self.here) }
     /// A person uses the app in front through us, and what they put in is not hidden.
-    pub fn free(&mut self) { if !self.open() { return; } self.watch = None; let here = self.here; self.late.retain(|w| w.old || w.app != here); self.news = true; }
+    pub fn free(&mut self) { if !self.open() { return; } self.watch = None; let here = self.here; self.late.retain(|w| w.app != here); self.news = true; }
     /// The elements that hold it now. The second is true when it has just come up.
     pub fn look(&mut self, now: &[Piece], app: &str) -> (HashSet<usize>, bool) {
         let mut new = false; let here = self.t(app); self.here = here;
         if let Some(mut w) = self.watch.take() {
             let hit = self.come(&w, now); let done = w.since.elapsed() >= LATE;
-            if !hit.is_empty() { new = true; self.came = true; let (m, a) = (w.mark.whole, w.app); self.late.retain(|w| w.mark.whole != m || w.app != a && w.app != here); let s = self.found(w, &hit, now); self.seen.push(s); }
+            if !hit.is_empty() { new = true; self.came = true; self.met.insert(w.mark.whole); let (m, a) = (w.mark.whole, w.app); self.late.retain(|w| w.mark.whole != m || w.app != a && w.app != here); let s = self.found(w, &hit, now); self.seen.push(s); }
             else if done && w.app != here { self.news = true; self.later(w); } else { self.news |= done && !w.over; w.over |= done; self.watch = Some(w); }
         }
         for mut w in std::mem::take(&mut self.late) {
-            let done = w.since.elapsed() >= LATE; if w.app != here && (w.old || done) { w.away = true; self.late.push(w); continue; }
+            let done = w.since.elapsed() >= LATE; if w.app != here && done { w.away = true; self.late.push(w); continue; }
             let hit = self.come(&w, now); if !hit.is_empty() { self.news = true; let s = self.found(w, &hit, now); self.seen.insert(0, s); } else if done && self.same(&w.place, w.boxes.iter().map(|b| b.key), now) { self.news = true; } else { w.away |= done; self.late.push(w); }
         }
+        let mut out = HashSet::new(); for mut l in std::mem::take(&mut self.left) {
+            if l.app != here { self.left.push(l); continue; } let hit = self.after(&l, now); let page = self.same(&l.said, l.boxes.iter().map(|b| b[0]), now); out.extend(&hit);
+            if page && !hit.is_empty() { self.news = true; let s = self.arrived(l, &hit, now); self.seen.insert(0, s); } else { let done = self::now().saturating_sub(l.at) > LATE.as_secs(); if done && hit.is_empty() && (page || self.within(&l, now)) { self.news = true; } else { l.away |= done; self.left.push(l); } }
+        }
         // It is gone only when the box where it was no longer has it. Elsewhere it may just be out of sight.
-        let mut out = HashSet::new(); let mut seen = std::mem::take(&mut self.seen); let had = seen.len(); let mut again = false; let t = self::now();
-        seen.retain_mut(|s| { if s.old && s.app != here { return true; } let hit = self.there(s, now); if !hit.is_empty() && t.saturating_sub(s.at) > 86_400 { s.at = t; again = true; } let keep = !hit.is_empty() || s.app != here || s.keys.is_empty() || !self.same(&s.place, s.keys.keys().copied(), now); out.extend(hit); keep });
+        let mut seen = std::mem::take(&mut self.seen); let had = seen.len(); let mut again = false; let t = self::now();
+        seen.retain_mut(|s| {
+            if s.old && s.app != here { return true; } if s.mark.is_none() { s.mark = self.learn(s, now); self.met.extend(s.mark.as_ref().map(|m| m.whole)); } let hit = match s.mark.clone() { Some(m) => { let hit = self.there(s, &m, now); if s.app == here && !hit.is_empty() { again |= self.moved(s, &m, &hit, now); } hit } None => self.unread(s, now) };
+            if !hit.is_empty() && t.saturating_sub(s.at) > 86_400 { s.at = t; again = true; } let keep = !hit.is_empty() || s.app != here || s.keys.is_empty() || !self.same(&s.place, s.keys.keys().copied(), now); out.extend(hit); keep
+        });
         self.news |= new || again || seen.len() != had; self.seen = seen; (out, new)
     }
-    fn found(&self, w: Watch, hit: &HashSet<usize>, now: &[Piece]) -> Seen { let keys = now.iter().filter(|p| p.edit && hit.contains(&p.of)).map(|p| { let k = self.t(&p.key); (k, (w.boxes.iter().find(|b| b.key == k).map_or_else(|| self.h([]), |b| b.hash), self.h(w.mark.of(&p.text)))) }).collect(); Seen { id: w.id, place: self.place(now, hit), mark: w.mark, keys, app: self.here, at: self::now(), old: w.old } }
+    fn found(&self, w: Watch, hit: &HashSet<usize>, now: &[Piece]) -> Seen {
+        let mut s = Seen { id: w.id, long: w.mark.long, bare: w.mark.bare, keys: HashMap::new(), loose: vec![], place: vec![], said: vec![], last: vec![], title: 0, app: self.here, at: self::now(), old: false, mark: None };
+        for p in now.iter().filter(|p| p.edit && hit.contains(&p.of)) { let k = self.t(&p.key); let old = w.boxes.iter().find(|b| b.key == k).map_or(&[][..], |b| &b.text); s.keys.insert(k, Holds { was: Some(self.h(old)), own: self.clean(&w.mark, old), with: 0, spot: self.spot(&w.mark, Some(old), &w.mark.of(&p.text)) }); }
+        self.moved(&mut s, &w.mark, hit, now); s.mark = Some(w.mark); s
+    }
+    /// Notes where it is now. True when that is somewhere else than before.
+    fn moved(&self, s: &mut Seen, m: &Mark, hit: &HashSet<usize>, now: &[Piece]) -> bool {
+        let (mut keys, mut loose) = (s.keys.clone(), vec![]); for p in now.iter().filter(|p| hit.contains(&p.of) && !p.text.is_empty()) {
+            let l = m.of(&p.text); if !p.edit { if m.plain() && (self.line(m, p) || l.windows(m.run).any(|w| m.runs.contains(&self.h(w)))) { loose.push(self.spot(m, None, &l)); } continue; }
+            let (k, with) = (self.t(&p.key), self.h(&l)); if keys.get(&k).is_none_or(|h| h.with != with) { let h = keys.entry(k).or_insert(Holds { was: None, own: false, with, spot: Spot::default() }); let new = self.spot(m, None, &l); if h.with != 0 || h.spot.n == 0 || h.spot.all() != l.len() { h.spot = new; } h.with = with; }
+        }
+        // A box can be on every page. Then the page stays the one where it came up.
+        if m.brief() && !s.place.is_empty() && !self.on(&[&s.place, &s.last], s.title, now) { let new = keys != s.keys; s.keys = keys; return new; }
+        s.last = self.place(now, hit); if loose.is_empty() && keys.is_empty() { loose.push(Spot::default()); } let there: HashSet<u64> = now.iter().filter(|p| p.edit).map(|p| self.t(&p.key)).collect(); if !keys.keys().all(|k| there.contains(k)) { let new = keys != s.keys; s.keys = keys; return new; }
+        let (said, _) = self.said(m, now, hit); let new = (&keys, &loose, &said) != (&s.keys, &s.loose, &s.said); (s.keys, s.loose, s.said, s.place) = (keys, loose, said, s.last.clone()); s.title = self.title(now, hit); new
+    }
+    /// Where all of it is in these letters, or else as much of it as there is.
+    fn spot(&self, m: &Mark, old: Option<&[char]>, l: &[char]) -> Spot {
+        let at = |a: usize, b: usize| Spot { from: a, n: b - a, rest: l.len() - b }; if m.long <= 300 { if let Some(k) = l.windows(m.long).position(|w| self.h(w) == m.whole) { return at(k, k + m.long); } }
+        if let Some((a, b)) = old.map(|o| differ(o, l)).filter(|(a, b)| a < b) { return at(a, b); } let run: Vec<usize> = if m.run > 0 { l.windows(m.run).enumerate().filter(|(_, w)| m.runs.contains(&self.h(w))).map(|(k, _)| k).collect() } else { vec![] };
+        match (run.first(), run.last()) { (Some(a), Some(b)) => at(*a, if l.get(*a..a + m.long).is_some_and(|w| self.h(w) == m.whole) { a + m.long } else { b + m.run }), _ => at(0, l.len()) }
+    }
+    /// What a driver before this one hid, read from the screen that is just as it was then.
+    fn learn(&self, s: &Seen, now: &[Piece]) -> Option<Rc<Mark>> {
+        let page: HashSet<u64> = self.place(now, &HashSet::new()).into_iter().collect(); if s.place.is_empty() || !s.place.iter().all(|h| page.contains(h)) { return None; }
+        let get = |p: &Piece, l: &Spot| (l.n > 0 && size(&p.text, s.bare) == l.all()).then(|| (part(&p.text, s.bare, l), l.n)); let boxes: Vec<_> = now.iter().filter(|p| p.edit).filter_map(|p| Some((p, s.keys.get(&self.t(&p.key))?))).collect();
+        let mut l: Vec<(String, usize)> = boxes.iter().filter_map(|(p, h)| get(p, &h.spot)).collect(); let all = boxes.len() == s.keys.len() && l.len() == boxes.len(); if l.is_empty() { l = now.iter().filter(|p| self.fresh(&s.place, p)).filter_map(|p| s.loose.iter().find_map(|o| get(p, o))).collect(); }
+        let t = l.iter().find(|x| x.1 == s.long).map(|x| x.0.clone()).or_else(|| (all && l.iter().map(|x| x.1).sum::<usize>() == s.long).then(|| l.iter().map(|x| &x.0[..]).collect())).or_else(|| l.into_iter().filter(|_| all).max_by_key(|x| x.1).map(|x| x.0))?; self.mark(&t)
+    }
+    /// A text outside of the boxes that this page did not have.
+    fn fresh(&self, place: &[u64], p: &Piece) -> bool { !p.edit && !p.text.is_empty() && !place.contains(&self.t(&format!("0{}", p.text))) }
+    /// What is hidden while nobody knows what it says: all of each box where it was, until that is empty or holds what it did before. And on that page what was not there, if it was outside of boxes too.
+    fn unread(&self, s: &Seen, now: &[Piece]) -> HashSet<usize> {
+        let mut out: HashSet<usize> = now.iter().filter(|p| p.edit && size(&p.text, s.bare) > 0 && s.keys.get(&self.t(&p.key)).is_some_and(|h| h.was != Some(self.h(of(&p.text, s.bare))))).map(|p| p.of).collect();
+        if !s.loose.is_empty() && self.same(&s.place, s.keys.keys().copied(), now) { out.extend(now.iter().filter(|p| self.fresh(&s.place, p)).map(|p| p.of)); } out
+    }
+    /// What may have come up after the end of the driver before this one: a box that changed since, a new one with as many letters, or such a text elsewhere on that page.
+    fn after(&self, l: &Left, now: &[Piece]) -> HashSet<usize> {
+        let mut nth: HashMap<u64, usize> = HashMap::new(); let mut out: HashSet<usize> = now.iter().filter(|p| p.edit).filter(|p| { let key = self.t(&p.key); let k = nth.entry(key).or_default(); let b = l.boxes.iter().filter(|b| b[0] == key).nth(*k); *k += 1; let n = size(&p.text, l.bare); n > 0 && match b { None => n == l.long, Some([_, MANY, h]) => *h != self.h(of(&p.text, l.bare)), Some(b) => b[1] != n as u64 } }).map(|p| p.of).collect();
+        if l.long >= SHORT && self.near(&l.said, now, 2) { let new: Vec<_> = now.iter().filter(|p| self.fresh(&l.said, p) && size(&p.text, l.bare) == l.long).collect(); if new.len() > l.like { out.extend(new.iter().map(|p| p.of)); } } out
+    }
+    /// At least half of what that page said, or a third and so on.
+    fn near(&self, place: &[u64], now: &[Piece], part: usize) -> bool { let page: HashSet<u64> = self.place(now, &HashSet::new()).into_iter().collect(); !place.is_empty() && place.iter().filter(|h| page.contains(h)).count() * part >= place.len() }
+    /// The words of the window's title, without numbers that count something. 0 when it has none or has their text in it.
+    fn title(&self, l: &[Piece], hit: &HashSet<usize>) -> u64 { l.iter().find(|p| p.of == TITLE && !hit.contains(&TITLE)).map_or(0, |p| self.h(letters(&p.text).into_iter().filter(|c| !c.is_numeric()).collect::<Vec<_>>())) }
+    /// This page, also scrolled a little, and not another one of the same app.
+    fn on(&self, places: &[&[u64]], title: u64, now: &[Piece]) -> bool { let t = self.title(now, &HashSet::new()); let part = if title == 0 || t == 0 { 2 } else if t == title { 4 } else { return false }; places.iter().any(|p| self.near(p, now, part)) }
+    /// A part of that page, such as beside a keyboard: it says nothing new, and a box of it can be seen.
+    fn within(&self, l: &Left, now: &[Piece]) -> bool {
+        let t: Vec<_> = now.iter().filter(|p| !p.edit && !p.text.is_empty() && !p.text.contains(char::is_numeric)).collect(); let there: HashSet<u64> = now.iter().filter(|p| p.edit).map(|p| self.t(&p.key)).collect();
+        !t.is_empty() && t.iter().filter(|p| !self.fresh(&l.said, p)).count() * 10 >= t.len() * 9 && l.boxes.iter().any(|b| there.contains(&b[0]))
+    }
+    fn arrived(&self, l: Left, hit: &HashSet<usize>, now: &[Piece]) -> Seen {
+        let mut keys = HashMap::new(); let mut loose = vec![]; let all = Spot { from: 0, n: l.long, rest: 0 }; let theirs = self.theirs.as_ref().and_then(|t| t.1.as_ref()).filter(|m| m.long == l.long);
+        for p in now.iter().filter(|p| hit.contains(&p.of)) { if !p.edit { if !p.text.is_empty() { loose.push(all); } continue; } let k = self.t(&p.key); let n = size(&p.text, l.bare); let empty = l.boxes.iter().find(|b| b[0] == k).is_none_or(|b| b[1] == 0);
+            let spot = if empty && n == l.long { all } else { theirs.map(|m| self.spot(m, None, &m.of(&p.text))).filter(|s| s.n == l.long && s.n < n).unwrap_or_default() }; keys.insert(k, Holds { was: None, own: false, with: 0, spot }); }
+        Seen { id: l.id, mark: None, long: l.long, bare: l.bare, keys, loose, app: l.app, place: l.said.clone(), said: l.said, last: vec![], title: 0, at: self::now(), old: true }
+    }
     /// All runs of these pieces that belong to it: first of the text boxes alone, because a code can be split over some of them, then of everything.
     fn runs(&self, m: &Mark, l: &[&Piece]) -> Vec<(u64, Vec<usize>)> {
         let mut out = vec![]; for boxes in [true, false] { let (mut c, mut of) = (vec![], vec![]); for p in l.iter().filter(|p| p.edit || !boxes) { let t = m.of(&p.text); of.resize(of.len() + t.len(), p.of); c.extend(t); } if m.run == 0 || c.len() < m.run { continue; }
@@ -191,21 +279,22 @@ impl Guard {
         let mut nth: HashMap<&str, usize> = HashMap::new(); let mut all = vec![]; let mut boxes = vec![];
         for p in now.iter().filter(|p| p.edit) {
             let k = nth.entry(&p.key).or_default(); let key = self.t(&p.key); let old = was.boxes.iter().filter(|o| o.key == key).nth(*k); *k += 1; let w = m.of(&p.text); if w.is_empty() || old.is_some_and(|o| o.hash == self.h(&w)) { continue; }
-            // A driver before this one did not say what the box held, only how often it held this text.
-            let d = match old { None => &w[..], Some(Held { text: Some(t), .. }) => put(t, &w), Some(o) => w.windows(m.long).filter(|x| self.h(x) == m.whole).nth(o.times).unwrap_or(&w) };
+            let d = old.map_or(&w[..], |o| put(&o.text, &w));
             // What it took the place of can begin or end with the same letters.
-            let over = match old { Some(Held { text: Some(t), .. }) if !d.is_empty() && !m.plain() => { let (a, b) = differ(t, &w); (b.saturating_sub(m.long)..=a).find_map(|s| w.get(s..s + m.long).filter(|x| self.h(x) == m.whole)) } _ => None }; let d = over.unwrap_or(d);
+            let over = match old { Some(o) if !d.is_empty() && !m.plain() => { let (a, b) = differ(&o.text, &w); (b.saturating_sub(m.long)..=a).find_map(|s| w.get(s..s + m.long).filter(|x| self.h(x) == m.whole)) } _ => None }; let d = over.unwrap_or(d);
             if [d, &w[..]].iter().any(|x| x.len() == m.long && self.h(*x) == m.whole || m.long >= SHORT && !m.common && m.starts.contains(&self.h(*x))) { out.insert(p.of); } all.extend_from_slice(d); boxes.push(p.of);
         }
         if all.len() == m.long && self.h(&all) == m.whole { out.extend(boxes); }
+        if m.brief() && self.met.contains(&m.whole) && !now.iter().any(|p| p.edit && out.contains(&p.of)) && !(self.on(&[&was.place], was.title, now) && self.near(&was.place, now, 2)) { out.clear(); }
         if !out.is_empty() || new.iter().any(|p| { let l = m.of(&p.text); l.len() >= LINE && self.line(m, p) && !was.lines.contains(&self.h(&l)) }) { out.extend(new.iter().filter(|p| self.line(m, p)).map(|p| p.of)); } out
     }
     /// A line of it. Fewer letters could be anything.
     fn line(&self, m: &Mark, p: &Piece) -> bool { let l = m.of(&p.text); l.len() >= 2 * SHORT && l.windows(SHORT).all(|w| m.bits.contains(&self.h(w))) }
     /// Where it still is.
-    fn there(&self, s: &Seen, now: &[Piece]) -> HashSet<usize> {
-        let m = &s.mark; if m.plain() { let mut o: HashSet<usize> = self.runs(m, &now.iter().collect::<Vec<_>>()).into_iter().flat_map(|r| r.1).collect(); o.extend(now.iter().filter(|p| self.line(m, p) || p.edit && s.keys.contains_key(&self.t(&p.key)) && m.starts.contains(&self.h(m.of(&p.text)))).map(|p| p.of)); return o; }
-        now.iter().filter(|p| p.edit && !p.text.is_empty() && s.keys.get(&self.t(&p.key)).is_some_and(|h| { let l = m.of(&p.text); let n = self.h(&l); n != h.0 && (n == h.1 || l.windows(m.long).any(|w| self.h(w) == m.whole)) })).map(|p| p.of).collect()
+    fn there(&self, s: &Seen, m: &Mark, now: &[Piece]) -> HashSet<usize> {
+        if m.plain() { let mut o: HashSet<usize> = self.runs(m, &now.iter().collect::<Vec<_>>()).into_iter().flat_map(|r| r.1).collect(); o.extend(now.iter().filter(|p| self.line(m, p) || p.edit && s.keys.contains_key(&self.t(&p.key)) && m.starts.contains(&self.h(m.of(&p.text)))).map(|p| p.of));
+            if m.brief() && !o.is_empty() && !self.on(&[&s.place, &s.last], s.title, now) { let own: HashSet<usize> = now.iter().filter(|p| p.edit && s.keys.contains_key(&self.t(&p.key))).map(|p| p.of).collect(); o.retain(|k| own.contains(k)); } return o; }
+        now.iter().filter(|p| p.edit && !p.text.is_empty() && s.keys.get(&self.t(&p.key)).is_some_and(|h| { let l = m.of(&p.text); let n = self.h(&l); Some(n) != h.was && (n == h.with || l.windows(m.long).any(|w| self.h(w) == m.whole)) })).map(|p| p.of).collect()
     }
 }
 
@@ -258,15 +347,15 @@ mod tests {
     const KEY: &str = "00112233445566778899aabbccddeeff";
     fn first() -> Guard { let mut g = Guard::default(); g.load(KEY, &Value::Null).unwrap(); g }
     /// The driver ends, and another one gets what plan6 stored. `had` is what was stored before.
-    fn restart(mut g: Guard, had: &mut Value) -> Guard { let v = g.save(); assert!(!g.news); let mut new = v["new"].as_object().unwrap().clone(); if let Some(o) = had["new"].as_object() { for (k, m) in o { new.entry(k.clone()).or_insert(m.clone()); } } *had = json!({"list": v["list"], "new": new}); let mut g = Guard::default(); g.load(KEY, had).unwrap(); g }
-    fn long_ago(g: &mut Guard) { let t = Instant::now().checked_sub(LATE * 2).unwrap(); for w in g.watch.iter_mut().chain(&mut g.late) { w.since = t; } }
+    fn restart(mut g: Guard, had: &mut Value) -> Guard { let v = g.save(); assert!(!g.news); *had = v; let mut g = Guard::default(); g.load(KEY, had).unwrap(); g }
+    fn long_ago(g: &mut Guard) { for l in &mut g.left { l.at -= 20; } let t = Instant::now().checked_sub(LATE * 2).unwrap(); for w in g.watch.iter_mut().chain(&mut g.late) { w.since = t; } }
     fn hidden(g: &mut Guard, now: &[&str], app: &str) -> Vec<usize> { let mut l: Vec<_> = g.look(&screen(now), app).0.into_iter().collect(); l.sort(); l }
     #[test] fn a_new_driver_hides_what_the_one_before_did() {
         for t in ["hunter2secret", "4711", "ok", "👍", "Jakarta", "Dear Ana, the code for the door is 4711 and the key lies under the blue pot."] {
             let bad = ["Note", &format!(">hi {t}"), "x"]; let mut g = first(); g.theirs(Some(1), Some(t)); g.before(screen(&["Note", ">hi ", "x"]), "a"); assert_eq!(hidden(&mut g, &bad, "a"), [1], "{t}"); g.over(); let mut had = Value::Null;
             for n in 0..3 { g = restart(g, &mut had); g.theirs(Some(2), (n > 0).then_some("something else")); assert_eq!(g.look(&screen(&bad), "a"), (HashSet::from([1]), false), "{t}"); assert!(!g.came); }
             assert_eq!(hidden(&mut g, &["Note", &format!(">hi {t} and more"), "x"], "a"), [1], "{t}: more was added"); assert!(hidden(&mut g, &bad, "b").is_empty(), "{t}: what another app says is theirs");
-            assert!(hidden(&mut g, &["List", "x"], "a").is_empty()); assert_eq!(hidden(&mut g, &bad, "a"), [1], "{t}: another page of the app was shown"); assert!(hidden(&mut g, &["Note", ">own words", "x"], "a").is_empty(), "{t}: what the person wrote"); g = restart(g, &mut had); assert_eq!(had["list"], json!([]), "{t}: it was gone"); assert_eq!(had["new"].as_object().unwrap().len(), 1); assert!(hidden(&mut g, &bad, "a").is_empty(), "{t}: so this is somebody else's doing");
+            assert!(hidden(&mut g, &["List", "x"], "a").is_empty()); assert_eq!(hidden(&mut g, &bad, "a"), [1], "{t}: another page of the app was shown"); assert!(hidden(&mut g, &["Note", ">own words", "x"], "a").is_empty(), "{t}: what the person wrote"); g = restart(g, &mut had); assert_eq!(had["list"], json!([]), "{t}: it was gone"); assert!(hidden(&mut g, &bad, "a").is_empty(), "{t}: so this is somebody else's doing");
         }
     }
     #[test] fn a_new_driver_finds_what_came_after_the_end_of_the_one_before() {
@@ -291,8 +380,83 @@ mod tests {
     #[test] fn marks_that_cannot_be_read_are_refused() {
         let mut g = first(); g.theirs(Some(1), Some("hunter2secret")); g.before(screen(&[">"]), "a"); g.look(&screen(&[">hunter2secret"]), "a"); g.before(screen(&[">", "b"]), "a"); let v = g.save(); assert_eq!(v["list"].as_array().unwrap().len(), 2); assert!(Guard::default().load(KEY, &v).is_some());
         for k in ["", "xyz", "0011", "00112233445566778899aabbccddeefg"] { assert!(Guard::default().load(k, &v).is_none(), "{k}"); }
-        for (p, x) in [("/list", json!(1)), ("/new", json!(null)), ("/new", json!({})), ("/list/0/keys", json!("0011")), ("/list/0/app", json!("z")), ("/list/0/at", json!("now")), ("/list/1/late/boxes", json!("0011223344556677")), ("/list/1/late/says", json!(null)), ("/list/1/late/had", json!("x"))] { let mut b = v.clone(); *b.pointer_mut(p).unwrap() = x; assert!(Guard::default().load(KEY, &b).is_none(), "{p}"); }
+        for (p, x) in [("/list", json!(1)), ("/list/0/long", json!(0)), ("/list/0/bare", json!(null)), ("/list/0/loose", json!("00")), ("/list/0/keys", json!("0011")), ("/list/0/app", json!("z")), ("/list/0/at", json!("now")), ("/list/1/late/boxes", json!("0011223344556677")), ("/list/1/late/like", json!(null)), ("/list/1/place", json!("x"))] { let mut b = v.clone(); *b.pointer_mut(p).unwrap() = x; assert!(Guard::default().load(KEY, &b).is_none(), "{p}"); }
         let mut old = v.clone(); for e in old["list"].as_array_mut().unwrap() { e["at"] = json!(now() - KEPT - 9); } let mut g = Guard::default(); g.load(KEY, &old).unwrap(); assert!(hidden(&mut g, &[">hunter2secret"], "a").is_empty()); assert_eq!(g.save()["list"], json!([]));
     }
-    #[test] fn what_the_agent_wrote_itself_is_no_secret() { let mut g = Guard::default(); g.theirs(Some(1), Some("https://x.y/post")); for k in 0..60 { g.wrote(&format!("word {k}")); } g.wrote("open https://x.y/post now"); g.before(vec![], "a"); assert_eq!(g.look(&screen(&["https://x.y/post"]), "a").0.len(), 0); g.over(); g.before(vec![], "a"); assert_eq!(g.look(&screen(&["https://x.y/post"]), "a").0.len(), 1); assert!(g.was_theirs("https://x.y/post") && !g.was_theirs("https://x.y/pos")); assert_eq!(g.hash("A b"), g.hash("ab")); assert_ne!(Guard::default().hash("ab"), Guard::default().hash("ab"), "salted"); }
+    /// Every number that is stored, for somebody who has the whole folder.
+    fn stored(v: &Value) -> HashSet<u64> { let t = v.to_string(); t.split(|c: char| !c.is_ascii_hexdigit()).filter(|w| w.len() >= 16 && w.len() % 16 == 0).flat_map(|w| unhex(&json!(w)).unwrap()).collect() }
+    /// Rebuilds a text letter by letter from hashes of its beginnings or of short runs, and a PIN by trying all.
+    fn attack(g: &Guard, v: &Value) -> Vec<String> {
+        let had = stored(v); let abc: Vec<char> = ('a'..='z').chain('0'..='9').collect(); let mut out = vec![]; let mut go: Vec<Vec<char>> = vec![];
+        for n in 0..36usize.pow(4) { let w = [abc[n / 46656], abc[n / 1296 % 36], abc[n / 36 % 36], abc[n % 36]]; if had.contains(&g.h(w)) { go.push(w.to_vec()); } }
+        while let Some(w) = go.pop() { let more: Vec<_> = abc.iter().map(|c| [&w[..], &[*c]].concat()).filter(|x| had.contains(&g.h(x)) || x.len() > SHORT && had.contains(&g.h(&x[x.len() - SHORT..]))).collect(); if more.is_empty() || w.len() > 200 { out.push(w.iter().collect()); } else { go.extend(more); } }
+        for n in 0..10_000 { let p = format!("{n:04}"); for x in [format!("0{p}"), format!("1{p}"), format!("1Dear Ana {p}"), format!("dearana{p}")] { if had.contains(&g.t(&x)) { out.push(p.clone()); } } } out
+    }
+    #[test] fn somebody_with_the_whole_folder_cannot_rebuild_what_was_copied() {
+        let long = "Dear Ana, the code for the door is 4711 and the key lies under the blue pot next to the stairs in the old yard behind it"; let secret = "k7#Qz9!xR2vb";
+        for t in [long, secret, "4711", "correct horse battery"] {
+            let was = ["Note", t, ">Dear Ana ", ">"]; let bad = ["Note", t, &format!(">Dear Ana {t}"), &format!(">{t}"), &format!("{t} - Notes")]; let mut all = vec![];
+            let mut g = first(); g.theirs(Some(1), Some(t)); g.before(screen(&was), "my.app"); all.push(("a tap that brought up nothing", g.save())); hidden(&mut g, &bad, "my.app"); all.push(("a refused paste", g.save())); g.over(); g.before(screen(&bad), "my.app"); all.push(("the next tap", g.save()));
+            for (when, v) in all {
+                assert_eq!(attack(&g, &v), Vec::<String>::new(), "{t}: rebuilt after {when}"); let had = stored(&v);
+                // Not even somebody who guesses right can find that out.
+                for l in [letters(t), signs(t), strict(&t.chars().collect::<Vec<_>>()), t.chars().collect::<Vec<_>>()] { for a in 0..l.len() { for b in a + 1..=l.len() { let w: String = l[a..b].iter().collect(); for x in ["", "0", "1", "dearana", "1Dear Ana ", "box "] { assert!(!had.contains(&g.t(&format!("{x}{w}"))), "{t}: {x}{w} can be tried after {when}"); } } } }
+                assert!(v.to_string().len() < 3000, "{t}: {}", v.to_string().len());
+            }
+        }
+    }
+    #[test] fn what_is_stored_is_the_same_whatever_the_letters_are() {
+        let v = |t: &str| { let mut g = first(); g.theirs(Some(1), Some(t)); g.before(screen(&["Note", t, ">Dear Ana "]), "my.app"); hidden(&mut g, &["Note", t, &format!(">Dear Ana {t}")], "my.app"); g.before(screen(&["Note", t, ">Dear Ana "]), "my.app"); let mut v = g.save(); for e in v["list"].as_array_mut().unwrap() { e["id"] = json!(0); e["at"] = json!(0); } v };
+        for (a, b) in [("4711", "9305"), ("k7#Qz9!xR2vb", "m3#Wd8!yT5nc"), ("the PIN is 4711", "his age is 0815")] { assert_eq!(v(a), v(b)); }
+    }
+    #[test] fn a_box_stays_hidden_as_a_whole_while_nobody_knows_what_it_says() {
+        for t in ["4711", "hunter2secret", "Jakarta", "the PIN is 4711"] {
+            let after = || { let mut g = first(); g.theirs(Some(1), Some(t)); g.before(screen(&["Ana", ">Dear Ana ", "Send"]), "a"); hidden(&mut g, &["Ana", &format!(">Dear Ana {t}"), "Send"], "a"); let mut g = restart(g, &mut Value::Null); g.theirs(Some(2), Some("something else")); g };
+            // Changed while no driver was there.
+            for now in [format!(">Dear Ana {t} and more"), format!(">Hi {t}"), format!(">{}", &t[..3]), ">own words of theirs".into()] { let mut g = after(); assert_eq!(hidden(&mut g, &["Ana", &now, "Send"], "a"), [1], "{now}"); assert_eq!(hidden(&mut g, &["Ana", ">Dear Ana ", "Send"], "a"), [0usize; 0], "{t}: just as before"); assert_eq!(g.save()["list"], json!([])); let mut g = after(); hidden(&mut g, &["Ana", &now, "Send"], "a"); let mut g = restart(g, &mut Value::Null); assert_eq!(hidden(&mut g, &["Ana", &now, "Send"], "a"), [1], "{now}: once more"); hidden(&mut g, &["Ana", ">", "Send"], "a"); assert_eq!(g.save()["list"], json!([]), "it was empty"); }
+            // Another chat with the same box, first with nothing in it.
+            let mut g = after(); assert!(hidden(&mut g, &["Bob", ">", "Send"], "a").is_empty()); assert_eq!(hidden(&mut g, &["Ana", &format!(">Dear Ana {t}"), "Send"], "a"), [1], "{t}: it was in the other chat"); assert_eq!(hidden(&mut g, &["Ana", ">my own", "Send"], "a"), [0usize; 0], "{t}: and now it is known");
+        }
+        // Sent: it is outside of the box now. Then a restart, and what else is new there cannot be told from it.
+        let mut g = first(); g.theirs(Some(1), Some("hunter2secret")); g.before(screen(&["Ana", ">", "Send"]), "a"); let sent = ["Ana", ">", "Send", "hunter2secret"]; hidden(&mut g, &["Ana", ">hunter2secret", "Send"], "a"); assert_eq!(hidden(&mut g, &sent, "a"), [3]); let mut g = restart(g, &mut Value::Null); assert_eq!(hidden(&mut g, &sent, "a"), [3]); assert_eq!(hidden(&mut g, &["Chats", "Ana: hunter2secret"], "a"), [1], "known again, so it is found on another page too");
+        // A digit for each box, the same name for all.
+        let mut g = first(); g.theirs(Some(1), Some("4938")); g.before(screen(&["Code", ">", ">", ">", ">"]), "a"); let c = ["Code", ">4", ">9", ">3", ">8"]; assert_eq!(hidden(&mut g, &c, "a"), [1, 2, 3, 4]); let mut g = restart(g, &mut Value::Null); assert_eq!(hidden(&mut g, &c, "a"), [1, 2, 3, 4]);
+        assert_eq!(part("Dear Ana, it's 47-11!", false, &Spot { from: 7, n: 7, rest: 0 }), "it's 47-11"); assert_eq!(part("👍 👍ok", true, &Spot { from: 1, n: 2, rest: 1 }), "👍o");
+    }
+    #[test] fn what_came_after_the_end_is_known_by_the_change() {
+        let last = |t: &str| { let mut g = first(); g.theirs(Some(1), Some(t)); g.before(screen(&["Note", ">hi ", "x"]), "a"); restart(g, &mut Value::Null) }; let long = "the code for the door is 4711 and more";
+        for (now, h) in [(vec!["Note", ">hi ", "x"], vec![]), (vec!["Note", ">", "x"], vec![]), (vec!["Note", ">hi the code f", "x"], vec![1]), (vec!["Note", ">hi ", "x", long], vec![3]), (vec!["Note", ">hi ", "x", "another line"], vec![]), (vec!["Paste here", ">thecodeforthedooris4711andmore"], vec![1])] { let mut g = last(long); assert_eq!(hidden(&mut g, &now, "a"), h, "{now:?}"); let mut g = restart(g, &mut Value::Null); assert_eq!(hidden(&mut g, &now, "a"), h, "{now:?}, once more"); }
+        // Once somebody has looked and nothing had come, nothing is kept.
+        let mut g = last(long); assert_eq!(g.due(), None); hidden(&mut g, &["Note", ">hi ", "x"], "a"); assert!(g.due().is_some_and(|d| d > LATE / 2)); g.left[0].at -= 20; assert_eq!(g.due(), Some(Duration::ZERO)); hidden(&mut g, &["List"], "a"); assert_eq!((g.due(), g.left.len()), (None, 1), "another page"); hidden(&mut g, &["Note", ">hi ", "x"], "a"); assert_eq!(g.save()["list"], json!([]));
+        let two = || { let mut g = first(); g.theirs(Some(1), Some(long)); g.before(screen(&["Ana", "Send", "Back", "Call", ">hi "]), "a"); let mut g = restart(g, &mut Value::Null); g.left[0].at -= 20; g };
+        let mut g = two(); hidden(&mut g, &["Send", "Back", ">hi "], "a"); assert_eq!(g.left.len(), 0, "a keyboard hides the rest of the page"); let mut g = two(); hidden(&mut g, &["Bob", "Send", "Back", "Call", ">hi "], "a"); assert_eq!(g.left.len(), 1, "another chat"); assert_eq!(hidden(&mut g, &["Ana", "Send", long, "Call", ">hi "], "a"), [2], "in place of another text");
+        // From an older plan6, which did not store how much there was: only for this driver what it held.
+        let mut v = { let mut g = first(); g.theirs(Some(1), Some(long)); g.before(screen(&["Note", ">hi "]), "a"); g.save() }; let mut b = unhex(&v["list"][0]["late"]["boxes"]).unwrap(); b[1] = MANY; b[2] = first().hash("hi"); v["list"][0]["late"]["boxes"] = hex(b); v["list"][0]["place"] = json!(""); let old = |v: &Value| { let mut g = Guard::default(); g.load(KEY, v).unwrap(); g };
+        assert!(hidden(&mut old(&v), &["Note", ">hi "], "a").is_empty()); assert_eq!(hidden(&mut old(&v), &["Note", ">hi 4711"], "a"), [1]); let v = old(&v).save(); assert!(!stored(&v).contains(&first().hash("hi"))); assert_eq!(hidden(&mut old(&v), &["Note", ">hi "], "a"), [1], "not known any more, so hidden");
+    }
+    /// A year, for example, is on many pages. On another one it is not what they copied.
+    #[test] fn a_short_text_is_hidden_only_where_it_came_up() {
+        let page = |t: &str, l: &[&str]| { let mut v = screen(l); v.push(Piece { of: TITLE, text: t.into(), ..Default::default() }); v }; let site = ["Back", "Reload", "Bookmarks", ">", "Order of a table", "Year"]; let with = ["Back", "Reload", "Bookmarks", ">2026", "Order of a table", "Year", "Since 2026"]; let other = ["Back", "Reload", "Bookmarks", ">", "News of the town", "Printed 2026", "Read more"]; let own = ["Back", "Reload", "Bookmarks", ">", "2026 was a good year"];
+        for (t, less) in [("2026", true), ("4711a", true), ("28.12.2026", false)] {
+            let c = |l: &[&str]| l.iter().map(|x| x.replace("2026", t)).collect::<Vec<_>>(); let p = |title: &str, l: &[&str]| page(title, &c(l).iter().map(String::as_str).collect::<Vec<_>>()); let see = |g: &mut Guard, title: &str, l: &[&str]| { let mut h: Vec<_> = g.look(&p(title, l), "a").0.into_iter().collect(); h.sort(); h }; let none: &[usize] = &[]; let not = |h: &'static [usize]| if less { none } else { h };
+            let start = || { let mut g = first(); g.theirs(Some(1), Some(t)); g.before(p("Shop", &site), "a"); assert_eq!(see(&mut g, "Shop", &with), [3, 6], "{t}: the box and what came up beside it"); g.over(); g };
+            for mut g in [start(), { let mut g = restart(start(), &mut Value::Null); g.theirs(Some(1), Some(t)); g }] {
+                assert_eq!(see(&mut g, "Shop", &with), [3, 6]); assert_eq!(see(&mut g, "Paper", &other), not(&[5]), "{t}: another site"); assert_eq!(see(&mut g, "Shop - more", &own), not(&[4]), "{t}: another title"); assert_eq!(see(&mut g, "Shop", &with), [3, 6], "{t}: back again");
+                // The next tap leads to another page that says it. They were asked about this text already.
+                g.before(p("Shop", &with), "a"); assert_eq!(see(&mut g, "Paper", &other), not(&[5]), "{t}: after a tap"); assert!(!less || !g.came, "{t}: nothing to ask about"); g.over(); g.before(p("Paper", &site), "a"); assert_eq!(see(&mut g, "Paper", &with), [3, 6], "{t}: put in again somewhere else");
+            }
+            // The page scrolls bit by bit, and what came up goes with it.
+            let mut g = start(); for l in [&["Back", "Order of a table", "Year", "Since 2026", "Colour"][..], &["Order of a table", "Year", "Since 2026", "Colour", "Size"], &["Since 2026", "Colour", "Size", "Order"]] { let h = see(&mut g, "Shop", l); assert_eq!(h, [l.iter().position(|x| x.contains("2026")).unwrap()], "{t}: {l:?}"); }
+            let mut g = start(); assert_eq!(see(&mut g, "Shop", &["Back", "Size", "Since 2026", "Order"]), [2], "{t}: scrolled far, with the same title");
+        }
+        // The next page is there before its title is.
+        let bar = ["Back", "Reload", "Bookmarks", ">", "Order", "Size", "Colour", "Year"]; let mut g = first(); g.theirs(Some(1), Some("2026")); g.before(page("Shop", &bar), "a"); g.look(&page("Shop", &["Back", "Reload", "Bookmarks", ">2026", "Order", "Size", "Colour", "Year"]), "a"); g.over(); g.before(page("Shop", &bar), "a"); assert!(g.look(&page("Shop", &["Back", "Reload", ">", "News of the town", "Printed 2026", "Read more"]), "a").0.len() < 2); assert!(!g.came, "nothing to ask about");
+        // A box that is on every page, such as the one for searching, still holds it on the next one.
+        let mut g = first(); g.theirs(Some(1), Some("2026")); g.before(page("Shop", &bar), "a"); g.look(&page("Shop", &["Back", "Reload", "Bookmarks", ">2026", "Order", "Size", "Colour", "Year"]), "a"); g.over(); for l in [&["Back", "Reload", "Bookmarks", ">2026", "News"][..], &["Back", "Reload", "Bookmarks", ">2026", "News", "Printed 2026", "Read more"]] { let h = g.look(&page("News", l), "a").0; assert_eq!(h, HashSet::from([3]), "only the box: {l:?}"); }
+        let mut g = first(); g.theirs(Some(1), Some("4711")); g.before(screen(&["Pay", ">"]), "a"); assert_eq!(hidden(&mut g, &["Paste this?", "4711"], "a"), [1], "the first time it counts wherever it comes up");
+    }
+    #[test] fn a_very_long_text_takes_no_more_room_than_a_short_one() {
+        let t = "some words of 9 letters or so. ".repeat(10_000); let mut g = first(); g.theirs(Some(1), Some(&t)); g.before(screen(&["Note", ">hi "]), "a"); hidden(&mut g, &["Note", &format!(">hi {t}")], "a"); g.before(screen(&["Note", ">hi "]), "a"); let v = g.save().to_string(); assert!(v.len() < 1000, "{}", v.len());
+    }
+    #[test] fn what_the_agent_wrote_itself_is_no_secret() { let mut g = Guard::default(); g.theirs(Some(1), Some("https://x.y/post")); for k in 0..60 { g.wrote(&format!("word {k}")); } g.wrote("open https://x.y/post now"); g.before(vec![], "my.app"); assert_eq!(g.look(&screen(&["https://x.y/post"]), "my.app").0.len(), 0); g.over(); g.before(vec![], "my.app"); assert_eq!(g.look(&screen(&["https://x.y/post"]), "my.app").0.len(), 1); assert!(g.was_theirs("https://x.y/post") && !g.was_theirs("https://x.y/pos")); assert_eq!(g.hash("A b"), g.hash("ab")); assert_ne!(Guard::default().hash("ab"), Guard::default().hash("ab"), "salted"); }
 }

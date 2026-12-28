@@ -31,9 +31,9 @@ class Phone:
         self.keep(l); return self.line(max(0, end - time.time()))
     def keep(self, l):
         """As plan6 does: what has to stay hidden is kept for the next driver."""
-        m = l["marks"]; new = {**self.marks["new"], **m["new"]}; self.marks = {"list": m["list"], "new": {e["mark"]: new[e["mark"]] for e in m["list"]}}
+        self.marks = l["marks"]
         if l.get("wait"): self.send(b'{"kept":true}\n')
-    marks = {"list": [], "new": {}}
+    marks = {"list": []}
     def ask(self, cmd, **k): self.send((json.dumps({"id": 7, "cmd": cmd, **k}) + "\n").encode()); r = self.line(); assert r["id"] == 7, r; return r
     def look(self, **k): return self.ask("look", **k)["screen"]
     def page(self, path):
@@ -293,26 +293,27 @@ def test_what_the_person_copied_stays_hidden_when_a_step_brings_it_up(p):
 def test_a_draft_is_put_back_as_it_was(p): # needs android/practice/bin/practice.apk on the phone
     if WIRE: return
     draft = "Dear Ana,\nthanks for the beans.\n"; tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); note = lambda s: [e for e in s["elements"] if e.get("edit")][-1]
-    for cursor, l in ((False, ("Append",)), (True, ("Append", "Amid", "Tidy", "Swap", "Mix"))):
+    for cursor, l in ((False, ("Append",)), (True, ("Append", "Amid", "Tidy", "Swap", "Mix", "Hand"))):
         for b in l:
             photogram(p, "event"); p.ask("forget"); end = time.time() + 8
             while not any(e.get("hint") == "Address" for e in p.look()["elements"]) and time.time() < end: time.sleep(0.2)
             press(p, find(p.look(), hint="Address")); time.sleep(0.5); p.ask("hand", kind="text", text="the PIN is 4711"); time.sleep(1.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); assert p.ask("clip").get("text") == "the PIN is 4711"
             p.ask("act", kind="hide_keyboard", screen=p.look()["number"]); s = p.look(); p.ask("act", kind="scroll", i=next(e["i"] for e in s["elements"] if e.get("scroll")), dir="down", screen=s["number"]); s = p.look()
             if cursor: p.ask("act", kind="tap", i=note(s)["i"], screen=s["number"]); time.sleep(0.5); p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
-            r = tap(text=b); s = r["screen"]; assert s.get("theirs") is True and "4711" not in json.dumps(note(s)), (b, cursor, s); assert s.get("undone", False) is (b != "Mix"), (b, cursor, note(s))
-            if b != "Mix": assert p.ask("text", i=note(s)["i"], screen=s["number"])["text"] == draft, (b, cursor, note(s))
+            r = tap(text=b); s = r["screen"]; assert s.get("theirs") is True and "4711" not in json.dumps(note(s)), (b, cursor, s); assert s.get("undone", False) is (b not in ("Mix", "Hand")), (b, cursor, note(s))
+            if b == "Hand": s = p.look(); assert p.ask("text", i=note(s)["i"], screen=s["number"])["text"] == draft.replace("beans.", "beans!"), note(s)
+            elif b != "Mix": assert p.ask("text", i=note(s)["i"], screen=s["number"])["text"] == draft, (b, cursor, note(s))
             else: assert note(s)["text"] == "(hidden)", "it holds words that are not from the step"
 def test_the_persons_own_box_is_never_undone(p):
     if WIRE: return
-    p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); own = lambda: next(e for e in p.look()["elements"] if e.get("hint") == "Own" or e.get("label") == "Own")
+    p.ask("marks", key="0" * 32); p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); own = lambda: next(e for e in p.look()["elements"] if e.get("hint") == "Own" or e.get("label") == "Own")
     # They type into their box and copy all of it. A step shows it elsewhere, while the cursor stays there.
     tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="my own words 4711"); time.sleep(0.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); n = p.ask("clip")["number"]; assert own()["text"] == "my own words 4711" and own().get("focused"), own()
     for _ in range(2): r = tap(text="Keep"); s = r["screen"]; assert s.get("theirs") is True and not s.get("undone"), (s.get("theirs"), s.get("undone"), [(e.get("text"), e.get("hint")) for e in s["elements"]][5:])
     assert p.ask("lend", number=n).get("ok"); assert own()["text"] == "my own words 4711", own()
 def test_late_after_another_step_and_after_a_restart_it_is_hidden_too(p):
     if WIRE: return
-    p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); copy = lambda: ([p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")], time.sleep(0.5), p.ask("act", kind="hide_keyboard", screen=p.look()["number"]))
+    p.ask("marks", key="0" * 32); p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); copy = lambda: ([p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")], time.sleep(0.5), p.ask("act", kind="hide_keyboard", screen=p.look()["number"]))
     tap(hint="Own"); time.sleep(0.5); copy(); p.ask("wait"); shown = lambda s: [e for e in s["elements"] if "4711" in json.dumps(e) and e.get("hint") != "Own" and e.get("label") != "Own"]
     r = tap(text="Late"); assert not r["screen"].get("theirs"); r = p.ask("act", kind="scroll", dir="down", screen=r["screen"]["number"]); assert not r["screen"].get("theirs") and not shown(r["screen"]), "too slow for this test"; time.sleep(3); s = p.look(); assert s.get("theirs") is True and not shown(s), s
     p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); s = p.look(); assert "4711" not in json.dumps(s) and not s.get("theirs"), "it is still in that app, so it stays hidden"
@@ -322,6 +323,11 @@ def test_late_after_another_step_and_after_a_restart_it_is_hidden_too(p):
         if b == "Late": p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
         r = tap(text=b); assert "error" not in r and not r["screen"].get("theirs"), (b, r)
     time.sleep(3); s = p.look(); assert not s.get("theirs") and sum("jakarta" in json.dumps(e).lower() for e in s["elements"]) >= 3, s
+def test_a_short_text_is_hidden_only_on_its_page(p):
+    if WIRE: return
+    p.ask("marks", key="0" * 32); p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="2026"); time.sleep(0.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
+    r = tap(text="Show"); assert r["screen"].get("theirs"), r; p.ask("forget"); s = p.look(); assert "(hidden)" in [e.get("text") for e in s["elements"]] and not [e for e in s["elements"] if e.get("text") == "2026" and not e.get("edit")], s
+    p.page("/year"); s = p.ask("wait") and p.look(); assert find(s, text="Printed in 2026") and not s.get("theirs"), s
 def test_marked_words_come_back_that_share_letters_with_the_paste(p): # needs android/practice/bin/practice.apk on the phone
     if WIRE: return
     draft = "Dear Ana,\nthanks for the beans.\n"; note = lambda s: [e for e in s["elements"] if e.get("edit")][-1]; p.ask("marks", key="0" * 32)

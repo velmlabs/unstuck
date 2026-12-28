@@ -30,9 +30,9 @@ class Driver:
         self.keep(l); return self.line(max(0, end - time.time()))
     def keep(self, l):
         """As plan6 does: what has to stay hidden is kept for the next driver."""
-        m = l["marks"]; new = {**self.marks["new"], **m["new"]}; self.marks = {"list": m["list"], "new": {e["mark"]: new[e["mark"]] for e in m["list"]}}
+        self.marks = l["marks"]
         if l.get("wait"): self.send(b'{"kept":true}\n')
-    marks = {"list": [], "new": {}}
+    marks = {"list": []}
     def send(self, b): self.p.stdin.write(b); self.p.stdin.flush()
     def ask(self, cmd, **k): self.send((json.dumps({"id": 7, "cmd": cmd, **k}) + "\n").encode()); r = self.line(); assert r["id"] == 7, r; return r
     def look(self, **k): return self.ask("look", **k)["screen"]
@@ -134,13 +134,16 @@ def test_a_new_driver_goes_on_hiding(_):
 def test_a_draft_is_put_back_as_it_was(d):
     draft = "Dear Ana,\nthanks for the beans.\n"; start(mode="draft", d=d); p = person("the PIN is 4711"); had = lambda: [e for e in events() if e["do"] == "draft"][-1]
     # A button puts it in, with the cursor in the box or not; ctrl+v puts it at the cursor, or in place of what is marked.
-    for how in ("Append", "Amid", "Tidy", "Elsewhere", "ctrl+v", "marked", "all", "Mix"):
+    for how in ("Append", "Amid", "Tidy", "Elsewhere", "ctrl+v", "marked", "all", "Mix", "Hand"):
         d.ask("forget"); d.on("tap", "Draft"); time.sleep(0.3)
         for k in {"ctrl+v": ["ctrl+home", "end"], "marked": ["ctrl+home", "ctrl+shift+right"], "all": ["ctrl+a"]}.get(how, []): d.act("keys", keys=k)
         r = d.act("keys", keys="ctrl+v") if how in ("ctrl+v", "marked", "all") else d.on("tap", how); s = r["screen"]; assert s["theirs"] and "4711" not in json.dumps(r), (how, r); time.sleep(0.3); h = had()
-        assert s.get("undone", False) is (how != "Mix"), (how, h, s); assert h["text"] == (draft if how != "Mix" else draft + "the PIN is 4711 and my own words"), (how, h)
+        assert s.get("undone", False) is (how not in ("Mix", "Hand")), (how, h, s); assert h["text"] == {"Mix": draft + "the PIN is 4711 and my own words", "Hand": draft.replace("beans.", "beans!")}.get(how, draft), (how, h)
         if how in ("Append", "Amid", "ctrl+v"): assert h["bold"] == "Ana", (how, h)
     p.kill(); d.ask("forget")
+def test_a_short_text_is_hidden_only_on_its_page(d):
+    start(mode="draft", d=d); p = person("2026"); d.ask("forget"); d.on("tap", "Draft"); time.sleep(0.3); r = d.on("tap", "Mix"); text = lambda x: json.dumps(x, ensure_ascii=False); assert r["screen"].get("theirs") and "2026" not in text(r), "hidden on its page"; d.ask("forget"); s = d.on("tap", "Visit")["screen"]; assert s["title"] == "News" and not s.get("theirs"), (s["title"], s.get("theirs"), [e.get("text") for e in s["elements"]][-13:])
+    assert find(s, "Printed in 2026") and "(hidden)" in [e.get("text") for e in s["elements"]] and text(s).count("2026") == 1, "another page says it, and the box still holds it"; p.kill(); start(d=d); d.ask("forget")
 def test_marked_words_come_back_that_share_letters_with_the_paste(d):
     draft = "Dear Ana,\nthanks for the beans.\n"; start(mode="draft", d=d); had = lambda: [e for e in events() if e["do"] == "draft"][-1]["text"]
     for how, text in (("Swap", "Aunt 4711"), ("Swap", "4711 for Lea"), ("Swap", "Aunt 4711 for Lea"), ("Neat", 'Ask "the door" 1234567'), ("marked", "Dial 4711"), ("all", "Dial 4711 for the beans.\n"), ("Blend", "Aunt 4711")):

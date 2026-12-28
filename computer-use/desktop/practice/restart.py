@@ -2,12 +2,12 @@
 """What the person copied and refused must not reach a model after a restart. The real `plan6 host` works with a model that is only pretended and notes down everything it is sent.
 desktop/practice/restart.py [part of a case's name]             on a desktop that nobody sees
 desktop/practice/restart.py --phone m16 [part of a case's name]  on a phone of our own, with android/practice/bin/practice.apk on it
-Build first: cargo build --release. PLAN6_BIN tries another plan6."""
+Build first: cargo build --release. PLAN6_BIN tries another plan6, and PLAN6_OLD is an older one whose stored hashes have to go."""
 import glob, http.server, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from bench import ROOT, BIN, Desk; from host import App
 PHONE = sys.argv.pop(2) if sys.argv[1:2] == ["--phone"] else None
 if PHONE: sys.argv.pop(1)
-PIN = "the PIN is 4711"; D = tempfile.mkdtemp(prefix="plan6-restart-"); asked = []; todo = []
+OLD = os.environ.get("PLAN6_OLD"); PIN = "the PIN is 4711"; D = tempfile.mkdtemp(prefix="plan6-restart-"); asked = []; todo = []
 class Model(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
@@ -36,22 +36,39 @@ def copy(t):
     p = subprocess.Popen([PY, "-c", "import gi,sys;gi.require_version('Gtk','3.0');from gi.repository import Gtk,Gdk;c=Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD);c.set_text(sys.argv[1],-1);print(flush=True);Gtk.main()", t], env=desk.env, stdout=subprocess.PIPE); p.stdout.readline(); copy.held = [p]; time.sleep(0.3)
 copy.held = []; PY = next(p for p in ["/usr/bin/python3", *sorted(glob.glob("/usr/bin/python3*[0-9]"))] if not subprocess.run([p, "-c", "import gi"], capture_output=True).returncode) if not PHONE else None
 def fresh():
+    shutil.rmtree(f"{D}/state", ignore_errors=True)
     if not PHONE: desk.fresh("draft"); return
     sh = lambda c: subprocess.run(["docker", "exec", PHONE, "/system/bin/sh", "-c", c], capture_output=True, text=True).stdout; f = "/data/data/plan6.practice/files"; u = sh("stat -c %u /data/data/plan6.practice").strip(); sh(f"mkdir -p {f}; echo '{{\"name\":\"event\",\"seed\":3}}' > {f}/scenario; chown -R {u}:{u} {f}"); ash("am force-stop plan6.practice; am start -W -n plan6.practice/.Main"); time.sleep(1.5)
-def engine(): h = App(f"{D}/plan6.toml", env); h.get(lambda m: m["t"] == "status" and m["state"] == "ready", 60); return h
+def engine(bin=None): h = App(f"{D}/plan6.toml", env, bin); h.get(lambda m: m["t"] == "status" and m["state"] == "ready", 60); return h
 def goal(h, steps, end=None, **k):
     todo[:] = [steps]; h.say("goal", goal="look after the note", **k)
     while True:
         m = h.get(lambda m: m["t"] in ("approve_request", "result", "needs_you", "error"), 90)
         if m["t"] == "result": return m
         assert m["t"] == "approve_request", m; h.say("approve", id=m["id"], decision="deny")
-def shown(h, steps=()): n = len(asked); goal(h, [*steps, {"do": "done", "text": "seen"}]); l = asked[n:]; h.say("quit"); h.p.wait(20); assert l, "no model was asked"; return sum("4711" in b for b in l), len(l), sum("(hidden)" in json.dumps(json.loads(b)["messages"][1:]) for b in l)
+def sip(b, k0, k1): # SipHash-2-4, as the drivers do it
+    M = 2**64 - 1; v = [k0 ^ 0x736f6d6570736575, k1 ^ 0x646f72616e646f6d, k0 ^ 0x6c7967656e657261, k1 ^ 0x7465646279746573]; r = lambda x, n: (x << n | x >> 64 - n) & M
+    def go(n):
+        for _ in range(n): v[0] = v[0] + v[1] & M; v[1] = r(v[1], 13) ^ v[0]; v[0] = r(v[0], 32); v[2] = v[2] + v[3] & M; v[3] = r(v[3], 16) ^ v[2]; v[0] = v[0] + v[3] & M; v[3] = r(v[3], 21) ^ v[0]; v[2] = v[2] + v[1] & M; v[1] = r(v[1], 17) ^ v[2]; v[2] = r(v[2], 32)
+    b += bytes(7 - len(b) % 8) + bytes([len(b) & 255])
+    for k in range(0, len(b), 8): m = int.from_bytes(b[k:k + 8], "little"); v[3] ^= m; go(2); v[0] ^= m
+    v[2] ^= 255; go(4); return v[0] ^ v[1] ^ v[2] ^ v[3]
+def attack():
+    """Somebody has the whole folder with the key and even guesses right: nothing there may tell them so."""
+    k = open(f"{D}/state/key").read().split()[0]; assert sip(bytes(range(15)), 0x0706050403020100, 0x0f0e0d0c0b0a0908) == 0xa129ca6149be45e5; h = lambda t: "%016x" % sip("".join(t).encode("utf-32-le"), int(k[:16], 16), int(k[16:], 16)); all = "".join(open(f).read() for f in glob.glob(f"{D}/state/*") if not f.endswith("/key")); low = PIN.lower()
+    for t in {PIN, low, low.replace(" ", ""), "4711"}:
+        for a in range(len(t)):
+            for b in range(a + 1, len(t) + 1):
+                for x in ("", "0", "1"): assert h(x + t[a:b]) not in all, f"{x}{t[a:b]!r} can be tried with what is stored"
+    assert len(all) < 20_000, len(all)
+def kept(): return [e for f in glob.glob(f"{D}/state/*.marks") for l in json.loads(open(f).read().splitlines()[-1]).values() for e in l]
+def shown(h, steps=()): n = len(asked); goal(h, [*steps, {"do": "done", "text": "seen"}]); l = asked[n:]; h.say("quit"); h.p.wait(20); attack(); assert l, "no model was asked"; return sum("4711" in b for b in l), len(l), sum("(hidden)" in json.dumps(json.loads(b)["messages"][1:]) for b in l)
 DOWN = [{"do": "scroll", "direction": "down"}] if PHONE else [{"do": "open", "app": "notes"}]
-def first(button, how, **k):
-    fresh(); copy(PIN); h = engine(); n = len(asked); r = goal(h, [*DOWN, {"do": "tap", "target": button}, {"do": "done", "text": "ok"}], **k); assert not any("4711" in b for b in asked[n:]), "before any restart"; print("     ", r.get("text", r))
+def first(button, how, old=None, **k):
+    fresh(); copy(PIN); h = engine(old); n = len(asked); r = goal(h, [*DOWN, {"do": "tap", "target": button}, {"do": "done", "text": "ok"}], **k); assert not any("4711" in b for b in asked[n:]), "before any restart"; print("     ", r.get("text", r))
     if how == "kill": h.p.kill(); [subprocess.run(["pkill", "-9", "-f", "plan6-desktop --quiet 0"]) if not PHONE else None]
     else: h.say("quit")
-    h.p.wait(20); return h
+    h.p.wait(20); old or attack(); return h
 def refused(): first("Mix", "quit"); return shown(engine())
 def refused_and_killed(): first("Mix", "kill"); return shown(engine())
 def refused_goal_of_an_agent(): first("Mix", "kill", **{"from": "agent-1"}); return shown(engine())
@@ -59,9 +76,19 @@ def late(): first("Later", "kill"); time.sleep(5); return shown(engine())
 def changed(): first("Mix", "kill"); copy("something else"); return shown(engine())
 def late_and_changed(): first("Later", "kill"); time.sleep(5); copy("something else"); return shown(engine())
 def twice(): first("Mix", "quit"); a = shown(engine()); return tuple(map(sum, zip(a, shown(engine()))))
+def list_lost(): # somebody deletes the list, or puts an empty one in its place
+    n = 0
+    for text in (None, "{}"):
+        first("Mix", "quit"); f = f"{D}/state/all.marks"; os.remove(f) if text is None else open(f, "w").write(text); h = App(f"{D}/plan6.toml", env); m = h.get(lambda m: m["t"] == "error" or m["t"] == "status" and m["state"] != "starting", 60); print("     ", json.dumps(m)[:200]); assert "stay hidden" in json.dumps(m), m; h.p.kill(); h.p.wait(20); n += 1
+    return 0, 0, n
+def upgraded(): # PLAN6_OLD: a plan6 of 539a0d6, with its driver beside it
+    if not OLD: return 0, 0, 1
+    first("Mix", "quit", old=OLD); copy("something else"); return shown(engine())
+def nothing_came(): # a tap that brings up nothing, a crash, and a look at the same page
+    fresh(); copy(PIN); h = engine(); goal(h, [*DOWN, {"do": "tap", "target": "Address" if PHONE else "Pinned"}, {"do": "done", "text": "ok"}]); h.p.kill(); h.p.wait(20); attack(); n = len(kept()); h = engine(); goal(h, [{"do": "done", "text": "seen"}]); time.sleep(12); m = kept(); h.say("quit"); h.p.wait(20); assert n and not m, (n, m); return 0, 1, 1
 bad = 0
 try:
-    for n, f in [(f.__name__, f) for f in (refused, refused_and_killed, refused_goal_of_an_agent, late, changed, late_and_changed, twice)]:
+    for n, f in [(f.__name__, f) for f in (refused, refused_and_killed, refused_goal_of_an_agent, late, changed, late_and_changed, twice, list_lost, upgraded, nothing_came)]:
         if len(sys.argv) > 1 and sys.argv[1] not in n: continue
         t = time.time()
         try: a, b, c = f(); ok = not a and c

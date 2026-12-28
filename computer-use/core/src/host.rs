@@ -241,7 +241,7 @@ impl Host<'_> {
         }
     }
     /// Unstuck may show it to an agent, so it gets one of our own sentences. The real one is in the log.
-    fn gone(&mut self, link: &Link, why: &str) { link.error("device", told::device(why)); self.write(); }
+    fn gone(&mut self, link: &Link, why: &str) { if why.contains(crate::marks::BROKEN) { eprintln!("plan6: {why}"); } link.error("device", told::device(why)); self.write(); }
     fn write(&mut self) { for e in told::real() { (self.log)(json!({"real_error": e})); } }
     fn failed(&mut self, link: &Link, why: &str) -> Result<(), String> { self.write(); link.error("models", why); link.finish(&json!({"t": "result", "ok": false, "confirmed": false, "cancelled": false, "text": plain(why), "seconds": 0, "dollars": 0})); Ok(()) }
 }

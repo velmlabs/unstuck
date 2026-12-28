@@ -66,8 +66,12 @@ class Notes(Gtk.Window):
                 def gone(_, i, j):
                     if j.get_offset() - i.get_offset() > 4: b.disconnect(h); at = i.get_offset(); GLib.idle_add(lambda: b.delete(b.get_iter_at_offset(at - 1), b.get_iter_at_offset(at)) and False)
                 h = b.connect("delete-range", gone); add(5)()
+            def hand(): # as a person who changes a sign while what came is taken out
+                def gone(_, i, j):
+                    if j.get_offset() - i.get_offset() > 4: b.disconnect(h); GLib.idle_add(lambda: (k := self.text().index("."), b.delete(b.get_iter_at_offset(k), b.get_iter_at_offset(k + 1)), b.insert(b.get_iter_at_offset(k), "!")) and False)
+                h = b.connect("delete-range", gone); add(5)()
             neat = lambda t: re.sub(r"\d{5,}", lambda n: f"{int(n[0]):,}", re.sub('"([^"]*)"', "“\\1”", t)) # as apps write it
-            row = Gtk.HBox(spacing=6); right.pack_start(row, False, False, 0); [button(n, f).set_focus_on_click(False) for n, f in (("Draft", draft), ("Append", add(-1)), ("Amid", add(14)), ("Mix", add(-1, " and my own words")), ("Later", lambda: GLib.timeout_add(4000, lambda: add(-1, " and my own words")() and False)), ("Swap", swap(str)), ("Neat", swap(neat)), ("Blend", swap(lambda t: t + " and my own words")), ("Tidy", tidy))]; button("Elsewhere", add(-1))
+            row = Gtk.HBox(spacing=6); right.pack_start(row, False, False, 0); [button(n, f).set_focus_on_click(False) for n, f in (("Draft", draft), ("Append", add(-1)), ("Amid", add(14)), ("Mix", add(-1, " and my own words")), ("Later", lambda: GLib.timeout_add(4000, lambda: add(-1, " and my own words")() and False)), ("Swap", swap(str)), ("Neat", swap(neat)), ("Blend", swap(lambda t: t + " and my own words")), ("Tidy", tidy), ("Hand", hand), ("Visit", lambda: (self.set_title("News"), GLib.timeout_add(150, lambda: self.status.set_text("Printed in 2026")))))]; button("Elsewhere", add(-1))
         self.new(); self.fill(); self.show_all(); event("start")
         if MODE == "popup": GLib.timeout_add(1500, self.popup)
         if MODE == "locked" and first(): self.lock()

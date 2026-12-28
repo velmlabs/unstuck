@@ -1,5 +1,5 @@
 //! Reads the front window, clicks and types. Knows no operating system: that is `Desk`.
-use crate::{desk::*, guard::{loose, Guard, Piece, HIDDEN, TITLE}, picture};
+use crate::{desk::*, guard::{Guard, Piece, HIDDEN, TITLE}, picture};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::{io::{BufRead, Write}, sync::{mpsc::{channel, Receiver, RecvTimeoutError}, Mutex}, thread::sleep, time::{Duration, Instant}};
@@ -12,6 +12,10 @@ const QUIET: Duration = Duration::from_millis(300);
 const STORED: Duration = Duration::from_secs(20);
 /// How long after an input of ours the system may still count it as new.
 const OURS: Duration = Duration::from_millis(150);
+/// They differ only in their spaces and line ends.
+fn spaced(a: &str, b: &str) -> bool { a.chars().filter(|c| !c.is_whitespace()).eq(b.chars().filter(|c| !c.is_whitespace())) }
+/// It is the old text with one piece missing.
+fn less(now: &str, old: &str) -> bool { let (a, b) = (even(old).0, even(now).0); let from = a.iter().zip(&b).take_while(|(x, y)| x == y).count(); let end = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count(); from + end >= b.len() }
 /// How high the title of a window is at most.
 const BAR: i32 = 60;
 /// One turn of the wheel for a scroll.
@@ -407,11 +411,11 @@ impl<D: Desk> Driver<'_, D> {
         let Some(put) = self.guard.put(&before, &now) else { return Ok(false) }; let still = |me: &mut Self, k: usize| me.desk.read(&old[k].0.handle).is_ok_and(|n| n == held[k]);
         // In a longer text only what was put in is taken out, where that works: bold words and pictures stay. Not where it took the place of other words, which would then be missing.
         for (k, (i, t)) in old.iter().enumerate() { let (from, n) = put[k]; if i.kind == "TextArea" && !t.is_empty() && now[k].len() == before[k].len() + n && self.desk.focused(&i.handle) && still(self, k) { self.cut(i, &held[k], t, at[k][from], at[k][from + n])?; } }
-        // Some apps take a space away with it. Undo would bring back what was put in, so the old text is written again.
-        let mut keys = false; for (i, t) in &old { if self.desk.read(&i.handle).is_ok_and(|n| !same(&n, t) && loose(&even(&n).0) == loose(&even(t).0)) { let _ = self.desk.write(&i.handle, t); keys = true; } }
+        // Some apps take a space away with it. Undo would bring back what was put in, so the old text is written again. Any other change, also of a sign or a capital, is from a person.
+        if self.touched() { return Ok(false); } let mut keys = false; for (i, t) in &old { if self.desk.read(&i.handle).is_ok_and(|n| !same(&n, t) && spaced(&n, t)) { let _ = self.desk.write(&i.handle, t); keys = true; } }
         if !keys && !back(self) && old.len() == 1 && self.desk.focused(&old[0].0.handle) { if !still(self, 0) { return Ok(false); } keys = true; self.keys(if self.desk.kind() == "macos" { "meta+z" } else { "ctrl+z" })?; for _ in 0..8 { sleep(Duration::from_millis(60)); if back(self) { break; } } }
-        // Undo can take more than it should, or nothing.
-        if !back(self) { for (k, (i, t)) in old.iter().enumerate() { if !keys && !still(self, k) && !self.desk.read(&i.handle).is_ok_and(|n| same(&n, t)) { return Ok(false); } let _ = self.desk.write(&i.handle, t); } for _ in 0..8 { if back(self) { break; } sleep(Duration::from_millis(60)); } }
+        // Undo can take more than it should, or nothing. A text with something new in it is from a person.
+        if !back(self) { if self.touched() { return Ok(false); } for (k, (i, t)) in old.iter().enumerate() { if !still(self, k) && !self.desk.read(&i.handle).is_ok_and(|n| same(&n, t) || keys && (spaced(&n, t) || less(&n, t))) { return Ok(false); } let _ = self.desk.write(&i.handle, t); } for _ in 0..8 { if back(self) { break; } sleep(Duration::from_millis(60)); } }
         let ok = back(self); self.settle(1500)?; let s = self.last.as_ref().unwrap();
         if !ok || s.title_hidden && s.title != was.title || s.items.iter().any(|i| i.hidden && !was.items.iter().any(|o| !o.hidden && (o.kind, &o.text, &o.label, &o.hint) == (i.kind, &i.text, &i.label, &i.hint))) { return Ok(false); } self.guard.undone(); self.look()?; Ok(true)
     }

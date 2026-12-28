@@ -28,6 +28,11 @@ final class Tools {
         more.addView(m.link("Tidy", () -> { note.addTextChangedListener(new android.text.TextWatcher() {
             int at = -1; public void beforeTextChanged(CharSequence t, int a, int b, int c) { } public void onTextChanged(CharSequence t, int a, int b, int c) { if (b > 4 && c == 0 && a > 0) at = a; }
             public void afterTextChanged(android.text.Editable e) { if (at > 0) { int k = at; at = -1; note.removeTextChangedListener(this); e.delete(k - 1, k); } }
+        }); note.getText().insert(5, copied()); }));
+        // As a person who changes a sign while what came is taken out.
+        more.addView(m.link("Hand", () -> { note.addTextChangedListener(new android.text.TextWatcher() {
+            boolean go; public void beforeTextChanged(CharSequence t, int a, int b, int c) { } public void onTextChanged(CharSequence t, int a, int b, int c) { go = b > 4 && c == 0; }
+            public void afterTextChanged(android.text.Editable e) { if (go) { note.removeTextChangedListener(this); int k = e.toString().indexOf('.'); e.replace(k, k + 1, "!"); } }
         }); note.getText().insert(5, copied()); })); m.show("event", s);
     }
     static final String DRAFT = "Dear Ana,\nthanks for the beans.\n";
