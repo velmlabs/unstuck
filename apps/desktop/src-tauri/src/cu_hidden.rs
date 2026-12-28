@@ -1,6 +1,8 @@
 //! Where the engines keep what they hide on a device: what was copied, not allowed, and put in by a step anyway. What is in
 //! the files is only the engine's business, and changes with it.
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", all(test, unix)))]
+use std::{thread::JoinHandle, time::Duration};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager, Runtime};
@@ -18,26 +20,33 @@ pub(crate) fn state_dir<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, Strin
 }
 
 /// Only for the owner from its first moment on, and not in the backups of macOS. Linux and Windows have no simple way to
-/// say that. An engine starts all the same: it says itself when it cannot use the folder.
+/// say that. An engine starts all the same, without waiting for the tool: it says itself when it cannot use the folder.
+/// Said again at every start, as it can have failed before, or the folder can be a new one.
 #[cfg(any(target_os = "macos", all(test, unix)))]
-fn leave_out_of_backups(state: &Path, tool: &Path) {
+fn leave_out_of_backups(state: &Path, tool: &Path, patience: Duration) -> JoinHandle<bool> {
     use std::os::unix::fs::DirBuilderExt;
-    if state.exists() {
-        return;
-    }
     let mut dir = std::fs::DirBuilder::new();
-    let made = dir.recursive(true).mode(0o700).create(state);
-    let mut leave_out = std::process::Command::new(tool);
-    let left_out = made.and_then(|()| leave_out.arg("addexclusion").arg(state).output());
-    if !left_out.is_ok_and(|told| told.status.success()) {
-        eprintln!("unstuck-desktop: what computer use hides could not be left out of backups");
-    }
+    let made = dir.recursive(true).mode(0o700).create(state).is_ok();
+    let (state, tool) = (state.to_path_buf(), tool.to_path_buf());
+    std::thread::spawn(move || {
+        let args = ["addexclusion", &state.to_string_lossy()];
+        let left_out =
+            made && crate::adb::ask(&tool, &args, patience, &|| true).is_some_and(|said| said.ok);
+        if !left_out {
+            eprintln!("unstuck-desktop: what computer use hides could not be left out of backups");
+        }
+        left_out
+    })
 }
 
 /// Before an engine starts.
 pub(crate) fn prepare(_state: &Path) {
     #[cfg(target_os = "macos")]
-    leave_out_of_backups(_state, Path::new("/usr/bin/tmutil"));
+    leave_out_of_backups(
+        _state,
+        Path::new("/usr/bin/tmutil"),
+        Duration::from_secs(10),
+    );
 }
 
 /// For the person: the folder and, if it is known, the file that is broken. The engine names it in `said`, a line from its
@@ -155,22 +164,50 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_new_folder_is_for_the_owner_only_and_left_out_of_backups_once() {
+    fn the_folder_is_for_the_owner_only_and_left_out_of_backups_as_soon_as_that_works() {
         use std::os::unix::fs::PermissionsExt;
         let folder = Folder::new("backups");
         let tool = folder.0.join("tool");
         let said = folder.0.join("said");
-        crate::test_app::script(&tool, &format!("echo \"$@\" >> '{}'", said.display()));
+        // It fails the first time.
+        crate::test_app::script(
+            &tool,
+            &format!(
+                "test -e '{0}'; ok=$?; echo \"$@\" >> '{0}'; exit $ok",
+                said.display()
+            ),
+        );
         let state = folder.0.join("data/state");
-        for _ in 0..2 {
-            leave_out_of_backups(&state, &tool);
-        }
+        let leave_out = |state: &Path, tool: &Path| {
+            let done = leave_out_of_backups(state, tool, Duration::from_secs(20));
+            done.join().unwrap()
+        };
+        assert!(!leave_out(&state, &tool));
+        assert!(leave_out(&state, &tool));
         let mode = std::fs::metadata(&state).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
-        let expected = format!("addexclusion {}\n", state.display());
+        let expected = format!("addexclusion {}\n", state.display()).repeat(2);
         assert_eq!(std::fs::read_to_string(&said).unwrap(), expected);
         // The engine is started all the same.
-        leave_out_of_backups(&folder.0.join("other"), &folder.0.join("missing"));
+        assert!(!leave_out(
+            &folder.0.join("other"),
+            &folder.0.join("missing")
+        ));
         assert!(folder.0.join("other").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_that_hangs_holds_up_nothing_and_is_ended() {
+        let folder = Folder::new("hangs");
+        let tool = folder.0.join("tool");
+        crate::test_app::script(&tool, "exec sleep 60");
+        let state = folder.0.join("state");
+        let start = std::time::Instant::now();
+        let hangs = leave_out_of_backups(&state, &tool, Duration::from_secs(3));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(state.is_dir(), "before the engine starts");
+        assert!(!hangs.join().unwrap());
+        assert!(start.elapsed() < Duration::from_secs(30));
     }
 }
