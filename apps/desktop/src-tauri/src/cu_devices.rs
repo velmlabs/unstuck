@@ -21,7 +21,7 @@ use crate::cu_link;
 use crate::cu_settings::{
     self, alone_in_background, change_in_app, data_dir, engine_dir, engine_media, find_file,
     installed_program, keep_aside, no_goal, not_restarted, or_put_back, restart_in_background,
-    text, write_copy_settings, write_engine_settings, CuSettings, CuSwitch, Target,
+    runs_dir, text, write_copy_settings, write_engine_settings, CuSettings, CuSwitch, Target,
     CONSENT_VERSION, MOST_MB, NO_PROGRAM,
 };
 use crate::cu_storage::{
@@ -486,7 +486,10 @@ fn phone_spawn(
         },
         &phone.storage.usable_media(places),
     )?;
-    spawn(phone, &file, "host", tools, path, keys(), &places.state)
+    Ok(CuSpawn {
+        runs: Some(runs_dir(&engine_dir(data_dir, &phone.settings.id))),
+        ..spawn(phone, &file, "host", tools, path, keys(), &places.state)?
+    })
 }
 
 /// Writes `copy.toml` and says how to copy the shared folder. `None` when nothing is shared. The error can hold a path, so
@@ -549,6 +552,7 @@ fn spawn(
         serial: Some(phone.serial.clone()),
         blocked: Vec::new,
         log: None,
+        runs: None,
         state: state.into(),
     })
 }
@@ -1606,6 +1610,7 @@ pub(crate) mod tests {
         assert_eq!(spawn.env[0].1, "sk-secret");
         assert_eq!(spawn.serial.as_deref(), Some("emulator-5554"));
         assert_eq!(spawn.state, folder.0.join("computer-use-state"));
+        assert_eq!(spawn.runs, Some(folder.of(&a).join("runs")));
         let path: Vec<_> = std::env::split_paths(&spawn.path.unwrap()).collect();
         assert_eq!(path, [folder.0.join("sdk"), "/usr/bin".into()]);
     }

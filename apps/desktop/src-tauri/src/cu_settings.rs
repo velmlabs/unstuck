@@ -245,7 +245,7 @@ pub(crate) fn engine_dir(data_dir: &Path, device: &str) -> PathBuf {
 }
 
 /// Where the engine keeps its logs and pictures of the screen.
-fn runs_dir(engine_dir: &Path) -> PathBuf {
+pub(crate) fn runs_dir(engine_dir: &Path) -> PathBuf {
     engine_dir.join("runs")
 }
 
@@ -556,6 +556,7 @@ fn change(
     no_goal(manager.goal_under_way())?;
     let program = program.ok_or(NO_PROGRAM)?;
     let file = write_plan6_toml(next, data_dir, std::env::consts::OS)?;
+    let runs = runs_dir(&engine_dir(data_dir, HERE));
     let spawn = CuSpawn {
         program,
         args: vec!["--config".into(), text(&file)?.into(), "host".into()],
@@ -563,7 +564,8 @@ fn change(
         path: None,
         serial: None,
         blocked: cu_blocked::here,
-        log: Some(runs_dir(&engine_dir(data_dir, HERE))),
+        log: Some(runs.clone()),
+        runs: Some(runs),
         state,
     };
     // Reading the keys can take a while.
@@ -1063,6 +1065,7 @@ pub(crate) mod tests {
             cu_blocked::here as fn() -> Vec<&'static str>
         ));
         assert_eq!(started.log, Some(runs_dir(&engine_dir(&folder.0, HERE))));
+        assert_eq!(started.runs, started.log);
         let mut read: toml::Table = std::fs::read_to_string(file).unwrap().parse().unwrap();
         nothing_is_kept(&mut read);
         assert_eq!(read["rules"]["notifications"].as_bool(), Some(false));

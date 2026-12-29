@@ -650,6 +650,7 @@ pub(crate) mod tests {
             serial: None,
             blocked: Vec::new,
             log: None,
+            runs: None,
             state: crate::test_app::state(),
         }
     }

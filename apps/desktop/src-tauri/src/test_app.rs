@@ -109,6 +109,7 @@ pub fn stand_in() -> CuSpawn {
         serial: None,
         blocked: Vec::new,
         log: None,
+        runs: None,
         state: state(),
     }
 }

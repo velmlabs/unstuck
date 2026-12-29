@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
@@ -71,6 +71,8 @@ pub struct CuSpawn {
     pub blocked: fn() -> Vec<&'static str>,
     /// The folder with the engine's log, for the person to look into when `blocked` knows nothing.
     pub log: Option<PathBuf>,
+    /// The folder where it puts its questions while they wait. `None` for a program that asks nothing.
+    pub runs: Option<PathBuf>,
     /// Where it keeps what it hides: `state_dir` in cu_hidden.rs. Not in `env`, whose values are taken out of errors.
     pub state: PathBuf,
 }
@@ -1230,8 +1232,31 @@ enum Output {
     Stderr(Vec<u8>),
 }
 
+/// The engine keeps a question in this file while it waits, with texts that can be private, and takes it away itself. One
+/// that was killed could not.
+fn delete_old_question(runs: &Path) {
+    // Held by an engine that still runs, such as one of an app that has crashed: its question can be open.
+    let lock = std::fs::File::open(runs.join("lock"));
+    let is_free = match &lock {
+        Ok(lock) => lock.try_lock().is_ok(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !is_free {
+        return;
+    }
+    match std::fs::remove_file(runs.join("ask.json")) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            eprintln!("unstuck-desktop: an old question of computer use was not deleted: {e}");
+        }
+        _ => {}
+    }
+}
+
 /// Starts the program and the threads at its pipes, each of which ends with its pipe.
 fn start_program(run: &Run, spawn: &CuSpawn) -> std::io::Result<Receiver<Output>> {
+    if let Some(runs) = &spawn.runs {
+        delete_old_question(runs);
+    }
     let mut command = spawn.command();
     command
         .stdin(Stdio::piped())
@@ -2012,6 +2037,56 @@ mod tests {
     }
 
     #[test]
+    fn a_question_that_a_killed_engine_left_is_deleted_before_the_next_one_starts() {
+        if !has_node() {
+            return;
+        }
+        let runs = crate::test_app::state().join("old-question");
+        let _ = std::fs::remove_dir_all(&runs);
+        // Nothing is there yet at the first start.
+        delete_old_question(&runs);
+        assert!(!runs.exists());
+        std::fs::create_dir_all(&runs).unwrap();
+        let question = runs.join("ask.json");
+        let others =
+            ["ask.jpg", "answer.json", "1.jsonl", "permits.json"].map(|name| runs.join(name));
+        for file in others.iter().chain([&question]) {
+            std::fs::write(file, "PIN 4711").unwrap();
+        }
+        // An engine that still runs holds this lock.
+        let engine = std::fs::File::create(runs.join("lock")).unwrap();
+        engine.lock().unwrap();
+        delete_old_question(&runs);
+        assert!(question.exists(), "its question is open");
+        drop(engine);
+
+        let look = format!("console.log(JSON.stringify({{ t: 'up', there: require('fs').existsSync({}) }})); setInterval(() => {{}}, 1000)", json!(question));
+        let spawn = CuSpawn {
+            args: vec!["-e".into(), look],
+            runs: Some(runs.clone()),
+            ..stand_in()
+        };
+        let (manager, (tx, events)) = (ComputerUseManager::new(), channel());
+        manager.start_with(
+            spawn,
+            |_| Duration::ZERO,
+            move |ev| {
+                let _ = tx.send(ev.clone());
+            },
+        );
+        let up = events.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(up["there"], false, "deleted before it starts");
+        manager.stop(Duration::from_millis(100));
+        assert!(others.iter().all(|file| file.exists()));
+        // The engine can open its lock afterwards.
+        std::fs::File::open(runs.join("lock"))
+            .unwrap()
+            .try_lock()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&runs);
+    }
+
+    #[test]
     fn the_live_picture_is_not_kept() {
         let reports = CuReports::default();
         reports.record(&status("ready"));
@@ -2230,6 +2305,7 @@ mod tests {
             serial: None,
             blocked: Vec::new,
             log: None,
+            runs: None,
             state: crate::test_app::state(),
         }
     }
@@ -2661,6 +2737,7 @@ mod tests {
                 serial: None,
                 blocked: Vec::new,
                 log: None,
+                runs: None,
                 state: crate::test_app::state(),
             },
             move |attempt| {
@@ -2725,6 +2802,7 @@ mod tests {
                 serial: None,
                 blocked: Vec::new,
                 log: None,
+                runs: None,
                 state: crate::test_app::state(),
             },
             move |attempt| {

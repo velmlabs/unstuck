@@ -125,6 +125,7 @@ impl Rig {
             serial: Some(self.serial.clone()),
             blocked: Vec::new,
             log: None,
+            runs: None,
             state: self.dir.join("state"),
         };
         let sides = Both {
