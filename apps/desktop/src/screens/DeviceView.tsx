@@ -650,7 +650,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
           </div>
         ) : null}
         {result ? <Result result={result} startedBy={resultStartedBy(state)} /> : null}
-        <Activity lines={activity} />
+        <Activity lines={activity} working={deviceLabel(enabled, state) === 'Working'} />
         {state.permits ? <Permits permits={state.permits} notRemoved={state.notRemoved} onRemove={(id) => void send(() => bridge.removePermit(id))} /> : null}
       </>
     );
@@ -737,14 +737,26 @@ function FirstRun({ disabled, onSwitchOn }: { disabled: boolean; onSwitchOn: () 
   );
 }
 
+/** The engine doesn't say that it waits for a message, which can take hours, only what it does before and after. */
+const QUIET_MS = 60_000;
+
 /** Stays at the newest line, unless the person scrolled up. */
-function Activity({ lines }: { lines: CuState['activity'] }) {
+function Activity({ lines, working }: { lines: CuState['activity']; working: boolean }) {
+  const [isQuiet, setIsQuiet] = useState(false);
+  useEffect(() => {
+    if (!working) return;
+    const timer = setTimeout(() => setIsQuiet(true), QUIET_MS);
+    return () => {
+      clearTimeout(timer);
+      setIsQuiet(false);
+    };
+  }, [lines, working]);
   const box = useRef<HTMLDivElement>(null);
   const atEnd = useRef(true);
   useEffect(() => {
     const el = box.current!;
     if (atEnd.current) el.scrollTop = el.scrollHeight;
-  }, [lines]);
+  }, [lines, isQuiet]);
 
   return (
     <div
@@ -766,6 +778,7 @@ function Activity({ lines }: { lines: CuState['activity'] }) {
           </li>
         ))}
       </ol>
+      {isQuiet ? <p className="muted">Nothing new for a while. The agent may be waiting, for example for an answer in a chat.</p> : null}
     </div>
   );
 }

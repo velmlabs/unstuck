@@ -3228,6 +3228,44 @@ const unhide = (id = 'a', texts = 'PIN 4711\n<b>Buy milk</b>', more: Partial<App
     ...more,
   });
 
+describe('A goal that waits', () => {
+  const MAYBE = 'Nothing new for a while. The agent may be waiting, for example for an answer in a chat.';
+  const said = (text: string): Plan6ToApp => ({ t: 'activity', at: Date.now(), text });
+
+  it('says so when nothing has come for a minute, until something comes', async () => {
+    vi.useFakeTimers();
+    const app = await openScreen();
+    await app.emit(status('agent', { goal: 'chat' }), said('Planned 1 step'));
+    await wait(59_000);
+    expect(container.textContent).not.toContain(MAYBE);
+    await wait(1000);
+    expect(container.textContent).toContain(MAYBE);
+    expect(button('Stop')).toBeDefined();
+    await app.emit(said('Planning again: Dewi did not answer within 10 minutes.'));
+    expect(container.textContent).not.toContain(MAYBE);
+    await wait(60_000);
+    expect(container.textContent).toContain(MAYBE);
+    await app.emit(result(), status('ready'));
+    expect(container.textContent).not.toContain(MAYBE);
+  });
+
+  it('does not say so while it is the person who is waited for', async () => {
+    vi.useFakeTimers();
+    const app = await openScreen();
+    await app.emit(status('needs_you', { goal: 'chat' }), said('Asks you: x'), unhide());
+    await wait(90_000);
+    expect(container.textContent).not.toContain(MAYBE);
+    await app.emit(closed('a'), status('agent', { goal: 'chat', paused: true }));
+    await wait(90_000);
+    expect(container.textContent).not.toContain(MAYBE);
+    await app.emit(status('agent', { goal: 'chat' }));
+    await wait(59_000);
+    expect(container.textContent).not.toContain(MAYBE);
+    await wait(1000);
+    expect(container.textContent).toContain(MAYBE);
+  });
+});
+
 describe('The question whether the agent may see hidden texts', () => {
   const ASKS = 'Unstuck asks you: may the agent see texts that are hidden now? The goal waits for your answer. Without one it goes on after 10 minutes, and they stay hidden.';
   const texts = () => container.querySelector('section[aria-label="Hidden from the agent now"] pre')!.textContent;
