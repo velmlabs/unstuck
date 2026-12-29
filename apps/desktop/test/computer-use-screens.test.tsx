@@ -500,7 +500,7 @@ describe('This computer on the Devices page', () => {
         'more than 10,000 letters',
         'On this computer, agents that you connected see them too',
         'until computer use starts again',
-        'That text box stays hidden, also after a yes',
+        'The place where it is stays hidden, also after a yes',
         'You can click Stop the whole time',
         'the whole page is grey for the agent',
         'for a message from anyone',
@@ -3338,8 +3338,8 @@ describe('The question whether the agent may see hidden texts', () => {
   });
 
   it.each([
-    [1, '1 text of more than 10,000 letters is not in the list. The text box where it is stays hidden, also after a yes, and you can be asked again.'],
-    [3, '3 texts of more than 10,000 letters are not in the list. The text boxes where they are stay hidden, also after a yes, and you can be asked again.'],
+    [1, '1 text of more than 10,000 letters is not in the list. The place where it is stays hidden, also after a yes, and you can be asked again.'],
+    [3, '3 texts of more than 10,000 letters are not in the list. The places where they are stay hidden, also after a yes, and you can be asked again.'],
   ])('says that %d too long for the list stay hidden', async (count, says) => {
     const left = `. Not in this list and still hidden: ${count} that are too long to show here`;
     const question = unhide('a', 'Not in this list and still hidden: 7 that are too long to show here');
@@ -3412,6 +3412,17 @@ describe('The question whether the agent may see hidden texts', () => {
     expect(container.querySelector('.cu-copied')!.classList).toContain('cu-copied-list');
   });
 
+  it.each([
+    [600, '10 minutes'],
+    [120, '2 minutes'],
+    [60, '1 minute'],
+    [20, '1 minute'],
+  ])('says on the page how long the goal waits: %d seconds', async (seconds, time) => {
+    const app = await openScreen();
+    await app.emit(status('needs_you', { goal: 'share' }), unhide('a', undefined, { seconds }));
+    expect(container.textContent).toContain(`Without one it goes on after ${time}, and they stay hidden.`);
+  });
+
   it('shows all that the engine says when it says it in another way', async () => {
     await open('cu-approve', { prompt: kept('here', unhide('a', '', { details: 'PIN 4711' })) });
     expect(texts()).toBe('PIN 4711');
@@ -3437,17 +3448,6 @@ describe('The question whether the agent may see hidden texts', () => {
   });
 
   it.each([
-  it.each([
-    [600, '10 minutes'],
-    [120, '2 minutes'],
-    [60, '1 minute'],
-    [20, '1 minute'],
-  ])('says on the page how long the goal waits: %d seconds', async (seconds, time) => {
-    const app = await openScreen();
-    await app.emit(status('needs_you', { goal: 'share' }), unhide('a', undefined, { seconds }));
-    expect(container.textContent).toContain(`Without one it goes on after ${time}, and they stay hidden.`);
-  });
-
     ['timed_out', 'Time is up.'],
     ['cancelled', 'The question was cancelled.'],
   ] as const)('can no longer be answered when it is %s', async (how, says) => {

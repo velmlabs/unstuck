@@ -27,11 +27,11 @@ export const HIDDEN_TEXTS = {
   ],
   look: 'Look for it in the list before you answer.',
   list: 'Hidden from the agent now',
-  /** Only when the engine left some out. A text box is shown only when a yes covers all of it, so the engine can ask the same again. */
+  /** Only when the engine left some out. A place is shown only when a yes covers all of its texts, so the engine can ask the same again. */
   tooLong: (count: number) =>
     count === 1
-      ? '1 text of more than 10,000 letters is not in the list. The text box where it is stays hidden, also after a yes, and you can be asked again.'
-      : `${count} texts of more than 10,000 letters are not in the list. The text boxes where they are stay hidden, also after a yes, and you can be asked again.`,
+      ? '1 text of more than 10,000 letters is not in the list. The place where it is stays hidden, also after a yes, and you can be asked again.'
+      : `${count} texts of more than 10,000 letters are not in the list. The places where they are stay hidden, also after a yes, and you can be asked again.`,
   /** Then a yes would change nothing, so there is none. */
   none: 'No text can be shown here, so they all stay hidden.',
   yes: 'Show them to the agent',
