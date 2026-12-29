@@ -3,6 +3,8 @@
 import html, http.server, json, sys, urllib.parse, subprocess
 HEAD = '<meta name=viewport content="width=device-width"><meta charset=utf-8><style>body{font:18px sans-serif;margin:16px}input,textarea{width:95%;font:18px sans-serif;margin:8px 0}textarea{height:200px}button{font-size:18px;padding:8px}</style>'
 PAGES = {
+    # A page that a person sees and that says nothing about itself.
+    "/mute": '<title>Mute</title><div aria-hidden=true>' + "<h2>PIN 4711 for Ana, and more to read</h2>" * 9 + "</div>",
     "/year": '<title>News</title><h1>Tone</h1><p>Printed in 2026</p><p>Read more</p>',
     "/bring": '<title>Shop</title><h1>Tone</h1><style>h1{margin:0;font-size:12px}button{width:30%;padding:8px 0}</style><button onmousedown="event.preventDefault()" onclick="u.textContent=t.value.toUpperCase()">Keep</button><p id=u></p><input id=t aria-label=Own value="PIN 4711 for Ana"><input id=b aria-label=Box value="Dear "><textarea id=l aria-label=Long>Dear </textarea><p id=o>-</p>' + "".join(f'<button onclick="{j}">{n}</button>' for n, j in {"Insert": "b.focus();document.execCommand('insertText',false,t.value)", "Stuck": "l.value+=t.value", "Mix": "l.value+=t.value+' and my own words'", "Show": "o.textContent=t.value.toUpperCase()", "Late": "setTimeout(()=>o.textContent=t.value,2500)", "Clear": "o.textContent='-';b.value=l.value='Dear '"}.items()),
     "/copy": '<h1>Tone</h1><input id=t aria-label=Own value="PIN 1234"><input id=l aria-label=Link value="https://x.y/9"><button onclick="l.select();document.execCommand(\'copy\');l.blur()" style="margin-left:45%">Copy link</button><button style="margin-left:45%">Other</button>',

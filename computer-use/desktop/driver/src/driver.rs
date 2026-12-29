@@ -212,8 +212,8 @@ impl<D: Desk> Driver<'_, D> {
             "marks" => match self.guard.load(text(q, "key")?, &q["marks"]) { Some(()) => { if self.guard.asks() { self.know(); } Ok(json!({"ok": true})) } None => no("bad_marks", "what was hidden before cannot be read") },
             "lend" => { let n = self.stamp(); if n.is_none() || n != q["number"].as_u64() { return no(NOT_OURS, "something else was copied meanwhile"); } self.know(); if self.stamp() != n { return no(NOT_OURS, "something else was copied meanwhile"); } self.guard.lend(); if let Some(l) = &mut self.last { l.title_hidden = false; for i in &mut l.items { i.hidden = false; } } Ok(json!({"ok": true})) }
             // For the owner only, in a question: what is hidden although nobody knows whether it is theirs. And what they said to it.
-            "unsure" => { self.look()?; Ok(json!({"texts": self.unsure(), "ids": hex(self.guard.doubt.0.iter().copied())})) }
-            "settle" => { let (Some(ids), Some(yes)) = (unhex(&q["ids"]), q["yes"].as_bool()) else { return no("bad_request", "settle needs `ids` and `yes`") }; self.guard.settle(&ids, yes); self.look()?; Ok(json!({"ok": true})) }
+            "unsure" => { self.look()?; let l = self.unsure(); let keys: Vec<_> = self.guard.keys(l.iter().copied()).into_iter().map(|k| hex([k])).collect(); Ok(json!({"texts": l, "keys": keys, "ids": hex(self.guard.doubt.0.iter().copied())})) }
+            "settle" => { let (Some(ids), Some(yes)) = (unhex(&q["ids"]), q["yes"].as_bool()) else { return no("bad_request", "settle needs `ids` and `yes`") }; let Some(texts) = unhex(&q["texts"]).or((!yes).then(Vec::new)) else { return no("bad_request", "a yes needs `texts`") }; self.guard.settle(&ids, yes, &texts); self.look()?; Ok(json!({"ok": true})) }
             "notices" => self.notices(q),
             "listen" => self.listen(q),
             "hand" => { self.film = None; self.hand(q)?; Ok(json!({"ok": true})) }

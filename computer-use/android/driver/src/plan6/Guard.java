@@ -181,6 +181,10 @@ final class Guard {
     void undone() { if (!seen.isEmpty()) seen.remove(seen.size() - 1); news = true; }
     /** Whether a step could still bring something up in the app in front. */
     boolean open() { boolean o = watch != null; for (Watch w : late) o |= w.app == here; return o; }
+    /** A page in front says nothing to us, so having looked at it tells nothing. */
+    boolean unread;
+    /** Whether the app in front may show it, seen or not: nobody saw that it is gone. */
+    boolean may() { if (open()) return true; for (Seen s : seen) if (s.app == here) return true; for (Left l : left) if (l.app == here) return true; return false; }
     /** A person uses the app in front through us, and what they put in is not hidden. */
     void free() { if (!open()) return; watch = null; late.removeIf(w -> w.app == here); news = true; }
     /** Before a step: from now on it must not come up. */
@@ -238,10 +242,20 @@ final class Guard {
     /** What the last look hid only by a guess and nobody was asked about yet: the elements, and which places those are. */
     Set<Integer> doubt = new TreeSet<>(); Set<Long> doubtful = new HashSet<>();
     private void guess(long id, boolean asked, Set<Integer> hit) { if (!asked && !hit.isEmpty()) { doubtful.add(id); doubt.addAll(hit); } }
-    /** They were asked about these places. After a yes nothing is hidden there any more, after a no all stays as it is and nobody asks again. */
-    void settle(Set<Long> ids, boolean yes) {
-        news = true; doubt = new TreeSet<>(); doubtful = new HashSet<>(); if (yes) { seen.removeIf(s -> s.mark == null && ids.contains(s.id)); left.removeIf(l -> ids.contains(l.id)); return; }
-        for (Seen s : seen) s.asked |= ids.contains(s.id); for (Left l : left) l.asked |= ids.contains(l.id);
+    /** The texts that they let the agent see, for each such place. */
+    private final Map<Long, Set<Long>> freed = new HashMap<>();
+    /** They were asked about these places. After a yes exactly the texts that they saw are no longer hidden there. That is not stored, because one of them can be what they copied. After a no all stays as it is and nobody asks again. */
+    void settle(Set<Long> ids, boolean yes, Set<Long> texts) {
+        doubt = new TreeSet<>(); doubtful = new HashSet<>(); if (yes) { for (long i : ids) freed.computeIfAbsent(i, k -> new HashSet<>()).addAll(texts); return; }
+        news = true; for (Seen s : seen) s.asked |= ids.contains(s.id); for (Left l : left) l.asked |= ids.contains(l.id);
+    }
+    /** What of this is still hidden when a guess is all there is: not an element of which they saw every text and said yes, and not such a box when it now holds just what the agent wrote itself. */
+    private Set<Integer> still(long id, Set<Integer> hit, List<Piece> now) {
+        Set<Long> f = freed.get(id); if (f == null) return hit; Set<Integer> out = new HashSet<>(); for (Piece p : now) if (hit.contains(p.of) && !p.text.isEmpty()) {
+            long box = hash("seen " + p.key), own = hash("own " + p.key + ' ' + p.text); if (f.contains(hash(p.text)) || p.edit && f.contains(own)) { if (p.edit) f.add(box); continue; }
+            int[] l = letters(p.text); boolean mine = false; for (int[] w : wrote) mine |= l.length > 0 && Arrays.equals(l, w); if (p.edit && mine && f.contains(box)) f.add(own); else out.add(p.of);
+        }
+        return out;
     }
     /** The elements that hold it now. */
     Set<Integer> look(List<Piece> now, String app) {
@@ -249,19 +263,19 @@ final class Guard {
         if (w != null) {
             Set<Integer> hit = come(w, now); boolean done = w.done();
             if (!hit.isEmpty()) { came = news = true; met.add(w.mark.whole); watch = null; late.removeIf(o -> o.mark.whole == w.mark.whole && (o.app == w.app || o.app == front)); seen.add(found(w, hit, now)); }
-            else if (done && w.app != here) { news = true; watch = null; later(w); } else { news |= done && !w.over; w.over |= done; }
+            else if (done && (w.app != here || unread)) { news = true; watch = null; later(w); } else { news |= done && !w.over; w.over |= done; }
         }
         List<Watch> open = late; late = new ArrayList<>(); for (Watch o : open) {
             boolean done = o.done(); if (o.app != here && done) { o.away = true; late.add(o); continue; }
             Set<Integer> hit = come(o, now); List<Long> boxes = new ArrayList<>(); for (Held h : o.boxes) boxes.add(h.key); if (!hit.isEmpty()) { news = true; seen.add(0, found(o, hit, now)); } else if (done && same(o.place, boxes, now)) news = true; else { o.away |= done; late.add(o); }
         }
         Set<Integer> out = new HashSet<>(), sure = new HashSet<>(); doubt = new TreeSet<>(); doubtful = new HashSet<>(); List<Left> before = left; left = new ArrayList<>(); for (Left l : before) {
-            if (l.app != here) { left.add(l); continue; } Set<Integer> hit = after(l, now); Set<Integer> copy = copied(l.length, l.bare, l.said, List.of(), now); boolean page = same(l.said, l.keys(), now); out.addAll(hit); out.addAll(copy); if (l.mark == null) { guess(l.id, l.asked, hit); guess(l.id, l.asked, copy); }
+            if (l.app != here) { left.add(l); continue; } Set<Integer> hit = after(l, now); Set<Integer> copy = copied(l.length, l.bare, l.said, List.of(), now); boolean page = same(l.said, l.keys(), now); Set<Integer> all = new HashSet<>(hit); all.addAll(copy); if (l.mark == null) { all = still(l.id, all, now); guess(l.id, l.asked, all); } out.addAll(all);
             if (page && !hit.isEmpty()) { news = true; seen.add(0, arrived(l, hit, now)); } else { boolean done = now() - l.at > LATE / 1000; if (done && hit.isEmpty() && copy.isEmpty() && (page || within(l, now))) news = true; else { l.away |= done; left.add(l); } }
         }
         // It is gone only when the box where it was no longer has it. Elsewhere it may just be out of sight.
         long t = now(); for (Iterator<Seen> i = seen.iterator(); i.hasNext(); ) {
-            Seen s = i.next(); if (s.old && s.app != here) continue; if (s.mark == null) learn(s, now); Set<Integer> hit = s.mark == null ? unread(s, now) : there(s, now); if (s.mark != null && s.app == here && !hit.isEmpty()) news |= moved(s, hit, now); out.addAll(hit); if (s.mark == null) guess(s.id, s.asked, hit); else sure.addAll(hit);
+            Seen s = i.next(); if (s.old && s.app != here) continue; if (s.mark == null) learn(s, now); Set<Integer> hit = s.mark == null ? unread(s, now) : there(s, now); if (s.mark != null && s.app == here && !hit.isEmpty()) news |= moved(s, hit, now); if (s.mark == null) { Set<Integer> l = still(s.id, hit, now); guess(s.id, s.asked, l); out.addAll(l); } else { sure.addAll(hit); out.addAll(hit); }
             if (!hit.isEmpty()) { if (t - s.at > 86_400 && sees(s, now)) { s.at = t; news = true; } } else if (s.app == here && !s.keys.isEmpty() && same(s.place, s.keys.keySet(), now)) { i.remove(); news = true; }
         }
         doubt.removeAll(sure); if (doubt.isEmpty()) doubtful.clear(); return out;

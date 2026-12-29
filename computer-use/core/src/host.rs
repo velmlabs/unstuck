@@ -187,7 +187,7 @@ impl Device for Seen<'_> {
     fn ours(&mut self, own: u64) -> Result<(), DeviceError> { self.inner.ours(own) }
     fn lend(&mut self, number: u64) -> Result<(), DeviceError> { self.inner.lend(number) }
     fn unsure(&mut self) -> Result<Unsure, DeviceError> { self.inner.unsure() }
-    fn settle(&mut self, ids: &str, yes: bool) -> Result<(), DeviceError> { self.inner.settle(ids, yes) }
+    fn settle(&mut self, ids: &str, yes: bool, texts: &str) -> Result<(), DeviceError> { self.inner.settle(ids, yes, texts) }
     fn forget_clip(&mut self) -> Result<(), DeviceError> { self.inner.forget_clip() }
     fn paste(&mut self, act: &Act, number: u64, exact: bool, clip: u64) -> Result<Acted, DeviceError> { self.inner.paste(act, number, exact, clip) }
     fn quick(&mut self) -> Result<Vec<Tile>, DeviceError> { self.show(); self.inner.quick() }

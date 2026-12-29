@@ -178,7 +178,7 @@ impl Device for Driver {
     fn ours(&mut self, own: u64) -> Result<(), DeviceError> { self.send(json!({"cmd": "clip", "own": own, "check": true})).map(|_| ()) }
     fn lend(&mut self, number: u64) -> Result<(), DeviceError> { self.send(json!({"cmd": "lend", "number": number})).map(|_| ()) }
     fn unsure(&mut self) -> Result<Unsure, DeviceError> { let r = self.send(json!({"cmd": "unsure"}))?; serde_json::from_value(r).map_err(|e| DeviceError::Lost(e.to_string())) }
-    fn settle(&mut self, ids: &str, yes: bool) -> Result<(), DeviceError> { self.send(json!({"cmd": "settle", "ids": ids, "yes": yes})).map(|_| ()) }
+    fn settle(&mut self, ids: &str, yes: bool, texts: &str) -> Result<(), DeviceError> { self.send(json!({"cmd": "settle", "ids": ids, "yes": yes, "texts": texts})).map(|_| ()) }
     fn forget_clip(&mut self) -> Result<(), DeviceError> { self.send(json!({"cmd": "forget"})).map(|_| ()) }
     fn apps(&mut self) -> Result<Vec<String>, DeviceError> { let r = self.send(json!({"cmd": "apps"}))?; Ok(serde_json::from_value(r["apps"].clone()).unwrap_or_default()) }
     fn unheard(&mut self) { if std::mem::take(&mut self.listens) { let _ = self.send(json!({"cmd": "notices", "stop": true})); } }
@@ -323,7 +323,7 @@ mod tests {
     #[test] fn without_a_number_nothing_that_was_copied_is_used() {
         let (mut d, rx) = fake(&[r#"{"id":1,"text":"SECRET"}"#, r#"{"id":2,"text":"SECRET","number":0}"#, r#"{"id":3,"ok":true}"#]);
         for own in [None, Some(5)] { match d.clip(own) { Err(DeviceError::Refused { code, why, .. }) => assert!(code == "no_clip" && !why.contains("SECRET")), r => panic!("{:?}", r.map(|c| c.number)) } } d.lend(5).unwrap(); let q: Value = rx.iter().nth(2).map(|l| serde_json::from_str(&l).unwrap()).unwrap(); assert_eq!((q["cmd"].as_str(), q["number"].as_u64()), (Some("lend"), Some(5)));
-        let (mut d, rx) = fake(&[r#"{"id":1,"screen":{"number":3,"unsure":true}}"#, r#"{"id":2,"texts":["a","b"],"ids":"00ff"}"#, r#"{"id":3,"ok":true}"#]); let s = d.wait(1).unwrap(); assert!(s.unsure && !serde_json::to_string(&s).unwrap().contains("unsure"), "nobody else hears of it"); let u = d.unsure().unwrap(); assert_eq!((u.texts.len(), &*u.ids), (2, "00ff")); d.settle(&u.ids, true).unwrap(); drop(d); let q: Value = serde_json::from_str(&rx.iter().nth(2).unwrap()).unwrap(); assert_eq!((&q["cmd"], &q["ids"], &q["yes"]), (&json!("settle"), &json!("00ff"), &json!(true)));
+        let (mut d, rx) = fake(&[r#"{"id":1,"screen":{"number":3,"unsure":true}}"#, r#"{"id":2,"texts":["a","b"],"keys":["01","02"],"ids":"00ff"}"#, r#"{"id":3,"ok":true}"#]); let s = d.wait(1).unwrap(); assert!(s.unsure && !serde_json::to_string(&s).unwrap().contains("unsure"), "nobody else hears of it"); let u = d.unsure().unwrap(); assert_eq!((u.texts.len(), &*u.keys[1], &*u.ids), (2, "02", "00ff")); d.settle(&u.ids, true, "02").unwrap(); drop(d); let q: Value = serde_json::from_str(&rx.iter().nth(2).unwrap()).unwrap(); assert_eq!((&q["cmd"], &q["ids"], &q["yes"], &q["texts"]), (&json!("settle"), &json!("00ff"), &json!(true), &json!("02")));
     }
     #[test] fn what_a_step_brought_up_is_heard_of() {
         let (mut d, _rx) = fake(&[r#"{"id":1,"changed":true,"same":true,"screen":{"number":3,"theirs":true,"undone":true,"lost":true}}"#, r#"{"id":2,"screen":{"number":3}}"#]);

@@ -93,8 +93,10 @@ pub struct Session {
     trail: HashMap<(String, String), usize>,
     /// The last step, until it was looked whether it brought something new, and whether it changed the screen.
     acted: Option<(String, bool)>,
-    /// They did not answer whether what is hidden by a guess may be shown.
-    unsettled: bool,
+    /// It waited for a message as long as it was meant to, and whether something came.
+    waited: Option<bool>,
+    /// How often they were asked whether what is hidden by a guess may be shown. As often as possible when they did not answer.
+    doubts: usize,
     /// It wanted to give up and was told to try another way.
     argued: bool,
     /// The owner answered a question; that can be a reason to give up.
@@ -213,6 +215,8 @@ impl News {
         self.last = now; self.open = (self.open || did.is_some()) && !new; new
     }
 }
+/// `wait` is over after some seconds.
+const LONGER: &str = " If this waits for a message, use `await` instead: it waits for minutes, in a chat or with the target \"anyone\" on the list of chats.";
 /// So often the same trouble may come up before the agent takes another way, asks for help or ends.
 const VAIN: usize = 4;
 impl Agent<'_> {
@@ -298,10 +302,13 @@ impl Agent<'_> {
         let mut known = self.memory.as_ref().map_or(String::new(), |m| m.known(goal, self.rules)); if !known.is_empty() { self.note(json!({"known": known.lines().collect::<Vec<_>>()})); }
         let mut stuck: HashMap<(String, String, String), usize> = HashMap::new(); let mut asked_help = false; let mut rescued = false;
         // The same on a page that changes by itself, such as one with a clock: how often each trouble came since something new was done.
-        let mut vain: HashMap<String, usize> = HashMap::new(); let mut trouble: Option<String> = None; let mut news = News::default(); let mut did: HashSet<String> = HashSet::new();
+        let mut vain: HashMap<String, usize> = HashMap::new(); let mut trouble: Option<String> = None; let mut news = News::default(); let mut did: HashSet<String> = HashSet::new(); let mut idle = false; // since the last plan it only waited for others
         loop {
             // It gets somewhere, also when each step is called the same, as on the pages of a book, or when it always comes back to the same list.
             let did_it = st.acted.take(); if news.look(&st.screen, did_it) { vain.clear(); stuck.clear(); st.trail.clear(); (rescued, asked_help) = (false, false); plans = 0; }
+            // To wait for others is no trouble, so that round does not count, and afterwards the same way can be gone again. A message is something new.
+            let waited = st.waited.take(); if waited.is_some() { trouble = None; st.trail.clear(); idle = true; }
+            if waited == Some(true) { vain.clear(); stuck.clear(); (rescued, asked_help) = (false, false); plans = 0; }
             self.keep(st); self.go_on()?; self.rolls(st);
             if self.guard(st)? { continue; }
             if self.rules.system(&st.screen.app) {
@@ -315,18 +322,18 @@ impl Agent<'_> {
             let spent = self.spent();
             if spent >= self.rules.max_dollars { return Err(format!("the spending limit is reached (${spent:.3})")); }
             if plan.is_empty() {
-                if plans == self.rules.max_plans { return Err(format!("it needed more than {plans} plans without anything new; last reason: {why}")); }
+                let idle = std::mem::take(&mut idle); if !idle && plans == self.rules.max_plans { return Err(format!("it needed more than {plans} plans without anything new; last reason: {why}")); }
                 let shot = self.see(st)?; if self.guard(st)? { continue; }
                 if std::mem::take(&mut st.moved) { why += MOVED; }
                 if !st.open.is_empty() { why += &format!("\nIMPORTANT: this was already done and may well have worked: {}. Never do it again; an error message does not prove that it failed. If the result is not visible here, leave this screen (close messages, go back) and look where it would appear, such as the feed, a list or the owner's own profile. If it is truly not there, use the app's own retry button if it shows one, otherwise `give_up`.", st.open.join("; ")); }
-                let n = stuck.entry((why.clone(), st.screen.app.clone(), st.screen.lines())).or_insert(0); *n += 1;
+                let n = if idle { &mut 0 } else { stuck.entry((why.clone(), st.screen.app.clone(), st.screen.lines())).or_insert(0) }; *n += 1;
                 let again = trouble.take().map_or(0, |t| { let n = vain.entry(t).or_insert(0); *n += 1; *n });
                 if *n == 3 || again == VAIN { // the same trouble on the same screen, or again and again without anything new: thinking again will not help
                     vain.clear(); if !std::mem::replace(&mut rescued, true) { let n = self.rescue(st)?; stuck.clear(); why = format!("This did not work three times: {why}\nSo {n}. Look at the screen and take another way than before: another element, a menu, a shortcut, the search, or another order of steps."); continue; }
                     if asked_help { return Err(format!("the agent is stuck: {why}")); }
                     asked_help = true; let ask = format!("the agent is stuck and needs help on the {}: {}", st.screen.kind.word(), short(&why)); self.hand_over(st, &ask)?; news.open = false; stuck.clear(); why = format!("The owner helped on the {}. Look at the screen again.", st.screen.kind.word()); continue;
                 }
-                plans += 1; let hidden = self.private(&st.screen); expected = self.rules.system(&st.screen.app); st.planned = st.screen.number;
+                plans += usize::from(!idle); let hidden = self.private(&st.screen); expected = self.rules.system(&st.screen.app); st.planned = st.screen.number;
                 let screen = if hidden { st.screen.hidden() } else { st.screen.clone() };
                 let shot = if hidden { None } else { shot }; st.shot_size = shot.as_ref().map(|s| s.size);
                 let places: Vec<(String, String)> = self.rules.send.iter().map(|(n, p)| (n.clone(), p.about.clone())).collect();
@@ -339,6 +346,7 @@ impl Agent<'_> {
                     }
                 };
                 self.note(json!({"plan": plan, "why": why})); first = true; st.seek = None; st.hunt = None; st.judging = why.contains(JUDGE); why = "The steps of the last plan were carried out, but it did not end with `done`. Plan everything that is still missing.".into();
+                if !plan.is_empty() && plan.iter().all(|s| s.what == Do::Wait) { why += LONGER; }
                 if plan.is_empty() { why = "The last plan had no steps.".into(); continue; }
             }
             steps += 1; if steps > self.rules.max_steps { return Err(format!("it took more than {} steps; `max_steps` in the settings allows more", self.rules.max_steps)); }
@@ -350,7 +358,7 @@ impl Agent<'_> {
             let text = format!("{:?}", step.what); let kind = step.what; st.trip.texts.extend([&step.text, &step.url].into_iter().filter(|t| !t.is_empty() && matches!(kind, Do::Type | Do::Share | Do::Link | Do::Record)).cloned()); st.more = plan.iter().any(|s| s.what == Do::Listen);
             let next = self.step(goal, step, first, st)?; let next = if st.screen.theirs { self.brought_up(st)? } else { next }; if first { first = false; st.judging = false; }
             match next {
-                Next::On(n) => { st.retries = 0; self.went(kind, &n, st); if let Some(knew) = st.let_go.take() { speak::sent_already(&mut plan, knew); }
+                Next::On(n) => { st.retries = 0; news.open |= kind == Do::Wait; self.went(kind, &n, st); if let Some(knew) = st.let_go.take() { speak::sent_already(&mut plan, knew); }
                 if !n.is_empty() { self.note(json!({"did": n})); if did.insert(n.clone()) { vain.clear(); } st.done.push(n); } }
                 Next::Again(s) => { st.retries += 1; if st.retries > 4 { plan.clear(); st.retries = 0; why = format!("The screen kept changing during the step {text}."); trouble = Some(why.clone()); } else { plan.push_front(s); } }
                 Next::Replan(w) => { self.note(json!({"replan": w})); known.clear(); /* it did not go as remembered, so only the screen counts now */ trouble = Some(w.chars().filter(|c| !c.is_numeric()).collect()); why = w; plan.clear(); st.retries = 0; }

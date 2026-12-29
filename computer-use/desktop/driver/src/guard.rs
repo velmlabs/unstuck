@@ -62,7 +62,7 @@ fn one(v: &Value) -> Option<u64> { match unhex(v)?[..] { [n] => Some(n), _ => No
 fn groups<const N: usize>(v: &Value) -> Option<Vec<[u64; N]>> { let l = unhex(v)?; if l.len() % N != 0 { return None; } l.chunks(N).map(|c| c.try_into().ok()).collect() }
 fn count(l: impl IntoIterator<Item = u64>) -> HashMap<u64, i32> { let mut m = HashMap::new(); for h in l { *m.entry(h).or_default() += 1; } m }
 #[derive(Default)]
-pub struct Guard { /** What the last look hid only by a guess and nobody was asked about yet: which places those are, and the elements. */ pub doubt: (Vec<u64>, HashSet<usize>), salt: Key, ids: RandomState, made: u64, /** Something changed that the next driver has to know. */ pub news: bool, /** Steps before this goal. What they bring up is hidden, but is not this goal's doing. */ late: Vec<Watch>, /** The same of the driver before. */ left: Vec<Left>, /** The app that was in front last. */ here: u64, /** What they copied last, and the number of that copy. */ theirs: Option<(Option<u64>, Option<Rc<Mark>>)>, /** What the system calls that copy, also for the next driver. It says nothing about the text. */ copy: Option<u64>, /** Those that are as long as something a driver before this one hid, so they may be it. */ alike: Vec<Rc<Mark>>, /** Every text of theirs so far, and how long it is. */ past: HashMap<u64, usize>, /** Those that came up once, so that they were asked. */ met: HashSet<u64>, /** What the agent typed itself. */ wrote: Vec<Vec<char>>, /** The last step, and what must not come up now. */ watch: Option<Watch>, seen: Vec<Seen>, /** They said yes to this one. */ lent: Option<u64>, yes: Option<Rc<Mark>>, /** A step brought it up, and nobody has dealt with that yet. */ pub came: bool }
+pub struct Guard { /** What the last look hid only by a guess and nobody was asked about yet: which places those are, and the elements. */ pub doubt: (Vec<u64>, HashSet<usize>), /** The texts that they let the agent see, for each such place. */ freed: HashMap<u64, HashSet<u64>>, salt: Key, ids: RandomState, made: u64, /** Something changed that the next driver has to know. */ pub news: bool, /** Steps before this goal. What they bring up is hidden, but is not this goal's doing. */ late: Vec<Watch>, /** The same of the driver before. */ left: Vec<Left>, /** The app that was in front last. */ here: u64, /** What they copied last, and the number of that copy. */ theirs: Option<(Option<u64>, Option<Rc<Mark>>)>, /** What the system calls that copy, also for the next driver. It says nothing about the text. */ copy: Option<u64>, /** Those that are as long as something a driver before this one hid, so they may be it. */ alike: Vec<Rc<Mark>>, /** Every text of theirs so far, and how long it is. */ past: HashMap<u64, usize>, /** Those that came up once, so that they were asked. */ met: HashSet<u64>, /** What the agent typed itself. */ wrote: Vec<Vec<char>>, /** The last step, and what must not come up now. */ watch: Option<Watch>, seen: Vec<Seen>, /** They said yes to this one. */ lent: Option<u64>, yes: Option<Rc<Mark>>, /** A step brought it up, and nobody has dealt with that yet. */ pub came: bool }
 
 /// Only letters and digits, so that another way of writing it makes no difference.
 fn letters(t: &str) -> Vec<char> { t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() }
@@ -195,8 +195,19 @@ impl Guard {
     pub fn open(&self) -> bool { self.watch.is_some() || self.late.iter().any(|w| w.app == self.here) }
     /// A person uses the app in front through us, and what they put in is not hidden.
     pub fn free(&mut self) { if !self.open() { return; } self.watch = None; let here = self.here; self.late.retain(|w| w.app != here); self.news = true; }
-    /// They were asked about these places. After a yes nothing is hidden there any more, after a no all stays as it is and nobody asks again.
-    pub fn settle(&mut self, ids: &[u64], yes: bool) { self.news = true; self.doubt = Default::default(); if yes { self.seen.retain(|s| s.mark.is_some() || !ids.contains(&s.id)); self.left.retain(|l| !ids.contains(&l.id)); } else { for s in self.seen.iter_mut().filter(|s| ids.contains(&s.id)) { s.asked = true; } for l in self.left.iter_mut().filter(|l| ids.contains(&l.id)) { l.asked = true; } } }
+    /// To say which texts they saw.
+    pub fn keys<'a>(&self, l: impl IntoIterator<Item = &'a str>) -> Vec<u64> { l.into_iter().map(|t| self.t(t)).collect() }
+    /// They were asked about these places. After a yes exactly the texts that they saw are no longer hidden there. That is not stored, because one of them can be what they copied. After a no all stays as it is and nobody asks again.
+    pub fn settle(&mut self, ids: &[u64], yes: bool, texts: &[u64]) { self.doubt = Default::default(); if yes { for i in ids { self.freed.entry(*i).or_default().extend(texts); } return; } self.news = true; for s in self.seen.iter_mut().filter(|s| ids.contains(&s.id)) { s.asked = true; } for l in self.left.iter_mut().filter(|l| ids.contains(&l.id)) { l.asked = true; } }
+    /// What of this is still hidden when a guess is all there is: not an element of which they saw every text and said yes, and not such a box when it now holds just what the agent wrote itself.
+    fn still(&mut self, id: u64, hit: &HashSet<usize>, now: &[Piece]) -> HashSet<usize> {
+        let Some(mut f) = self.freed.remove(&id) else { return hit.clone() }; let mut out = HashSet::new();
+        for p in now.iter().filter(|p| hit.contains(&p.of) && !p.text.is_empty()) {
+            let (text, seen, own) = (self.t(&p.text), self.t(&format!("seen {}", p.key)), self.t(&format!("own {} {}", p.key, p.text))); if f.contains(&text) || p.edit && f.contains(&own) { if p.edit { f.insert(seen); } continue; }
+            let l = letters(&p.text); if p.edit && f.contains(&seen) && !l.is_empty() && self.wrote.contains(&l) { f.insert(own); } else { out.insert(p.of); }
+        }
+        self.freed.insert(id, f); out
+    }
     /// The elements that hold it now. The second is true when it has just come up.
     pub fn look(&mut self, now: &[Piece], app: &str) -> (HashSet<usize>, bool) {
         let mut new = false; let here = self.t(app); self.here = here;
@@ -210,14 +221,14 @@ impl Guard {
             let hit = self.come(&w, now); if !hit.is_empty() { self.news = true; let s = self.found(w, &hit, now); self.seen.insert(0, s); } else if done && self.same(&w.place, w.boxes.iter().map(|b| b.key), now) { self.news = true; } else { w.away |= done; self.late.push(w); }
         }
         let (mut out, mut sure) = (HashSet::new(), HashSet::<usize>::new()); let mut doubt: (Vec<u64>, HashSet<usize>) = Default::default(); let mut guess = |id: u64, asked: bool, hit: &HashSet<usize>| if !asked && !hit.is_empty() { if !doubt.0.contains(&id) { doubt.0.push(id); } doubt.1.extend(hit); }; for mut l in std::mem::take(&mut self.left) {
-            if l.app != here { self.left.push(l); continue; } let hit = self.after(&l, now); let page = self.same(&l.said, l.boxes.iter().map(|b| b[0]), now); let copy = self.copied(l.long, l.bare, &l.said, &[], now); out.extend(hit.iter().chain(&copy)); if l.mark.is_none() { guess(l.id, l.asked, &hit.union(&copy).copied().collect()); }
+            if l.app != here { self.left.push(l); continue; } let hit = self.after(&l, now); let page = self.same(&l.said, l.boxes.iter().map(|b| b[0]), now); let copy = self.copied(l.long, l.bare, &l.said, &[], now); let mut all: HashSet<usize> = hit.union(&copy).copied().collect(); if l.mark.is_none() { all = self.still(l.id, &all, now); guess(l.id, l.asked, &all); } out.extend(all);
             if page && !hit.is_empty() { self.news = true; let s = self.arrived(l, &hit, now); self.seen.insert(0, s); } else { let done = self::now().saturating_sub(l.at) > LATE.as_secs(); if done && hit.is_empty() && copy.is_empty() && (page || self.within(&l, now)) { self.news = true; } else { l.away |= done; self.left.push(l); } }
         }
         // It is gone only when the box where it was no longer has it. Elsewhere it may just be out of sight.
         let mut seen = std::mem::take(&mut self.seen); let had = seen.len(); let mut again = false; let t = self::now();
         seen.retain_mut(|s| {
-            if s.old && s.app != here { return true; } if s.mark.is_none() { self.learn(s, now); } let hit = match s.mark.clone() { Some(m) => { let hit = self.there(s, &m, now); if s.app == here && !hit.is_empty() { again |= self.moved(s, &m, &hit, now); } hit } None => { let hit = self.unread(s, now); guess(s.id, s.asked, &hit); hit } }; if s.mark.is_some() { sure.extend(&hit); }
-            if !hit.is_empty() && t.saturating_sub(s.at) > 86_400 && self.sees(s, now) { s.at = t; again = true; } let keep = !hit.is_empty() || s.app != here || s.keys.is_empty() || !self.same(&s.place, s.keys.keys().copied(), now); out.extend(hit); keep
+            if s.old && s.app != here { return true; } if s.mark.is_none() { self.learn(s, now); } let hit = match s.mark.clone() { Some(m) => { let hit = self.there(s, &m, now); if s.app == here && !hit.is_empty() { again |= self.moved(s, &m, &hit, now); } hit } None => self.unread(s, now) }; if s.mark.is_some() { sure.extend(&hit); out.extend(&hit); } else { let l = self.still(s.id, &hit, now); guess(s.id, s.asked, &l); out.extend(l); }
+            if !hit.is_empty() && t.saturating_sub(s.at) > 86_400 && self.sees(s, now) { s.at = t; again = true; } let keep = !hit.is_empty() || s.app != here || s.keys.is_empty() || !self.same(&s.place, s.keys.keys().copied(), now); keep
         });
         self.news |= new || again || seen.len() != had; self.seen = seen; doubt.1.retain(|k| !sure.contains(k)); if doubt.1.is_empty() { doubt.0.clear(); } self.doubt = doubt; (out, new)
     }
@@ -546,13 +557,35 @@ mod tests {
             let at = |step: bool, now: &str| { let mut g = first(); g.theirs(Some(1), Some(t)); g.before(screen(&with(&[">"])), "a"); if step { hidden(&mut g, &with(&[now]), "a"); } let mut g = restart(g, &mut Value::Null); g.theirs(Some(2), Some("quite another thing")); g };
             for (step, came, now, hit) in [(true, t.to_string(), with(&[">", other, t]), vec![5, 6]), (true, format!(">{t}"), with(&[">own words"]), vec![4]), (false, String::new(), with(&[">", other]), vec![5])] {
                 let mut g = at(step, &came); let h = hidden(&mut g, &now, "a"); assert_eq!((&h, ask(&g)), (&hit, (1, hit.clone())), "{t} {now:?}"); assert!(hidden(&mut g, &now, "b").is_empty()); assert_eq!(ask(&g), (0, vec![]), "nothing is hidden in another app");
-                hidden(&mut g, &now, "a"); let ids = g.doubt.0.clone(); g.settle(&ids, false); assert!(g.news); for _ in 0..3 { assert_eq!(hidden(&mut g, &now, "a"), hit, "{t}: a no"); assert_eq!(ask(&g), (0, vec![]), "{t}: they said it already"); g = restart(g, &mut Value::Null); g.theirs(Some(3), Some("and one more")); }
-                let mut g = at(step, &came); hidden(&mut g, &now, "a"); let ids = g.doubt.0.clone(); g.settle(&[7], true); assert_eq!(hidden(&mut g, &now, "a"), hit, "another one"); g.settle(&ids, true); assert!(hidden(&mut g, &now, "a").is_empty(), "{t}: a yes"); assert_eq!((ask(&g), g.save()["list"].clone()), ((0, vec![]), json!([])));
+                hidden(&mut g, &now, "a"); let ids = g.doubt.0.clone(); g.settle(&ids, false, &[]); assert!(g.news); for _ in 0..3 { assert_eq!(hidden(&mut g, &now, "a"), hit, "{t}: a no"); assert_eq!(ask(&g), (0, vec![]), "{t}: they said it already"); g = restart(g, &mut Value::Null); g.theirs(Some(3), Some("and one more")); }
+                let mut g = at(step, &came); hidden(&mut g, &now, "a"); let ids = g.doubt.0.clone(); let all = g.keys(now.iter().map(|t| t.trim_start_matches('>'))); g.settle(&[7], true, &all); assert_eq!(hidden(&mut g, &now, "a"), hit, "another one"); g.settle(&ids, true, &all); assert!(hidden(&mut g, &now, "a").is_empty(), "{t}: a yes"); assert_eq!(ask(&g), (0, vec![]));
             }
             // What is known is not asked about, and stays hidden after a yes to the rest.
             let mut g = at(true, t); g.theirs(Some(3), Some(t)); g.named(None); let mut k = first(); k.theirs(Some(1), Some(t)); k.before(screen(&PAGE), "a"); hidden(&mut k, &with(&[t]), "a"); assert_eq!((hidden(&mut k, &with(&[t]), "a"), ask(&k)), (vec![4], (0, vec![])));
-            k.seen.append(&mut g.seen); assert_eq!(hidden(&mut k, &with(&[other, t]), "a"), [4, 5]); assert_eq!(ask(&k), (1, vec![4])); let ids = k.doubt.0.clone(); k.settle(&ids, true); assert_eq!(hidden(&mut k, &with(&[other, t]), "a"), [5]);
+            k.seen.append(&mut g.seen); assert_eq!(hidden(&mut k, &with(&[other, t]), "a"), [4, 5]); assert_eq!(ask(&k), (1, vec![4])); let ids = k.doubt.0.clone(); let all = k.keys([other, t]); k.settle(&ids, true, &all); assert_eq!(hidden(&mut k, &with(&[other, t]), "a"), [5]);
         }
+    }
+    /// They saw a list and said yes to that. What comes up in the same place later was not in it.
+    #[test] fn a_yes_frees_only_the_texts_that_were_shown() {
+        const PAGE: [&str; 4] = ["Ana", "Send", "Back", "Call"]; fn with<'a>(x: &[&'a str]) -> Vec<&'a str> { [&PAGE[..], x].concat() }
+        for (t, one, two) in [("hunter2secret", "0123456789abc", "0123456789abd"), ("blue door over", "harmless text", "harmless next")] {
+            let at = |step: bool, now: &str| { let mut g = first(); g.theirs(Some(1), Some(t)); g.before(screen(&with(&[">"])), "a"); if step { hidden(&mut g, &with(&[now]), "a"); } let mut g = restart(g, &mut Value::Null); g.theirs(Some(2), Some("quite another thing")); g };
+            for (step, came, now, next, k) in [(true, t.to_string(), with(&[">", one]), with(&[">", one, two]), 6), (true, format!(">{t}"), with(&[">own words"]), with(&[">own words and more"]), 4), (false, String::new(), with(&[">", one]), with(&[">", two]), 5)] {
+                let mut g = at(step, &came); assert!(!hidden(&mut g, &now, "a").is_empty()); let shown = g.keys([now[now.len() - 1].trim_start_matches('>')]); let ids = g.doubt.0.clone(); g.settle(&ids, true, &shown);
+                for _ in 0..3 { assert!(hidden(&mut g, &now, "a").is_empty(), "{t}: a yes"); assert_eq!(hidden(&mut g, &next, "a"), [k], "{t}: that was not in the list"); assert_eq!((g.doubt.0.len(), g.doubt.1.contains(&k)), (1, true), "they are asked about it"); g.over(); }
+                // Nothing that depends on a text is stored, so the next driver asks again.
+                let v = g.save(); assert!(!v.to_string().contains(&hex(shown).as_str().unwrap().to_string()), "{v}"); let mut g = restart(g, &mut Value::Null); g.theirs(Some(3), Some("and one more")); assert!(!hidden(&mut g, &now, "a").is_empty(), "after a restart"); assert_eq!(g.doubt.0.len(), 1);
+            }
+            // Not when only its text was in the list and its label was not.
+            let mut g = at(true, t); let mut l = screen(&with(&[">", one])); l.push(Piece { of: 5, text: "a label".into(), ..Default::default() }); assert!(g.look(&l, "a").0.contains(&5)); let (ids, shown) = (g.doubt.0.clone(), g.keys([one])); g.settle(&ids, true, &shown); assert!(g.look(&l, "a").0.contains(&5)); let shown = g.keys(["a label"]); g.settle(&ids, true, &shown); assert!(g.look(&l, "a").0.is_empty(), "both were shown, one after the other");
+        }
+    }
+    /// The agent knows what it wrote itself into a box that it was allowed to see. Anywhere else that would tell whether a text that it tried is the hidden one.
+    #[test] fn after_a_yes_the_box_can_be_used() {
+        let t = "hunter2secret"; let mut g = first(); g.theirs(Some(1), Some(t)); g.before(screen(&["Ana", ">"]), "a"); hidden(&mut g, &["Ana", &format!(">{t}")], "a"); let mut g = restart(g, &mut Value::Null); g.theirs(Some(2), Some("quite another thing"));
+        g.wrote("my new words 1"); assert_eq!(hidden(&mut g, &["Ana", ">my new words 1"], "a"), [1], "not without a yes"); hidden(&mut g, &["Ana", ">old words"], "a"); let (ids, k) = (g.doubt.0.clone(), g.keys(["old words"])); g.settle(&ids, true, &k); assert!(hidden(&mut g, &["Ana", ">old words"], "a").is_empty());
+        assert!(hidden(&mut g, &["Ana", ">my new words 1"], "a").is_empty()); assert_eq!(hidden(&mut g, &["Ana", ">my new words 12"], "a"), [1], "that is more than it wrote"); assert_eq!(hidden(&mut g, &["Ana", ">my new words 1", "my new words 1"], "a"), [0usize; 0]); g.over(); assert!(hidden(&mut g, &["Ana", ">my new words 1"], "a").is_empty(), "the next goal");
+        let mut g = restart(g, &mut Value::Null); g.theirs(Some(2), Some("quite another thing")); hidden(&mut g, &["Ana", ">old words"], "a"); let ids = g.doubt.0.clone(); g.wrote("other box"); let mut l = screen(&["Ana", ">old words"]); g.settle(&ids, true, &k); assert!(g.look(&l, "a").0.is_empty()); l[1].key = "renamed".into(); l[1].text = "0other boxother".into(); g.wrote("0other boxother"); assert_eq!(g.look(&l, "a").0.len(), 1, "another box");
     }
     /// The step was made, then came the break, and only then the text.
     #[test] fn a_text_that_comes_outside_of_the_boxes_after_a_break_is_hidden() {

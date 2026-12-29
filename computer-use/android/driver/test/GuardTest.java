@@ -34,11 +34,28 @@ public final class GuardTest {
         for (String[] w : new String[][]{{"hunter2secret", "0123456789abc"}, {"blue door over", "harmless text"}}) { String t = w[0], other = w[1];
             Object[][] all = {{t, with(">", other, t), Set.of(5, 6)}, {">" + t, with(">own words"), Set.of(4)}, {null, with(">", other), Set.of(5)}}; for (Object[] c : all) {
                 List<Guard.Piece> now = screen((String[]) c[1]); Guard g = at(t, (String) c[0]); is(g.look(now, "a"), c[2], t); is(g.doubt, c[2], "a guess"); is(g.doubtful.size(), 1, "one place"); is(g.look(now, "b"), NONE, "another app"); is(g.doubt, NONE, "nothing is hidden there");
-                g.look(now, "a"); g.settle(new HashSet<>(g.doubtful), false); is(g.news, true, "to be stored"); for (int n = 0; n < 3; n++) { is(g.look(now, "a"), c[2], "a no"); is(g.doubt, NONE, "they said it already"); g = restart(g); g.theirs(3, "and one more"); }
-                g = at(t, (String) c[0]); g.look(now, "a"); Set<Long> ids = new HashSet<>(g.doubtful); g.settle(Set.of(7L), true); is(g.look(now, "a"), c[2], "another one"); g.settle(ids, true); is(g.look(now, "a"), NONE, "a yes"); is(g.doubt, NONE, "nothing left to ask"); is(kept(g), 0, "forgotten");
+                g.look(now, "a"); g.settle(new HashSet<>(g.doubtful), false, Set.of()); is(g.news, true, "to be stored"); for (int n = 0; n < 3; n++) { is(g.look(now, "a"), c[2], "a no"); is(g.doubt, NONE, "they said it already"); g = restart(g); g.theirs(3, "and one more"); }
+                g = at(t, (String) c[0]); g.look(now, "a"); Set<Long> ids = new HashSet<>(g.doubtful), said = new HashSet<>(); for (Guard.Piece p : now) said.add(g.hash(p.text)); g.settle(Set.of(7L), true, said); is(g.look(now, "a"), c[2], "another one"); g.settle(ids, true, said); is(g.look(now, "a"), NONE, "a yes"); is(g.doubt, NONE, "nothing left to ask");
             }
             Guard k = first(t); k.before(screen(with()), "a"); k.look(screen(with(t)), "a"); is(k.look(screen(with(t)), "a"), Set.of(4), "known"); is(k.doubt, NONE, "what is known is not asked about");
         }
+    }
+    /** They saw a list and said yes to that. What comes up in the same place later was not in it. */
+    static void onlyShown() throws JSONException {
+        for (String[] w : new String[][]{{"hunter2secret", "0123456789abc", "0123456789abd"}, {"blue door over", "harmless text", "harmless next"}}) { String t = w[0], one = w[1], two = w[2];
+            Object[][] all = {{t, with(">", one), with(">", one, two), 6}, {">" + t, with(">own words"), with(">own words and more"), 4}, {null, with(">", one), with(">", two), 5}}; for (Object[] c : all) {
+                List<Guard.Piece> now = screen((String[]) c[1]), next = screen((String[]) c[2]); Guard g = at(t, (String) c[0]); is(g.look(now, "a").isEmpty(), false, "hidden"); long shown = g.hash(now.get(now.size() - 1).text); g.settle(new HashSet<>(g.doubtful), true, Set.of(shown));
+                for (int n = 0; n < 3; n++) { is(g.look(now, "a"), NONE, "a yes"); is(g.look(next, "a"), Set.of((Integer) c[3]), "that was not in the list"); is(g.doubt.contains((Integer) c[3]) && g.doubtful.size() == 1, true, "they are asked about it"); g.over(); }
+                is(g.save().toString().contains(Guard.hex(List.of(shown))), false, "nothing that depends on a text is stored"); g = restart(g); g.theirs(3, "and one more"); is(g.look(now, "a").isEmpty(), false, "after a restart"); is(g.doubtful.size(), 1, "and asked about again");
+            }
+            Guard g = at(t, t); List<Guard.Piece> l = new ArrayList<>(screen(with(">", one))); l.add(new Guard.Piece(5, "a label", false, "")); is(g.look(l, "a").contains(5), true, "hidden"); Set<Long> ids = new HashSet<>(g.doubtful); g.settle(ids, true, Set.of(g.hash(one))); is(g.look(l, "a").contains(5), true, "its label was not in the list"); g.settle(ids, true, Set.of(g.hash("a label"))); is(g.look(l, "a"), NONE, "both were shown, one after the other");
+        }
+    }
+    /** The agent knows what it wrote itself into a box that it was allowed to see. Anywhere else that would tell whether a text that it tried is the hidden one. */
+    static void ownBox() throws JSONException {
+        String t = "hunter2secret"; Guard g = first(t); g.before(screen("Ana", ">"), "a"); g.look(screen("Ana", ">" + t), "a"); g = restart(g); g.theirs(2, "quite another thing"); List<Guard.Piece> old = screen("Ana", ">old words"), mine = screen("Ana", ">my new words 1"); Set<Integer> box = Set.of(1); Set<Long> k = Set.of(g.hash("old words"));
+        g.wrote("my new words 1"); is(g.look(mine, "a"), box, "not without a yes"); g.look(old, "a"); g.settle(new HashSet<>(g.doubtful), true, k); is(g.look(old, "a"), NONE, "a yes"); is(g.look(mine, "a"), NONE, "its own words"); is(g.look(screen("Ana", ">my new words 12"), "a"), box, "that is more than it wrote"); g.look(mine, "a"); g.over(); is(g.look(mine, "a"), NONE, "the next goal");
+        g = restart(g); g.theirs(2, "quite another thing"); g.look(old, "a"); g.settle(new HashSet<>(g.doubtful), true, k); is(g.look(old, "a"), NONE, "a yes"); g.wrote("0other boxother"); is(g.look(List.of(new Guard.Piece(0, "Ana", false, ""), new Guard.Piece(1, "0other boxother", true, "renamed")), "a"), box, "another box");
     }
     // The cases that Unstuck found, the same as in guard.rs. A page is its title and what it says.
     static final String[] P = {"Chat - Rina", "Rina", "Send", "Attach", "Call", "Back", "hello there"}, Q = {"Chat", "Rina", "Send", "Call", "hello"}; static final String T = "hunter2secret"; static String[] l(String... x) { return x; }
@@ -144,9 +161,12 @@ public final class GuardTest {
         g = first("2026"); g.before(page("Shop", bar), "a"); g.look(page("Shop", "Back", "Reload", "Bookmarks", ">2026", "Order", "Size", "Colour", "Year"), "a"); g.over(); for (String[] l : new String[][]{{"Back", "Reload", "Bookmarks", ">2026", "News"}, {"Back", "Reload", "Bookmarks", ">2026", "News", "Printed 2026", "Read more"}}) is(g.look(page("News", l), "a"), Set.of(3), "only the box");
         g = first("4711"); g.before(screen("Pay", ">"), "a"); is(g.look(screen("Paste this?", "4711"), "a"), BOX, "the first time it counts wherever it comes up");
         // Time goes by.
-        g = first("hunter2secret"); g.before(screen("Note", ">"), "a"); Guard h = first("hunter2secret"); h.before(screen("Note", ">"), "a"); h.before(screen("Map"), "b"); Guard i = restart(g); Thread.sleep(Guard.LATE + 1200); is(g.due(), 0L, "now"); g.look(screen("Note", ">"), "a"); is(g.due(), -1L, "looked"); is(g.save().getJSONArray("list").length(), 0, "nothing came, so there is nothing to remember");
+        g = first("hunter2secret"); g.before(screen("Note", ">"), "a"); Guard h = first("hunter2secret"); h.before(screen("Note", ">"), "a"); h.before(screen("Map"), "b"); Guard i = restart(g), u = first("hunter2secret"); is(u.may(), false, "no step yet"); u.before(screen("Note", ">"), "a"); Thread.sleep(Guard.LATE + 1200); is(g.due(), 0L, "now"); g.look(screen("Note", ">"), "a"); is(g.due(), -1L, "looked"); is(g.save().getJSONArray("list").length(), 0, "nothing came, so there is nothing to remember");
         h.look(screen("Map"), "b"); is(h.due(), -1L, "nothing to look for now"); is(h.look(screen("Note", ">hunter2secret"), "a"), BOX, "in the app that was left"); is(i.due(), -1L, "nobody has looked yet"); is(i.look(screen("Note", ">"), "a"), NONE, "after a restart"); is(kept(i), 0, "nothing came, so nothing is kept"); is(i.look(screen("Note", ">hunter2secret"), "a"), NONE, "it did not come, so this is theirs");
-        doubts();
+        // A page that says nothing to the driver, although a person sees it. It may show the text at any time, also when nobody looks for it any more.
+        List<Guard.Piece> none = page("", "Back"); u.unread = true; u.look(none, "a"); u.look(none, "a"); is(u.may(), true, "it was never seen to be gone"); u.over(); u.look(none, "a"); is(u.may(), true, "another goal"); u.unread = false; u.look(screen("Map"), "b"); is(u.may(), false, "another app"); u.unread = true; u.look(none, "a"); is(u.may(), true, "back again");
+        u = restart(u); u.unread = true; u.look(none, "a"); is(u.may(), true, "after a restart"); u.unread = false; u.look(screen("Note", ">"), "a"); is(u.may(), false, "the page can be read again, and it is not there");
+        doubts(); onlyShown(); ownBox();
         System.out.println("ALL PASS");
     }
 }

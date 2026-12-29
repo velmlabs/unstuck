@@ -357,7 +357,9 @@ fn pasted(t: &str, edit: bool, change: impl Fn(&mut World)) -> (Fake, Driver<'st
     for yes in [false, true] {
         copies(&f, "other words"); let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key, "marks": m})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(r["screen"]["unsure"] == true && !r.to_string().contains("4711"), "{r}");
         let q = go(&mut d, json!({"cmd": "unsure"})).unwrap(); assert_eq!(q["texts"].as_array().unwrap().len(), 1, "{q}"); assert!(q["texts"][0].as_str().unwrap().contains("the PIN is 4711"), "{q}"); assert_eq!(go(&mut d, json!({"cmd": "settle", "ids": "x", "yes": true})).unwrap_err(), "bad_request");
-        go(&mut d, json!({"cmd": "settle", "ids": q["ids"], "yes": yes})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(r["screen"]["unsure"].is_null()); assert_eq!(r.to_string().contains("4711"), yes, "{r}"); assert_eq!(go(&mut d, json!({"cmd": "unsure"})).unwrap()["texts"], json!([])); assert!(!d.guard.save().to_string().contains("4711"));
+        assert_eq!(q["keys"].as_array().unwrap().len(), 1, "one for each text: {q}"); assert_eq!(go(&mut d, json!({"cmd": "settle", "ids": q["ids"], "yes": true})).unwrap_err(), "bad_request", "a yes to which texts?");
+        go(&mut d, json!({"cmd": "settle", "ids": q["ids"], "yes": true, "texts": ""})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(r["screen"]["unsure"] == true && !r.to_string().contains("4711"), "a yes to none of them: {r}");
+        go(&mut d, json!({"cmd": "settle", "ids": q["ids"], "yes": yes, "texts": q["keys"][0]})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(r["screen"]["unsure"].is_null()); assert_eq!(r.to_string().contains("4711"), yes, "{r}"); assert_eq!(go(&mut d, json!({"cmd": "unsure"})).unwrap()["texts"], json!([])); assert!(!d.guard.save().to_string().contains("4711"));
     }
 }
 /// It stands outside of the text boxes, and after the break the first look finds another page, where it says more.

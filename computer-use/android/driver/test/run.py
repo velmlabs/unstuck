@@ -36,7 +36,7 @@ class Phone:
     marks = {"list": []}
     def ask(self, cmd, **k): self.send((json.dumps({"id": 7, "cmd": cmd, **k}) + "\n").encode()); r = self.line(); assert r["id"] == 7, r; return r
     def look(self, **k): return self.ask("look", **k)["screen"]
-    def page(self, path):
+    def page(self, path, left=2):
         url = WEB + path + "?" + str(time.time()); r = self.ask("act", kind="link", app=APP, url=url, screen=self.look()["number"]); assert "error" not in r, r
         end = time.time() + 8
         while time.time() < end:
@@ -44,6 +44,8 @@ class Phone:
             if any(e.get("text", "").startswith(("New post", "Sign in", "Long list", "Jump", "Clock", "Dead", "Fingers", "Picky", "Tone", "Test blog")) for e in s["elements"]) and all(e["text"] == url for e in s["elements"] if e.get("ref") == "url_field"):
                 return self.ask("wait", ms=1500)["screen"] # not the page before, and not while it still slides in
             time.sleep(0.1)
+        if left and s["elements"] and s["elements"][-1]["kind"] == "WebView" and not s["elements"][-1].get("text"): # it shows, but the browser says nothing about it (docs/findings.md)
+            print(f"      {path}: the browser says nothing about this page, so it is opened again", flush=True); return self.page(path, left - 1)
         raise AssertionError(f"{path} did not load: {s}")
     def close(self): (self.p.stdin.close(), self.p.wait(20)) if WIRE else self.p.kill() if SERIAL else self.s.close()
 
@@ -337,18 +339,31 @@ def test_late_after_another_step_and_after_a_restart_it_is_hidden_too(p):
     p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); s = p.look(); assert "4711" not in json.dumps(s) and not s.get("theirs"), "it is still in that app, so it stays hidden"
     # A common word on the screen ends nothing.
     p.ask("marks", key="0" * 32); p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="Jakarta"); time.sleep(0.5); copy(); assert p.ask("clip").get("text") == "Jakarta"; time.sleep(CARD(p))
-    for b in ("Show", "Insert", "Late"):
+    def until(seen): # the keyboard can come up a moment after a step, over what is looked for
         end = time.time() + 8
-        while b == "Late" and not any(e.get("text") == b for e in p.look()["elements"]) and time.time() < end: # the keyboard can come up a moment after the step before
+        while not seen(p.look()) and time.time() < end:
             if p.look()["keyboard"]: p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
             time.sleep(0.2)
+    for b in ("Show", "Insert", "Late"):
+        if b == "Late": until(lambda s: has(s, b))
         r = tap(text=b); assert "error" not in r and not r["screen"].get("theirs"), (b, r)
-    time.sleep(3); s = p.look(); assert not s.get("theirs") and sum("jakarta" in json.dumps(e).lower() for e in s["elements"]) >= 3, s
+    many = lambda s: sum("jakarta" in json.dumps(e).lower() for e in s["elements"]) >= 3; time.sleep(3); until(many); s = p.look(); assert not s.get("theirs") and many(s), s
 def test_a_short_text_is_hidden_only_on_its_page(p):
     if WIRE: return
     p.ask("marks", key="0" * 32); p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="2026"); time.sleep(0.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
     time.sleep(CARD(p)); r = tap(text="Show"); assert r["screen"].get("theirs"), r; p.ask("forget"); s = p.look(); assert "(hidden)" in [e.get("text") for e in s["elements"]] and not [e for e in s["elements"] if e.get("text") == "2026" and not e.get("edit")], s
     p.page("/year"); s = p.ask("wait") and p.look(); assert find(s, text="Printed in 2026") and not s.get("theirs"), s
+def test_a_page_that_says_nothing_is_grey_when_it_may_show_what_was_copied(p): # as a browser sometimes leaves it; here the page asks for it
+    if WIRE: return
+    def shown(): # how many bytes the picture has: writing on a grey place takes none
+        r = p.ask("act", kind="link", app=APP, url=WEB + "/mute?" + str(time.time()), screen=p.look()["number"]); assert "error" not in r, r; time.sleep(2.5); r = p.ask("act", kind="tap", x=360, y=600, screen=p.look()["number"]); assert "error" not in r, r
+        s = p.look(); assert not [e for e in s["elements"] if "4711" in json.dumps(e)], s; return [len(base64.b64decode(p.ask("look", shot=True, **k)["shot"])) for k in ({}, {"whole": True})]
+    p.ask("marks", key="0" * 32); p.ask("forget"); s = p.page("/copy"); assert "copied" in p.ask("act", kind="tap", i=find(s, text="Copy link")["i"], screen=s["number"]); time.sleep(11); p.look() # by then nothing of an older copy can still come up here
+    agent, owner = shown(); assert agent > owner * 0.9, ("the agent copied it itself, so it sees the page", agent, owner)
+    p.page("/bring"); end = time.time() + 5
+    while not any(e.get("hint") == "Own" for e in p.look()["elements"]) and time.time() < end: time.sleep(0.2)
+    p.ask("act", kind="tap", i=find(p.look(), hint="Own")["i"], screen=p.look()["number"]); time.sleep(0.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); p.ask("act", kind="hide_keyboard", screen=p.look()["number"]); time.sleep(CARD(p))
+    agent, owner = shown(); assert agent < owner * 0.6, ("it may be there", agent, owner); p.ask("marks", key="0" * 32)
 CARD = lambda p: 8 if p.hello["android"] == 33 or p.hello["android"] >= 37 else 1 # there the card about what a person copied covers buttons for some seconds
 def test_marked_words_come_back_that_share_letters_with_the_paste(p): # needs android/practice/bin/practice.apk on the phone
     if WIRE: return

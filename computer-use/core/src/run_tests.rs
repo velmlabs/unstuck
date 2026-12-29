@@ -14,7 +14,7 @@ struct App { page: String, title: String, body: String, posts: Vec<(String, Stri
     /// What each recording brings: how loud it is, or why there is none.
     sounds: VecDeque<Result<f64, DeviceError>>,
     /// What the clipboard holds and its number, the number of what the agent's own step copied, and what the button "Copy link" copies. A person copies `later` during the next pause, takeover or question.
-    clip: (String, u64), /** A step put it in, and whether that was undone; the device hides it. */ brought: Option<bool>, /** Which numbers were allowed. */ lent: Vec<u64>, /** The device hides these and only guesses that they are theirs, and what it was told about them. */ guessed: Vec<String>, settled: Vec<bool>, ours: u64, link: &'static str, later: Option<&'static str>, /** The owner paused it once. */ held: bool }
+    clip: (String, u64), /** A step put it in, and whether that was undone; the device hides it. */ brought: Option<bool>, /** Which numbers were allowed. */ lent: Vec<u64>, /** The device hides these and only guesses that they are theirs, and what it was told about them. */ guessed: Vec<String>, settled: Vec<bool>, /** Which of them the owner let the agent see. */ freed: Vec<String>, ours: u64, link: &'static str, later: Option<&'static str>, /** The owner paused it once. */ held: bool }
 impl App { /** Someone copies this. */ fn copies(&mut self, t: &str) { self.clip = (t.into(), self.clip.1 + 1); } }
 #[derive(Clone)]
 struct Fake(Rc<RefCell<App>>);
@@ -50,7 +50,7 @@ impl App {
         let app = match self.page.as_str() { "home" => "launcher", "frozen" => "", "bank" => "bank", "shade" => "com.android.systemui", "system" | "notify" | "photos" => "com.android.permissioncontroller", _ => "app" };
         let mut e = e; if self.fault == "titled" && self.page == "form" { e.push(Element { tap: false, area: [0, 10, 300, 60], ..b(9, "dewi") }); }
         let mut s = Screen { kind: if self.desk { Kind::Linux } else { Kind::Android }, title: if self.desk { "SECRET title".into() } else { String::new() }, number: 0, app: app.into(), keyboard: self.keyboard, size: [720, 1280], elements: e, locked: self.fault == "locked", ..Default::default() };
-        if !self.guessed.is_empty() && self.settled.last() != Some(&true) { s.elements.push(b(8, "(hidden)")); s.unsure = self.settled.is_empty(); } else if !self.guessed.is_empty() { s.elements.push(b(8, "shown now")); }
+        if self.guessed.iter().any(|t| !self.freed.contains(t)) { s.elements.push(b(8, "(hidden)")); s.unsure = self.settled.last() != Some(&false); } else if !self.guessed.is_empty() { s.elements.push(b(8, "shown now")); }
         if let Some(u) = self.brought { s.theirs = true; s.undone = u; s.lost = self.fault == "sneaks, lost"; } let p = format!("{s:?}"); if p != self.last { self.n += 1; self.last = p; } s.number = self.n; s
     }
 }
@@ -116,8 +116,8 @@ impl Device for Fake {
     fn paste(&mut self, act: &Act, number: u64, exact: bool, clip: u64) -> Result<Acted, DeviceError> { if self.0.borrow().clip.1 != clip { return Err(not_ours()); } self.act(act, number, exact) }
     fn forget_clip(&mut self) -> Result<(), DeviceError> { let mut a = self.0.borrow_mut(); a.ours = 0; a.brought = None; Ok(()) }
     fn lend(&mut self, n: u64) -> Result<(), DeviceError> { let mut a = self.0.borrow_mut(); if a.clip.1 != n { return Err(not_ours()); } a.lent.push(n); a.brought = None; Ok(()) }
-    fn unsure(&mut self) -> Result<Unsure, DeviceError> { Ok(Unsure { texts: self.0.borrow().guessed.clone(), ids: "77".into() }) }
-    fn settle(&mut self, ids: &str, yes: bool) -> Result<(), DeviceError> { assert_eq!(ids, "77"); self.0.borrow_mut().settled.push(yes); Ok(()) }
+    fn unsure(&mut self) -> Result<Unsure, DeviceError> { let a = self.0.borrow(); let l = || a.guessed.iter().enumerate().filter(|(_, t)| !a.freed.contains(t)); Ok(Unsure { texts: l().map(|t| t.1.clone()).collect(), keys: if a.fault == "old" { vec![] } else { l().map(|t| format!("<{}>", t.0)).collect() }, ids: "77".into() }) }
+    fn settle(&mut self, ids: &str, yes: bool, texts: &str) -> Result<(), DeviceError> { assert_eq!(ids, "77"); let mut a = self.0.borrow_mut(); a.settled.push(yes); if yes { let l: Vec<_> = a.guessed.iter().enumerate().filter(|(k, _)| texts.contains(&format!("<{k}>"))).map(|t| t.1.clone()).collect(); a.freed.extend(l); if a.fault == "news" { let n = a.guessed.len(); a.guessed.push(format!("text {n}")); } } else { assert_eq!(texts, ""); } Ok(()) }
     fn ours(&mut self, n: u64) -> Result<(), DeviceError> { let a = self.0.borrow(); if n == a.ours && n == a.clip.1 { Ok(()) } else { Err(not_ours()) } }
 }
 fn not_ours() -> DeviceError { DeviceError::Refused { code: "not_yours".into(), why: "not yours".into(), screen: None } }
@@ -724,7 +724,7 @@ impl Chat {
 impl Device for Chat {
     fn kind(&self) -> Kind { Kind::Android }
     fn look(&mut self, shot: bool) -> Result<(Screen, Option<Shot>), DeviceError> { Ok((self.screen(), shot.then(|| Shot { jpeg: "x".into(), size: [360, 640] }))) }
-    fn wait(&mut self, _: u64) -> Result<Screen, DeviceError> { self.looks += 1; if self.looks > self.late { if let Some(t) = self.coming.pop_front() { self.lines.push((false, t.into())); } }
+    fn wait(&mut self, _: u64) -> Result<Screen, DeviceError> { self.looks += 1; if self.looks > self.late && (self.fault != "slow" || self.looks.is_multiple_of(6)) { if let Some(t) = self.coming.pop_front() { self.lines.push((false, t.into())); } }
     if self.fault == "left" && self.looks > 1 { self.who = "rudi"; } Ok(self.screen()) }
     fn text(&mut self, _: usize, _: u64) -> Result<String, DeviceError> { Ok(self.typed.clone()) }
     fn act(&mut self, act: &Act, n: u64, _: bool) -> Result<Acted, DeviceError> {
@@ -752,6 +752,25 @@ fn end() -> Vec<Step> { vec![step(Do::Done, "", "Dewi agreed")] }
     for (fault, want) in [("", "did not answer within 1 minutes"), ("call", "bank came to the front"), ("left", "no longer open"), ("unsent", "does not show in the chat")] {
         let mut c = chat(vec![]); c.fault = fault; let (t, _) = talk(&mut c, vec![say(vec![Step { count: 1, ..step(Do::Await, "", "") }]), vec![step(Do::GiveUp, "", "x")]], vec![json!({"text": "Hi"})], &[0.1], |_| ()); assert!(t.plans.why[1].contains(want), "{fault}: {:?}", t.plans.why); assert_eq!(t.boss.seen.len(), 1);
     }
+}
+/// To wait is what the goal wants. Neither a long silence nor many answers mean that it gets nowhere, and nothing is closed or asked because of it.
+#[test] fn waiting_for_messages_is_not_being_stuck() {
+    let wait = |who: &str| vec![Step { count: 1, ..step(Do::Await, who, "") }]; let many = |p: Vec<Step>| { let mut l = vec![p; 25]; l.push(end()); l.push(end()); l };
+    let calm = |t: &T, o: &Outcome, why: &str| { assert!(matches!(o, Outcome::Done { .. }), "{why}: {o:?} {:#?}", t.plans.why); assert_eq!(t.boss.handed, 0, "{why}"); assert!(!t.log.iter().any(|v| !v["rescue"].is_null()), "{why}: it would leave the chat"); assert!(t.plans.why.len() >= 26, "{why}"); };
+    for who in ["Dewi", "anyone", ""] {
+        let (t, o) = talk(&mut chat(vec![]), many(wait(who)), vec![], &[], |_| ()); calm(&t, &o, "silence"); assert!(t.plans.why[24].contains(if who == "Dewi" { "did not answer within 1 minutes" } else { "Nobody wrote within 1 minutes" }), "{}", t.plans.why[24]);
+        let mut c = chat(vec![]); c.fault = "slow"; c.coming = vec!["one more thing"; 25].into(); let (t, o) = talk(&mut c, many(wait(who)), vec![], &[], |r| r.max_plans = 6); calm(&t, &o, "the same words again");
+        let mut c = chat(vec![]); c.fault = "slow"; c.coming = (0..25).map(|k| &*format!("this is message {}", ["a", "b", "c", "d", "e"][k / 5].repeat(k % 5 + 1)).leak()).collect(); let (t, o) = talk(&mut c, many(wait(who)), vec![], &[0.9; 25], |_| ()); calm(&t, &o, "answers"); assert_eq!(t.plans.why.iter().filter(|w| w.contains("Something new came")).count(), 25);
+    }
+    // On a list of chats, with the short `wait`: what comes there is something new too.
+    let mut c = chat(vec![]); (c.fault, c.late) = ("slow", 0); c.coming = (0..25).map(|k| &*format!("message {}", "x".repeat(k + 1)).leak()).collect(); let (t, o) = talk(&mut c, many(vec![step(Do::Wait, "", ""); 6]), vec![], &[], |r| r.max_steps = 200); calm(&t, &o, "wait");
+}
+/// What goes wrong between two waits counts as always, and so do the limits of the owner.
+#[test] fn who_only_waits_in_between_can_be_stuck() {
+    let p = |n: usize| { let mut l = vec![Step { count: 1, ..step(Do::Await, "Dewi", "") }]; l.extend((0..n).map(|_| step(Do::Tap, "Nowhere", ""))); l };
+    let (t, o) = talk(&mut chat(vec![]), vec![p(0), vec![step(Do::Tap, "Nowhere", "")]].into_iter().cycle().take(60).collect(), vec![], &[], |r| (r.max_steps, r.max_plans) = (100, 100)); assert!(stopped(&o, "stuck"), "{o:?}"); assert_eq!(t.boss.handed, 1);
+    let (_, o) = talk(&mut chat(vec![]), vec![p(0); 90], vec![], &[], |r| r.max_dollars = 5.0); assert!(stopped(&o, "more than 60 steps"), "{o:?}");
+    let (t, o) = talk(&mut chat(vec![]), vec![vec![step(Do::Wait, "", "")]; 12], vec![], &[], |_| ()); assert!(stopped(&o, "stuck"), "{o:?}"); assert!(t.plans.why[1].contains("`await`"), "it learns how to wait longer: {}", t.plans.why[1]);
 }
 #[test] fn it_does_not_wait_for_an_answer_to_what_was_never_sent() {
     let (t, _) = talk(&mut chat(vec![]), vec![vec![step(Do::Reply, "Dewi", "ask"), step(Do::Await, "", "")], vec![step(Do::GiveUp, "", "x")]], vec![json!({"text": "Hi"})], &[0.1], |_| ()); assert!(t.plans.why[1].contains("was not sent yet"), "{:?}", t.plans.why);
@@ -872,11 +891,14 @@ fn clips(plans: Vec<Vec<Step>>) -> T { let mut l = plans; l.push(vec![step(Do::G
 /// Nothing that a model, a log or the caller gets holds it, and it was not put in anywhere.
 /// After a restart the device can only guess what was theirs, and hides other texts too. Their own goal asks them, once.
 #[test] fn they_are_asked_once_about_what_is_only_a_guess() {
-    let make = |n: usize| { let l = (0..n).map(|_| step(Do::Tap, "Next", "")).chain([step(Do::Done, "", "ok")]).collect(); let t = t("form", vec![l]).fault("circle"); t.app.0.borrow_mut().guessed = vec!["the SECRET 4711".into(), "x".repeat(3000)]; t };
+    let make = |n: usize| { let l = (0..n).map(|_| step(Do::Tap, "Next", "")).chain([step(Do::Done, "", "ok")]).collect(); let t = t("form", vec![l]).fault("circle"); t.app.0.borrow_mut().guessed = vec!["the SECRET 4711".into(), "x".repeat(12_000)]; t };
     for (yes, away, settled) in [(true, false, vec![true]), (false, false, vec![false]), (false, true, vec![])] {
         let mut t = make(3); (t.boss.yes, t.boss.away) = (yes, away); let o = t.go(); assert!(matches!(o, Outcome::Done { .. }), "it goes on, whatever they say: {o:?}"); assert_eq!((t.boss.seen.len(), &t.app.0.borrow().settled), (1, &settled)); unseen(&t, &o);
-        let a = &t.boss.seen[0]; assert!(a.texts[0] == "the SECRET 4711" && a.texts[1].len() < 2100 && a.texts[1].contains("1000 more"), "{a:?}"); assert!(a.action.contains("stop hiding") && a.reasons[0].contains("cannot tell") && a.always.is_none() && a.shot.is_none(), "{a:?}"); assert!(t.plans.why[0].starts_with("This is the start"), "before the first plan");
+        let a = &t.boss.seen[0]; assert!(a.texts == ["the SECRET 4711"] && a.reasons[0].contains("too long to show here"), "{a:?}"); assert_eq!(t.app.0.borrow().freed, if yes { vec!["the SECRET 4711"] } else { vec![] }, "what they did not see stays hidden"); assert!(a.action.contains("stop hiding") && a.reasons[0].contains("cannot tell") && a.always.is_none() && a.shot.is_none(), "{a:?}"); assert!(t.plans.why[0].starts_with("This is the start"), "before the first plan");
     }
+    // Other texts that come up there were not in the list, so there is another question, but not without end. And none when there is nothing to show, or when an older driver would free more than that.
+    let mut t = make(9).fault("news"); t.app.0.borrow_mut().guessed.pop(); t.go(); let seen: Vec<_> = t.boss.seen.iter().map(|a| a.texts.join("|")).collect(); assert_eq!(seen, ["the SECRET 4711", "text 1", "text 2"]); assert!(!t.boss.seen[0].reasons[0].contains("too long"));
+    let mut t = make(3); t.app.0.borrow_mut().guessed.remove(0); t.go(); assert!(t.boss.seen.is_empty() && t.app.0.borrow().settled.is_empty()); let mut t = make(3).fault("old"); t.go(); assert!(t.boss.seen.is_empty() && t.app.0.borrow().settled.is_empty());
     // Neither another agent, nor in an app that the agent may not use, nor while the owner is needed first. Cancelled is no answer.
     let mut t = make(1); t.rules.from = Some("other".into()); let o = t.go(); assert!(matches!(o, Outcome::Done { .. })); assert!(t.boss.seen.is_empty() && t.app.0.borrow().settled.is_empty()); assert!(!format!("{o:?} {:?} {:?}", t.log, t.plans.why).contains("guess"));
     let mut t = make(1); let e = t.agent(|g| { let mut st = Session::default(); g.look(&mut st, false).map(|r| serde_json::to_string(&r.0).unwrap()) }).unwrap(); assert!(t.boss.seen.is_empty() && !e.contains("unsure"), "over MCP nobody is asked, and it does not hear of it: {e}");

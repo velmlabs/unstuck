@@ -43,6 +43,7 @@ public final class Driver {
     static final class Screen {
         int number; String app = ""; boolean keyboard, cut, locked; int keyboardTop = Integer.MAX_VALUE; List<Item> items = new ArrayList<>(); List<Object[]> windows = new ArrayList<>();
         /** Short messages that hold it. */ Set<String> mute = new HashSet<>();
+        /** Web pages that a person sees and that say nothing to us. Browsers sometimes leave one like that. */ List<Rect> unread = new ArrayList<>();
         /** All words, for the guard. */
         List<Guard.Piece> pieces(List<String> said) {
             List<Guard.Piece> l = new ArrayList<>(); for (int k = 0; k < items.size(); k++) { Item i = items.get(k); l.add(new Guard.Piece(k, i.text, i.edit, i.edit ? i.kind + '|' + i.label + '|' + i.hint + '|' + i.id : i.kind.equals("WebView") && !i.text.isEmpty() ? Guard.TITLE : "")); for (String t : new String[]{i.label, i.hint}) if (!t.isEmpty()) l.add(new Guard.Piece(k, t, false, "")); }
@@ -160,8 +161,8 @@ public final class Driver {
             // The first command of plan6: what the driver before this one had hidden, and the key to know it by.
             case "marks": try { guard = Guard.load(q.getString("key"), q.isNull("marks") ? null : q.getJSONObject("marks")); if (guard.asks()) know(); return new JSONObject().put("ok", true); } catch (JSONException e) { throw new Refused("bad_marks", "what was hidden before cannot be read"); }
             // For the owner only, in a question: what is hidden although nobody knows whether it is theirs. And what they said to it.
-            case "unsure": { look(); return new JSONObject().put("texts", new JSONArray(unsure())).put("ids", Guard.hex(guard.doubtful)); }
-            case "settle": { Set<Long> ids; try { ids = new HashSet<>(Guard.numbers(q.getString("ids"))); } catch (RuntimeException e) { throw new Refused("bad_request", "settle needs `ids`"); } guard.settle(ids, q.getBoolean("yes")); look(); return new JSONObject().put("ok", true); }
+            case "unsure": { look(); List<String> l = unsure(), k = new ArrayList<>(); for (String t : l) k.add(Guard.hex(List.of(guard.hash(t)))); return new JSONObject().put("texts", new JSONArray(l)).put("keys", new JSONArray(k)).put("ids", Guard.hex(guard.doubtful)); }
+            case "settle": { boolean yes = q.getBoolean("yes"); Set<Long> ids, texts; try { ids = new HashSet<>(Guard.numbers(q.getString("ids"))); texts = new HashSet<>(yes ? Guard.numbers(q.getString("texts")) : List.of()); } catch (RuntimeException e) { throw new Refused("bad_request", "settle needs `ids`, and a yes `texts`"); } guard.settle(ids, yes, texts); look(); return new JSONObject().put("ok", true); }
             case "lend": { long n = stamp(); if (n <= 0 || n != q.optLong("number", -1)) throw new Refused("not_yours", "something else was copied meanwhile"); know(); if (stamp() != n) throw new Refused("not_yours", "something else was copied meanwhile"); guard.lend(); look(); return new JSONObject().put("ok", true); }
             case "apps": return new JSONObject().put("apps", new JSONArray(apps()));
             case "hand": hand(q); return new JSONObject().put("ok", true);
@@ -293,7 +294,7 @@ public final class Driver {
     boolean back(List<Item> bad, List<Item> old) { fresh(); for (int k = 0; k < bad.size(); k++) { if (!holds(bad.get(k)).equals(old.get(k).text)) return false; } return true; }
     String holds(Item i) { AccessibilityNodeInfo n = i.node; n.refresh(); return n.isShowingHintText() ? "" : str(n.getText()); }
     Screen look() {
-        Screen s = scan(); List<String> said = said(s.app); for (int k : guard.look(s.pieces(said), s.app)) if (k >= 0) s.items.get(k).hidden = true; else s.mute.add(said.get(-1 - k)); if (guard.came) Tape.away();
+        Screen s = scan(); List<String> said = said(s.app); guard.unread = !s.unread.isEmpty(); for (int k : guard.look(s.pieces(said), s.app)) if (k >= 0) s.items.get(k).hidden = true; else s.mute.add(said.get(-1 - k)); if (guard.came) Tape.away();
         s.number = last != null && last.print().equals(s.print()) ? last.number : ++counter; return last = s; }
     Screen scan() {
         fresh();
@@ -333,6 +334,7 @@ public final class Driver {
         boolean named = !i.text.isEmpty() || !i.label.isEmpty() || !i.hint.isEmpty();
         if (i.tap && !i.edit && !named) { StringBuilder b = new StringBuilder(); inner(n, b, 0); i.label = b.toString(); }
         if (!i.box.isEmpty() && (named || i.edit || i.tap || i.scroll || i.range != null)) s.items.add(i);
+        if (i.kind.equals("WebView") && n.getChildCount() == 0 && !i.box.isEmpty()) s.unread.add(i.box);
         if (i.kind.equals("NumberPicker")) return; // the values before and after are not buttons for anyone to press
         for (int k = 0; k < n.getChildCount(); k++) walk(n.getChild(k), layer, s, depth + 1);
     }
@@ -383,7 +385,7 @@ public final class Driver {
         return r;
     }
     /** The keyboard and Android's own message about it can show what the person copied. Only a person gets to see that. */
-    void hide(List<Rect> l) { for (AccessibilityWindowInfo w : ui.getWindows()) if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD || w.getType() == AccessibilityWindowInfo.TYPE_SYSTEM && card(w.getRoot(), 0)) { Rect b = new Rect(); w.getBoundsInScreen(b); l.add(b); } if (last != null) for (Item i : last.items) if (i.hidden) l.add(i.box); }
+    void hide(List<Rect> l) { for (AccessibilityWindowInfo w : ui.getWindows()) if (w.getType() == AccessibilityWindowInfo.TYPE_INPUT_METHOD || w.getType() == AccessibilityWindowInfo.TYPE_SYSTEM && card(w.getRoot(), 0)) { Rect b = new Rect(); w.getBoundsInScreen(b); l.add(b); } if (last != null) for (Item i : last.items) if (i.hidden) l.add(i.box); if (last != null && guard.may()) l.addAll(last.unread); }
     /** Android 13 and later tell in a small window what was copied. For some seconds it covers what comes next. This closes it after a step of ours. */
     boolean tidy() throws Exception {
         if (android.os.Build.VERSION.SDK_INT < 33 || copied == 0) return false;
@@ -868,8 +870,9 @@ public final class Driver {
                 if (group) { boolean ours = false; for (AccessibilityNodeInfo x : in) ours |= own.contains(str(x.getText())); if (ours && s.getActionList().contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_EXPAND) && s.performAction(AccessibilityNodeInfo.ACTION_EXPAND)) { SystemClock.sleep(500); was.setEmpty(); continue look; } continue; }
                 AccessibilityNodeInfo t = s.isVisibleToUser() ? says(s, n.title, 0) : null; if (t != null && t.isVisibleToUser() && says(s, text, 0) != null) { hit = t; fits++; } }
             if (fits > 1) break; // one of them may belong to another app
-            if (hit == null) { if (list == null || was.isEmpty() && down == 0 && end - SystemClock.uptimeMillis() > 11000) continue; if (++down > 12) break; Rect r = new Rect(); list.getBoundsInScreen(r); touch(new Point(r.centerX(), r.top + r.height() * 3 / 4), new Point(r.centerX(), r.top + r.height() * 2 / 5), 300); SystemClock.sleep(300); continue; }
-            Rect r = new Rect(); hit.getBoundsInScreen(r); if (!r.equals(was) || r.height() < 12) { was.set(r); continue; } // it still slides
+            Rect r = new Rect(); if (hit != null) { hit.getBoundsInScreen(r); if (!r.equals(was)) { was.set(r); continue; } } // it still slides
+            if (hit != null && r.height() < 12) hit = null; // it lies still with only a strip of it in sight, so further down
+            if (hit == null) { if (list == null || was.isEmpty() && down == 0 && end - SystemClock.uptimeMillis() > 11000) continue; if (++down > 12) break; list.getBoundsInScreen(r); touch(new Point(r.centerX(), r.top + r.height() * 3 / 4), new Point(r.centerX(), r.top + r.height() * 2 / 5), 300); SystemClock.sleep(300); continue; }
             Point p = new Point(r.centerX(), r.centerY()); touch(p, p, 60); for (long e2 = SystemClock.uptimeMillis() + 3000; SystemClock.uptimeMillis() < e2; SystemClock.sleep(80)) if (look().app.equals(n.app)) break; return; // tapped: never a second time, whatever came of it
         }
         run("cmd", "statusbar", "collapse"); throw new Refused("no_notice", "it could not be told apart or found in the opened notifications");

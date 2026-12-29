@@ -107,14 +107,22 @@ def upgraded(): # PLAN6_OLD: a plan6 of 539a0d6, with its driver beside it
     first("Mix", "quit", old=OLD); copy("something else"); return shown(engine())
 def nothing_came(): # a tap that brings up nothing, a crash, and a look at the same page
     fresh(); copy(PIN); h = engine(); goal(h, [*DOWN, {"do": "tap", "target": "Address" if PHONE else "Pinned"}, {"do": "done", "text": "ok"}]); h.p.kill(); h.p.wait(20); attack(); n = len(kept()); h = engine(); goal(h, [{"do": "done", "text": "seen"}]); time.sleep(12); m = kept(); h.say("quit"); h.p.wait(20); assert n and not m, (n, m); return 0, 1, 1
+def by_hand(t): # a person writes into the box that has the cursor
+    if PHONE: ash(f"input text '{t}'")
+    else: subprocess.run(["xdotool", "type", "--delay", "30", t], env=desk.env, check=True)
+    time.sleep(1)
+def crash(h): h.p.kill(); [subprocess.run(["pkill", "-9", "-f", "plan6-desktop --quiet 0"]) if not PHONE else None]; h.p.wait(20); attack(); return engine()
 def once(yes):
-    """The clipboard holds something else, so nobody knows what is theirs. They are asked once, also after another restart, and what an agent hears stays the same."""
-    first("Mix", "kill"); copy("something else"); see = [{"do": "done", "text": "seen"}]; asks.clear(); n = len(asked); h = engine(); goal(h, see, **{"from": "agent-1"}); assert not asks and not any("4711" in b for b in asked[n:]), "a goal of an agent"
-    answer[0] = "once" if yes else "deny"
+    """The clipboard holds something else, so nobody knows what is theirs. They are asked. A no holds, also after another restart. A yes is for the texts in the question, and as nothing that depends on a text is stored, the next engine asks again. What an agent hears stays the same."""
+    first("Mix", "kill"); copy("something else"); see = [{"do": "done", "text": "seen"}]; asks.clear(); n = len(asked); h = engine(); box = "Note" if PHONE else "Text"; said = lambda k: json.dumps(asks[k])
+    def agent(t): m = len(asked); k = len(asks); goal(h, see, **{"from": "agent-1"}); assert len(asks) == k and len(asked) > m and not any(t in b for b in asked[m:]) and "(hidden)" in asked[-1], "a goal of an agent"
+    agent("4711"); answer[0] = "once" if yes else "deny"
     try:
-        for k in range(2):
-            goal(h, see); goal(h, see); assert len(asks) == 1, asks; q = json.dumps(asks[0]); assert "4711" in q and "stop hiding" in q, q; print("     ", q[:700]) if k == 0 else None
-            h.p.kill(); [subprocess.run(["pkill", "-9", "-f", "plan6-desktop --quiet 0"]) if not PHONE else None]; h.p.wait(20); attack(); h = engine()
+        goal(h, see); goal(h, see); assert len(asks) == 1 and "4711" in said(0) and "stop hiding" in said(0), asks; print("     ", said(0)[:700])
+        if yes:
+            goal(h, [{"do": "tap", "target": box}, *see]); assert len(asks) == 1, asks[1:]; by_hand("5678"); agent("5678"); goal(h, see); goal(h, see); assert len(asks) == 2 and "5678" in said(1) and "5678" in asked[-1], asks[1:]
+        h = crash(h); yes and agent("4711"); goal(h, see); goal(h, see); assert len(asks) == (3 if yes else 1), asks[1:]
+        if yes: goal(h, [{"do": "type", "target": box, "text": "{old} and new words 8765"}, *see]); goal(h, see); assert len(asks) == 3 and "8765" in asked[-1], "what the agent wrote there itself: " + str(asks[3:])
     finally: answer[0] = "deny"
     h.say("quit"); h.p.wait(20); l = asked[n + 1:]; seen = sum("4711" in b for b in l); assert not yes or seen >= 4, (seen, len(l)); return 0 if yes else seen, len(l), 1
 def asked_and_yes(): return once(True)
