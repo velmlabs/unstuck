@@ -489,6 +489,13 @@ describe('This computer on the Devices page', () => {
         'can hide too much',
         'until it is empty',
         'so something harmless can be among them',
+        'Unstuck asks you once',
+        'May the agent see these texts?',
+        'Show them to the agent',
+        'Keep them hidden',
+        'Without an answer they stay hidden and the goal goes on',
+        'A goal of an agent never asks',
+        'whether you said that it should stay hidden',
         'A part of Unstuck is of another version',
         'Nothing is lost, so delete nothing',
         'on the same page or in the same chat',
@@ -510,7 +517,7 @@ describe('This computer on the Devices page', () => {
         "when the 10 minutes of a takeover without a task, or of the agent's question, are over",
       ])
         expect(guide).toContain(words);
-      for (const old of ['no longer knows what the text says, only where it is', 'as it was before', 'keep a hash']) expect(guide).not.toContain(old);
+      for (const old of ['texts of exactly the same length, for at most 30 days', 'no longer knows what the text says, only where it is', 'as it was before', 'keep a hash']) expect(guide).not.toContain(old);
     });
 
     it('goes by the words of the engine', () => {
