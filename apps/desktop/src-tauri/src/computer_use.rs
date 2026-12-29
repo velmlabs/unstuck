@@ -901,6 +901,25 @@ fn name_the_nameless(ev: &mut Value) {
     }
 }
 
+/// Why the agent plans again, without the orders for the agent that follow it, which name its steps. `None` when it has no such order
+/// that is known here. The beginning stays: what other devices see goes by it.
+fn reason(text: &str) -> Option<String> {
+    if let Some((why, _)) = text.split_once(". Do not write again.") {
+        let why = why.replacen(": Nobody wrote within", ": No new message came within", 1);
+        return Some(format!("{why}."));
+    }
+    for order in [
+        " Open that chat, then `await`",
+        " If this waits for a message, use `await` instead",
+    ] {
+        if let Some((why, _)) = text.split_once(order) {
+            return Some(why.into());
+        }
+    }
+    let (why, _) = text.split_once(": it is the last part of what was read")?;
+    Some(format!("{}.", why.trim_end_matches(" on this screen")))
+}
+
 /// A setting has another name in the app, and what the engine asks about texts that it hides by a guess says too little.
 /// Everything else stays as it is.
 fn say_in_our_words(ev: &mut Value) {
@@ -915,6 +934,10 @@ fn say_in_our_words(ev: &mut Value) {
         "You allowed: stop hiding these texts" => {
             "You allowed: the agent sees texts that were hidden".into()
         }
+        _ if text.starts_with("Planning again: ") => match reason(text) {
+            Some(ours) => ours,
+            None => return,
+        },
         _ => {
             let Some(limit) = text.strip_suffix("; `max_steps` in the settings allows more") else {
                 return;
@@ -1965,6 +1988,14 @@ mod tests {
                 "You allowed: stop hiding these texts",
                 "You allowed: the agent sees texts that were hidden".into(),
             ),
+            // Orders for the agent, with the names of its steps.
+            ("activity", "Planning again: Nobody wrote within 10 minutes. Do not write again. If the goal is to wait longer, `await` again.", "Planning again: No new message came within 10 minutes.".into()),
+            ("activity", "Planning again: Dewi did not answer within 10 minutes. Do not write again. If the goal", "Planning again: Dewi did not answer within 10 minutes.".into()),
+            ("activity", "Planning again: Something new came on this screen: it is the last part of what was read", "Planning again: Something new came.".into()),
+            ("activity", "Planning again: Something new came in the chat with Dewi: it is the last part of what was read", "Planning again: Something new came in the chat with Dewi.".into()),
+            ("activity", "Planning again: Nothing at the top of this screen says \"Rudi\". Open that chat, then `await` with the name", "Planning again: Nothing at the top of this screen says \"Rudi\".".into()),
+            ("activity", "Planning again: The screen is the same. If this waits for a message, use `await` instead: it waits", "Planning again: The screen is the same.".into()),
+            ("activity", "Did: type \"Nobody wrote within 10 minutes. Do not write again.\"", "Did: type \"Nobody wrote within 10 minutes. Do not write again.\"".into()),
             // What comes from the screen or from the person stays as it is.
             (
                 "activity",
@@ -1994,6 +2025,17 @@ mod tests {
         assert!(run.contains("it took more than {} steps; `max_steps` in the settings allows more"));
         let clip = include_str!("../../../../computer-use/core/src/clip.rs");
         assert!(clip.contains("\"stop hiding these texts\""));
+        let chat = include_str!("../../../../computer-use/core/src/chat.rs");
+        for part in [
+            "Nobody wrote within {minutes} minutes",
+            "{none}. Do not write again.",
+            "Something new came {place}: it is the last",
+            "\"on this screen\"",
+            ". Open that chat, then `await`",
+        ] {
+            assert!(chat.contains(part), "{part}");
+        }
+        assert!(run.contains(" If this waits for a message, use `await` instead"));
     }
 
     /// The texts can be private: only the question itself has them, for as long as it is open.
