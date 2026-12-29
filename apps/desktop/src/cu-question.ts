@@ -6,6 +6,9 @@ import { isPlan6Event, type Plan6Closed, type Plan6ToApp } from './plan6';
 /** The engine calls itself plan6, a name that the person has not seen anywhere else. */
 export const inOurWords = (text: string) => text.replace(/^Allow plan6 to /, 'Allow the agent to ');
 
+/** After a restart the engine hides texts by a guess, and asks whether to go on with that. It has no code for this question, only these words. */
+export const isAboutHiddenTexts = (question: { text: string }) => question.text === 'Allow plan6 to stop hiding these texts?';
+
 export type CuWindowLabel = 'cu-approve' | 'cu-needs-you';
 
 export interface CuWindows {

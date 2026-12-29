@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ScrollBox } from '../components/ScrollBox';
 import { StartedBy } from '../components/StartedBy';
 import { isMost, MOST_A_DAY, type CuBridge, type CuHub } from '../computer-use';
-import { inOurWords, useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
+import { inOurWords, isAboutHiddenTexts, useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
 
 export interface CuApproveProps {
   hub: CuHub;
@@ -29,9 +29,9 @@ function pictureSource(picture: string | undefined): string | null {
 
 const COPIED = 'What was copied, and other text';
 
-/** The details, and what the person had copied themselves. The engine indents all texts, so none of them can begin with its label. */
-function withoutCopied(details: string): [string, string | null] {
-  const label = `\n${COPIED}:\n`;
+/** The details up to a label of the engine, and the texts after it. The engine indents all texts, so none of them can begin with its label. */
+function splitAt(name: string, details: string): [string, string | null] {
+  const label = `\n${name}:\n`;
   const at = details.indexOf(label);
   return at < 0 ? [details, null] : [details.slice(0, at), details.slice(at + label.length).replace(/^ {2}/gm, '')];
 }
@@ -61,16 +61,20 @@ function Question(props: { bridge: CuBridge } & Asked) {
     </span>
   );
 
+  const step = { ...props, over: over !== null, time };
+
   return (
     <div className="cu-question">
       <div className="between">
         <span className="muted cu-text">{deviceName}</span>
         <StartedBy name={startedBy} />
       </div>
-      {always && question.always ? (
-        <Always {...props} text={question.always.text} over={over !== null} time={time} onBack={() => setAlways(false)} />
+      {isAboutHiddenTexts(question) ? (
+        <HiddenTexts {...step} />
+      ) : always && question.always ? (
+        <Always {...step} text={question.always.text} onBack={() => setAlways(false)} />
       ) : (
-        <Once {...props} over={over !== null} time={time} onAlways={() => setAlways(true)} />
+        <Once {...step} onAlways={() => setAlways(true)} />
       )}
     </div>
   );
@@ -105,7 +109,7 @@ function Once({ bridge, question, over, time, onAlways }: StepProps & { onAlways
   const [isTall, setIsTall] = useState(false);
   const disabled = !ready || sent || over;
   const picture = pictureSource(question.picture);
-  const [details, copied] = withoutCopied(question.details);
+  const [details, copied] = splitAt(COPIED, question.details);
   const image = picture ? (
     <img
       src={picture}
@@ -155,6 +159,59 @@ function Once({ bridge, question, over, time, onAlways }: StepProps & { onAlways
           ) : null}
           <button type="button" className="btn" disabled={disabled} onClick={() => decide('deny')}>
             Don&apos;t allow
+          </button>
+        </div>
+        {time}
+      </div>
+    </>
+  );
+}
+
+const HIDDEN = 'Hidden from the agent now';
+
+/** The engine's own explanation names itself and its answers, so this one is ours. Only here are the texts shown. */
+function HiddenTexts({ bridge, question, over, time }: StepProps) {
+  const heading = useHeading();
+  const { ready, sent, error, answer } = useCuAnswer(bridge);
+  const disabled = !ready || sent || over;
+  const [about, texts] = splitAt('Text on the screen', question.details);
+  const app = texts === null ? undefined : /^.*\nin (.+)/.exec(about)?.[1];
+  const decide = (decision: 'once' | 'deny') => void answer(() => bridge.approve(question.id, decision));
+
+  return (
+    <>
+      <h1 ref={heading} tabIndex={-1}>
+        May the agent see these texts?
+      </h1>
+      <ScrollBox className="cu-question-body stack" tabIndex={0} role="group" aria-label="Details">
+        <span className="cu-text">
+          Something that you had copied and that the agent may not see came up in <bdi>{app ?? 'an app'}</bdi>. Since a restart Unstuck can no longer tell which
+          of these texts it is, so it hides all of them.
+        </span>
+        <section aria-label={HIDDEN} className="stack">
+          <h2>{HIDDEN}</h2>
+          <ScrollBox className="cu-copied" tabIndex={0} role="group" aria-label="The texts">
+            <pre className="code-block">{texts ?? question.details}</pre>
+          </ScrollBox>
+        </section>
+        <span>
+          <strong>Show them</strong> only if what you copied is not among them, or if the agent may see it. Unstuck then no longer hides it there.
+        </span>
+        <span>
+          <strong>Keep them hidden:</strong> the agent goes on without them, and you are not asked about them again.
+        </span>
+        <span>
+          <strong>No answer:</strong> they stay hidden, the goal goes on, and a later goal asks again.
+        </span>
+      </ScrollBox>
+      <Failed error={error} />
+      <div className="between">
+        <div className="row">
+          <button type="button" className="btn" disabled={disabled} onClick={() => decide('once')}>
+            Show them to the agent
+          </button>
+          <button type="button" className="btn btn-primary" disabled={disabled} onClick={() => decide('deny')}>
+            Keep them hidden
           </button>
         </div>
         {time}

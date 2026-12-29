@@ -2334,6 +2334,21 @@ describe('Taking over a phone', () => {
   }
   const labels = () => [...container.querySelectorAll('.device-view-work form button')].map((b) => b.textContent);
 
+  it('keeps a question about hidden texts open while the person takes over, and gives them the phone after the answer', async () => {
+    const { app, say } = await openPhone();
+    const working = phoneStatus('needs_you', { goal: 'share', watching: true });
+    await say(working, unhide());
+    await click('Take over');
+    expect(app.sent.map((m) => m.t)).toEqual(['pause']);
+    // The engine waits for the answer before it lets go.
+    await say({ ...working, paused: true });
+    expect(button('Show question')).toBeDefined();
+    expect(controls()).toBe(false);
+    await say(closed('a'), { ...working, state: 'agent', paused: true, takeover: true });
+    expect(button('Show question')).toBeUndefined();
+    expect(button('Give back')).toBeDefined();
+  });
+
   it('says that it gives back until what was typed has arrived, and only Stop works then', async () => {
     const { app, say, working } = await typeDuringGoal();
     await click('Give back');
@@ -3191,6 +3206,95 @@ describe('Computer use approval window', () => {
     const unreadable = await open('cu-approve', { prompt: Promise.reject(new Error('no')) });
     expect(container.textContent).toContain('No open question.');
     expect(unreadable.windows.close).not.toHaveBeenCalled();
+  });
+});
+
+/** What the engine asks after a restart, when it hides texts by a guess (`doubts` in computer-use/core/src/clip.rs). */
+const unhide = (id = 'a', texts = 'PIN 4711\n<b>Buy milk</b>', more: Partial<Approval> = {}) =>
+  approval(id, {
+    text: 'Allow plan6 to stop hiding these texts?',
+    details: `The agent wants to stop hiding these texts\nin notes\n\nWhy you are asked:\n  you once copied something that came up there, and plan6 cannot tell any more which text it was\n\nText on the screen:\n${texts.replace(/^/gm, '  ')}\n`,
+    picture: undefined,
+    ...more,
+  });
+
+describe('The question whether the agent may see hidden texts', () => {
+  const ASKS = 'Unstuck asks you: may the agent see texts that are hidden now?';
+  const texts = () => container.querySelector('section[aria-label="Hidden from the agent now"] pre')!.textContent;
+
+  it('goes by the words of the engine', () => {
+    expect(readFileSync('../../computer-use/core/src/clip.rs', 'utf8')).toContain('let action = "stop hiding these texts"');
+    expect(readFileSync('../../computer-use/core/src/owner.rs', 'utf8')).toContain('"Text on the screen:"');
+  });
+
+  it('says what it is about and what each answer does, with all texts and nothing for good', async () => {
+    const many = Array.from({ length: 300 }, (_, i) => `${HTML} ${i}\n  Text on the screen:`).join('\n');
+    await open('cu-approve', { prompt: kept('here', unhide('a', many, { always: { text: 'x' } })) });
+    expect(container.querySelector('h1')!.textContent).toBe('May the agent see these texts?');
+    expect(texts()).toBe(`${many}\n`);
+    expect(container.querySelector('.cu-copied pre')).not.toBeNull();
+    expect(container.querySelector('b')).toBeNull();
+    const text = container.textContent!;
+    for (const words of [
+      'came up in notes',
+      'Since a restart Unstuck can no longer tell which of these texts it is',
+      'only if what you copied is not among them, or if the agent may see it',
+      'you are not asked about them again',
+      'No answer: they stay hidden, the goal goes on, and a later goal asks again',
+    ])
+      expect(text).toContain(words);
+    expect(text).not.toMatch(/plan6|always|Allow once|Don't allow/i);
+  });
+
+  it('shows all that the engine says when it says it in another way', async () => {
+    await open('cu-approve', { prompt: kept('here', unhide('a', '', { details: 'PIN 4711' })) });
+    expect(texts()).toBe('PIN 4711');
+    expect(container.textContent).toContain('came up in an app');
+  });
+
+  it.each([
+    ['Show them to the agent', 'once'],
+    ['Keep them hidden', 'deny'],
+  ] as const)('%s sends %s once', async (label, decision) => {
+    vi.useFakeTimers();
+    const app = await open('cu-approve', { prompt: kept('here', unhide()) });
+    expect(document.activeElement).toBe(container.querySelector('h1'));
+    expect(button(label)!.disabled).toBe(true);
+    await readyToAnswer();
+    await click(label);
+    await click(label);
+    expect(app.sent).toEqual([{ t: 'approve', id: 'a', decision }]);
+    app.windows.getPrompt.mockResolvedValue(null);
+    await app.emit(closed('a'));
+    await wait(0);
+    expect(app.windows.close).toHaveBeenCalledWith('cu-approve');
+  });
+
+  it.each([
+    ['timed_out', 'Time is up.'],
+    ['cancelled', 'The question was cancelled.'],
+  ] as const)('can no longer be answered when it is %s', async (how, says) => {
+    vi.useFakeTimers();
+    const app = await open('cu-approve', { prompt: kept('here', unhide()) });
+    await readyToAnswer();
+    await app.emit(closed('a', how));
+    expect(container.textContent).toContain(says);
+    expect(button('Show them to the agent')!.disabled).toBe(true);
+    expect(button('Keep them hidden')!.disabled).toBe(true);
+  });
+
+  it.each(['answered', 'timed_out', 'cancelled'] as const)('is on the page of the device without the texts, until it is %s', async (how) => {
+    const app = await openScreen();
+    await app.emit(status('needs_you', { goal: 'share' }), unhide());
+    expect(container.textContent).toContain(ASKS);
+    expect(container.textContent).not.toMatch(/4711|Buy milk|plan6/);
+    expect(app.sendNotification).not.toHaveBeenCalled();
+    await app.emit(closed('a', how));
+    expect(container.textContent).not.toContain(ASKS);
+    if (how === 'cancelled') await app.emit(result({ ok: false, confirmed: false, cancelled: true }), status('ready'));
+    else await app.emit(status('agent', { goal: 'share' }));
+    expect(button('Stop') !== undefined).toBe(how !== 'cancelled');
+    expect(alertText()).toBeNull();
   });
 });
 
