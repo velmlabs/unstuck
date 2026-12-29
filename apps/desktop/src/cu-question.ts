@@ -21,24 +21,26 @@ export const HIDDEN_TEXTS = {
   /** Before and after the name of the app. */
   why: [
     'Something that you had copied and that the agent may not see came up in ',
-    '. Since a restart Unstuck can no longer tell which text it was, so it hides all of these. Look for it in the list before you answer.',
+    '. Since a restart Unstuck can no longer tell which text it was, so it hides all that it could be.',
   ],
+  look: 'Look for it in the list before you answer.',
   list: 'Hidden from the agent now',
-  /** Only when the engine left some out. */
+  /** Only when the engine left some out. A text box is shown only when a yes covers all of it, so the engine can ask the same again. */
   tooLong: (count: number) =>
     count === 1
-      ? '1 text of more than 10,000 letters is not in the list and stays hidden.'
-      : `${count} texts of more than 10,000 letters are not in the list and stay hidden.`,
+      ? '1 text of more than 10,000 letters is not in the list. The text box where it is stays hidden, also after a yes, and you can be asked again.'
+      : `${count} texts of more than 10,000 letters are not in the list. The text boxes where they are stay hidden, also after a yes, and you can be asked again.`,
+  /** Then a yes would change nothing, so there is none. */
+  none: 'No text can be shown here, so they all stay hidden.',
   yes: 'Show them to the agent',
   no: 'Keep them hidden',
-  answers: [
-    [
-      'Show them:',
-      'the agent sees exactly these texts there. Anything else there stays hidden, also what you copied if it is not in the list. After a restart you can be asked again. If you are not sure, keep them hidden.',
-    ],
-    ['Keep them hidden:', 'the agent goes on without them, and you are not asked about that place again.'],
-    ['No answer:', 'the goal waits until the time is up. Then it goes on, they stay hidden, and a later goal asks again.'],
-  ],
+  /** After a yes, the goals of connected agents get these texts too. Those agents cannot use phones. */
+  ifYes: (isPhone: boolean) =>
+    `the agent sees exactly these texts there, ${
+      isPhone ? 'until Unstuck connects to the phone again' : 'and so do agents that you connected to this computer, until computer use starts again'
+    }. Then you can be asked again. Anything else there stays hidden, also what you copied if it is not in the list. If you are not sure, keep them hidden.`,
+  ifNo: 'the agent goes on without them, and you are not asked about that place again.',
+  ifNothing: 'the goal waits until the time is up. Then it goes on, they stay hidden, and a later goal asks again.',
 } as const;
 
 export type CuWindowLabel = 'cu-approve' | 'cu-needs-you';

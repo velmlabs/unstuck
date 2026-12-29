@@ -498,7 +498,10 @@ describe('This computer on the Devices page', () => {
         'what you copied stays hidden if it is not among them',
         'up to three times in one goal',
         'more than 10,000 letters',
-        'After a restart Unstuck can ask you about them again',
+        'On this computer, agents that you connected see them too',
+        'until computer use starts again',
+        'That text box stays hidden, also after a yes',
+        'You can click Stop the whole time',
         'the whole page is grey for the agent',
         'for a message from anyone',
         'No question can free it',
@@ -3248,7 +3251,10 @@ describe('A goal that waits', () => {
     expect(container.textContent).not.toContain(MAYBE);
     await wait(1000);
     expect(container.textContent).toContain(MAYBE);
-    expect(button('Stop')).toBeDefined();
+    await wait(4 * 3_600_000);
+    expect(button('Stop')!.disabled).toBe(false);
+    await click('Stop');
+    expect(app.sent.at(-1)).toEqual({ t: 'stop_agent' });
     await app.emit(said('Planning again: Dewi did not answer within 10 minutes.'));
     expect(container.textContent).not.toContain(MAYBE);
     await wait(60_000);
@@ -3295,9 +3301,9 @@ describe('The question whether the agent may see hidden texts', () => {
       'came up in notes',
       'Since a restart Unstuck can no longer tell which text it was',
       'Look for it in the list before you answer',
-      'the agent sees exactly these texts there',
+      'the agent sees exactly these texts there, and so do agents that you connected to this computer, until computer use starts again',
       'Anything else there stays hidden, also what you copied if it is not in the list',
-      'After a restart you can be asked again',
+      'Then you can be asked again',
       'If you are not sure, keep them hidden',
       'you are not asked about that place again',
       'No answer: the goal waits until the time is up. Then it goes on, they stay hidden, and a later goal asks again',
@@ -3307,8 +3313,8 @@ describe('The question whether the agent may see hidden texts', () => {
   });
 
   it.each([
-    [1, '1 text of more than 10,000 letters is not in the list and stays hidden.'],
-    [3, '3 texts of more than 10,000 letters are not in the list and stay hidden.'],
+    [1, '1 text of more than 10,000 letters is not in the list. The text box where it is stays hidden, also after a yes, and you can be asked again.'],
+    [3, '3 texts of more than 10,000 letters are not in the list. The text boxes where they are stay hidden, also after a yes, and you can be asked again.'],
   ])('says that %d too long for the list stay hidden', async (count, says) => {
     const left = `. Not in this list and still hidden: ${count} that are too long to show here`;
     const question = unhide('a', 'Not in this list and still hidden: 7 that are too long to show here');
@@ -3317,6 +3323,30 @@ describe('The question whether the agent may see hidden texts', () => {
     expect(container.textContent).toContain(says);
     expect(container.textContent).not.toContain('7 texts');
     expect(readFileSync('../../computer-use/core/src/clip.rs', 'utf8')).toContain('". Not in this list and still hidden: {n} that are too long to show here"');
+  });
+
+  it('says nothing of connected agents for a phone, which they cannot use', async () => {
+    await open('cu-approve', { prompt: kept('phone-a', unhide()) });
+    expect(container.textContent).toContain('the agent sees exactly these texts there, until Unstuck connects to the phone again.');
+    expect(container.textContent).not.toContain('agents that you connected');
+  });
+
+  it.each([
+    ['no list', ''],
+    ['an empty list', '\nText on the screen:\n  \n'],
+  ])('offers no yes when no text can be shown: %s', async (_, end) => {
+    vi.useFakeTimers();
+    const details =
+      'The agent wants to stop hiding these texts\nin notes\n\nWhy you are asked:\n  plan6 cannot tell. Not in this list and still hidden: 2 that are too long to show here\n' + end;
+    const app = await open('cu-approve', { prompt: kept('here', unhide('a', '', { details })) });
+    expect(container.querySelector('section')).toBeNull();
+    expect(container.textContent).toContain('came up in notes');
+    expect(container.textContent).toContain('No text can be shown here, so they all stay hidden.');
+    expect(container.textContent).not.toMatch(/plan6|list|Show them/);
+    await readyToAnswer();
+    expect(button('Show them to the agent')).toBeUndefined();
+    await click('Keep them hidden');
+    expect(app.sent).toEqual([{ t: 'approve', id: 'a', decision: 'deny' }]);
   });
 
   it('shows up to three in one goal, each with its own list, and takes no answer over', async () => {

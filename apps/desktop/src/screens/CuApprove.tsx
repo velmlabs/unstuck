@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ScrollBox } from '../components/ScrollBox';
 import { StartedBy } from '../components/StartedBy';
-import { isMost, MOST_A_DAY, type CuBridge, type CuHub } from '../computer-use';
+import { HERE, isMost, MOST_A_DAY, type CuBridge, type CuHub } from '../computer-use';
 import { HIDDEN_TEXTS, inOurWords, isAboutHiddenTexts, useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
 
 export interface CuApproveProps {
@@ -46,7 +46,7 @@ function useSecondsLeft(askedAt: number, seconds: number): number {
   return Math.max(0, Math.ceil((end - now) / 1000));
 }
 
-type Asked = Omit<ShownQuestion<'cu-approve'>, 'serial' | 'device'>;
+type Asked = Omit<ShownQuestion<'cu-approve'>, 'serial'>;
 
 function Question(props: { bridge: CuBridge } & Asked) {
   const { deviceName, startedBy, askedAt, question, ended } = props;
@@ -168,13 +168,15 @@ function Once({ bridge, question, over, time, onAlways }: StepProps & { onAlways
 }
 
 /** The engine's own explanation names itself and its answers, so this one is ours. Only here are the texts shown. */
-function HiddenTexts({ bridge, question, over, time }: StepProps) {
+function HiddenTexts({ bridge, device, question, over, time }: StepProps) {
   const heading = useHeading();
   const { ready, sent, error, answer } = useCuAnswer(bridge);
   const disabled = !ready || sent || over;
   const [about, texts] = splitAt('Text on the screen', question.details);
-  const app = texts === null ? undefined : /^.*\nin (.+)/.exec(about)?.[1];
   const tooLong = Number(/Not in this list and still hidden: (\d+) that are too long to show here\s*$/.exec(about)?.[1] ?? 0);
+  const isNone = texts === null ? tooLong > 0 : texts.trim() === '';
+  // Words that are not known here are shown as they are, without taking any out.
+  const app = texts === null && !isNone ? undefined : /^.*\nin (.+)/.exec(about)?.[1];
   const decide = (decision: 'once' | 'deny') => void answer(() => bridge.approve(question.id, decision));
 
   return (
@@ -186,27 +188,37 @@ function HiddenTexts({ bridge, question, over, time }: StepProps) {
         <span className="cu-text">
           {HIDDEN_TEXTS.why[0]}
           <bdi>{app ?? 'an app'}</bdi>
-          {HIDDEN_TEXTS.why[1]}
+          {HIDDEN_TEXTS.why[1]} {isNone ? HIDDEN_TEXTS.none : HIDDEN_TEXTS.look}
         </span>
-        <section aria-label={HIDDEN_TEXTS.list} className="stack">
-          <h2>{HIDDEN_TEXTS.list}</h2>
-          <ScrollBox className="cu-copied cu-copied-list" tabIndex={0} role="group" aria-label="The texts">
-            <pre className="code-block">{texts ?? question.details}</pre>
-          </ScrollBox>
-          {tooLong > 0 ? <span>{HIDDEN_TEXTS.tooLong(tooLong)}</span> : null}
-        </section>
-        {HIDDEN_TEXTS.answers.map(([answered, what]) => (
-          <span key={answered}>
-            <strong>{answered}</strong> {what}
-          </span>
-        ))}
+        {isNone ? null : (
+          <>
+            <section aria-label={HIDDEN_TEXTS.list} className="stack">
+              <h2>{HIDDEN_TEXTS.list}</h2>
+              <ScrollBox className="cu-copied cu-copied-list" tabIndex={0} role="group" aria-label="The texts">
+                <pre className="code-block">{texts ?? question.details}</pre>
+              </ScrollBox>
+              {tooLong > 0 ? <span>{HIDDEN_TEXTS.tooLong(tooLong)}</span> : null}
+            </section>
+            <span>
+              <strong>Show them:</strong> {HIDDEN_TEXTS.ifYes(device !== HERE)}
+            </span>
+          </>
+        )}
+        <span>
+          <strong>Keep them hidden:</strong> {HIDDEN_TEXTS.ifNo}
+        </span>
+        <span>
+          <strong>No answer:</strong> {HIDDEN_TEXTS.ifNothing}
+        </span>
       </ScrollBox>
       <Failed error={error} />
       <div className="between">
         <div className="row">
-          <button type="button" className="btn" disabled={disabled} onClick={() => decide('once')}>
-            {HIDDEN_TEXTS.yes}
-          </button>
+          {isNone ? null : (
+            <button type="button" className="btn" disabled={disabled} onClick={() => decide('once')}>
+              {HIDDEN_TEXTS.yes}
+            </button>
+          )}
           <button type="button" className="btn btn-primary" disabled={disabled} onClick={() => decide('deny')}>
             {HIDDEN_TEXTS.no}
           </button>
