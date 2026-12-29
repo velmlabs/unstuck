@@ -9,6 +9,30 @@ export const inOurWords = (text: string) => text.replace(/^Allow plan6 to /, 'Al
 /** After a restart the engine hides texts by a guess, and asks whether to go on with that. It has no code for this question, only these words. */
 export const isAboutHiddenTexts = (question: { text: string }) => question.text === 'Allow plan6 to stop hiding these texts?';
 
+/**
+ * All that Unstuck says about it. The guides say the same (docs/computer-use.md). The engine lists what is on the screen now, but a yes can be for
+ * the whole place, so nothing here may promise more or advise a yes.
+ */
+export const HIDDEN_TEXTS = {
+  /** On the page of the device. */
+  asks: (seconds: number) =>
+    `may the agent see texts that are hidden now? The goal waits for your answer. Without one it goes on after ${Math.round(seconds / 60)} minutes, and they stay hidden.`,
+  heading: 'May the agent see these texts?',
+  /** Before and after the name of the app. */
+  why: [
+    'Something that you had copied and that the agent may not see came up in ',
+    '. Since a restart Unstuck can no longer tell which text it was, so it hides all of these. It may not be among these and can still come up later.',
+  ],
+  list: 'Hidden from the agent now',
+  yes: 'Show them to the agent',
+  no: 'Keep them hidden',
+  answers: [
+    ['Show them:', 'the agent sees them, and maybe also what you copied when it comes up there later. If you are not sure, keep them hidden.'],
+    ['Keep them hidden:', 'the agent goes on without them, and you are not asked about them again.'],
+    ['No answer:', 'the goal waits until the time is up. Then it goes on, they stay hidden, and a later goal asks again.'],
+  ],
+} as const;
+
 export type CuWindowLabel = 'cu-approve' | 'cu-needs-you';
 
 export interface CuWindows {

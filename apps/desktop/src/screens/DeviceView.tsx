@@ -6,7 +6,7 @@ import { StartedBy } from '../components/StartedBy';
 import { startedBy, type CuBridge, type CuState } from '../computer-use';
 import { changeDevice, deviceLabel, isNameTaken, NAME_TAKEN, phoneSettingsApi, type CuDevice, type CuDevicesApi } from '../cu-devices';
 import type { CuSettingsApi } from '../cu-settings';
-import { ANSWER_AFTER_MS, inOurWords, isAboutHiddenTexts } from '../cu-question';
+import { ANSWER_AFTER_MS, HIDDEN_TEXTS, inOurWords, isAboutHiddenTexts } from '../cu-question';
 import { usePhoneLost } from '../phone-lost';
 import { isMac } from '../platform';
 import { mayMoveFocus, useWindowSeen } from '../window';
@@ -332,7 +332,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
           <span className="cu-text">
             {isAboutHiddenTexts(question) ? (
               <>
-                <strong>Unstuck asks you:</strong> may the agent see texts that are hidden now?
+                <strong>Unstuck asks you:</strong> {HIDDEN_TEXTS.asks(question.seconds)}
               </>
             ) : (
               <>

@@ -493,7 +493,10 @@ describe('This computer on the Devices page', () => {
         'May the agent see these texts?',
         'Show them to the agent',
         'Keep them hidden',
-        'Without an answer they stay hidden and the goal goes on',
+        'It may not be among these texts and can still come up later',
+        'If you are not sure, keep them hidden',
+        'The goal waits for your answer, 10 minutes at most',
+        'Then it goes on, and they stay hidden',
         'A goal of an agent never asks',
         'whether you said that it should stay hidden',
         'A part of Unstuck is of another version',
@@ -517,7 +520,7 @@ describe('This computer on the Devices page', () => {
         "when the 10 minutes of a takeover without a task, or of the agent's question, are over",
       ])
         expect(guide).toContain(words);
-      for (const old of ['texts of exactly the same length, for at most 30 days', 'no longer knows what the text says, only where it is', 'as it was before', 'keep a hash']) expect(guide).not.toContain(old);
+      for (const old of ['only if what you copied is not among them', 'texts of exactly the same length, for at most 30 days', 'no longer knows what the text says, only where it is', 'as it was before', 'keep a hash']) expect(guide).not.toContain(old);
     });
 
     it('goes by the words of the engine', () => {
@@ -3226,7 +3229,7 @@ const unhide = (id = 'a', texts = 'PIN 4711\n<b>Buy milk</b>', more: Partial<App
   });
 
 describe('The question whether the agent may see hidden texts', () => {
-  const ASKS = 'Unstuck asks you: may the agent see texts that are hidden now?';
+  const ASKS = 'Unstuck asks you: may the agent see texts that are hidden now? The goal waits for your answer. Without one it goes on after 10 minutes, and they stay hidden.';
   const texts = () => container.querySelector('section[aria-label="Hidden from the agent now"] pre')!.textContent;
 
   it('goes by the words of the engine', () => {
@@ -3244,10 +3247,12 @@ describe('The question whether the agent may see hidden texts', () => {
     const text = container.textContent!;
     for (const words of [
       'came up in notes',
-      'Since a restart Unstuck can no longer tell which of these texts it is',
-      'only if what you copied is not among them, or if the agent may see it',
+      'Since a restart Unstuck can no longer tell which text it was',
+      'It may not be among these and can still come up later',
+      'the agent sees them, and maybe also what you copied when it comes up there later',
+      'If you are not sure, keep them hidden',
       'you are not asked about them again',
-      'No answer: they stay hidden, the goal goes on, and a later goal asks again',
+      'No answer: the goal waits until the time is up. Then it goes on, they stay hidden, and a later goal asks again',
     ])
       expect(text).toContain(words);
     expect(text).not.toMatch(/plan6|always|Allow once|Don't allow/i);
@@ -3292,7 +3297,7 @@ describe('The question whether the agent may see hidden texts', () => {
 
   it.each(['answered', 'timed_out', 'cancelled'] as const)('is on the page of the device without the texts, until it is %s', async (how) => {
     const app = await openScreen();
-    await app.emit(status('needs_you', { goal: 'share' }), unhide());
+    await app.emit(status('needs_you', { goal: 'share' }), unhide('a', undefined, { seconds: 600 }));
     expect(container.textContent).toContain(ASKS);
     expect(container.textContent).not.toMatch(/4711|Buy milk|plan6/);
     expect(app.sendNotification).not.toHaveBeenCalled();

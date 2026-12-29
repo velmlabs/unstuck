@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ScrollBox } from '../components/ScrollBox';
 import { StartedBy } from '../components/StartedBy';
 import { isMost, MOST_A_DAY, type CuBridge, type CuHub } from '../computer-use';
-import { inOurWords, isAboutHiddenTexts, useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
+import { HIDDEN_TEXTS, inOurWords, isAboutHiddenTexts, useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
 
 export interface CuApproveProps {
   hub: CuHub;
@@ -167,8 +167,6 @@ function Once({ bridge, question, over, time, onAlways }: StepProps & { onAlways
   );
 }
 
-const HIDDEN = 'Hidden from the agent now';
-
 /** The engine's own explanation names itself and its answers, so this one is ours. Only here are the texts shown. */
 function HiddenTexts({ bridge, question, over, time }: StepProps) {
   const heading = useHeading();
@@ -181,37 +179,34 @@ function HiddenTexts({ bridge, question, over, time }: StepProps) {
   return (
     <>
       <h1 ref={heading} tabIndex={-1}>
-        May the agent see these texts?
+        {HIDDEN_TEXTS.heading}
       </h1>
       <ScrollBox className="cu-question-body stack" tabIndex={0} role="group" aria-label="Details">
         <span className="cu-text">
-          Something that you had copied and that the agent may not see came up in <bdi>{app ?? 'an app'}</bdi>. Since a restart Unstuck can no longer tell which
-          of these texts it is, so it hides all of them.
+          {HIDDEN_TEXTS.why[0]}
+          <bdi>{app ?? 'an app'}</bdi>
+          {HIDDEN_TEXTS.why[1]}
         </span>
-        <section aria-label={HIDDEN} className="stack">
-          <h2>{HIDDEN}</h2>
+        <section aria-label={HIDDEN_TEXTS.list} className="stack">
+          <h2>{HIDDEN_TEXTS.list}</h2>
           <ScrollBox className="cu-copied" tabIndex={0} role="group" aria-label="The texts">
             <pre className="code-block">{texts ?? question.details}</pre>
           </ScrollBox>
         </section>
-        <span>
-          <strong>Show them</strong> only if what you copied is not among them, or if the agent may see it. Unstuck then no longer hides it there.
-        </span>
-        <span>
-          <strong>Keep them hidden:</strong> the agent goes on without them, and you are not asked about them again.
-        </span>
-        <span>
-          <strong>No answer:</strong> they stay hidden, the goal goes on, and a later goal asks again.
-        </span>
+        {HIDDEN_TEXTS.answers.map(([answered, what]) => (
+          <span key={answered}>
+            <strong>{answered}</strong> {what}
+          </span>
+        ))}
       </ScrollBox>
       <Failed error={error} />
       <div className="between">
         <div className="row">
           <button type="button" className="btn" disabled={disabled} onClick={() => decide('once')}>
-            Show them to the agent
+            {HIDDEN_TEXTS.yes}
           </button>
           <button type="button" className="btn btn-primary" disabled={disabled} onClick={() => decide('deny')}>
-            Keep them hidden
+            {HIDDEN_TEXTS.no}
           </button>
         </div>
         {time}
