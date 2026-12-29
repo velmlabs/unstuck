@@ -650,7 +650,7 @@ export function DeviceView({ device, otherNames, bridge, settingsApi, devicesApi
           </div>
         ) : null}
         {result ? <Result result={result} startedBy={resultStartedBy(state)} /> : null}
-        <Activity lines={activity} working={deviceLabel(enabled, state) === 'Working'} />
+        <Activity lines={activity} working={deviceLabel(enabled, state) === 'Working' && state.files?.state !== 'copying' && phoneState === 'ready'} />
         {state.permits ? <Permits permits={state.permits} notRemoved={state.notRemoved} onRemove={(id) => void send(() => bridge.removePermit(id))} /> : null}
       </>
     );
@@ -741,7 +741,7 @@ function FirstRun({ disabled, onSwitchOn }: { disabled: boolean; onSwitchOn: () 
 const QUIET_MS = 60_000;
 
 /** Stays at the newest line, unless the person scrolled up. */
-function Activity({ lines, working }: { lines: CuState['activity']; working: boolean }) {
+function Activity({ lines, working }: { lines: CuState['activity']; /** The agent itself, so that only it can be what takes long. */ working: boolean }) {
   const [isQuiet, setIsQuiet] = useState(false);
   useEffect(() => {
     if (!working) return;

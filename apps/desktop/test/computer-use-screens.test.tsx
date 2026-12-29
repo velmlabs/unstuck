@@ -3242,6 +3242,7 @@ const unhide = (id = 'a', texts = 'PIN 4711\n<b>Buy milk</b>', more: Partial<App
 describe('A goal that waits', () => {
   const MAYBE = 'Nothing new for a while. The agent may be waiting, for example for an answer in a chat.';
   const said = (text: string): Plan6ToApp => ({ t: 'activity', at: Date.now(), text });
+  const COPY = { at: 1, to_phone: 0, from_phone: 0, kept_both: 0, may_return: false, skipped: [], detail: '' };
 
   it('says so when nothing has come for a minute, until something comes', async () => {
     vi.useFakeTimers();
@@ -3276,6 +3277,30 @@ describe('A goal that waits', () => {
     await wait(59_000);
     expect(container.textContent).not.toContain(MAYBE);
     await wait(1000);
+    expect(container.textContent).toContain(MAYBE);
+  });
+
+  it('does not say so while files are copied or the phone does not answer', async () => {
+    vi.useFakeTimers();
+    const app = await openScreen({ phones: [A] });
+    await choose('Brand A');
+    const say = (...events: CuEvent[]) => app.emitFrom('phone-a', ...events);
+    await say(phoneStatus('agent', { goal: 'chat' }), { t: 'files', state: 'copying', ...COPY });
+    await wait(90_000);
+    expect(container.textContent).not.toContain(MAYBE);
+    await say({ t: 'files', state: 'done', ...COPY });
+    await wait(59_000);
+    expect(container.textContent).not.toContain(MAYBE);
+    await wait(1000);
+    expect(container.textContent).toContain(MAYBE);
+    app.devices.api.phoneAnswers.mockResolvedValue('offline');
+    await wait(60_000);
+    expect(container.textContent).toContain('The phone does not answer.');
+    expect(container.textContent).not.toContain(MAYBE);
+    app.devices.api.phoneAnswers.mockResolvedValue('ready');
+    await wait(3000);
+    expect(container.textContent).not.toContain(MAYBE);
+    await wait(60_000);
     expect(container.textContent).toContain(MAYBE);
   });
 });
