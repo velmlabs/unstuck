@@ -174,6 +174,7 @@ function HiddenTexts({ bridge, question, over, time }: StepProps) {
   const disabled = !ready || sent || over;
   const [about, texts] = splitAt('Text on the screen', question.details);
   const app = texts === null ? undefined : /^.*\nin (.+)/.exec(about)?.[1];
+  const tooLong = Number(/Not in this list and still hidden: (\d+) that are too long to show here\s*$/.exec(about)?.[1] ?? 0);
   const decide = (decision: 'once' | 'deny') => void answer(() => bridge.approve(question.id, decision));
 
   return (
@@ -189,9 +190,10 @@ function HiddenTexts({ bridge, question, over, time }: StepProps) {
         </span>
         <section aria-label={HIDDEN_TEXTS.list} className="stack">
           <h2>{HIDDEN_TEXTS.list}</h2>
-          <ScrollBox className="cu-copied" tabIndex={0} role="group" aria-label="The texts">
+          <ScrollBox className="cu-copied cu-copied-list" tabIndex={0} role="group" aria-label="The texts">
             <pre className="code-block">{texts ?? question.details}</pre>
           </ScrollBox>
+          {tooLong > 0 ? <span>{HIDDEN_TEXTS.tooLong(tooLong)}</span> : null}
         </section>
         {HIDDEN_TEXTS.answers.map(([answered, what]) => (
           <span key={answered}>

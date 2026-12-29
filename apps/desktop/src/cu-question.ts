@@ -10,8 +10,8 @@ export const inOurWords = (text: string) => text.replace(/^Allow plan6 to /, 'Al
 export const isAboutHiddenTexts = (question: { text: string }) => question.text === 'Allow plan6 to stop hiding these texts?';
 
 /**
- * All that Unstuck says about it. The guides say the same (docs/computer-use.md). The engine lists what is on the screen now, but a yes can be for
- * the whole place, so nothing here may promise more or advise a yes.
+ * All that Unstuck says about it. The guides say the same (docs/computer-use.md). A yes is for exactly the texts in the
+ * list, until the engine starts anew on that device. Nothing here may promise more or advise a yes.
  */
 export const HIDDEN_TEXTS = {
   /** On the page of the device. */
@@ -21,14 +21,22 @@ export const HIDDEN_TEXTS = {
   /** Before and after the name of the app. */
   why: [
     'Something that you had copied and that the agent may not see came up in ',
-    '. Since a restart Unstuck can no longer tell which text it was, so it hides all of these. It may not be among these and can still come up later.',
+    '. Since a restart Unstuck can no longer tell which text it was, so it hides all of these. Look for it in the list before you answer.',
   ],
   list: 'Hidden from the agent now',
+  /** Only when the engine left some out. */
+  tooLong: (count: number) =>
+    count === 1
+      ? '1 text of more than 10,000 letters is not in the list and stays hidden.'
+      : `${count} texts of more than 10,000 letters are not in the list and stay hidden.`,
   yes: 'Show them to the agent',
   no: 'Keep them hidden',
   answers: [
-    ['Show them:', 'the agent sees them, and maybe also what you copied when it comes up there later. If you are not sure, keep them hidden.'],
-    ['Keep them hidden:', 'the agent goes on without them, and you are not asked about them again.'],
+    [
+      'Show them:',
+      'the agent sees exactly these texts there. Anything else there stays hidden, also what you copied if it is not in the list. After a restart you can be asked again. If you are not sure, keep them hidden.',
+    ],
+    ['Keep them hidden:', 'the agent goes on without them, and you are not asked about that place again.'],
     ['No answer:', 'the goal waits until the time is up. Then it goes on, they stay hidden, and a later goal asks again.'],
   ],
 } as const;

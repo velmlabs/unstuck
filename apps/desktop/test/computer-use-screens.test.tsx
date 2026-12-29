@@ -489,11 +489,19 @@ describe('This computer on the Devices page', () => {
         'can hide too much',
         'until it is empty',
         'so something harmless can be among them',
-        'Unstuck asks you once',
+        'Unstuck asks you about what it hides that way',
         'May the agent see these texts?',
         'Show them to the agent',
         'Keep them hidden',
-        'It may not be among these texts and can still come up later',
+        'Look for what you copied first',
+        'A yes is only for the texts in the list',
+        'what you copied stays hidden if it is not among them',
+        'up to three times in one goal',
+        'more than 10,000 letters',
+        'After a restart Unstuck can ask you about them again',
+        'the whole page is grey for the agent',
+        'for a message from anyone',
+        'No question can free it',
         'If you are not sure, keep them hidden',
         'The goal waits for your answer, 10 minutes at most',
         'Then it goes on, and they stay hidden',
@@ -520,7 +528,7 @@ describe('This computer on the Devices page', () => {
         "when the 10 minutes of a takeover without a task, or of the agent's question, are over",
       ])
         expect(guide).toContain(words);
-      for (const old of ['only if what you copied is not among them', 'texts of exactly the same length, for at most 30 days', 'no longer knows what the text says, only where it is', 'as it was before', 'keep a hash']) expect(guide).not.toContain(old);
+      for (const old of ['Unstuck asks you once about', 'maybe also what you copied', 'can still come up later', 'only if what you copied is not among them', 'texts of exactly the same length, for at most 30 days', 'no longer knows what the text says, only where it is', 'as it was before', 'keep a hash']) expect(guide).not.toContain(old);
     });
 
     it('goes by the words of the engine', () => {
@@ -3286,14 +3294,67 @@ describe('The question whether the agent may see hidden texts', () => {
     for (const words of [
       'came up in notes',
       'Since a restart Unstuck can no longer tell which text it was',
-      'It may not be among these and can still come up later',
-      'the agent sees them, and maybe also what you copied when it comes up there later',
+      'Look for it in the list before you answer',
+      'the agent sees exactly these texts there',
+      'Anything else there stays hidden, also what you copied if it is not in the list',
+      'After a restart you can be asked again',
       'If you are not sure, keep them hidden',
-      'you are not asked about them again',
+      'you are not asked about that place again',
       'No answer: the goal waits until the time is up. Then it goes on, they stay hidden, and a later goal asks again',
     ])
       expect(text).toContain(words);
-    expect(text).not.toMatch(/plan6|always|Allow once|Don't allow/i);
+    expect(text).not.toMatch(/plan6|always|Allow once|Don't allow|not in the list and/i);
+  });
+
+  it.each([
+    [1, '1 text of more than 10,000 letters is not in the list and stays hidden.'],
+    [3, '3 texts of more than 10,000 letters are not in the list and stay hidden.'],
+  ])('says that %d too long for the list stay hidden', async (count, says) => {
+    const left = `. Not in this list and still hidden: ${count} that are too long to show here`;
+    const question = unhide('a', 'Not in this list and still hidden: 7 that are too long to show here');
+    question.details = question.details.replace('which text it was\n', `which text it was${left}\n`);
+    await open('cu-approve', { prompt: kept('here', question) });
+    expect(container.textContent).toContain(says);
+    expect(container.textContent).not.toContain('7 texts');
+    expect(readFileSync('../../computer-use/core/src/clip.rs', 'utf8')).toContain('". Not in this list and still hidden: {n} that are too long to show here"');
+  });
+
+  it('shows up to three in one goal, each with its own list, and takes no answer over', async () => {
+    vi.useFakeTimers();
+    const app = await open('cu-approve', { prompt: kept('here', unhide('a', 'first text')) });
+    for (const [id, now, next] of [
+      ['a', 'first text', 'b'],
+      ['b', 'second text', 'c'],
+      ['c', 'third text', null],
+    ] as const) {
+      expect(texts()).toBe(`${now}\n`);
+      expect(document.activeElement).toBe(container.querySelector('h1'));
+      const box = container.querySelector('.cu-copied')!;
+      expect(box.scrollTop).toBe(0);
+      box.scrollTop = 50;
+      await wait(700);
+      await click('Show them to the agent');
+      expect(app.sent).toHaveLength(id === 'a' ? 0 : id === 'b' ? 1 : 2);
+      await wait(100);
+      await click('Show them to the agent');
+      expect(app.sent.at(-1)).toEqual({ t: 'approve', id, decision: 'once' });
+      app.windows.getPrompt.mockResolvedValue(null);
+      const question = next && unhide(next, next === 'b' ? 'second text' : 'third text');
+      await app.emit(closed(id), ...(question ? [question] : []));
+      await wait(0);
+      if (question) {
+        app.windows.getPrompt.mockResolvedValue(kept('here', question));
+        await app.emit(question);
+      }
+    }
+    expect(app.windows.close).toHaveBeenLastCalledWith('cu-approve');
+  });
+
+  it('gives the list the room, and shows all of many long texts', async () => {
+    const long = Array.from({ length: 40 }, (_, i) => `${i} ${'x'.repeat(9990)}`).join('\n');
+    await open('cu-approve', { prompt: kept('here', unhide('a', long)) });
+    expect(texts()).toBe(`${long}\n`);
+    expect(container.querySelector('.cu-copied')!.classList).toContain('cu-copied-list');
   });
 
   it('shows all that the engine says when it says it in another way', async () => {

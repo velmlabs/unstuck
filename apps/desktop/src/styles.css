@@ -1780,6 +1780,11 @@ body {
   overflow-y: auto;
 }
 
+/* The person has to find a text in it. */
+.cu-copied-list {
+  max-height: 44vh;
+}
+
 .cu-more {
   position: absolute;
   bottom: 8px;
