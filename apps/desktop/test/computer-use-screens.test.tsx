@@ -498,15 +498,21 @@ describe('This computer on the Devices page', () => {
         'what you copied stays hidden if it is not among them',
         'up to three times in one goal',
         'more than 10,000 letters',
-        'On this computer, agents that you connected see them too',
+        'A yes counts only in your own goals',
         'until computer use starts again',
-        'The place where it is stays hidden, also after a yes',
+        'It stays hidden, also after a yes',
         'You can click Stop the whole time',
         'the whole page is grey for the agent',
         'for a message from anyone',
         'No question can free it',
         'If you are not sure, keep them hidden',
-        'The goal waits for your answer, 10 minutes at most',
+        'The goal waits for your answer, 2 minutes at most',
+        'On Windows and Mac Unstuck cannot tell that',
+        'you are asked more often there',
+        'Before the agent uses something whose text is hidden, Unstuck asks you each time',
+        'The picture in the question is grey there',
+        'Something on this screen needs you',
+        'where a text is hidden from the agent',
         'Then it goes on, and they stay hidden',
         'A goal of an agent never asks',
         'whether you said that it should stay hidden',
@@ -531,7 +537,7 @@ describe('This computer on the Devices page', () => {
         "when the 10 minutes of a takeover without a task, or of the agent's question, are over",
       ])
         expect(guide).toContain(words);
-      for (const old of ['Unstuck asks you once about', 'maybe also what you copied', 'can still come up later', 'only if what you copied is not among them', 'texts of exactly the same length, for at most 30 days', 'no longer knows what the text says, only where it is', 'as it was before', 'keep a hash']) expect(guide).not.toContain(old);
+      for (const old of ['agents that you connected see them too', 'your answer, 10 minutes at most', 'so the same question can come again', 'Unstuck asks you once about', 'maybe also what you copied', 'can still come up later', 'only if what you copied is not among them', 'texts of exactly the same length, for at most 30 days', 'no longer knows what the text says, only where it is', 'as it was before', 'keep a hash']) expect(guide).not.toContain(old);
     });
 
     it('goes by the words of the engine', () => {
@@ -3305,6 +3311,50 @@ describe('A goal that waits', () => {
   });
 });
 
+describe('A question about a screen with hidden texts', () => {
+  const WHY = 'the text of this is hidden, so nobody but you can say what it does';
+  const WARNING = 'a text on this screen is hidden here, so look at the screen itself before you say yes';
+  const covered = (more: Partial<Approval> = {}) =>
+    approval('a', {
+      text: 'Allow plan6 to tap "(hidden)"?',
+      details: `The agent wants to tap "(hidden)"\nin notes\n\nWhy you are asked:\n  ${WHY}\n\nWARNING:\n  ${WARNING}\n`,
+      ...more,
+    });
+
+  it('goes by the words of the engine', () => {
+    expect(readFileSync('../../computer-use/core/src/rules.rs', 'utf8')).toContain(`"${WHY}"`);
+    expect(readFileSync('../../computer-use/core/src/run.rs', 'utf8')).toContain(`"${WARNING}"`);
+    expect(readFileSync('../../computer-use/core/src/screen.rs', 'utf8')).toContain('HIDDEN: &str = "(hidden)"');
+  });
+
+  it.each([
+    ['here', 'look at the app itself on this computer'],
+    ['phone-a', 'look at the phone, or at its picture under Devices in the main window'],
+  ])('says in our words where to see the real screen: %s', async (device, where) => {
+    await open('cu-approve', { prompt: kept(device, covered()) });
+    expect(container.querySelector('h1')!.textContent).toBe('Allow the agent to tap something whose text is hidden from it?');
+    const text = container.textContent!;
+    expect(container.querySelector('[role="note"]')!.textContent).toBe(
+      `A text on this screen is hidden from the agent, and grey in the picture here. You can see it: ${where}. Allow this only if you know what it does.`,
+    );
+    expect(text).toContain('Why you are asked:\n  the text of this is hidden from the agent, so only you can tell what it does\n');
+    expect(text).toContain('WARNING:\n  a text on this screen is hidden from the agent\n');
+    expect(text).not.toMatch(/\(hidden\)|screen itself|nobody but you|Always/);
+  });
+
+  it('says nothing of it for any other question, whatever a text on the screen says', async () => {
+    await open('cu-approve', { prompt: kept('here', approval('a', { details: `in notes\n\nText on the screen:\n  x ${WARNING}\n` })) });
+    expect(container.querySelector('[role="note"]')).toBeNull();
+    expect(container.textContent).toContain(`x ${WARNING}`);
+  });
+
+  it('shows on the page of the device what the agent asks for', async () => {
+    const app = await openScreen();
+    await app.emit(status('needs_you', { goal: 'x' }), covered());
+    expect(container.textContent).toContain('The agent asks you: Allow the agent to tap something whose text is hidden from it?');
+  });
+});
+
 describe('The question whether the agent may see hidden texts', () => {
   const ASKS = 'Unstuck asks you: may the agent see texts that are hidden now? The goal waits for your answer. Without one it goes on after 10 minutes, and they stay hidden.';
   const texts = () => container.querySelector('section[aria-label="Hidden from the agent now"] pre')!.textContent;
@@ -3326,7 +3376,7 @@ describe('The question whether the agent may see hidden texts', () => {
       'came up in notes',
       'Since a restart Unstuck can no longer tell which text it was',
       'Look for it in the list before you answer',
-      'the agent sees exactly these texts there, and so do agents that you connected to this computer, until computer use starts again',
+      'the agent sees exactly these texts there, only in your own goals and until computer use starts again',
       'Anything else there stays hidden, also what you copied if it is not in the list',
       'Then you can be asked again',
       'If you are not sure, keep them hidden',
@@ -3334,26 +3384,25 @@ describe('The question whether the agent may see hidden texts', () => {
       'No answer: the goal waits until the time is up. Then it goes on, they stay hidden, and a later goal asks again',
     ])
       expect(text).toContain(words);
-    expect(text).not.toMatch(/plan6|always|Allow once|Don't allow|not in the list and/i);
+    expect(text).not.toMatch(/plan6|agents that|always|Allow once|Don't allow|not in the list and/i);
   });
 
   it.each([
-    [1, '1 text of more than 10,000 letters is not in the list. The place where it is stays hidden, also after a yes, and you can be asked again.'],
-    [3, '3 texts of more than 10,000 letters are not in the list. The places where they are stay hidden, also after a yes, and you can be asked again.'],
+    [1, '1 place with a text of more than 10,000 letters is not in the list. It stays hidden, also after a yes.'],
+    [3, '3 places with a text of more than 10,000 letters are not in the list. They stay hidden, also after a yes.'],
   ])('says that %d too long for the list stay hidden', async (count, says) => {
-    const left = `. Not in this list and still hidden: ${count} that are too long to show here`;
-    const question = unhide('a', 'Not in this list and still hidden: 7 that are too long to show here');
+    const left = `. Not in this list and still hidden: ${count} with a text that is too long to show here`;
+    const question = unhide('a', 'Not in this list and still hidden: 7 with a text that is too long to show here');
     question.details = question.details.replace('which text it was\n', `which text it was${left}\n`);
     await open('cu-approve', { prompt: kept('here', question) });
     expect(container.textContent).toContain(says);
-    expect(container.textContent).not.toContain('7 texts');
-    expect(readFileSync('../../computer-use/core/src/clip.rs', 'utf8')).toContain('". Not in this list and still hidden: {n} that are too long to show here"');
+    expect(container.textContent).not.toContain('7 places');
+    expect(readFileSync('../../computer-use/core/src/clip.rs', 'utf8')).toContain('". Not in this list and still hidden: {n} with a text that is too long to show here"');
   });
 
-  it('says nothing of connected agents for a phone, which they cannot use', async () => {
+  it('says for a phone until when a yes counts', async () => {
     await open('cu-approve', { prompt: kept('phone-a', unhide()) });
-    expect(container.textContent).toContain('the agent sees exactly these texts there, until Unstuck connects to the phone again.');
-    expect(container.textContent).not.toContain('agents that you connected');
+    expect(container.textContent).toContain('the agent sees exactly these texts there, only in your own goals and until Unstuck connects to the phone again.');
   });
 
   it.each([
@@ -3362,7 +3411,7 @@ describe('The question whether the agent may see hidden texts', () => {
   ])('offers no yes when no text can be shown: %s', async (_, end) => {
     vi.useFakeTimers();
     const details =
-      'The agent wants to stop hiding these texts\nin notes\n\nWhy you are asked:\n  plan6 cannot tell. Not in this list and still hidden: 2 that are too long to show here\n' + end;
+      'The agent wants to stop hiding these texts\nin notes\n\nWhy you are asked:\n  plan6 cannot tell. Not in this list and still hidden: 2 with a text that is too long to show here\n' + end;
     const app = await open('cu-approve', { prompt: kept('here', unhide('a', '', { details })) });
     expect(container.querySelector('section')).toBeNull();
     expect(container.textContent).toContain('came up in notes');

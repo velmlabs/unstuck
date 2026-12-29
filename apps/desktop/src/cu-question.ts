@@ -3,8 +3,29 @@ import { useEffect, useState } from 'react';
 import { startedBy, type CuBridge, type CuHub, type CuState } from './computer-use';
 import { isPlan6Event, type Plan6Closed, type Plan6ToApp } from './plan6';
 
-/** The engine calls itself plan6, a name that the person has not seen anywhere else. */
-export const inOurWords = (text: string) => text.replace(/^Allow plan6 to /, 'Allow the agent to ');
+/** The engine calls itself plan6, a name that the person has not seen anywhere else, and a text that it hides "(hidden)". */
+export const inOurWords = (text: string) =>
+  text.replace(/^Allow plan6 to /, 'Allow the agent to ').replaceAll('"(hidden)"', 'something whose text is hidden from it');
+
+const WARNING = 'a text on this screen is hidden here, so look at the screen itself before you say yes';
+
+/** Whole lines of the engine about a text that it hides from the agent, and ours for them. */
+const ABOUT_HIDDEN = new Map([
+  ['the text of this is hidden, so nobody but you can say what it does', 'the text of this is hidden from the agent, so only you can tell what it does'],
+  [WARNING, 'a text on this screen is hidden from the agent'],
+]);
+
+/** The engine indents all texts by two spaces. */
+export const detailsInOurWords = (details: string) =>
+  inOurWords(details).replace(/^( {2})(.+)$/gm, (line, indent: string, text: string) => (ABOUT_HIDDEN.has(text) ? indent + ABOUT_HIDDEN.get(text)! : line));
+
+export const hasHiddenText = (details: string) => details.split('\n').includes(`  ${WARNING}`);
+
+/** The picture in the question is the one that the agent gets. The live picture is only for the person, so nothing is hidden in it. */
+export const lookYourself = (isPhone: boolean) =>
+  `A text on this screen is hidden from the agent, and grey in the picture here. You can see it: look at ${
+    isPhone ? 'the phone, or at its picture under Devices in the main window' : 'the app itself on this computer'
+  }. Allow this only if you know what it does.`;
 
 /** After a restart the engine hides texts by a guess, and asks whether to go on with that. It has no code for this question, only these words. */
 export const isAboutHiddenTexts = (question: { text: string }) => question.text === 'Allow plan6 to stop hiding these texts?';
@@ -27,19 +48,18 @@ export const HIDDEN_TEXTS = {
   ],
   look: 'Look for it in the list before you answer.',
   list: 'Hidden from the agent now',
-  /** Only when the engine left some out. A place is shown only when a yes covers all of its texts, so the engine can ask the same again. */
+  /** Only when the engine left some places out. */
   tooLong: (count: number) =>
     count === 1
-      ? '1 text of more than 10,000 letters is not in the list. The place where it is stays hidden, also after a yes, and you can be asked again.'
-      : `${count} texts of more than 10,000 letters are not in the list. The places where they are stay hidden, also after a yes, and you can be asked again.`,
+      ? '1 place with a text of more than 10,000 letters is not in the list. It stays hidden, also after a yes.'
+      : `${count} places with a text of more than 10,000 letters are not in the list. They stay hidden, also after a yes.`,
   /** Then a yes would change nothing, so there is none. */
   none: 'No text can be shown here, so they all stay hidden.',
   yes: 'Show them to the agent',
   no: 'Keep them hidden',
-  /** After a yes, the goals of connected agents get these texts too. Those agents cannot use phones. */
   ifYes: (isPhone: boolean) =>
-    `the agent sees exactly these texts there, ${
-      isPhone ? 'until Unstuck connects to the phone again' : 'and so do agents that you connected to this computer, until computer use starts again'
+    `the agent sees exactly these texts there, only in your own goals and until ${
+      isPhone ? 'Unstuck connects to the phone again' : 'computer use starts again'
     }. Then you can be asked again. Anything else there stays hidden, also what you copied if it is not in the list. If you are not sure, keep them hidden.`,
   ifNo: 'the agent goes on without them, and you are not asked about that place again.',
   ifNothing: 'the goal waits until the time is up. Then it goes on, they stay hidden, and a later goal asks again.',

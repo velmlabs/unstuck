@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { ScrollBox } from '../components/ScrollBox';
 import { StartedBy } from '../components/StartedBy';
 import { HERE, isMost, MOST_A_DAY, type CuBridge, type CuHub } from '../computer-use';
-import { HIDDEN_TEXTS, inOurWords, isAboutHiddenTexts, useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
+import { detailsInOurWords, hasHiddenText, HIDDEN_TEXTS, inOurWords, isAboutHiddenTexts, lookYourself, useCuAnswer, useCuQuestion, type CuWindows, type ShownQuestion } from '../cu-question';
 
 export interface CuApproveProps {
   hub: CuHub;
@@ -103,7 +103,7 @@ function Failed({ error }: { error: string | null }) {
   ) : null;
 }
 
-function Once({ bridge, question, over, time, onAlways }: StepProps & { onAlways: () => void }) {
+function Once({ bridge, device, question, over, time, onAlways }: StepProps & { onAlways: () => void }) {
   const heading = useHeading();
   const { ready, sent, error, answer } = useCuAnswer(bridge);
   const [isTall, setIsTall] = useState(false);
@@ -119,7 +119,7 @@ function Once({ bridge, question, over, time, onAlways }: StepProps & { onAlways
       onLoad={({ currentTarget: img }) => setIsTall(img.naturalHeight > img.naturalWidth)}
     />
   ) : null;
-  const why = <pre className="code-block">{details}</pre>;
+  const why = <pre className="code-block">{detailsInOurWords(details)}</pre>;
   const decide = (decision: 'once' | 'deny') => void answer(() => bridge.approve(question.id, decision));
 
   return (
@@ -127,6 +127,11 @@ function Once({ bridge, question, over, time, onAlways }: StepProps & { onAlways
       <h1 ref={heading} tabIndex={-1}>
         {inOurWords(question.text)}
       </h1>
+      {hasHiddenText(question.details) ? (
+        <p role="note">
+          <strong>{lookYourself(device !== HERE)}</strong>
+        </p>
+      ) : null}
       <ScrollBox className="cu-question-body stack" tabIndex={0} role="group" aria-label="Details">
         {copied === null ? (
           <>
@@ -173,7 +178,7 @@ function HiddenTexts({ bridge, device, question, over, time }: StepProps) {
   const { ready, sent, error, answer } = useCuAnswer(bridge);
   const disabled = !ready || sent || over;
   const [about, texts] = splitAt('Text on the screen', question.details);
-  const tooLong = Number(/Not in this list and still hidden: (\d+) that are too long to show here\s*$/.exec(about)?.[1] ?? 0);
+  const tooLong = Number(/Not in this list and still hidden: (\d+) with a text that is too long to show here\s*$/.exec(about)?.[1] ?? 0);
   const isNone = texts === null ? tooLong > 0 : texts.trim() === '';
   // Words that are not known here are shown as they are, without taking any out.
   const app = texts === null && !isNone ? undefined : /^.*\nin (.+)/.exec(about)?.[1];
