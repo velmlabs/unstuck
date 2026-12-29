@@ -509,8 +509,8 @@ describe('This computer on the Devices page', () => {
         'The goal waits for your answer, 2 minutes at most',
         'On Windows and Mac Unstuck cannot tell that',
         'you are asked more often there',
-        'Before the agent uses something whose text is hidden, Unstuck asks you each time',
-        'The picture in the question is grey there',
+        'Before the agent taps a button or row whose text is hidden, Unstuck asks you each time',
+        'If there is a picture in the question, it is grey there',
         'Something on this screen needs you',
         'where a text is hidden from the agent',
         'Then it goes on, and they stay hidden',
@@ -3331,7 +3331,7 @@ describe('A question about a screen with hidden texts', () => {
     ['here', 'look at the app itself on this computer'],
     ['phone-a', 'look at the phone, or at its picture under Devices in the main window'],
   ])('says in our words where to see the real screen: %s', async (device, where) => {
-    await open('cu-approve', { prompt: kept(device, covered()) });
+    await open('cu-approve', { prompt: kept(device, covered({ picture: '/9j/4AAQ' })) });
     expect(container.querySelector('h1')!.textContent).toBe('Allow the agent to tap something whose text is hidden from it?');
     const text = container.textContent!;
     expect(container.querySelector('[role="note"]')!.textContent).toBe(
@@ -3340,6 +3340,18 @@ describe('A question about a screen with hidden texts', () => {
     expect(text).toContain('Why you are asked:\n  the text of this is hidden from the agent, so only you can tell what it does\n');
     expect(text).toContain('WARNING:\n  a text on this screen is hidden from the agent\n');
     expect(text).not.toMatch(/\(hidden\)|screen itself|nobody but you|Always/);
+  });
+
+  it('speaks of a picture only when there is one', async () => {
+    await open('cu-approve', { prompt: kept('here', covered({ picture: undefined })) });
+    expect(container.querySelector('[role="note"]')!.textContent).toMatch(/^A text on this screen is hidden from the agent\. You can see it: /);
+  });
+
+  it('says it in the same words in the activity and the result', async () => {
+    const app = await openScreen();
+    await app.emit({ t: 'activity', at: 1, text: 'tap "(hidden)": you said no' }, result({ ok: false, text: 'You did not allow: tap "(hidden)"' }));
+    expect(container.querySelector('.device-activity')!.textContent).toContain('tap something whose text is hidden from it: you said no');
+    expect(container.querySelector('[data-testid="cu-result"]')!.textContent).toContain('You did not allow: tap something whose text is hidden from it');
   });
 
   it('says nothing of it for any other question, whatever a text on the screen says', async () => {

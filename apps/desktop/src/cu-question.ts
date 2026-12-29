@@ -22,8 +22,8 @@ export const detailsInOurWords = (details: string) =>
 export const hasHiddenText = (details: string) => details.split('\n').includes(`  ${WARNING}`);
 
 /** The picture in the question is the one that the agent gets. The live picture is only for the person, so nothing is hidden in it. */
-export const lookYourself = (isPhone: boolean) =>
-  `A text on this screen is hidden from the agent, and grey in the picture here. You can see it: look at ${
+export const lookYourself = (isPhone: boolean, hasPicture: boolean) =>
+  `A text on this screen is hidden from the agent${hasPicture ? ', and grey in the picture here' : ''}. You can see it: look at ${
     isPhone ? 'the phone, or at its picture under Devices in the main window' : 'the app itself on this computer'
   }. Allow this only if you know what it does.`;
 

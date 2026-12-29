@@ -774,7 +774,7 @@ function Activity({ lines, working }: { lines: CuState['activity']; /** The agen
         {lines.map((line, i) => (
           <li key={`${line.at}-${i}`} className="timeline-item">
             <span className="timeline-time">{new Date(line.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
-            <span className="cu-text">{line.text}</span>
+            <span className="cu-text">{inOurWords(line.text)}</span>
           </li>
         ))}
       </ol>
@@ -924,7 +924,7 @@ function Result({ result, startedBy }: { result: NonNullable<CuState['result']>;
         <strong>{title}</strong>
         <StartedBy name={startedBy} />
       </div>
-      {result.cancelled ? null : <span className="cu-text">{result.text}</span>}
+      {result.cancelled ? null : <span className="cu-text">{inOurWords(result.text)}</span>}
       <span className="muted tabular">
         {seconds} {seconds === 1 ? 'second' : 'seconds'} · {DOLLARS.format(result.dollars)}
       </span>

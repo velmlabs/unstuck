@@ -129,7 +129,7 @@ function Once({ bridge, device, question, over, time, onAlways }: StepProps & { 
       </h1>
       {hasHiddenText(question.details) ? (
         <p role="note">
-          <strong>{lookYourself(device !== HERE)}</strong>
+          <strong>{lookYourself(device !== HERE, picture !== null)}</strong>
         </p>
       ) : null}
       <ScrollBox className="cu-question-body stack" tabIndex={0} role="group" aria-label="Details">

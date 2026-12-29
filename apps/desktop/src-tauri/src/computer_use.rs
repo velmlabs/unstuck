@@ -1357,7 +1357,9 @@ pub(crate) fn read_lines(from: impl Read, pass_on: impl Fn(Vec<u8>) -> bool) {
 
 /// What the engine writes for somebody who looks at it in a terminal, not why it ended.
 fn is_for_a_terminal(line: &str) -> bool {
-    line.starts_with("Waiting for you, at most ") || line.contains("`plan6 owner`")
+    line.starts_with("Waiting for you, at most ")
+        || line.contains("`plan6 owner`")
+        || line.starts_with("note: run with `RUST_BACKTRACE=")
 }
 
 /// Keeps the last error line for people, who know neither the engine's name nor its files.
@@ -2856,6 +2858,14 @@ mod tests {
             (
                 vec!["thread 'plan6' panicked, plan6-desktop is gone"],
                 "thread 'computer use' panicked, computer use is gone",
+            ),
+            (
+                vec![
+                    "thread 'main' panicked at core/src/run.rs:1:2:",
+                    "no such window",
+                    "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace",
+                ],
+                "no such window",
             ),
         ] {
             let mut last = String::new();
