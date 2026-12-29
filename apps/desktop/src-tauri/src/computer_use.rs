@@ -903,15 +903,17 @@ fn name_the_nameless(ev: &mut Value) {
     }
 }
 
+/// Why the engine calls the person when the text that it hides could be a security check or a password.
+const UNSEEN: &str =
+    "something on this screen needs you, and its text is hidden here; look at the screen itself";
+pub const HIDDEN_NEED: &str =
+    "something on this screen needs you, and its text is hidden from the agent: look at the real screen";
+
 /// Why the agent plans again, without the orders for the agent that follow it, which name its steps. `None` when it has no such order
 /// that is known here. The beginning stays: what other devices see goes by it.
 fn reason(text: &str) -> Option<String> {
     if let Some((why, _)) = text.split_once(". Do not write again.") {
         let why = why.replacen(": Nobody wrote within", ": No new message came within", 1);
-        let why = match why.strip_suffix(" within 1 minutes") {
-            Some(who) => format!("{who} within 1 minute"),
-            None => why,
-        };
         return Some(format!("{why}."));
     }
     for order in [
@@ -929,11 +931,15 @@ fn reason(text: &str) -> Option<String> {
 /// A setting has another name in the app, and what the engine asks about texts that it hides by a guess says too little.
 /// Everything else stays as it is.
 fn say_in_our_words(ev: &mut Value) {
-    if !matches!(ev["t"].as_str(), Some("activity" | "result")) {
+    let kind = ev["t"].as_str();
+    if !matches!(kind, Some("activity" | "result" | "needs_you")) {
         return;
     }
     let text = ev["text"].as_str().unwrap_or_default();
     let ours = match text {
+        // Only as it says this itself: a text from the screen comes in quotes.
+        _ if text.ends_with(UNSEEN) => text.replacen(UNSEEN, HIDDEN_NEED, 1),
+        _ if kind == Some("needs_you") => return,
         "Asks you: stop hiding these texts" => {
             "Asks you: may the agent see texts that are hidden now?".into()
         }
@@ -2040,10 +2046,30 @@ mod tests {
             ("activity", "Planning again: Nothing at the top of this screen says \"Rudi\". Open that chat, then `await` with the name", "Planning again: Nothing at the top of this screen says \"Rudi\".".into()),
             ("activity", "Planning again: The screen is the same. If this waits for a message, use `await` instead: it waits", "Planning again: The screen is the same.".into()),
             ("activity", "Did: type \"Nobody wrote within 10 minutes. Do not write again.\"", "Did: type \"Nobody wrote within 10 minutes. Do not write again.\"".into()),
-            ("activity", "Planning again: Nobody wrote within 1 minutes. Do not write again. x", "Planning again: No new message came within 1 minute.".into()),
-            ("activity", "Planning again: Dewi did not answer within 1 minutes. Do not write again. x", "Planning again: Dewi did not answer within 1 minute.".into()),
+            ("activity", "Planning again: Nobody wrote within 1 minute. Do not write again. x", "Planning again: No new message came within 1 minute.".into()),
+            ("activity", "Planning again: Dewi did not answer within 1 minute. Do not write again. x", "Planning again: Dewi did not answer within 1 minute.".into()),
             ("activity", "Planning again: Dewi did not answer within 11 minutes. Do not write again. x", "Planning again: Dewi did not answer within 11 minutes.".into()),
+            (
+                "activity",
+                "Needs you: something on this screen needs you, and its text is hidden here; look at the screen itself",
+                format!("Needs you: {HIDDEN_NEED}"),
+            ),
+            (
+                "result",
+                "the owner did not take over: something on this screen needs you, and its text is hidden here; look at the screen itself",
+                format!("the owner did not take over: {HIDDEN_NEED}"),
+            ),
+            (
+                "needs_you",
+                "something on this screen needs you, and its text is hidden here; look at the screen itself",
+                HIDDEN_NEED.into(),
+            ),
             // What comes from the screen or from the person stays as it is.
+            (
+                "activity",
+                "Did: type \"something on this screen needs you, and its text is hidden here; look at the screen itself\"",
+                "Did: type \"something on this screen needs you, and its text is hidden here; look at the screen itself\"".into(),
+            ),
             (
                 "activity",
                 "Did: type \"`max_steps` in the settings allows more\"",
@@ -2070,11 +2096,14 @@ mod tests {
         }
         let run = include_str!("../../../../computer-use/core/src/run.rs");
         assert!(run.contains("it took more than {} steps; `max_steps` in the settings allows more"));
+        let rules = include_str!("../../../../computer-use/core/src/rules.rs");
+        assert!(rules.contains(&format!("const UNSEEN: &str = \"{UNSEEN}\"")));
         let clip = include_str!("../../../../computer-use/core/src/clip.rs");
         assert!(clip.contains("\"stop hiding these texts\""));
         let chat = include_str!("../../../../computer-use/core/src/chat.rs");
         for part in [
-            "Nobody wrote within {minutes} minutes",
+            "Nobody wrote within {long}",
+            "{who} did not answer within {long}",
             "{none}. Do not write again.",
             "Something new came {place}: it is the last",
             "\"on this screen\"",

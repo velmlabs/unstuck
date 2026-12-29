@@ -34,7 +34,11 @@ const MAX_MESSAGE: usize = MAX_LINE_BYTES - 1024;
 /// ones must not repeat it either.
 const QUESTION_LINES: [&str; 2] = ["Asks you: ", "Needs you: "];
 /// In a result these tell of a question.
-const QUESTION_WORDS: [&str; 2] = ["(approved by the owner", "the owner is needed: "];
+const QUESTION_WORDS: [&str; 3] = [
+    "(approved by the owner",
+    "the owner is needed: ",
+    "something on this screen needs you",
+];
 /// What the engine puts after a step that a permission covers.
 const BY_PERMISSION: &str = " (approved by the owner in a standing permission)";
 /// Parts of words with which the result can tell that one was used.
@@ -2193,6 +2197,39 @@ pub(crate) mod tests {
         for m in said(&heard, "a") {
             assert_eq!(m["t"], "status", "{m}");
             assert_eq!(m["goal"], Value::Null, "{m}");
+        }
+    }
+
+    /// What the engine or the app says of it, in a goal of the agent itself. Its engine can end before it asks.
+    #[test]
+    fn an_agent_is_not_told_that_the_person_is_needed_for_a_hidden_text() {
+        let engine = "something on this screen needs you, and its text is hidden here; look at the screen itself";
+        for need in [engine, crate::computer_use::HIDDEN_NEED] {
+            for asked in [true, false] {
+                for before in [
+                    "the owner is needed: ",
+                    "the owner did not take over: ",
+                    "lost: ",
+                ] {
+                    let mut c = rig();
+                    start(&mut c, "a", "goal-0001");
+                    let mut heard = vec![];
+                    if asked {
+                        heard.extend(c.engine_event(&line(&format!("Needs you: {need}"))));
+                        let ask = json!({ "t": "needs_you", "id": "q1", "kind": "takeover",
+                            "text": need, "seconds": 600 });
+                        heard.extend(c.engine_event(&ask));
+                        heard.extend(c.engine_event(&closed("q1", "answered")));
+                    }
+                    heard.extend(c.engine_event(&result(false, &format!("{before}{need}"))));
+                    let told = said(&heard, "a");
+                    assert!(told.iter().any(|m| m["t"] == "result"));
+                    for m in told {
+                        let m = m.to_string();
+                        assert!(!m.contains("hidden") && !m.contains("needs you,"), "{m}");
+                    }
+                }
+            }
         }
     }
 

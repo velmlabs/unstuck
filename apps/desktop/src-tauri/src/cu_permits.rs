@@ -58,6 +58,8 @@ const PLACES: [&str; 5] = [
 const ORDER_OR_MESSAGE: &str = "pesan";
 /// How the engine begins the list of texts when the person had copied one of them. Such a yes is for that text only.
 const COPIED: &str = "\nWhat was copied, and other text:\n";
+/// The engine warns so when it hides a text on the screen: then nobody can say for good what the step does.
+const HIDDEN: &str = "a text on this screen is hidden here";
 /// A button with nothing else on it does not say what it does.
 const BARE_YES: [&str; 21] = [
     "ok",
@@ -207,7 +209,9 @@ pub fn is_offered(question: &Value) -> bool {
     };
     let asked = question["text"].as_str().unwrap_or_default();
     let details = question["details"].as_str().unwrap_or_default();
-    !details.contains(COPIED) && ![always, asked].into_iter().any(is_always_asked)
+    !details.contains(COPIED)
+        && !details.contains(HIDDEN)
+        && ![always, asked].into_iter().any(is_always_asked)
 }
 
 /// Takes the "always" out of a question about something that has to be asked each time.
@@ -443,6 +447,11 @@ mod tests {
         question["details"] =
             "Text on the screen:\n  What was copied, and other text:\n  code 4471\n".into();
         assert!(is_offered(&question));
+        let mut question = on("Save", "Notes");
+        question["details"] = "The agent wants to tap \"Save\"\nin Notes\n\nWARNING:\n  a text on this screen is hidden here, so look at the screen itself before you say yes\n".into();
+        assert!(!is_offered(&question));
+        let run = include_str!("../../../../computer-use/core/src/run.rs");
+        assert!(run.contains(HIDDEN));
         let hidden = json!({ "text": "Allow plan6 to stop hiding these texts?", "always": { "text": "stop hiding these texts in Notes" } });
         assert!(!is_offered(&hidden));
         let key = json!({ "text": "Allow plan6 to press delete?", "always": { "text": "press delete in Notes" } });
