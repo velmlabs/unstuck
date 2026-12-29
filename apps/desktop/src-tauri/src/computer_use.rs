@@ -272,6 +272,7 @@ impl CuReports {
     fn sort_out(&self, mut ev: Value) -> Option<Value> {
         cu_permits::offer_only_what_can_be_undone(&mut ev);
         name_the_nameless(&mut ev);
+        say_in_our_words(&mut ev);
         let mut kept = lock(&self.0);
         let mut said = cu_permits::said(&ev, kept.permits_asked.front());
         if said == Said::Unknown && kept.knows_permits == Some(true) {
@@ -896,6 +897,30 @@ fn name_the_nameless(ev: &mut Value) {
     if let Some(apps) = ev.get_mut("apps").and_then(Value::as_array_mut) {
         apps.retain(|app| app["name"] != "");
     }
+}
+
+/// A setting has another name in the app, and what the engine asks about texts that it hides by a guess says too little.
+/// Everything else stays as it is.
+fn say_in_our_words(ev: &mut Value) {
+    if !matches!(ev["t"].as_str(), Some("activity" | "result")) {
+        return;
+    }
+    let text = ev["text"].as_str().unwrap_or_default();
+    let ours = match text {
+        "Asks you: stop hiding these texts" => {
+            "Asks you: may the agent see texts that are hidden now?".into()
+        }
+        "You allowed: stop hiding these texts" => {
+            "You allowed: the agent sees texts that were hidden".into()
+        }
+        _ => {
+            let Some(limit) = text.strip_suffix("; `max_steps` in the settings allows more") else {
+                return;
+            };
+            format!("{limit}; to allow more, change \"Most steps for each goal\" in the settings of this device")
+        }
+    };
+    ev["text"] = ours.into();
 }
 
 /// The live picture, where its text boxes are, and names of files are for the main window only. This holds because each
@@ -1881,6 +1906,109 @@ mod tests {
         let kept = CuReports::default();
         let ev = kept.sort_out(json!({ "t": "activity", "at": 1, "text": " is on screen" }));
         assert_eq!(ev.unwrap()["text"], "An app without a name is on screen");
+    }
+
+    #[test]
+    fn what_the_engine_calls_its_settings_and_questions_is_said_in_our_words() {
+        let more =
+            "to allow more, change \"Most steps for each goal\" in the settings of this device";
+        for (t, said, shown) in [
+            (
+                "activity",
+                "Stopped: it took more than 60 steps; `max_steps` in the settings allows more",
+                format!("Stopped: it took more than 60 steps; {more}"),
+            ),
+            (
+                "result",
+                "it took more than 7 steps; `max_steps` in the settings allows more",
+                format!("it took more than 7 steps; {more}"),
+            ),
+            (
+                "activity",
+                "Asks you: stop hiding these texts",
+                "Asks you: may the agent see texts that are hidden now?".into(),
+            ),
+            (
+                "activity",
+                "You allowed: stop hiding these texts",
+                "You allowed: the agent sees texts that were hidden".into(),
+            ),
+            // What comes from the screen or from the person stays as it is.
+            (
+                "activity",
+                "Did: type \"`max_steps` in the settings allows more\"",
+                "Did: type \"`max_steps` in the settings allows more\"".into(),
+            ),
+            (
+                "activity",
+                "Asks you: tap \"stop hiding these texts\"",
+                "Asks you: tap \"stop hiding these texts\"".into(),
+            ),
+            (
+                "result",
+                "it took more than 7 steps",
+                "it took more than 7 steps".into(),
+            ),
+            (
+                "needs_you",
+                "Asks you: stop hiding these texts",
+                "Asks you: stop hiding these texts".into(),
+            ),
+        ] {
+            let ev = CuReports::default().sort_out(json!({ "t": t, "text": said }));
+            assert_eq!(ev.unwrap()["text"], shown);
+        }
+        let run = include_str!("../../../../computer-use/core/src/run.rs");
+        assert!(run.contains("it took more than {} steps; `max_steps` in the settings allows more"));
+        let clip = include_str!("../../../../computer-use/core/src/clip.rs");
+        assert!(clip.contains("\"stop hiding these texts\""));
+    }
+
+    /// The texts can be private: only the question itself has them, for as long as it is open.
+    #[test]
+    fn texts_that_were_hidden_are_only_in_the_question() {
+        if !has_node() {
+            return;
+        }
+        for (answer, how) in [
+            (json!({ "t": "approve", "decision": "once" }), "answered"),
+            (json!({ "t": "approve", "decision": "deny" }), "answered"),
+            (json!({ "t": "stop_agent" }), "cancelled"),
+        ] {
+            let rig = Rig::start(&[FAKE, "host"]);
+            rig.wait_state("ready");
+            rig.goal("guess");
+            let mut seen = vec![];
+            let asked = loop {
+                let ev = rig.wait("event", |_| true);
+                if ev["t"] == "approve_request" {
+                    break ev;
+                }
+                seen.push(ev);
+            };
+            assert!(asked["details"].as_str().unwrap().contains("PIN 4711"));
+            rig.wait_state("needs_you");
+            assert!(rig.manager.snapshot().contains(&asked));
+            let mut answer = answer;
+            if answer["t"] == "approve" {
+                answer["id"] = asked["id"].clone();
+            }
+            rig.manager.send(answer).unwrap();
+            loop {
+                let ev = rig.wait("event", |_| true);
+                let is_over = ev["t"] == "result";
+                assert!(ev["t"] != "closed" || ev["how"] == how, "{ev}");
+                seen.push(ev);
+                if is_over {
+                    break;
+                }
+            }
+            seen.push(rig.wait_state("ready"));
+            seen.extend(rig.manager.snapshot());
+            for ev in seen {
+                assert!(!ev.to_string().contains("4711"), "{ev}");
+            }
+        }
     }
 
     #[test]

@@ -2173,6 +2173,29 @@ pub(crate) mod tests {
         assert_eq!(said(&over, "p")[0]["text"], why);
     }
 
+    /// The question about texts that are hidden by a guess comes only in goals of the person. A phone that may answer
+    /// gets it as every other question.
+    #[test]
+    fn an_agent_hears_nothing_of_hidden_texts() {
+        let mut c = rig();
+        c.local_goal("typed here").unwrap();
+        let mut ask = approval("q1");
+        ask["text"] = "Allow plan6 to stop hiding these texts?".into();
+        let mut heard = vec![];
+        heard.extend(c.engine_event(&line(
+            "Asks you: may the agent see texts that are hidden now?",
+        )));
+        let asked = c.engine_event(&ask);
+        assert_eq!(said(&asked, "p")[0]["details"], "secret details");
+        heard.extend(asked);
+        heard.extend(c.engine_event(&closed("q1", "timed_out")));
+        heard.extend(c.engine_event(&result(true, "Done")));
+        for m in said(&heard, "a") {
+            assert_eq!(m["t"], "status", "{m}");
+            assert_eq!(m["goal"], Value::Null, "{m}");
+        }
+    }
+
     /// The result can tell in other words what was asked.
     #[test]
     fn after_a_refused_approval_an_agent_gets_no_result() {

@@ -42,7 +42,7 @@ const ALWAYS_ASKED: &str = "order,ordering,buy,buying,purchase,purchasing,pay,pa
     masuk,keluar,nonaktifkan,\
     don t save,without saving,overwrite,replace,jangan simpan,tanpa menyimpan,timpa,ganti,\
     shut down,restart,power off,matikan,mulai ulang,\
-    free trial,renew,rent,register,daftar,pinjam,ajukan";
+    stop hiding,free trial,renew,rent,register,daftar,pinjam,ajukan";
 /// Harmless, though there is one of those words in it.
 const NOT_ASKED: &str = "terima kasih,kotak masuk,surat masuk";
 /// Places that look like one of those words, as the engine has them. Only at the end of a name: "Address, book now" is no
@@ -443,6 +443,8 @@ mod tests {
         question["details"] =
             "Text on the screen:\n  What was copied, and other text:\n  code 4471\n".into();
         assert!(is_offered(&question));
+        let hidden = json!({ "text": "Allow plan6 to stop hiding these texts?", "always": { "text": "stop hiding these texts in Notes" } });
+        assert!(!is_offered(&hidden));
         let key = json!({ "text": "Allow plan6 to press delete?", "always": { "text": "press delete in Notes" } });
         assert!(!is_offered(&key));
     }

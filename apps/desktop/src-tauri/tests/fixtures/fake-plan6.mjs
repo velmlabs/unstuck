@@ -6,6 +6,7 @@
 //   "unsure"      ends without having seen it done  "models"     no key for the model
 //   "permission"  the device can't be reached       "crash"      ends by itself, with a reason on stderr
 //   "save"        asks for something that can be allowed for good, unless that was done before for the same `from`
+//   "guess"       asks before its plan whether the agent may see texts that are hidden by a guess
 //   "late"        says only after a stop what it did and asks, as messages that were on their way; plan6 itself stops at once
 //   anything else: plans, asks for approval, finishes
 import { createInterface } from 'node:readline';
@@ -50,6 +51,13 @@ async function goal(text, from) {
   if (has('models')) { error('models', 'CLOUDFLARE_API_TOKEN is not set'); result(false, 'CLOUDFLARE_API_TOKEN is not set'); return status({ state: 'ready' }); }
   activity(`Goal: ${text}`);
   try {
+    if (has('guess')) {
+      activity('Asks you: stop hiding these texts');
+      const yes = await ask({ t: 'approve_request', text: 'Allow plan6 to stop hiding these texts?', details: 'The agent wants to stop hiding these texts\nin notes\n\nWhy you are asked:\n  you once copied something that came up there, and plan6 cannot tell any more which text it was\n\nText on the screen:\n  PIN 4711\n  Buy milk\n' });
+      if (stopped) throw new Error('stopped');
+      if (yes) activity('You allowed: stop hiding these texts');
+      await step(); activity('Planned 1 step'); result(true, 'Done.'); return status({ state: 'ready' });
+    }
     // What was on its way when the stop came: the app must not count or show it as something new.
     if (has('late')) await new Promise((stop) => { resume = stop; });
     await (has('late') ? wait() : step()); activity('Planned 2 steps');
