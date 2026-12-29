@@ -54,6 +54,8 @@ pub(crate) const DRAIN: Duration = Duration::from_millis(500);
 pub(crate) const KILL_WAIT: Duration = Duration::from_secs(1);
 /// Commands waiting for the program to read them; more than this are refused.
 const MAX_WAITING_COMMANDS: usize = 256;
+/// What people read instead of the name of the engine's file.
+const SETTINGS_FILE: &str = "the settings file";
 /// Longest piece of a line handled at once.
 const MAX_LINE: u64 = 8 * 1024;
 
@@ -906,12 +908,12 @@ fn name_the_nameless(ev: &mut Value) {
 fn reason(text: &str) -> Option<String> {
     if let Some((why, _)) = text.split_once(". Do not write again.") {
         let why = why.replacen(": Nobody wrote within", ": No new message came within", 1);
-        return Some(format!("{why}."));
-    }
         let why = match why.strip_suffix(" within 1 minutes") {
             Some(who) => format!("{who} within 1 minute"),
             None => why,
         };
+        return Some(format!("{why}."));
+    }
     for order in [
         " Open that chat, then `await`",
         " If this waits for a message, use `await` instead",
@@ -1172,7 +1174,8 @@ fn keep_running(
                     run.quit();
                 }
                 let mut last_stderr = String::new();
-                let exit = read_until_exit(run, &output, &mut last_stderr, &mut attempt, &report);
+                let exit =
+                    read_until_exit(run, spawn, &output, &mut last_stderr, &mut attempt, &report);
                 *lock(&run.program) = None;
                 reports.program_ended().iter().for_each(&emit);
                 if run.stopping() {
@@ -1346,10 +1349,47 @@ pub(crate) fn read_lines(from: impl Read, pass_on: impl Fn(Vec<u8>) -> bool) {
     }
 }
 
+/// What the engine writes for somebody who looks at it in a terminal, not why it ended.
+fn is_for_a_terminal(line: &str) -> bool {
+    line.starts_with("Waiting for you, at most ") || line.contains("`plan6 owner`")
+}
+
+/// Keeps the last error line for people, who know neither the engine's name nor its files.
+fn remember_error(last: &mut String, line: &[u8], spawn: &CuSpawn) {
+    let line = String::from_utf8_lossy(line);
+    if is_for_a_terminal(line.trim_start()) {
+        return;
+    }
+    let program = spawn.program.to_string_lossy();
+    // It begins with its name, or the system with the whole path of it.
+    let mut said = line.trim_start();
+    for name in [&*program, "plan6"] {
+        if let Some(rest) = said.strip_prefix(name).and_then(|r| r.strip_prefix(": ")) {
+            said = rest;
+            break;
+        }
+    }
+    let mut said = said.to_string();
+    if let Some(at) = spawn.args.iter().position(|arg| arg == "--config") {
+        if let Some(file) = spawn.args.get(at + 1) {
+            said = said.replace(file.as_str(), SETTINGS_FILE);
+        }
+    }
+    for (name, ours) in [
+        ("plan6.toml", SETTINGS_FILE),
+        ("plan6-desktop", "computer use"),
+        ("plan6", "computer use"),
+    ] {
+        said = said.replace(name, ours);
+    }
+    remember_stderr(last, said.as_bytes());
+}
+
 /// Reports what the program says until it has ended. The end is that of the program, not of its output: a helper that
 /// it left behind can keep that open.
 fn read_until_exit(
     run: &Run,
+    spawn: &CuSpawn,
     output: &Receiver<Output>,
     last_stderr: &mut String,
     attempt: &mut u32,
@@ -1357,7 +1397,7 @@ fn read_until_exit(
 ) -> Option<ExitStatus> {
     let mut parser = JsonLineParser::new();
     let mut handle = |out: Output| match out {
-        Output::Stderr(line) => remember_stderr(last_stderr, &line),
+        Output::Stderr(line) => remember_error(last_stderr, &line, spawn),
         Output::Stdout(bytes) => {
             for parsed in parser.push_bytes(&bytes) {
                 match parsed {
@@ -2000,6 +2040,9 @@ mod tests {
             ("activity", "Planning again: Nothing at the top of this screen says \"Rudi\". Open that chat, then `await` with the name", "Planning again: Nothing at the top of this screen says \"Rudi\".".into()),
             ("activity", "Planning again: The screen is the same. If this waits for a message, use `await` instead: it waits", "Planning again: The screen is the same.".into()),
             ("activity", "Did: type \"Nobody wrote within 10 minutes. Do not write again.\"", "Did: type \"Nobody wrote within 10 minutes. Do not write again.\"".into()),
+            ("activity", "Planning again: Nobody wrote within 1 minutes. Do not write again. x", "Planning again: No new message came within 1 minute.".into()),
+            ("activity", "Planning again: Dewi did not answer within 1 minutes. Do not write again. x", "Planning again: Dewi did not answer within 1 minute.".into()),
+            ("activity", "Planning again: Dewi did not answer within 11 minutes. Do not write again. x", "Planning again: Dewi did not answer within 11 minutes.".into()),
             // What comes from the screen or from the person stays as it is.
             (
                 "activity",
@@ -2040,9 +2083,6 @@ mod tests {
             assert!(chat.contains(part), "{part}");
         }
         assert!(run.contains(" If this waits for a message, use `await` instead"));
-            ("activity", "Planning again: Nobody wrote within 1 minutes. Do not write again. x", "Planning again: No new message came within 1 minute.".into()),
-            ("activity", "Planning again: Dewi did not answer within 1 minutes. Do not write again. x", "Planning again: Dewi did not answer within 1 minute.".into()),
-            ("activity", "Planning again: Dewi did not answer within 11 minutes. Do not write again. x", "Planning again: Dewi did not answer within 11 minutes.".into()),
     }
 
     /// The texts can be private: only the question itself has them, for as long as it is open.
@@ -2756,6 +2796,66 @@ mod tests {
     }
 
     #[test]
+    fn the_last_words_of_the_engine_are_for_people() {
+        let spawn = CuSpawn {
+            program: "/opt/Unstuck App/plan6".into(),
+            args: vec![
+                "--config".into(),
+                "/home/me/App Data/plan6.toml".into(),
+                "host".into(),
+            ],
+            ..stand_in()
+        };
+        let waits = "Waiting for you, at most 10 minutes: answer in the window where `plan6 owner` runs or on your own device.";
+        for (lines, shown) in [
+            (vec![waits], ""),
+            (
+                vec!["Unstuck: gone. You can still answer in the `plan6 owner` window."],
+                "",
+            ),
+            (vec!["plan6: no space left", waits], "no space left"),
+            (vec![waits, "plan6: no space left"], "no space left"),
+            (
+                vec!["/opt/Unstuck App/plan6: error while loading shared libraries: libx.so"],
+                "error while loading shared libraries: libx.so",
+            ),
+            (
+                vec!["plan6: /home/me/App Data/plan6.toml: missing field `api`"],
+                "the settings file: missing field `api`",
+            ),
+            (vec!["plan6: plan6.toml: odd"], "the settings file: odd"),
+            (
+                vec!["thread 'plan6' panicked, plan6-desktop is gone"],
+                "thread 'computer use' panicked, computer use is gone",
+            ),
+        ] {
+            let mut last = String::new();
+            for line in lines {
+                remember_error(&mut last, line.as_bytes(), &spawn);
+            }
+            assert_eq!(last, shown);
+        }
+        // An engine that says it in other words has to be looked at again.
+        let owner = include_str!("../../../../computer-use/core/src/owner.rs");
+        assert!(owner.contains(
+            "\"Waiting for you, at most {} minutes: answer in the window where `plan6 owner` runs"
+        ));
+        assert!(owner.contains("You can still answer in the `plan6 owner` window."));
+    }
+
+    /// Killed by the system while a question is open.
+    #[test]
+    #[cfg(unix)]
+    fn a_killed_engine_leaves_no_words_that_are_not_for_people() {
+        if !has_node() {
+            return;
+        }
+        let rig = Rig::start(&["-e", "console.log('{\"t\":\"up\"}'); console.error('Waiting for you, at most 10 minutes: answer in the window where `plan6 owner` runs.'); setTimeout(() => process.kill(process.pid, 'SIGKILL'), 200)"]);
+        assert_eq!(rig.wait_type("error"), failed("killed by signal 9"));
+        rig.manager.stop(PATIENCE);
+    }
+
+    #[test]
     fn a_crash_starts_the_program_again() {
         if !has_node() {
             return;
@@ -2768,7 +2868,7 @@ mod tests {
         // Right after it, so that the page shows why the goal has no result.
         assert_eq!(
             rig.wait("event", |_| true),
-            failed("exit code 1: plan6: made up failure")
+            failed("exit code 1: made up failure")
         );
         let ready = rig.wait("event", |_| true);
         assert_eq!(ready["state"], "ready");
@@ -2889,7 +2989,7 @@ mod tests {
         let error = rig.wait_type("error");
         assert_eq!(
             error,
-            json!({ "t": "error", "error": "settings", "detail": "usage: fake-plan6.mjs [--config file] host" })
+            json!({ "t": "error", "error": "settings", "detail": "usage: fake-computer use.mjs [--config file] host" })
         );
         assert_eq!(rig.manager.snapshot(), vec![error]);
         // The thread that would start it again has ended: it dropped its side of the channel.
