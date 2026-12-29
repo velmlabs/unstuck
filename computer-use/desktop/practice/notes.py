@@ -73,12 +73,23 @@ class Notes(Gtk.Window):
             def turn(): # the same place says something as long for a while
                 def do(c, t): self.say(t); GLib.timeout_add(5000, lambda: self.say("Confirm order") and False); GLib.timeout_add(13000, lambda: self.say(t) and False)
                 Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(do)
+            def pages(): # what was copied is shown, and later the page that the file "page" describes: a heading|a button|the name of a password box
+                had = [None, []]
+                def look():
+                    try: t = open(os.path.join(DIR, "page")).read()
+                    except OSError: return True
+                    if t == had[0]: return True
+                    row.hide(); more.hide(); [w.destroy() for w in had[1]]; head, go, secret = t.split("|"); self.say(head); had[:] = [t, []]
+                    if secret: e = Gtk.Entry(visible=True, visibility=False); e.get_accessible().set_name(secret); had[1].append(e)
+                    for n in filter(None, (go, "NEXT")): w = Gtk.Button(label=n, visible=True); w.connect("clicked", lambda _, n=n: event("pressed", name=n)); had[1].append(w)
+                    [right.pack_start(w, False, False, 0) for w in had[1]]; return True
+                Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(lambda c, t: (self.say(t), GLib.timeout_add(300, look)))
             def talk(): # other things come up beside it
                 def come(): self.set_title("(1) Notes"); row.hide(); more.hide(); self.held.set_text("ok thanks"); [right.pack_start(Gtk.Label(label=x, xalign=0, visible=True), False, False, 0) for x in ("Shall we meet tomorrow", "I will bring the cake", "See you")]
                 Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(lambda c, t: (self.say(t), GLib.timeout_add(5000, lambda: come() and False)))
             neat = lambda t: re.sub(r"\d{5,}", lambda n: f"{int(n[0]):,}", re.sub('"([^"]*)"', "“\\1”", t)) # as apps write it
             row = Gtk.HBox(spacing=6); right.pack_start(row, False, False, 0); [button(n, f).set_focus_on_click(False) for n, f in (("Draft", draft), ("Append", add(-1)), ("Amid", add(14)), ("Mix", add(-1, " and my own words")), ("Later", lambda: GLib.timeout_add(4000, lambda: add(-1, " and my own words")() and False)), ("Swap", swap(str)), ("Say", lambda: Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD).request_text(lambda c, t: t and self.say(t))), ("Less", lambda: GLib.timeout_add(6000, lambda: [b.hide() for b in row.get_children()] and False)), ("Neat", swap(neat)), ("Blend", swap(lambda t: t + " and my own words")), ("Tidy", tidy), ("Hand", hand), ("Visit", lambda: (self.set_title("News"), GLib.timeout_add(150, lambda: self.status.set_text("Printed in 2026")))))]; button("Elsewhere", add(-1)); more = Gtk.HBox(spacing=6); right.pack_start(more, False, False, 0)
-            for n, f in (("Turn", turn), ("Talk", talk)): x = Gtk.Button(label=n); x.connect("clicked", lambda _, f=f: f()); x.set_focus_on_click(False); more.pack_start(x, False, False, 0)
+            for n, f in (("Turn", turn), ("Talk", talk), ("Pages", pages)): x = Gtk.Button(label=n); x.connect("clicked", lambda _, f=f: f()); x.set_focus_on_click(False); more.pack_start(x, False, False, 0)
         self.new(); self.fill(); self.show_all(); event("start")
         if MODE == "popup": GLib.timeout_add(1500, self.popup)
         if MODE == "locked" and first(): self.lock()

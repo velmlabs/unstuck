@@ -92,7 +92,7 @@ impl Agent<'_> {
         let name = format!("play and listen to {}", self.name(&Act::Tap { i }, &st.screen).trim_start_matches("tap "));
         if let Verdict::Ask(reasons) = verdict {
             let n = st.screen.number; let shot = self.see(st)?; if st.screen.number != n { return Ok(self.again(&Act::Tap { i }, step, &st.screen)); } self.note(json!({"asking_owner": name, "reasons": reasons}));
-            if !self.owner.approve(&Approval { action: name.clone(), app: self.rules.place(&st.screen.app), reasons, texts: vec![], warnings: vec![], shot, always: None }) { return Err(if self.owner.unanswered() { format!("nobody answered, so this was not done: {name}") } else { format!("the owner did not approve: {name}") }); }
+            if !self.owner.approve(&Approval { action: name.clone(), app: self.rules.place(&st.screen.app), reasons, texts: vec![], warnings: vec![], shot, always: None, within: None }) { return Err(if self.owner.unanswered() { format!("nobody answered, so this was not done: {name}") } else { format!("the owner did not approve: {name}") }); }
         }
         let heard = match self.device.hear(i, st.screen.number, LISTENS) {
             Ok(h) => h, Err(DeviceError::Refused { code, .. }) if code == "old_screen" => { let was = st.screen.clone(); st.screen = self.device.wait(3000).map_err(lost)?; return Ok(self.again(&Act::Tap { i }, step, &was)); }

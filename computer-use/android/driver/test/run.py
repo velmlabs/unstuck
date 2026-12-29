@@ -55,7 +55,7 @@ def find(s, **k):
     raise AssertionError(f"no {k} in {[(e['kind'], e.get('text'), e.get('hint')) for e in s['elements']]}")
 def has(s, text): return any(e.get("text") == text for e in s["elements"])
 
-def test_hello(p): assert p.hello["ready"] and p.hello["protocol"] == 1 and p.hello["hides"] == 3, p.hello
+def test_hello(p): assert p.hello["ready"] and p.hello["protocol"] == 1 and p.hello["hides"] == 5, p.hello
 def test_bad_requests_do_not_kill_it(p):
     p.send(b"not json\n"); assert p.line()["error"] == "failed"
     assert p.ask("nope")["error"] == "bad_request"; assert p.look()["number"] > 0
@@ -380,8 +380,8 @@ KEY = "00112233445566778899aabbccddeeff"
 def test_a_new_driver_goes_on_hiding(p): # needs android/practice/bin/practice.apk on the phone
     if WIRE: return
     def copy(t): subprocess.run([f"{ROOT}/android/runtime/ash", NAME, f"am start -n plan6.practice/.Main --es copy '{t}'"], capture_output=True); time.sleep(CARD(p)); p.ask("wait")
-    def first(button):
-        assert p.ask("marks", key=KEY).get("ok"); p.marks = Phone.marks; photogram(p, "event"); copy("the PIN is 4711"); s = p.look()
+    def first(button, clip="the PIN is 4711"):
+        assert p.ask("marks", key=KEY).get("ok"); p.marks = Phone.marks; photogram(p, "event"); copy(clip); s = p.look()
         for _ in range(4):
             if any(e.get("text") == button for e in s["elements"]) and "beans" in json.dumps(s): break
             s = p.ask("act", kind="scroll", dir="down", screen=s["number"])["screen"]
@@ -395,6 +395,14 @@ def test_a_new_driver_goes_on_hiding(p): # needs android/practice/bin/practice.a
     r = first("Later"); assert not r["screen"].get("theirs"), "too slow for this test"; after(5); copy("something else"); hidden("it came late")
     # Nobody asks this driver anything while it comes, and then the next goal begins.
     r = first("Later"); assert not r["screen"].get("theirs"), "too slow for this test"; time.sleep(11); p.ask("forget"); hidden("the next goal"); after(); hidden("and after a restart"); assert p.ask("marks", key="x")["error"] == p.ask("marks", key=KEY, marks={"list": 1})["error"] == "bad_marks"
+    # A yes frees the texts that were shown, for the owner's own goals only.
+    r = first("Mix"); p.ask("forget"); copy("something else"); after(); hidden("a guess"); q = p.ask("unsure"); assert "4711" in json.dumps(q["texts"]) and len(q["texts"]) == len(q["keys"]) and q["long"] == 0, q
+    assert p.ask("settle", ids=q["ids"], yes=True, texts="".join(q["keys"])).get("ok"); seen = lambda: "4711" in json.dumps(p.look()); assert seen(); p.ask("whose", own=False); assert not seen(); p.ask("whose", own=True); assert seen()
+    # A text that is too long to show is not in the question, and neither is the name of its box.
+    around = len("Dear Ana,\nthanks for the beans.\n" + " and my own words")
+    for n in (10000, 10001): # so long is the whole box
+        r = first("Mix", "x" * (n - around)); assert "xxx" not in json.dumps(r) and r["screen"].get("theirs"), (n, r); p.ask("forget"); copy("something else"); after(); s = p.look(); q = p.ask("unsure"); assert "(hidden)" in json.dumps(s) and "xxx" not in json.dumps(s), (n, str(s)[:900])
+        assert (s.get("unsure") is True, [len(t) for t in q["texts"] if "xxx" in t], q["long"]) == ((True, [n], 0) if n == 10000 else (False, [], 1)), (n, s.get("unsure"), [(len(t), t[:40]) for t in q["texts"]], q["long"])
 def differ(a, b): # more than a blinking cursor
     from PIL import Image, ImageChops; import io; a, b = (Image.open(io.BytesIO(base64.b64decode(x))).convert("L") for x in (a, b)); return sum(ImageChops.difference(a, b).histogram()[40:]) > 1500
 def test_androids_card_about_a_copied_text_goes_or_is_grey(p):

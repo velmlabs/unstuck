@@ -10,7 +10,7 @@ pub type Models<'a> = Box<dyn FnMut(bool) -> Result<(Option<Box<dyn Planner>>, O
 pub struct DeviceTools<'a> { pub cfg: &'a Config, pub files: Files, pub connect: Connect<'a>, pub models: Models<'a>, /** Whether goals can be handed over. */ pub goals: bool, pub log: Box<dyn FnMut(Value) + 'a>, pub state: State }
 /// The device is taken at the first call and kept until the client leaves.
 #[derive(Default)]
-pub struct State { phone: Option<(Box<dyn Device>, std::fs::File)>, session: Session }
+pub struct State { phone: Option<(Box<dyn Device>, crate::owner::Lock)>, session: Session }
 
 struct NoPlanner;
 impl Planner for NoPlanner { fn plan(&mut self, _: &Situation) -> Result<Vec<Step>, String> { Err("there is no planner".into()) } }

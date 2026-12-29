@@ -66,6 +66,7 @@ impl Device for Steady {
     fn lend(&mut self, number: u64) -> Result<(), DeviceError> { self.ask(|d| d.lend(number)) }
     fn unsure(&mut self) -> Result<Unsure, DeviceError> { self.ask(|d| d.unsure()) }
     fn settle(&mut self, ids: &str, yes: bool, texts: &str) -> Result<(), DeviceError> { self.ask(|d| d.settle(ids, yes, texts)) }
+    fn whose(&mut self, own: bool) -> Result<(), DeviceError> { self.ask(|d| d.whose(own)) }
     fn forget_clip(&mut self) -> Result<(), DeviceError> { self.ask(|d| d.forget_clip()) }
     fn paste(&mut self, act: &Act, number: u64, exact: bool, clip: u64) -> Result<Acted, DeviceError> { self.done(number, |d, n| d.paste(act, n, exact, clip)) }
     fn quick(&mut self) -> Result<Vec<Tile>, DeviceError> { self.ask(|d| d.quick()) }

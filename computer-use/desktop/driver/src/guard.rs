@@ -62,7 +62,7 @@ fn one(v: &Value) -> Option<u64> { match unhex(v)?[..] { [n] => Some(n), _ => No
 fn groups<const N: usize>(v: &Value) -> Option<Vec<[u64; N]>> { let l = unhex(v)?; if l.len() % N != 0 { return None; } l.chunks(N).map(|c| c.try_into().ok()).collect() }
 fn count(l: impl IntoIterator<Item = u64>) -> HashMap<u64, i32> { let mut m = HashMap::new(); for h in l { *m.entry(h).or_default() += 1; } m }
 #[derive(Default)]
-pub struct Guard { /** What the last look hid only by a guess and nobody was asked about yet: which places those are, and the elements. */ pub doubt: (Vec<u64>, HashSet<usize>), /** The texts that they let the agent see, for each such place. */ freed: HashMap<u64, HashSet<u64>>, salt: Key, ids: RandomState, made: u64, /** Something changed that the next driver has to know. */ pub news: bool, /** Steps before this goal. What they bring up is hidden, but is not this goal's doing. */ late: Vec<Watch>, /** The same of the driver before. */ left: Vec<Left>, /** The app that was in front last. */ here: u64, /** What they copied last, and the number of that copy. */ theirs: Option<(Option<u64>, Option<Rc<Mark>>)>, /** What the system calls that copy, also for the next driver. It says nothing about the text. */ copy: Option<u64>, /** Those that are as long as something a driver before this one hid, so they may be it. */ alike: Vec<Rc<Mark>>, /** Every text of theirs so far, and how long it is. */ past: HashMap<u64, usize>, /** Those that came up once, so that they were asked. */ met: HashSet<u64>, /** What the agent typed itself. */ wrote: Vec<Vec<char>>, /** The last step, and what must not come up now. */ watch: Option<Watch>, seen: Vec<Seen>, /** They said yes to this one. */ lent: Option<u64>, yes: Option<Rc<Mark>>, /** A step brought it up, and nobody has dealt with that yet. */ pub came: bool }
+pub struct Guard { /** What the last look hid only by a guess and nobody was asked about yet: which places those are, and the elements. */ pub doubt: (Vec<u64>, HashSet<usize>), /** The texts that they let the agent see, for each such place. */ freed: HashMap<u64, HashSet<u64>>, /** The goal is their own. Nobody else gets to see those texts. */ pub own: bool, salt: Key, ids: RandomState, made: u64, /** Something changed that the next driver has to know. */ pub news: bool, /** Steps before this goal. What they bring up is hidden, but is not this goal's doing. */ late: Vec<Watch>, /** The same of the driver before. */ left: Vec<Left>, /** The app that was in front last. */ here: u64, /** What they copied last, and the number of that copy. */ theirs: Option<(Option<u64>, Option<Rc<Mark>>)>, /** What the system calls that copy, also for the next driver. It says nothing about the text. */ copy: Option<u64>, /** Those that are as long as something a driver before this one hid, so they may be it. */ alike: Vec<Rc<Mark>>, /** Every text of theirs so far, and how long it is. */ past: HashMap<u64, usize>, /** Those that came up once, so that they were asked. */ met: HashSet<u64>, /** What the agent typed itself. */ wrote: Vec<Vec<char>>, /** The last step, and what must not come up now. */ watch: Option<Watch>, seen: Vec<Seen>, /** They said yes to this one. */ lent: Option<u64>, yes: Option<Rc<Mark>>, /** A step brought it up, and nobody has dealt with that yet. */ pub came: bool }
 
 /// Only letters and digits, so that another way of writing it makes no difference.
 fn letters(t: &str) -> Vec<char> { t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() }
@@ -198,10 +198,10 @@ impl Guard {
     /// To say which texts they saw.
     pub fn keys<'a>(&self, l: impl IntoIterator<Item = &'a str>) -> Vec<u64> { l.into_iter().map(|t| self.t(t)).collect() }
     /// They were asked about these places. After a yes exactly the texts that they saw are no longer hidden there. That is not stored, because one of them can be what they copied. After a no all stays as it is and nobody asks again.
-    pub fn settle(&mut self, ids: &[u64], yes: bool, texts: &[u64]) { self.doubt = Default::default(); if yes { for i in ids { self.freed.entry(*i).or_default().extend(texts); } return; } self.news = true; for s in self.seen.iter_mut().filter(|s| ids.contains(&s.id)) { s.asked = true; } for l in self.left.iter_mut().filter(|l| ids.contains(&l.id)) { l.asked = true; } }
+    pub fn settle(&mut self, ids: &[u64], yes: bool, texts: &[u64]) { self.doubt = Default::default(); if yes { self.own = true; for i in ids { self.freed.entry(*i).or_default().extend(texts); } return; } self.news = true; for s in self.seen.iter_mut().filter(|s| ids.contains(&s.id)) { s.asked = true; } for l in self.left.iter_mut().filter(|l| ids.contains(&l.id)) { l.asked = true; } }
     /// What of this is still hidden when a guess is all there is: not an element of which they saw every text and said yes, and not such a box when it now holds just what the agent wrote itself.
     fn still(&mut self, id: u64, hit: &HashSet<usize>, now: &[Piece]) -> HashSet<usize> {
-        let Some(mut f) = self.freed.remove(&id) else { return hit.clone() }; let mut out = HashSet::new();
+        let Some(mut f) = self.own.then(|| self.freed.remove(&id)).flatten() else { return hit.clone() }; let mut out = HashSet::new();
         for p in now.iter().filter(|p| hit.contains(&p.of) && !p.text.is_empty()) {
             let (text, seen, own) = (self.t(&p.text), self.t(&format!("seen {}", p.key)), self.t(&format!("own {} {}", p.key, p.text))); if f.contains(&text) || p.edit && f.contains(&own) { if p.edit { f.insert(seen); } continue; }
             let l = letters(&p.text); if p.edit && f.contains(&seen) && !l.is_empty() && self.wrote.contains(&l) { f.insert(own); } else { out.insert(p.of); }
@@ -354,9 +354,31 @@ impl Guard {
     }
 }
 
+/// Lower-case words, as plan6 itself makes them in core/src/rules.rs: "verifyYourIdentity" and "Verify your identity!" are the same.
+fn plain(s: &str) -> Vec<String> {
+    let mut out = vec![String::new()]; let mut small = false;
+    for c in s.chars().filter(|c| !matches!(c, '\'' | '’')) {
+        if !c.is_alphanumeric() || (small && c.is_uppercase()) { out.push(String::new()); }
+        if c.is_alphanumeric() { out.last_mut().unwrap().extend(c.to_lowercase()); }
+        small = c.is_lowercase();
+    }
+    out.retain(|w| !w.is_empty()); out
+}
+/// The words that only the owner may deal with, from the settings. Hiding a text must not switch that rule off, so it is searched here. None until plan6 has said them; then everything hidden counts.
+#[derive(Default)] pub struct Stops(Option<Vec<Vec<String>>>);
+impl Stops {
+    pub fn new<T: AsRef<str>>(l: &[T]) -> Stops { Stops(Some(l.iter().map(|t| plain(t.as_ref())).filter(|w| !w.is_empty()).collect())) }
+    pub fn at(&self, t: &str) -> bool { let Some(l) = &self.0 else { return true }; let t = plain(t); l.iter().any(|p| t.windows(p.len()).any(|w| w == p)) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// As plan6 itself looks for them in what is shown.
+    #[test] fn the_words_of_a_security_check_are_found() {
+        let s = Stops::new(&["verify your identity", "confirm it's you", "captcha", "verifikasi wajah", "подтвердите вход", "身份验证", "İstanbul KODU"]); for t in ["Verify your identity", "please VERIFY your  identity!", "verifyYourIdentity", "verify_your_identity", "Confirm it’s you", "Confirm its you", "Solve this CAPTCHA", "Verifikasi wajah Anda", "ПОДТВЕРДИТЕ вход", "身份验证 now", "x\nverify your\nidentity", "ВХІД: İstanbul kodu"] { assert!(s.at(t), "{t}"); } for t in ["Verify your address", "identity verify your", "captchas", "Confirm it", "", "!?", "身份"] { assert!(!s.at(t), "{t}"); }
+        assert!(Stops::default().at("Next"), "nobody said what to look for"); assert!(!Stops::new::<&str>(&[]).at("captcha"), "the owner wants none"); assert!(!Stops::new(&["", "!"]).at("x"));
+    }
     fn screen(l: &[&str]) -> Vec<Piece> { l.iter().enumerate().map(|(of, t)| { let edit = t.starts_with('>'); Piece { of, text: t.trim_start_matches('>').into(), edit, key: if edit { "box".into() } else { String::new() } } }).collect() }
     /// The elements that are hidden after a step.
     fn step(copied: &str, was: &[&str], now: &[&str]) -> Vec<usize> { let mut g = Guard::default(); g.theirs(Some(1), Some(copied)); g.before(screen(was), "a"); let (h, new) = g.look(&screen(now), "a"); assert_eq!(new, !h.is_empty(), "{copied}"); assert_eq!(g.came, new); let mut h: Vec<_> = h.into_iter().collect(); h.sort(); h }
@@ -586,6 +608,11 @@ mod tests {
         g.wrote("my new words 1"); assert_eq!(hidden(&mut g, &["Ana", ">my new words 1"], "a"), [1], "not without a yes"); hidden(&mut g, &["Ana", ">old words"], "a"); let (ids, k) = (g.doubt.0.clone(), g.keys(["old words"])); g.settle(&ids, true, &k); assert!(hidden(&mut g, &["Ana", ">old words"], "a").is_empty());
         assert!(hidden(&mut g, &["Ana", ">my new words 1"], "a").is_empty()); assert_eq!(hidden(&mut g, &["Ana", ">my new words 12"], "a"), [1], "that is more than it wrote"); assert_eq!(hidden(&mut g, &["Ana", ">my new words 1", "my new words 1"], "a"), [0usize; 0]); g.over(); assert!(hidden(&mut g, &["Ana", ">my new words 1"], "a").is_empty(), "the next goal");
         let mut g = restart(g, &mut Value::Null); g.theirs(Some(2), Some("quite another thing")); hidden(&mut g, &["Ana", ">old words"], "a"); let ids = g.doubt.0.clone(); g.wrote("other box"); let mut l = screen(&["Ana", ">old words"]); g.settle(&ids, true, &k); assert!(g.look(&l, "a").0.is_empty()); l[1].key = "renamed".into(); l[1].text = "0other boxother".into(); g.wrote("0other boxother"); assert_eq!(g.look(&l, "a").0.len(), 1, "another box");
+    }
+    /// The owner said yes for their own goals. Another agent does not get to see it, and the yes is still there afterwards.
+    #[test] fn a_yes_is_for_the_owners_own_goals() {
+        let t = "hunter2secret"; let mut g = first(); g.theirs(Some(1), Some(t)); g.before(screen(&["Ana", ">"]), "a"); hidden(&mut g, &["Ana", &format!(">{t}")], "a"); let mut g = restart(g, &mut Value::Null); g.theirs(Some(2), Some("quite another thing")); let now = ["Ana", ">old words"]; hidden(&mut g, &now, "a");
+        let (ids, k) = (g.doubt.0.clone(), g.keys(["old words"])); g.settle(&ids, true, &k); assert!(hidden(&mut g, &now, "a").is_empty()); for _ in 0..2 { g.own = false; g.over(); assert_eq!(hidden(&mut g, &now, "a"), [1]); g.own = true; g.over(); assert!(hidden(&mut g, &now, "a").is_empty()); }
     }
     /// The step was made, then came the break, and only then the text.
     #[test] fn a_text_that_comes_outside_of_the_boxes_after_a_break_is_hidden() {

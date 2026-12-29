@@ -188,6 +188,7 @@ impl Device for Seen<'_> {
     fn lend(&mut self, number: u64) -> Result<(), DeviceError> { self.inner.lend(number) }
     fn unsure(&mut self) -> Result<Unsure, DeviceError> { self.inner.unsure() }
     fn settle(&mut self, ids: &str, yes: bool, texts: &str) -> Result<(), DeviceError> { self.inner.settle(ids, yes, texts) }
+    fn whose(&mut self, own: bool) -> Result<(), DeviceError> { self.inner.whose(own) }
     fn forget_clip(&mut self) -> Result<(), DeviceError> { self.inner.forget_clip() }
     fn paste(&mut self, act: &Act, number: u64, exact: bool, clip: u64) -> Result<Acted, DeviceError> { self.inner.paste(act, number, exact, clip) }
     fn quick(&mut self) -> Result<Vec<Tile>, DeviceError> { self.show(); self.inner.quick() }
@@ -210,7 +211,7 @@ pub fn serve(input: Box<dyn Read + Send>, out: Box<dyn Write + Send>, mut host: 
     let link = Link { out: Arc::new(Mutex::new(out)), now: Default::default(), stop: host.files.stop.clone(), paused: host.files.dir.join("paused"), dir: host.files.dir.clone(), kind: host.cfg.kind() }; host.files.host = Some(link.clone());
     { let mut n = link.now(); (n.busy, n.job) = (true, Some(Job::Connect)); }
     { let l = link.clone(); spawn(move || { l.read(input); sleep(GOODBYE); leave(); }); } { let l = link.clone(); spawn(move || l.paint()); }
-    let mut device: Option<(Box<dyn Device>, std::fs::File)> = None; let mut hands = Hands::default();
+    let mut device: Option<(Box<dyn Device>, crate::owner::Lock)> = None; let mut hands = Hands::default();
     loop {
         let job = { let n = link.now(); let mut n = link.now.1.wait_timeout_while(n, Duration::from_millis(100), |n| n.job.is_none() && !n.quit).unwrap().0; if n.quit { return; } n.job.take() };
         let Some(job) = job else {

@@ -47,7 +47,7 @@ fn root() -> Node<usize> { Node { role: "Application", visible: true, ..Default:
 fn field(h: usize, p: usize, name: &str, area: Area) -> Node<usize> { Node { editable: true, ..n(h, p, "TextField", name, area) } }
 /// The app's window at 100, 100 with a box, a button and a text, and the other app behind it.
 fn world() -> Fake { let f = Fake::default(); { let mut w = f.0.borrow_mut(); w.wins = vec![win(1, 7, [100, 100, 500, 400], "App"), win(2, 8, [300, 300, 900, 700], "other")]; w.front = Some(1); w.takes = true; w.nodes = vec![root(), window(1, "w1", [100, 100, 500, 400]), field(2, 1, "Title", [110, 110, 300, 130]), n(3, 1, "Button", "Send", [110, 200, 200, 230]), n(4, 1, "StaticText", "Hello", [110, 250, 200, 270])]; } f }
-fn on(f: &Fake) -> Driver<'static, Fake> { let mut d = Driver { desk: f.clone(), tell: Box::new(|_| true), quiet: Duration::from_millis(400), last: None, mute: None, hosts: None, starting: None, tape: None, film: None, typed: None, copied: None, guard: Default::default(), counter: 0, ours: None, held: None, clicked: None, apps: vec![] }; d.apps = d.desk.apps(); d }
+fn on(f: &Fake) -> Driver<'static, Fake> { let mut d = Driver { desk: f.clone(), tell: Box::new(|_| true), quiet: Duration::from_millis(400), last: None, mute: None, hosts: None, starting: None, tape: None, film: None, typed: None, copied: None, guard: Default::default(), stops: Default::default(), counter: 0, ours: None, held: None, clicked: None, apps: vec![] }; d.apps = d.desk.apps(); d }
 fn go(d: &mut Driver<'_, Fake>, q: Value) -> Result<Value, &'static str> { d.handle(&q).map_err(|e| e.code) }
 fn act(d: &mut Driver<'_, Fake>, mut q: Value) -> Result<Value, &'static str> { if q["screen"].is_null() { q["screen"] = go(d, json!({"cmd": "look"})).unwrap()["screen"]["number"].clone(); } q["cmd"] = json!("act"); q["ms"] = json!(400); go(d, q) }
 fn names(r: &Value) -> Vec<String> { r["screen"]["elements"].as_array().unwrap().iter().map(|e| ["text", "label", "hint"].iter().find_map(|k| e[*k].as_str()).unwrap_or("").to_string()).collect() }
@@ -191,7 +191,7 @@ fn none() -> Peek { Box::new(|| Err("no picture".into())) }
 }
 #[test] fn it_talks_in_lines_until_the_end() {
     let f = world(); let mut out = vec![]; let q = "{\"id\":1,\"cmd\":\"look\"}\n\nnot json\n{\"id\":\"b\",\"cmd\":\"hand\",\"kind\":\"down\",\"x\":1,\"y\":1}\n{\"id\":3,\"cmd\":\"act\",\"kind\":\"tap\",\"i\":1,\"screen\":99}\n"; assert!(serve(f.clone(), none, Duration::ZERO, q.as_bytes(), &mut out));
-    let l: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect(); assert_eq!(l[0], json!({"ready": true, "protocol": 1, "eyes": true, "hides": 3, "device": "linux"})); assert_eq!((&l[1]["id"], &l[2]["error"], &l[3]["id"], &l[4]["error"]), (&json!(1), &json!("failed"), &json!("b"), &json!("old_screen"))); assert!(l[4]["screen"]["number"].is_u64());
+    let l: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect(); assert_eq!(l[0], json!({"ready": true, "protocol": 1, "eyes": true, "hides": 5, "device": "linux"})); assert_eq!((&l[1]["id"], &l[2]["error"], &l[3]["id"], &l[4]["error"]), (&json!(1), &json!("failed"), &json!("b"), &json!("old_screen"))); assert!(l[4]["screen"]["number"].is_u64());
     assert_eq!(f.0.borrow().done.last(), Some(&Input::Up(Button::Left)), "no button stays pressed"); let mut out = vec![]; f.0.borrow_mut().sick = Some("check"); assert!(!serve(f, none, Duration::ZERO, "".as_bytes(), &mut out)); assert!(String::from_utf8(out).unwrap().contains("give permission"));
 }
 #[test] fn an_app_s_own_name_comes_first() { let a = |n: &[&str]| App { names: n.iter().map(|s| s.to_string()).collect(), start: vec![] }; let l = [a(&["files-settings", "files"]), a(&["files", "File Manager"])]; assert_eq!(known(&l, "Files").unwrap().names[0], "files"); assert_eq!(known(&l, "file manager").unwrap().names[0], "files"); assert_eq!((called(&l, " FILES "), called(&l, "Else")), ("files".to_string(), "Else".to_string())); assert!(known(&l, "x").is_none()); }
@@ -359,14 +359,43 @@ fn pasted(t: &str, edit: bool, change: impl Fn(&mut World)) -> (Fake, Driver<'st
         let q = go(&mut d, json!({"cmd": "unsure"})).unwrap(); assert_eq!(q["texts"].as_array().unwrap().len(), 1, "{q}"); assert!(q["texts"][0].as_str().unwrap().contains("the PIN is 4711"), "{q}"); assert_eq!(go(&mut d, json!({"cmd": "settle", "ids": "x", "yes": true})).unwrap_err(), "bad_request");
         assert_eq!(q["keys"].as_array().unwrap().len(), 1, "one for each text: {q}"); assert_eq!(go(&mut d, json!({"cmd": "settle", "ids": q["ids"], "yes": true})).unwrap_err(), "bad_request", "a yes to which texts?");
         go(&mut d, json!({"cmd": "settle", "ids": q["ids"], "yes": true, "texts": ""})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(r["screen"]["unsure"] == true && !r.to_string().contains("4711"), "a yes to none of them: {r}");
-        go(&mut d, json!({"cmd": "settle", "ids": q["ids"], "yes": yes, "texts": q["keys"][0]})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(r["screen"]["unsure"].is_null()); assert_eq!(r.to_string().contains("4711"), yes, "{r}"); assert_eq!(go(&mut d, json!({"cmd": "unsure"})).unwrap()["texts"], json!([])); assert!(!d.guard.save().to_string().contains("4711"));
+        go(&mut d, json!({"cmd": "settle", "ids": q["ids"], "yes": yes, "texts": q["keys"][0]})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(r["screen"]["unsure"].is_null()); assert_eq!(r.to_string().contains("4711"), yes, "{r}"); assert_eq!(go(&mut d, json!({"cmd": "unsure"})).unwrap()["texts"], json!([])); for own in [false, true] { go(&mut d, json!({"cmd": "whose", "own": own})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert_eq!(r.to_string().contains("4711"), yes && own, "own: {own}, {r}"); } assert!(!d.guard.save().to_string().contains("4711"));
     }
+}
+/// Hiding a text must not hide from plan6 that the owner is needed. It hears that, and never the text.
+#[test] fn what_is_hidden_is_searched_for_a_security_check() {
+    let key = "00112233445566778899aabbccddeeff"; let f = world(); copies(&f, "our secret blue doors"); f.0.borrow_mut().pasting = Some(("our secret blue doors".into(), 4, false)); let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key})).unwrap(); act(&mut d, json!({"kind": "tap", "i": 1})).unwrap(); let m = d.guard.save(); copies(&f, "other words");
+    let stops = json!({"cmd": "stops", "words": ["verify your identity", "captcha"]});
+    for (text, pass, told, want) in [("Verify your identity", false, true, json!("check")), ("verify_your_identity", false, true, json!("check")), ("Your orders are ready", false, true, Value::Null), ("Your orders are ready", false, false, json!("check")), ("Your orders are ready", true, true, json!("password"))] {
+        { let mut w = f.0.borrow_mut(); w.nodes[4].name = text.into(); w.nodes[4].password = pass; } let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key, "marks": m})).unwrap(); if told { go(&mut d, stops.clone()).unwrap(); }
+        let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(r.to_string().contains("(hidden)") && !r.to_string().contains(text), "{r}"); assert_eq!(r["screen"]["stop"], want, "{text} {pass} {told}");
+        // It holds after a no, for every goal, and also when a step is refused.
+        let q = go(&mut d, json!({"cmd": "unsure"})).unwrap(); go(&mut d, json!({"cmd": "settle", "ids": q["ids"], "yes": false})).unwrap(); for own in [true, false] { go(&mut d, json!({"cmd": "whose", "own": own})).unwrap(); assert_eq!(go(&mut d, json!({"cmd": "look"})).unwrap()["screen"]["stop"], want, "{text} after a no"); }
+    }
+    // What is shown is left to plan6, and wrong words are refused.
+    let f = world(); f.0.borrow_mut().nodes[4].name = "Verify your identity".into(); let mut d = on(&f); assert!(go(&mut d, json!({"cmd": "look"})).unwrap()["screen"]["stop"].is_null()); for w in [json!(null), json!("captcha"), json!([1])] { assert_eq!(go(&mut d, json!({"cmd": "stops", "words": w})).unwrap_err(), "bad_request"); }
+}
+/// Nobody can say yes to a text that is too long to show, so its box stays hidden. A yes to its name would change nothing, and is not asked for.
+#[test] fn a_place_with_a_text_too_long_to_show_is_not_in_the_question() {
+    let key = "00112233445566778899aabbccddeeff"; let f = world(); copies(&f, "the PIN is 4711"); f.0.borrow_mut().pasting = Some(("the PIN is 4711".into(), 2, true)); { let mut w = f.0.borrow_mut(); (w.firm, w.takes) = (true, false); } let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key})).unwrap(); act(&mut d, json!({"kind": "tap", "i": 1})).unwrap(); let m = d.guard.save(); copies(&f, "other words");
+    for (n, asked) in [(10_000, true), (10_001, false)] { f.0.borrow_mut().nodes[2].value = "\u{e4}".repeat(n); let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key, "marks": m})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(r.to_string().contains("(hidden)") && !r.to_string().contains("\u{e4}"), "{n} {}", r.to_string().chars().take(500).collect::<String>());
+        let q = go(&mut d, json!({"cmd": "unsure"})).unwrap(); assert_eq!((r["screen"]["unsure"] == true, q["texts"].as_array().unwrap().is_empty(), &q["long"]), (asked, !asked, &json!(!asked as usize)), "{n}");
+        go(&mut d, json!({"cmd": "settle", "ids": q["ids"], "yes": true, "texts": q["keys"].as_array().unwrap().iter().map(|k| k.as_str().unwrap()).collect::<String>()})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert_eq!((r.to_string().contains("(hidden)"), r["screen"]["unsure"] == true), (!asked, false), "after a yes nothing is left to ask, {n}"); }
 }
 /// It stands outside of the text boxes, and after the break the first look finds another page, where it says more.
 #[test] fn the_first_look_after_a_break_knows_what_is_in_the_clipboard() {
     let key = "00112233445566778899aabbccddeeff"; let f = world(); copies(&f, "the PIN is 4711"); f.0.borrow_mut().pasting = Some(("the PIN is 4711".into(), 4, false)); let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key})).unwrap(); act(&mut d, json!({"kind": "tap", "i": 1})).unwrap(); let m = d.guard.save();
     for (k, n) in f.0.borrow_mut().nodes.iter_mut().enumerate() { if k == 4 { n.name = "You wrote: the PIN is 4711, ok?".into(); } else if !n.name.is_empty() { n.name = format!("other {k}"); } }
     let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key, "marks": m})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(!r.to_string().contains("4711") && r.to_string().contains("(hidden)"), "{r}");
+}
+/// Windows and the Mac only count the copies. After logging out the count can begin anew, and another copy gets the number of an old one.
+#[test] fn only_linux_can_say_that_it_is_still_the_same_copy() {
+    let key = "00112233445566778899aabbccddeeff"; for (kind, known) in [("linux", true), ("windows", false), ("macos", false)] {
+        let f = world(); f.0.borrow_mut().kind = kind; copies(&f, "the PIN is 4711"); f.0.borrow_mut().pasting = Some(("the PIN is 4711".into(), 4, false)); let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key})).unwrap(); act(&mut d, json!({"kind": "tap", "i": 1})).unwrap(); let m = d.guard.save();
+        // Another text of the same length, under the number that the first one had.
+        copies(&f, "the tea is cold"); let n = f.0.borrow().copies; f.0.borrow_mut().copies = n - 1; let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key, "marks": m})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap();
+        assert_eq!(r.to_string().contains("4711"), known, "{kind}: the system's word counts only where it can be trusted: {r}"); assert_eq!(r["screen"]["unsure"] == true, !known, "{kind}");
+    }
 }
 #[test] fn the_app_that_started_us_is_never_read_or_used() {
     let f = world(); f.0.borrow_mut().hosts = vec![3, 7]; let mut d = on(&f); let r = go(&mut d, json!({"cmd": "look", "shot": true})).unwrap(); let s = &r["screen"]; assert_eq!((s["app"].as_str(), s["title"].as_str(), s["elements"].as_array().unwrap().len()), (Some(""), Some(""), 0)); assert!(!s.to_string().contains("Hello") && !s.to_string().contains("w1"));

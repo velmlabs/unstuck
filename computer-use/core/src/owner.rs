@@ -6,7 +6,7 @@ use std::{io, path::{Path, PathBuf}, sync::{atomic::AtomicBool, Arc}, thread::sl
 
 /// What the owner sees before saying yes.
 #[derive(Clone, Debug, Default)]
-pub struct Approval { pub action: String, pub app: String, pub reasons: Vec<String>, /** Every text box on screen, in full. */ pub texts: Vec<String>, pub warnings: Vec<String>, pub shot: Option<Shot>, /** What "always" would permit. None when this has to be asked each time. */ pub always: Option<Always> }
+pub struct Approval { pub action: String, pub app: String, pub reasons: Vec<String>, /** Every text box on screen, in full. */ pub texts: Vec<String>, pub warnings: Vec<String>, pub shot: Option<Shot>, /** What "always" would permit. None when this has to be asked each time. */ pub always: Option<Always>, /** Minutes, when waiting as long as for others is not worth it. */ pub within: Option<f64> }
 pub trait Owner {
     fn approve(&mut self, a: &Approval) -> bool;
     /// The last question got no answer at all.
@@ -42,6 +42,10 @@ fn put(p: &Path, b: &[u8]) -> io::Result<()> { let t = p.with_extension("new"); 
 fn get<T: for<'a> Deserialize<'a>>(p: &Path) -> Option<T> { serde_json::from_slice(&std::fs::read(p).ok()?).ok() }
 fn now() -> u128 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos()) }
 
+/// Given back at once. Closing the file is not enough: a program that is being started just then has it open too, for a moment.
+#[derive(Debug)] pub struct Lock(std::fs::File);
+impl Drop for Lock { fn drop(&mut self) { let _ = self.0.unlock(); } }
+
 impl Files {
     pub fn new(dir: &Path, minutes: f64) -> io::Result<Files> {
         std::fs::create_dir_all(dir)?;
@@ -49,7 +53,9 @@ impl Files {
         Ok(Files { dir: dir.into(), minutes, stop: Default::default(), unstuck: None, host: None, silent: false, keep: None })
     }
     /// Held while an agent works, because approvals and the device cannot be shared.
-    pub fn lock(&self) -> Result<std::fs::File, String> { let f = std::fs::File::create(self.dir.join("lock")).map_err(|e| e.to_string())?; f.try_lock().map_err(|_| "another agent is already using this device".to_string())?; self.fresh(); Ok(f) }
+    pub fn lock(&self) -> Result<Lock, String> { let f = std::fs::File::create(self.dir.join("lock")).map_err(|e| e.to_string())?; f.try_lock().map_err(|_| "another agent is already using this device".to_string())?; self.fresh(); self.forget(); Ok(Lock(f)) }
+    /// What was asked says what was on the screen. After a kill it is still there.
+    fn forget(&self) { for n in ["ask.json", "ask.jpg", "answer.json", "ask.new", "answer.new"] { let _ = std::fs::remove_file(self.dir.join(n)); } }
     fn stop(&self) -> Stop { Stop { flag: self.stop.clone(), file: Some(self.dir.join("stop")) } }
     /// A stop was for the work before.
     pub fn fresh(&self) { let _ = std::fs::remove_file(self.dir.join("stop")); }
@@ -96,7 +102,7 @@ impl Files {
         }
         if got.is_none() && Instant::now() >= end { how.0 = "timed_out"; }
         for (mut s, mut hands) in far { if let Some(p) = &mut phone { if gone.is_none() { gone = hands.lift(&mut **p).err(); } } hands.last(&mut *s); s.end(how.0, how.1.clone()); }
-        let _ = std::fs::remove_file(ask); let _ = std::fs::remove_file(answer); self.silent = got.is_none();
+        self.forget(); self.silent = got.is_none();
         gone.filter(|e| !e.is_cancelled()).map_or(Ok(got), |e| Err(words(e)))
     }
 }
@@ -110,7 +116,8 @@ impl Owner for Files {
         // On the phone the warnings come first, so that a long text cannot push them out of sight. The whole text is there, above the buttons.
         let (why, texts, warn) = (list("Why you are asked:", &a.reasons), list(if a.reasons.iter().any(|r| r == crate::run::THEIRS) { "What was copied, and other text:" } else { "Text on the screen:" }, &a.texts), list("WARNING:", &a.warnings)); let what = format!("The agent wants to {}\nin {}\n", a.action, a.app);
         let page = Page::Question { text: plain(&format!("Allow plan6 to {}?", a.action)).chars().take(200).collect(), details: plain(&format!("{what}{warn}{why}{texts}")), choices: ALLOW.map(String::from).to_vec() };
-        let yes = self.question("approve", format!("{what}{why}{texts}{warn}{pic}"), page, a.shot.as_ref(), a.always.as_ref().map(|x| x.text.as_str()), None).ok().flatten().as_deref() == Some("yes");
+        let all = self.minutes; self.minutes = a.within.map_or(all, |m| m.min(all));
+        let yes = self.question("approve", format!("{what}{why}{texts}{warn}{pic}"), page, a.shot.as_ref(), a.always.as_ref().map(|x| x.text.as_str()), None).ok().flatten().as_deref() == Some("yes"); self.minutes = all;
         // Kept before the step. When that fails it is an ordinary yes, and the app hears why.
         if let (true, Some(n), Some(x)) = (yes && !self.stopped(), self.keep.take(), &a.always) { if let (Err(e), Some(h)) = (Permits::new(&self.dir).give(x, n), &self.host) { h.failed(&format!("allowed this once, but not for good: {e}")); } } yes
     }
@@ -162,7 +169,7 @@ mod tests {
         while !serve_once(&d, &mut out, &mut || Some(line.into())).unwrap() { if Instant::now() > end || h.is_finished() { break; } thread::sleep(Duration::from_millis(20)); }
         (h.join().unwrap(), String::from_utf8(out).unwrap())
     }
-    fn a() -> Approval { Approval { action: "tap \"Publish\"".into(), app: "app".into(), reasons: vec!["REASON".into()], texts: vec!["Body: line one\nline two \u{1b}[2Jend".into()], warnings: vec!["WARN".into()], shot: Some(Shot { jpeg: "QUJD".into(), size: [1, 1] }), always: None } }
+    fn a() -> Approval { Approval { action: "tap \"Publish\"".into(), app: "app".into(), reasons: vec!["REASON".into()], texts: vec!["Body: line one\nline two \u{1b}[2Jend".into()], warnings: vec!["WARN".into()], shot: Some(Shot { jpeg: "QUJD".into(), size: [1, 1] }), always: None, within: None } }
     #[test] fn yes_is_yes_and_the_owner_sees_everything() {
         let (ok, seen) = with("yes", "yes", |f| f.approve(&a())); assert!(ok); for w in ["Publish", "app", "REASON", "line two", "WARN", ".jpg"] { assert!(seen.contains(w), "{w}: {seen}"); } assert!(!seen.contains('\u{1b}'));
     }
@@ -176,6 +183,20 @@ mod tests {
     }
     #[test] fn questions_and_hand_over() { assert_eq!(with("ask", "blue", |f| f.ask("COLOUR?")).0, Some("blue".into())); let (ok, seen) = with("hand", "done", |f| f.hand_over("PASSWORD", &mut NoPhone).unwrap()); assert!(ok && seen.contains("PASSWORD")); assert!(!with("hand2", "stop", |f| f.hand_over("x", &mut NoPhone).unwrap()).0); }
     #[test] fn a_cancelled_question_is_taken_back_at_once() { let d = dir("cancel"); let mut f = Files::new(&d, 1.0).unwrap(); let stop = f.stop.clone(); let h = thread::spawn(move || f.approve(&a())); thread::sleep(Duration::from_millis(300)); assert!(d.join("ask.json").exists()); stop.store(true, SeqCst); let t = Instant::now(); assert!(!h.join().unwrap()); assert!(t.elapsed() < Duration::from_secs(1) && !d.join("ask.json").exists()); }
+    /// An engine that was killed while it asked leaves what was on the screen. The next one takes it away before it does anything.
+    #[test] fn a_question_of_a_killed_engine_does_not_stay() {
+        const LEFT: [&str; 5] = ["ask.json", "ask.jpg", "answer.json", "ask.new", "answer.new"]; let d = dir("killed"); let f = Files::new(&d, 1.0).unwrap(); let write = || for n in LEFT { std::fs::write(d.join(n), "private").unwrap(); }; let left = || LEFT.iter().filter(|n| d.join(n).exists()).count();
+        write(); std::fs::write(d.join("log.jsonl"), "x").unwrap(); let one = f.lock().unwrap(); assert_eq!(left(), 0); write(); assert!(f.lock().is_err()); assert_eq!(left(), 5, "the question of an agent that works"); drop(one); assert!(d.join("log.jsonl").exists());
+        let (ok, seen) = with("shown", "yes", |f| f.approve(&a())); assert!(ok && seen.contains("ask.jpg")); assert_eq!(LEFT.iter().filter(|n| std::env::temp_dir().join(format!("plan6-owner-shown-{}", std::process::id())).join(n).exists()).count(), 0, "nor the picture after an answer");
+    }
+    #[test] fn a_small_question_waits_less_and_never_longer_than_the_owner_said() {
+        let d = dir("within"); for (all, within) in [(1.0, 0.005), (0.005, 1.0)] { let mut f = Files::new(&d, all).unwrap(); let t = Instant::now(); assert!(!f.approve(&Approval { within: Some(within), ..a() }) && f.unanswered()); assert!(t.elapsed() < Duration::from_secs(5), "{all} {within}"); assert_eq!(f.minutes, all, "the next question has its own time"); }
+    }
+    /// A program that is just being started has a copy of all open files for a moment, and with it the lock.
+    #[test] fn a_lock_that_was_given_back_can_be_taken_at_once() {
+        let d = dir("again"); let f = Files::new(&d, 1.0).unwrap(); let end = Arc::new(AtomicBool::new(false)); let l: Vec<_> = (0..3).map(|_| { let e = end.clone(); thread::spawn(move || while !e.load(SeqCst) { let _ = std::process::Command::new("true").current_dir("/").status(); }) }).collect();
+        let bad = (0..20_000).filter(|_| f.lock().is_err()).count(); end.store(true, SeqCst); for h in l { h.join().unwrap(); } assert_eq!(bad, 0, "of 20000");
+    }
     #[test] fn one_agent_at_a_time() { let d = dir("lock"); let f = Files::new(&d, 1.0).unwrap(); let one = f.lock().unwrap(); assert!(f.lock().unwrap_err().contains("already")); drop(one); assert!(f.lock().is_ok()); }
     #[cfg(unix)] #[test] fn only_the_owner_can_read_the_folder() { use std::os::unix::fs::PermissionsExt; let d = dir("mode"); Files::new(&d, 1.0).unwrap(); assert_eq!(std::fs::metadata(&d).unwrap().permissions().mode() & 0o777, 0o700); }
     #[test] fn pausing_holds_the_agent() { let d = dir("pause"); let mut f = Files::new(&d, 1.0).unwrap(); std::fs::write(d.join("paused"), "").unwrap(); let d2 = d.clone(); thread::spawn(move || { thread::sleep(Duration::from_millis(400)); std::fs::remove_file(d2.join("paused")).unwrap(); }); let t = Instant::now(); f.pause_point(&mut NoPhone).unwrap(); assert!(t.elapsed() >= Duration::from_millis(350)); }

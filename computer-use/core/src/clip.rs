@@ -23,7 +23,7 @@ impl Agent<'_> {
                 if st.lent.as_ref() != Some(&c.text) {
                     let (action, app) = if step.what == Do::Share { (format!("share what you copied to {}", step.app), step.app.clone()) } else { (format!("type what you copied into {}", match step.element.and_then(|i| st.screen.get(i)).map_or("", |e| if e.label.is_empty() { &e.hint } else { &e.label }) { "" if step.target.is_empty() => "the text box".into(), "" => format!("\"{}\"", short(&step.target)), n => format!("\"{}\"", short(n)) }), st.screen.app.clone()) };
                     let reasons = vec![THEIRS.to_string()]; self.note(json!({"asking_owner": action, "reasons": reasons}));
-                    if !self.owner.approve(&Approval { action: action.clone(), app: self.rules.place(&app), reasons, texts: vec![c.text.clone()], warnings: vec![], shot: None, always: None }) { return Err(if self.owner.unanswered() { format!("nobody answered, so this was not done: {action}") } else { format!("the owner did not approve: {action}") }); }
+                    if !self.owner.approve(&Approval { action: action.clone(), app: self.rules.place(&app), reasons, texts: vec![c.text.clone()], warnings: vec![], shot: None, always: None, within: None }) { return Err(if self.owner.unanswered() { format!("nobody answered, so this was not done: {action}") } else { format!("the owner did not approve: {action}") }); }
                     self.halt()?; self.note(json!({"approved": action})); self.lent(&c, st)?;
                 }
                 clip = Some(c.text); // what they saw, even if something else was copied meanwhile
@@ -63,7 +63,7 @@ impl Agent<'_> {
         let Some(c) = c else { self.device.forget_clip().map_err(lost)?; st.ours = None; return Err(if self.outside(st) { NEEDS_OWNER.into() } else { format!("{what}. This task may not use it, so it ended here") }); };
         if st.lent.as_ref() != Some(&c.text) {
             let (action, reasons) = (format!("use what you copied; a step put it in, {}", if undone { "and that was taken back" } else if torn { "and it may still be there, and words of your own may be missing" } else { "and it may still be there" }), vec![THEIRS.to_string()]); self.note(json!({"asking_owner": action, "reasons": reasons}));
-            if !self.owner.approve(&Approval { action: action.clone(), app: self.rules.place(&st.screen.app), reasons, texts: vec![c.text.clone()], warnings: vec![], shot: None, always: None }) { let w = if self.owner.unanswered() { "nobody answered" } else { "the owner did not approve" }; self.device.forget_clip().map_err(lost)?; return Err(format!("{w}: {action}")); }
+            if !self.owner.approve(&Approval { action: action.clone(), app: self.rules.place(&st.screen.app), reasons, texts: vec![c.text.clone()], warnings: vec![], shot: None, always: None, within: None }) { let w = if self.owner.unanswered() { "nobody answered" } else { "the owner did not approve" }; self.device.forget_clip().map_err(lost)?; return Err(format!("{w}: {action}")); }
             self.halt()?; self.note(json!({"approved": action}));
         }
         self.lent(&c, st)?; st.screen = self.device.wait(1500).map_err(lost)?; if st.screen.theirs { return Err(format!("{what}, and then something else was copied")); }
@@ -71,15 +71,15 @@ impl Agent<'_> {
     }
     /// After a restart the device cannot always tell which text the owner had copied, and hides others too. Their own goal asks them about it. True when they were asked. A yes is for the texts in the question only: what comes up there later is another question, a few times in a goal. Without an answer all stays hidden.
     pub(super) fn doubts(&mut self, st: &mut Session) -> Res<bool> {
-        const MOST: usize = 10_000; const TIMES: usize = 3; const WHY: &str = "you once copied something that came up there, and plan6 cannot tell any more which text it was, so it hides all of these from the agent. Allow it only if what you copied is not among them, or if the agent may see it. A yes is for exactly these texts, and lasts until plan6 starts anew on this device. With a no they stay hidden, and you are not asked about that place again";
+        const TIMES: usize = 3; const WHY: &str = "you once copied something that came up there, and plan6 cannot tell any more which text it was, so it hides all of these from the agent. Allow it only if what you copied is not among them, or if the agent may see it. A yes is for exactly these texts and for your own goals only, and lasts until plan6 starts anew on this device. With a no they stay hidden, and you are not asked about that place again";
         if !st.screen.unsure || st.doubts >= TIMES || self.outside(st) || !self.rules.allows(&st.screen.app) || self.private(&st.screen) { return Ok(false); }
         let u = match self.device.unsure() { Ok(u) => u, Err(DeviceError::Refused { .. }) => Unsure::default(), Err(e) => return Err(lost(e)) };
         // Nobody can say yes to what they do not see in full. An older driver has no keys, and would free all that is there.
-        if u.texts.is_empty() || u.keys.len() != u.texts.len() { st.doubts = TIMES; return Ok(false); } let all = u.texts.len(); let (texts, keys): (Vec<_>, Vec<_>) = u.texts.into_iter().zip(u.keys).filter(|t| t.0.chars().count() <= MOST).unzip(); if texts.is_empty() { return Ok(false); }
-        let why = format!("{WHY}{}", match all - texts.len() { 0 => String::new(), n => format!(". Not in this list and still hidden: {n} that are too long to show here") }); let action = "stop hiding these texts"; self.note(json!({"asking_owner": action}));
-        let yes = self.owner.approve(&Approval { action: action.into(), app: self.rules.place(&st.screen.app), reasons: vec![why], texts, warnings: vec![], shot: None, always: None }); self.halt()?;
+        if u.texts.is_empty() || u.keys.len() != u.texts.len() { st.doubts = TIMES; return Ok(false); }
+        let why = format!("{WHY}{}", match u.long { 0 => String::new(), n => format!(". Not in this list and still hidden: {n} with a text that is too long to show here") }); let action = "stop hiding these texts"; self.note(json!({"asking_owner": action}));
+        let yes = self.owner.approve(&Approval { action: action.into(), app: self.rules.place(&st.screen.app), reasons: vec![why], texts: u.texts, warnings: vec![], shot: None, always: None, within: Some(2.0) }); self.halt()?;
         // Whoever was away is asked again by a later goal.
-        if !yes && self.owner.unanswered() { st.doubts = TIMES; self.note(json!({"unanswered": action})); } else { st.doubts += 1; self.note(json!({if yes { "approved" } else { "refused" }: action})); match self.device.settle(&u.ids, yes, &if yes { keys.concat() } else { String::new() }) { Ok(()) => {} Err(DeviceError::Refused { .. }) => st.doubts = TIMES, Err(e) => return Err(lost(e)) } }
+        if !yes && self.owner.unanswered() { st.doubts = TIMES; self.note(json!({"unanswered": action})); } else { st.doubts += 1; self.note(json!({if yes { "approved" } else { "refused" }: action})); match self.device.settle(&u.ids, yes, &if yes { u.keys.concat() } else { String::new() }) { Ok(()) => {} Err(DeviceError::Refused { .. }) => st.doubts = TIMES, Err(e) => return Err(lost(e)) } }
         st.screen = self.device.wait(1500).map_err(lost)?; Ok(true)
     }
     /// The verdict when they have to see first what is pasted.

@@ -56,11 +56,6 @@ impl System {
     pub fn notices(&mut self, _: crate::desk::May) -> Result<crate::desk::Told, String> { Err("a Mac does not let other programs read them".into()) }
     pub fn clip(&mut self, all: bool) -> Result<String, String> { clipboard(true, all)?.1 }
     pub fn stamp(&mut self) -> Result<(u64, Option<u32>), String> { Ok((clipboard(false, false)?.0, None)) }
-    /// Counts from the start of the Mac on, so that belongs to it.
-    pub fn copy(&mut self) -> Option<u64> {
-        unsafe extern "C" { fn sysctlbyname(name: *const std::ffi::c_char, old: *mut c_void, len: *mut usize, new: *mut c_void, more: usize) -> i32; } let mut t = [0i64; 2]; let mut n = 16usize;
-        let ok = unsafe { sysctlbyname(c"kern.boottime".as_ptr(), t.as_mut_ptr().cast(), &mut n, std::ptr::null_mut(), 0) } == 0; (ok && t[0] > 0).then_some(((t[0] as u64) << 32) ^ self.stamp().ok()?.0)
-    }
     pub fn eyes() -> Result<System, String> { Ok(System { bar: None }) }
     pub fn new() -> Result<System, String> {
         let (control, screen) = unsafe { (AXIsProcessTrusted(), CGPreflightScreenCaptureAccess()) }; if control && screen { return Ok(System { bar: None }); }

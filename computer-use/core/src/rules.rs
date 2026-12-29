@@ -1,5 +1,5 @@
 //! The safety rules. Plain code, no model: a model's opinion can add caution here but never remove it.
-use crate::{config::Rules, models::Pick, device::Act, screen::{Element, Kind, Screen}};
+use crate::{config::Rules, models::Pick, device::Act, screen::{Element, Kind, Screen, Stop}};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict { Go, /** The owner must approve, for these reasons. */ Ask(Vec<String>), /** Not allowed. */ No(String) }
@@ -49,13 +49,18 @@ fn harmless_keys(r: &Rules, s: &Screen, keys: &str) -> bool {
     if naming_a_file(s) && matches!(shortcut(keys).as_deref(), Some("meta+d" | "shift+meta+d" | "shift+meta+h" | "shift+meta+g")) { return true; }
     r.keys.iter().any(ours) || (matches!(keys, "backspace" | "delete" | "space" | "shift+backspace") && s.elements.iter().any(|e| e.edit && e.focused))
 }
+/// The device looked for the words of a security check in what it hides, or for a password box. What it found would say something about the hidden text, and a model, a log or another agent can hear this. So it is the same for both.
+const UNSEEN: &str = "something on this screen needs you, and its text is hidden here; look at the screen itself";
 /// Why only the owner can deal with this screen, if so.
 pub fn owner_only(r: &Rules, s: &Screen) -> Option<String> {
     if s.locked { return Some(format!("the {} is locked; unlock it", s.kind.word())); }
+    if s.stop.is_some() { return Some(UNSEEN.into()); }
     if s.elements.iter().any(|e| e.password) { return Some("this screen asks for a password".into()); }
     s.elements.iter().find_map(|e| [&e.text, &e.label, &e.hint].into_iter().find_map(|t| { let w = words(t); r.challenge.iter().find(|c| position(&w, c).is_some()) }))
         .map(|c| format!("this looks like a sign-in or security check (\"{c}\")"))
 }
+/// They have to do it themselves, so to look at the screen is not enough.
+pub fn password(s: &Screen) -> bool { s.stop == Some(Stop::Password) || s.elements.iter().any(|e| e.password) }
 
 /// The refusing button of the system's own permission window. Android names it the same in every language; on desktops only its words tell.
 pub fn refusal<'a>(r: &Rules, s: &'a Screen) -> Option<&'a Element> {
@@ -117,6 +122,7 @@ pub fn judge(r: &Rules, s: &Screen, a: &Act, hint: Option<&Pick>, planner_says_r
     };
     for e in &hit {
         if e.edit { continue; } // only puts the cursor there
+        if e.hidden() { why.push("the text of this is hidden, so nobody but you can say what it does".into()); continue; }
         if e.name().is_empty() { why.push("nothing on screen says what this does".into()); }
         if s.kind.desktop() && matches!(a, Act::Tap { .. } | Act::Double { .. }) && document(e) { continue; }
         if let Some(w) = [&e.text, &e.label, &e.hint, &e.id].into_iter().find_map(|t| risky_word(r, t, s.kind)) { why.push(format!("\"{}\" contains \"{w}\"", e.name())); }
@@ -189,6 +195,27 @@ mod tests {
     fn no(v: Verdict) -> bool { matches!(v, Verdict::No(_)) }
     fn pick(risky: f64, trick: f64) -> Pick { Pick { choice: Some(1), confidence: 1.0, risky, trick, ..Default::default() } }
 
+    /// The drivers look in what they hide with the same table.
+    #[test] fn the_words_of_a_security_check_are_found() {
+        let r = Rules { challenge: ["verify your identity", "confirm it's you", "captcha", "verifikasi wajah", "подтвердите вход", "身份验证", "İstanbul KODU"].map(String::from).to_vec(), ..rules() }; let at = |t: &str| owner_only(&r, &on("app", vec![el(1, t)])).is_some();
+        for t in ["Verify your identity", "please VERIFY your  identity!", "verifyYourIdentity", "verify_your_identity", "Confirm it’s you", "Confirm its you", "Solve this CAPTCHA", "Verifikasi wajah Anda", "ПОДТВЕРДИТЕ вход", "身份验证 now", "x\nverify your\nidentity", "ВХІД: İstanbul kodu"] { assert!(at(t), "{t}"); } for t in ["Verify your address", "identity verify your", "captchas", "Confirm it", "", "!?", "身份"] { assert!(!at(t), "{t}"); }
+    }
+    /// It may hold any of the words, so it always needs the owner. That says nothing about which one.
+    #[test] fn a_button_whose_text_is_hidden_needs_the_owner() {
+        let r = rules(); let hid = |i: usize| el(i, "(hidden)"); let mut whys = vec![];
+        for kind in [Kind::Android, Kind::Linux] { for a in [Act::Tap { i: 1 }, Act::Long { i: 1 }, Act::Double { i: 1 }, Act::TapAt { x: 100, y: 125 }, Act::Drag { i: 1, to: 2 }, Act::Drag { i: 2, to: 1 }, Act::Set { i: 1, value: "1".into() }] {
+            let s = Screen { kind, ..on("app", vec![hid(1), el(2, "Next")]) }; let Verdict::Ask(w) = judge(&r, &s, &a, None, false) else { panic!("{a:?} went on") }; whys.extend(w.into_iter().filter(|w| w.contains("hidden")));
+        } }
+        whys.sort(); whys.dedup(); assert_eq!(whys.len(), 1, "{whys:?}"); assert_eq!(tap(Element { edit: true, ..hid(1) }), Verdict::Go, "a tap only puts the cursor there"); assert_eq!(tap(el(1, "Next")), Verdict::Go);
+        assert!(no(judge(&r, &on("bank", vec![hid(1)]), &Act::Tap { i: 1 }, None, false)), "another app"); assert!(asks(judge(&r, &on("com.android.permissioncontroller", vec![el(1, "(hidden)"), el(2, "Next")]), &Act::Tap { i: 2 }, None, false)), "a permission window whose question is hidden");
+        // Its text can lie over a row that has none.
+        assert!(asks(judge(&r, &on("app", vec![Element { area: [0, 0, 400, 400], ..el(1, "Next") }, Element { area: [150, 150, 250, 250], ..hid(2) }]), &Act::Tap { i: 1 }, None, false)));
+    }
+    /// The words are looked for by the device, and what it found is said in the same way each time.
+    #[test] fn a_hidden_security_check_is_for_the_owner() {
+        use crate::screen::Stop; let s = |stop| Screen { stop, ..on("app", vec![el(1, "(hidden)")]) }; let (a, b) = (owner_only(&rules(), &s(Some(Stop::Check))), owner_only(&rules(), &s(Some(Stop::Password)))); assert!(a.is_some() && a == b, "{a:?} {b:?}"); assert_eq!(owner_only(&rules(), &s(None)), None);
+        let v: Screen = serde_json::from_value(serde_json::json!({"app": "a", "stop": "password"})).unwrap(); assert_eq!(v.stop, Some(Stop::Password)); assert!(!serde_json::to_string(&v).unwrap().contains("stop"), "nobody else hears of it");
+    }
     #[test] fn a_goal_that_asks_for_what_they_copied_says_so() {
         for g in ["Paste what I copied into Notes", "type my clipboard into the search box", "Put the clipboard's text in Body", "tempel yang tadi saya salin ke Catatan", "Use the link I've just copied", "Isi dari papan klip", "copy the link to the clipboard, then read the clipboard"] { assert!(asks_for_copied(g), "{g}"); }
         for g in ["Copy the link to the clipboard", "copy it and paste it into Notes", "Paste the link of the first post", "Salin tautan ke papan klip", "Tell Dewi we copied the file", "", "save to my clipboard"] { assert!(!asks_for_copied(g), "{g}"); }

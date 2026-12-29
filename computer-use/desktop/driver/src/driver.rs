@@ -1,5 +1,5 @@
 //! Reads the front window, clicks and types. Knows no operating system: that is `Desk`.
-use crate::{desk::*, guard::{hex, unhex, Guard, Piece, HIDDEN, TITLE}, picture};
+use crate::{desk::*, guard::{hex, unhex, Guard, Piece, Stops, HIDDEN, TITLE}, picture};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::{io::{BufRead, Write}, sync::{mpsc::{channel, Receiver, RecvTimeoutError}, Mutex}, thread::sleep, time::{Duration, Instant}};
@@ -51,7 +51,7 @@ impl<H> Item<H> {
     fn named(&self) -> bool { !self.text.is_empty() || !self.label.is_empty() || !self.hint.is_empty() }
 }
 #[derive(Clone, Default)]
-struct Screen<H> { number: u64, app: String, title: String, /** Positions of items count from its corner. */ region: Area, /** Our windows, by id. */ ours: Vec<u64>, items: Vec<Item<H>>, cut: bool, windows: Vec<Win>, print: String, /** Why the app in front has no list. */ unread: String, pid: u32, /** The title holds it too. */ title_hidden: bool }
+struct Screen<H> { number: u64, app: String, title: String, /** Positions of items count from its corner. */ region: Area, /** Our windows, by id. */ ours: Vec<u64>, items: Vec<Item<H>>, cut: bool, windows: Vec<Win>, print: String, /** Why the app in front has no list. */ unread: String, pid: u32, /** The title holds it too. */ title_hidden: bool, /** What was found in the hidden texts that only the owner may deal with. */ stop: Option<&'static str> }
 impl<H> Screen<H> {
     /// All words, for the guard.
     fn pieces(&self) -> Vec<Piece> {
@@ -66,7 +66,7 @@ const AFTER_CLICK: Duration = Duration::from_millis(300);
 /// On macOS 26 an app freezes for good when it is told to save while it still saves by itself what was just typed. Seen in 9 of 16 tries at once and still in 1 of 21 after this long, so it is rare, not gone.
 const SAVES_ITSELF: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 4000 });
 struct Reel { film: Box<dyn Film>, area: Area, pid: u32, since: Instant, /** Something of another app lay over it. */ covered: bool }
-pub struct Driver<'a, D: Desk> { desk: D, /** Says something that nobody asked for. */ tell: Box<dyn FnMut(Value) -> bool + 'a>, quiet: Duration, last: Option<Screen<D::Handle>>, /** The programs that started us, the nearest first. */ hosts: Option<Vec<u32>>, counter: u64, /** When we last used the mouse or keyboard. */ ours: Option<Instant>, held: Option<Button>, /** The screen is being recorded. */ film: Option<Reel>, /** When a person last clicked through us. */ clicked: Option<Instant>, /** When text was last typed. */ typed: Option<Instant>, apps: Vec<App>, /** An app that never said what it shows, so nobody waits for it again. */ mute: Option<u32>, /** What was started and has not come to the front yet. */ tape: Option<crate::ear::Ear>, /** The number of what our own last step copied. Gone as soon as a person uses the computer. */ copied: Option<u64>, guard: Guard, starting: Option<(String, Instant)> }
+pub struct Driver<'a, D: Desk> { desk: D, /** Says something that nobody asked for. */ tell: Box<dyn FnMut(Value) -> bool + 'a>, quiet: Duration, last: Option<Screen<D::Handle>>, /** The programs that started us, the nearest first. */ hosts: Option<Vec<u32>>, counter: u64, /** When we last used the mouse or keyboard. */ ours: Option<Instant>, held: Option<Button>, /** The screen is being recorded. */ film: Option<Reel>, /** When a person last clicked through us. */ clicked: Option<Instant>, /** When text was last typed. */ typed: Option<Instant>, apps: Vec<App>, /** An app that never said what it shows, so nobody waits for it again. */ mute: Option<u32>, /** What was started and has not come to the front yet. */ tape: Option<crate::ear::Ear>, /** The number of what our own last step copied. Gone as soon as a person uses the computer. */ copied: Option<u64>, guard: Guard, stops: Stops, starting: Option<(String, Instant)> }
 
 /// Marks a question for a picture, which does not wait in the same row as everything else. In a text its quotes would be escaped.
 const PEEK: &str = "\"peek\":";
@@ -85,9 +85,9 @@ fn peek(asked: Receiver<String>, picture: &mut dyn FnMut() -> Result<(Area, Imag
 /// Answers until the input ends. False when the desktop cannot be used. `eyes` makes what gives the pictures in between, in a thread of its own.
 pub fn serve<D: Desk, P: FnMut() -> Result<(Area, Image), String>>(desk: D, eyes: impl FnOnce() -> P + Send, quiet: Duration, input: impl BufRead + Send, out: &mut (impl Write + Send)) -> bool {
     let out = Mutex::new(out); let say = |v: Value| { let mut o = out.lock().unwrap(); let _ = writeln!(o, "{v}"); let _ = o.flush(); }; let say = &say;
-    let mut d = Driver { desk, tell: Box::new(|_| true), quiet, last: None, hosts: None, counter: 0, ours: None, held: None, clicked: None, typed: None, apps: vec![], mute: None, starting: None, tape: None, film: None, copied: None, guard: Guard::default() };
+    let mut d = Driver { desk, tell: Box::new(|_| true), quiet, last: None, hosts: None, counter: 0, ours: None, held: None, clicked: None, typed: None, apps: vec![], mute: None, starting: None, tape: None, film: None, copied: None, guard: Guard::default(), stops: Default::default() };
     if let Err(why) = d.desk.check() { say(json!({"ready": false, "protocol": 1, "why": why})); return false; }
-    d.apps = d.desk.apps(); say(json!({"ready": true, "protocol": 1, "hides": 3, "eyes": true, "device": d.desk.kind()}));
+    d.apps = d.desk.apps(); say(json!({"ready": true, "protocol": 1, "hides": 5, "eyes": true, "device": d.desk.kind()}));
     let mut wait = Duration::ZERO; let ((row, lines), (asks, peeks), (kept, stored)) = (channel::<String>(), channel(), channel());
     d.tell = Box::new(move |v| { say(v); stored.recv_timeout(STORED).is_ok() });
     std::thread::scope(|s| {
@@ -125,6 +125,7 @@ fn show<H>(s: &Screen<H>) -> Value {
         for (k, v) in [("edit", i.edit), ("tap", i.tap), ("scroll", i.scroll), ("password", i.password), ("checked", i.checked), ("selected", i.selected), ("focused", i.focused), ("off", i.off)] { if v { o[k] = json!(true); } } o
     }).collect();
     let mut r = json!({"number": s.number, "app": s.app, "title": if s.title_hidden { HIDDEN.into() } else { s.title.chars().take(CUT).collect::<String>() }, "keyboard": false, "cut": s.cut, "size": [s.region[2] - s.region[0], s.region[3] - s.region[1]], "elements": e});
+    if let Some(w) = s.stop { r["stop"] = json!(w); }
     if !s.unread.is_empty() { r["unread"] = json!(s.unread.chars().take(200).collect::<String>()); } r
 }
 
@@ -205,6 +206,8 @@ impl<D: Desk> Driver<'_, D> {
             "apps" => { self.apps = self.desk.apps(); let mut l: Vec<String> = self.apps.iter().map(|a| a.names[0].clone()).collect(); for w in self.desk.windows()? { l.push(called(&self.apps, &w.class)); } l.retain(|n| !n.is_empty() && n != "dunst" /* it only shows the messages of others */); l.sort_by_key(|n| n.to_lowercase()); l.dedup(); Ok(json!({"apps": l})) }
             "clip" => self.clip(q),
             // Someone else had the computer, so what we copied before counts no longer.
+            "stops" => { let Some(l) = serde_json::from_value::<Vec<String>>(q["words"].clone()).ok() else { return no("bad_request", "stops needs `words`") }; self.stops = Stops::new(&l); Ok(json!({"ok": true})) }
+            "whose" => { let Some(own) = q["own"].as_bool() else { return no("bad_request", "whose needs `own`") }; self.guard.own = own; Ok(json!({"ok": true})) }
             "forget" => { self.copied = None; self.film = None; self.guard.over(); Ok(json!({"ok": true})) }
             // They saw what they had copied and said yes to it.
             // After a break, for a driver that knows nothing of the steps before.
@@ -212,7 +215,7 @@ impl<D: Desk> Driver<'_, D> {
             "marks" => match self.guard.load(text(q, "key")?, &q["marks"]) { Some(()) => { if self.guard.asks() { self.know(); } Ok(json!({"ok": true})) } None => no("bad_marks", "what was hidden before cannot be read") },
             "lend" => { let n = self.stamp(); if n.is_none() || n != q["number"].as_u64() { return no(NOT_OURS, "something else was copied meanwhile"); } self.know(); if self.stamp() != n { return no(NOT_OURS, "something else was copied meanwhile"); } self.guard.lend(); if let Some(l) = &mut self.last { l.title_hidden = false; for i in &mut l.items { i.hidden = false; } } Ok(json!({"ok": true})) }
             // For the owner only, in a question: what is hidden although nobody knows whether it is theirs. And what they said to it.
-            "unsure" => { self.look()?; let l = self.unsure(); let keys: Vec<_> = self.guard.keys(l.iter().copied()).into_iter().map(|k| hex([k])).collect(); Ok(json!({"texts": l, "keys": keys, "ids": hex(self.guard.doubt.0.iter().copied())})) }
+            "unsure" => { self.look()?; let (l, long) = self.unsure(); let keys: Vec<_> = self.guard.keys(l.iter().copied()).into_iter().map(|k| hex([k])).collect(); Ok(json!({"texts": l, "keys": keys, "long": long, "ids": hex(self.guard.doubt.0.iter().copied())})) }
             "settle" => { let (Some(ids), Some(yes)) = (unhex(&q["ids"]), q["yes"].as_bool()) else { return no("bad_request", "settle needs `ids` and `yes`") }; let Some(texts) = unhex(&q["texts"]).or((!yes).then(Vec::new)) else { return no("bad_request", "a yes needs `texts`") }; self.guard.settle(&ids, yes, &texts); self.look()?; Ok(json!({"ok": true})) }
             "notices" => self.notices(q),
             "listen" => self.listen(q),
@@ -230,7 +233,8 @@ impl<D: Desk> Driver<'_, D> {
     fn know(&mut self) {
         let n = self.stamp(); if n.is_some() && n == self.copied { self.guard.theirs(n, None); return; } if !self.guard.unknown(n) { return; }
         let t = self.desk.clip(true).ok(); let now = self.stamp(); self.guard.theirs(now, t.as_deref()); // Windows may count the reading itself
-        let copy = t.filter(|_| n.is_some() && n == now).and_then(|_| self.desk.copy()); if copy.is_some() && self.stamp() == n { self.guard.named(copy); }
+        // Windows and the Mac only count, and after logging out the count can begin anew: the number of another copy would tell of the wrong text.
+        let copy = t.filter(|_| self.desk.kind() == "linux" && n.is_some() && n == now).and_then(|_| self.desk.copy()); if copy.is_some() && self.stamp() == n { self.guard.named(copy); }
     }
     fn stamp(&mut self) -> Option<u64> { self.desk.stamp().ok().map(|s| s.0) }
     /// A person used the mouse or keyboard after we last did.
@@ -270,14 +274,14 @@ impl<D: Desk> Driver<'_, D> {
             if Instant::now() >= end { self.mute = Some(pid); return Ok(()); } sleep(Duration::from_millis(150)); self.look()?;
         }
     }
-    /// What is hidden only by a guess, for the owner. Never a password.
-    fn unsure(&self) -> Vec<&str> {
-        let Some(s) = &self.last else { return vec![] }; let mut k: Vec<_> = self.guard.doubt.1.iter().collect(); k.sort(); let mut out: Vec<&str> = vec![];
-        for k in k { let l = match s.items.get(*k) { Some(i) if i.password => continue, Some(i) => vec![&i.text, &i.label, &i.hint], None => vec![&s.title] }; for t in l { if !t.is_empty() && !out.contains(&t.as_str()) { out.push(t); } } } out
+    /// What is hidden only by a guess, for the owner. Never a password. An element with a text that is too long to show stays hidden whatever they say, so it is only counted.
+    fn unsure(&self) -> (Vec<&str>, usize) {
+        const MOST: usize = 10_000; let Some(s) = &self.last else { return Default::default() }; let mut k: Vec<_> = self.guard.doubt.1.iter().collect(); k.sort(); let (mut out, mut long): (Vec<&str>, usize) = Default::default();
+        for k in k { let l = match s.items.get(*k) { Some(i) if i.password => continue, Some(i) => vec![&i.text, &i.label, &i.hint], None => vec![&s.title] }; if l.iter().any(|t| t.chars().count() > MOST) { long += 1; continue; } for t in l { if !t.is_empty() && !out.contains(&t.as_str()) { out.push(t); } } } (out, long)
     }
     fn reply(&mut self, q: &Value) -> Res<Value> {
         self.patient()?;
-        let s = self.last.as_ref().unwrap(); let mut r = json!({"screen": show(s)}); if self.guard.came { r["screen"]["theirs"] = json!(true); } else if !self.unsure().is_empty() { r["screen"]["unsure"] = json!(true); }
+        let s = self.last.as_ref().unwrap(); let mut r = json!({"screen": show(s)}); if self.guard.came { r["screen"]["theirs"] = json!(true); } else if !self.unsure().0.is_empty() { r["screen"]["unsure"] = json!(true); }
         if q["shot"] == true {
             let shown: Vec<_> = s.windows.iter().rev().map(|w| (w.area, s.ours.contains(&w.id))).collect(); let region = s.region; let mut dark: Vec<Area> = s.items.iter().filter(|i| i.hidden).map(|i| i.area).collect(); if s.title_hidden { dark.extend(s.windows.iter().filter(|w| s.ours.contains(&w.id)).map(|w| [w.area[0], w.area[1], w.area[2], w.area[1] + BAR])); }
             self.shot(&mut r, &region, Some(&shown), &dark, q["most"].as_f64().unwrap_or(1280.0).clamp(320.0, 4096.0))?;
@@ -295,8 +299,10 @@ impl<D: Desk> Driver<'_, D> {
 
     // ---- reading ----
     fn look(&mut self) -> Res<&Screen<D::Handle>> {
-        let mut s = self.see()?; let (hidden, _) = self.guard.look(&s.pieces(), &s.app); s.title_hidden = hidden.contains(&TITLE); for k in hidden { if let Some(i) = s.items.get_mut(k) { i.hidden = true; } } if self.guard.came { self.film = None; } s.number = match &self.last { Some(l) if l.print == s.print => l.number, _ => { self.counter += 1; self.counter } }; Ok(self.last.insert(s))
+        let mut s = self.see()?; let (hidden, _) = self.guard.look(&s.pieces(), &s.app); s.title_hidden = hidden.contains(&TITLE); for k in hidden { if let Some(i) = s.items.get_mut(k) { i.hidden = true; } } s.stop = self.stop(&s); if self.guard.came { self.film = None; } s.number = match &self.last { Some(l) if l.print == s.print => l.number, _ => { self.counter += 1; self.counter } }; Ok(self.last.insert(s))
     }
+    /// Only that the owner is needed, never the words.
+    fn stop(&self, s: &Screen<D::Handle>) -> Option<&'static str> { let l = || s.items.iter().filter(|i| i.hidden); if l().any(|i| i.password) { Some("password") } else if l().any(|i| [&i.text, &i.label, &i.hint].iter().any(|t| self.stops.at(t))) { Some("check") } else { None } }
     fn see(&mut self) -> Res<Screen<D::Handle>> {
         let (all, wins, front) = (self.desk.area()?, self.desk.windows()?, self.desk.front()?);
         let Some(f) = front.and_then(|f| wins.iter().position(|w| w.id == f)) else { return Ok(Screen { region: all, windows: wins, print: "nothing".into(), ..Default::default() }) };
@@ -310,7 +316,7 @@ impl<D: Desk> Driver<'_, D> {
         let (got, unread) = match self.desk.nodes(pid) { Ok(n) => (n, String::new()), Err(why) => (Default::default(), if why.is_empty() { "no answer".into() } else { why }) }; let (nodes, cut) = got; let (items, more) = items(&nodes, &region, &wins, pid, &ours);
         let (x, y) = (region[0], region[1]); let moved = |i: &Item<D::Handle>| Item { area: [i.area[0] - x, i.area[1] - y, i.area[2] - x, i.area[3] - y], handle: Default::default(), ..i.clone() }.all();
         let print = items.iter().fold(format!("{app}\n{title}\n{pid} {} {}", region[2] - x, region[3] - y), |p, i| p + "\n" + &moved(i));
-        Ok(Screen { number: 0, app, title, region, ours, items, cut: cut || more, windows: wins, print, unread, pid, title_hidden: false })
+        Ok(Screen { number: 0, app, title, region, ours, items, cut: cut || more, windows: wins, print, unread, pid, title_hidden: false, stop: None })
     }
 
     /// Whether this window belongs to the app that plan6 was started from. That is the nearest program above us that has a window: a browser may have started that app by a link, and is an app like any other.

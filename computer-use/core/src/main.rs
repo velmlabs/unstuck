@@ -45,9 +45,9 @@ fn journal(dir: &Path) -> Result<(std::path::PathBuf, impl FnMut(serde_json::Val
 }
 
 /// Reads the notifications while nothing else uses the device.
-struct Look<'a> { cfg: &'a Config, all: Vec<Eye>, lock: Option<std::fs::File>, files: Files, decider: Option<Jev> }
+struct Look<'a> { cfg: &'a Config, all: Vec<Eye>, lock: Option<owner::Lock>, files: Files, decider: Option<Jev> }
 /// One device to look at. One that cannot be reached is left alone for a while, so that it does not hold up the others.
-struct Eye { cfg: Config, phone: Option<(Box<dyn Device>, Option<std::fs::File>)>, bad: Option<(String, std::time::Instant)> }
+struct Eye { cfg: Config, phone: Option<(Box<dyn Device>, Option<owner::Lock>)>, bad: Option<(String, std::time::Instant)> }
 impl Eye {
     fn look(&mut self) -> Result<Vec<Notice>, String> {
         if !self.cfg.rules.notifications { return Err(NO_NOTICES.into()); }
@@ -59,7 +59,7 @@ impl Eye {
     }
 }
 /// Another device than the main one has a folder and a lock of its own, so that `--on` can work with it at the same time.
-fn alone(cfg: &Config) -> Result<Option<std::fs::File>, String> { if cfg.on.is_empty() || Path::new(&cfg.runs).ends_with(&cfg.on) { return Ok(None); } Files::new(&Path::new(&cfg.runs).join(&cfg.on), 1.0).map_err(|e| e.to_string())?.lock().map(Some).map_err(|e| format!("{}: {e}", cfg.on)) }
+fn alone(cfg: &Config) -> Result<Option<owner::Lock>, String> { if cfg.on.is_empty() || Path::new(&cfg.runs).ends_with(&cfg.on) { return Ok(None); } Files::new(&Path::new(&cfg.runs).join(&cfg.on), 1.0).map_err(|e| e.to_string())?.lock().map(Some).map_err(|e| format!("{}: {e}", cfg.on)) }
 impl Eyes for Look<'_> {
     fn look(&mut self) -> Result<Vec<Notice>, String> {
         if self.lock.is_none() { self.lock = Some(self.files.lock()?); }

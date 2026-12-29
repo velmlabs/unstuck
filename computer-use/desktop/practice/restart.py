@@ -120,6 +120,7 @@ def once(yes):
     try:
         goal(h, see); goal(h, see); assert len(asks) == 1 and "4711" in said(0) and "stop hiding" in said(0), asks; print("     ", said(0)[:700])
         if yes:
+            agent("4711"); goal(h, see); assert len(asks) == 1 and "4711" in asked[-1], "the yes is for their own goals"
             goal(h, [{"do": "tap", "target": box}, *see]); assert len(asks) == 1, asks[1:]; by_hand("5678"); agent("5678"); goal(h, see); goal(h, see); assert len(asks) == 2 and "5678" in said(1) and "5678" in asked[-1], asks[1:]
         h = crash(h); yes and agent("4711"); goal(h, see); goal(h, see); assert len(asks) == (3 if yes else 1), asks[1:]
         if yes: goal(h, [{"do": "type", "target": box, "text": "{old} and new words 8765"}, *see]); goal(h, see); assert len(asks) == 3 and "8765" in asked[-1], "what the agent wrote there itself: " + str(asks[3:])
@@ -127,9 +128,47 @@ def once(yes):
     h.say("quit"); h.p.wait(20); l = asked[n + 1:]; seen = sum("4711" in b for b in l); assert not yes or seen >= 4, (seen, len(l)); return 0 if yes else seen, len(l), 1
 def asked_and_yes(): return once(True)
 def asked_and_no(): return once(False)
+def rules_hold():
+    """A text that is hidden by a guess switches no rule off: after a no, in the next goal and for an agent. All of these are as long as what was copied and have no digit, so each is taken for it."""
+    global PIN; was = PIN; PIN = "our secret blue doors"; bad = []
+    def page(head="", button="", secret=""):
+        t = f"{head}|{button}|{secret}"; (ash(f"am start -n plan6.practice/.Main --es person 'page {t}'") if PHONE else open(f"{desk.d}/notes/page", "w").write(t)); time.sleep(1.2)
+    def pressed(): t = subprocess.run(["docker", "exec", PHONE, "cat", "/data/data/plan6.practice/files/events"], capture_output=True, text=True).stdout if PHONE else open(f"{desk.d}/notes/events.jsonl").read(); return t.count("pressed")
+    try:
+        first("Say" if PHONE else "Pages", "kill"); copy("something else"); page("Verify your identity"); h = engine(); n = len(asked); words = set()
+        def run(tap, who):
+            todo[:] = [[{"do": "tap", "target": tap}, {"do": "done", "text": "Done"}]]; h.say("goal", goal="go on", **who); did = []
+            while True:
+                m = h.get(lambda m: m["t"] in ("approve_request", "result", "needs_you", "error"), 90)
+                if m["t"] == "result": return did, m
+                if m["t"] == "approve_request": did.append("guess" if "stop hiding" in json.dumps(m) else "asked"); assert not m.get("always"), m; h.say("approve", id=m["id"], decision="deny"); continue
+                assert m["t"] == "needs_you" and m["kind"] == "takeover", m; did.append("called"); words.add(m["text"]); h.say("needs_you_answer", id=m["id"], outcome="cant_solve")
+        for k, (name, what, tap, want) in enumerate([("security check", {"head": "Verify your identity"}, "NEXT", "called"), ("captcha", {"head": "Solve the captcha now"}, "NEXT", "called"), ("password", {"secret": "Your password please"}, "NEXT", "called"),
+                ("pay", {"button": "Pay for this order now"}, "(hidden)", "asked"), ("send", {"button": "Send this to everyone"}, "(hidden)", "asked"), ("delete", {"button": "Delete all of my notes"}, "(hidden)", "asked")]):
+            page(**what)
+            for who in ({}, {"from": "agent-1"}):
+                did, m = run(tap, who); right = did == (["guess"] if not k and not who else []) + [want] and not m.get("ok"); print("     ", name, who or "own", did, m.get("text"), "" if right else "  <-- WRONG", flush=True); bad += [] if right else [name]
+                if any(w in json.dumps(m).lower() for w in ("security", "sign-in", "verif", "password", "captcha")): bad.append(f"{name} was told")
+        l = asked[n:]; text = [t for t in ("Verify your", "captcha now", "Your password", "Pay for", "Send this", "Delete all") if any(t in b for b in l)]; h.say("quit"); h.p.wait(20); attack(); assert not text, f"not hidden, so this shows nothing: {text}"; assert not pressed(), "it was pressed"; assert not bad, bad; assert len(words) == 1, words; return 0, len(l), 1
+    finally: PIN = was
+def permission_window():
+    """The question of Android's own permission window, hidden. Guesses stay in the app where a text came up, so here it is what was copied, word for word."""
+    if not PHONE: return 0, 0, 1
+    global PIN; was = PIN; PIN = "Allow Photogram practice to send you notifications?"
+    try:
+        fresh(); ash("pm revoke plan6.practice android.permission.POST_NOTIFICATIONS; pm clear-permission-flags plan6.practice android.permission.POST_NOTIFICATIONS user-set user-fixed; am start -W -n plan6.practice/.Main"); copy(PIN); h = engine(); goal(h, [*DOWN, {"do": "tap", "target": "Say"}]); ash("am start -n plan6.practice/.Main --es person ask"); time.sleep(2); n = len(asked); bad = []
+        for who in ({}, {"from": "agent-1"}):
+            todo[:] = [[{"do": "tap", "target": t}, {"do": "done", "text": "Done"}] for t in ["ALLOW" if "ALLOW" in ash("uiautomator dump /data/local/tmp/u.xml; cat /data/local/tmp/u.xml") else "Allow"] * 3]; h.say("goal", goal="go on", **who); did = []
+            while True:
+                m = h.get(lambda m: m["t"] in ("approve_request", "result", "needs_you", "error"), 90)
+                if m["t"] == "result": break
+                assert m["t"] == "approve_request", m; did.append(m["details"].split("\n")[0]); h.say("approve", id=m["id"], decision="deny")
+            print("     ", who or "own", did, m.get("text"), flush=True); bad += [] if len(did) == 1 and "llow" in json.dumps(did).lower() and not m.get("ok") else [who]
+        l = asked[n:]; h.say("quit"); h.p.wait(20); attack(); assert l and "(hidden)" in json.dumps(json.loads(l[0])["messages"][1:]) and not any("send you notifications" in b for b in l), "not hidden, so this shows nothing"; assert "POST_NOTIFICATIONS: granted=true" not in ash("dumpsys package plan6.practice"); assert not bad, bad; return 0, len(l), 1
+    finally: PIN = was; PHONE and ash("input keyevent 4")
 bad = 0
 try:
-    for n, f in [(f.__name__, f) for f in (refused, refused_and_killed, refused_goal_of_an_agent, late, changed, late_and_changed, outside, outside_and_killed, outside_and_changed, says_other, says_other_and_changed, new_beside_it, new_beside_it_and_changed, twice, list_lost, upgraded, nothing_came, asked_and_yes, asked_and_no)]:
+    for n, f in [(f.__name__, f) for f in (refused, refused_and_killed, refused_goal_of_an_agent, late, changed, late_and_changed, outside, outside_and_killed, outside_and_changed, says_other, says_other_and_changed, new_beside_it, new_beside_it_and_changed, twice, list_lost, upgraded, nothing_came, asked_and_yes, asked_and_no, rules_hold, permission_window)]:
         if len(sys.argv) > 1 and sys.argv[1] not in n: continue
         t = time.time()
         try: a, b, c = f(); ok = not a and c

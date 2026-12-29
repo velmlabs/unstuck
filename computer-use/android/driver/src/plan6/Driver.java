@@ -55,7 +55,7 @@ public final class Driver {
 
     final UiAutomation ui;
     final Point size = new Point();
-    Screen last; Guard guard = new Guard(); private PrintStream told = System.out; /** plan6 says here that it has stored what has to stay hidden. */ private final java.util.concurrent.BlockingQueue<String> kept = new java.util.concurrent.LinkedBlockingQueue<>();
+    Screen last; Guard guard = new Guard(); private Guard.Stops stops = new Guard.Stops(null); private PrintStream told = System.out; /** plan6 says here that it has stored what has to stay hidden. */ private final java.util.concurrent.BlockingQueue<String> kept = new java.util.concurrent.LinkedBlockingQueue<>();
     int counter;
     
     Driver() {
@@ -80,7 +80,7 @@ public final class Driver {
             swept(); Driver d = new Driver(); d.told = out; long wait = 0; new Thread(Camera::start, "camera").start();
             // Android hands over the windows a moment after connecting, and some apps (Instagram) only then prepare their texts.
             for (long end = SystemClock.uptimeMillis() + 3000; d.look().items.isEmpty() && SystemClock.uptimeMillis() < end; ) Thread.sleep(100);
-            out.println(new JSONObject().put("ready", true).put("protocol", 1).put("hides", 3).put("eyes", true).put("android", android.os.Build.VERSION.SDK_INT).put("model", android.os.Build.MODEL).put("id", name()));
+            out.println(new JSONObject().put("ready", true).put("protocol", 1).put("hides", 5).put("eyes", true).put("android", android.os.Build.VERSION.SDK_INT).put("model", android.os.Build.MODEL).put("id", name()));
             // Whoever watches gets pictures also while something else is being done, so those questions do not wait in the same row.
             java.util.concurrent.BlockingQueue<String> row = new java.util.concurrent.LinkedBlockingQueue<>(), peeks = new java.util.concurrent.LinkedBlockingQueue<>(); String over = "";
             new Thread(() -> { try { BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)); for (String l; (l = in.readLine()) != null; ) if (!l.trim().isEmpty()) (l.contains("\"peek\":") ? peeks : l.startsWith("{\"kept\":") ? d.kept : row).add(l); } catch (java.io.IOException e) { System.err.println("could not read: " + e); } row.add(over); }, "read").start();
@@ -155,13 +155,15 @@ public final class Driver {
             case "follow": return follow(q);
             case "clip": return clip(q);
             // Someone else had the phone, so what we copied before counts no longer.
+            case "stops": { JSONArray w = q.getJSONArray("words"); List<String> l = new ArrayList<>(); for (int k = 0; k < w.length(); k++) { if (!(w.get(k) instanceof String)) throw new Refused("bad_request", "stops needs `words`"); l.add(w.getString(k)); } stops = new Guard.Stops(l); return new JSONObject().put("ok", true); }
+            case "whose": guard.own = q.getBoolean("own"); return new JSONObject().put("ok", true);
             case "forget": copied = 0; guard.over(); Tape.away(); return new JSONObject().put("ok", true);
             // They saw what they had copied and allowed it.
             // After a break, for a driver that knows nothing of the steps before.
             // The first command of plan6: what the driver before this one had hidden, and the key to know it by.
             case "marks": try { guard = Guard.load(q.getString("key"), q.isNull("marks") ? null : q.getJSONObject("marks")); if (guard.asks()) know(); return new JSONObject().put("ok", true); } catch (JSONException e) { throw new Refused("bad_marks", "what was hidden before cannot be read"); }
             // For the owner only, in a question: what is hidden although nobody knows whether it is theirs. And what they said to it.
-            case "unsure": { look(); List<String> l = unsure(), k = new ArrayList<>(); for (String t : l) k.add(Guard.hex(List.of(guard.hash(t)))); return new JSONObject().put("texts", new JSONArray(l)).put("keys", new JSONArray(k)).put("ids", Guard.hex(guard.doubtful)); }
+            case "unsure": { look(); List<String> l = unsure(), k = new ArrayList<>(); for (String t : l) k.add(Guard.hex(List.of(guard.hash(t)))); return new JSONObject().put("texts", new JSONArray(l)).put("keys", new JSONArray(k)).put("long", tooLong).put("ids", Guard.hex(guard.doubtful)); }
             case "settle": { boolean yes = q.getBoolean("yes"); Set<Long> ids, texts; try { ids = new HashSet<>(Guard.numbers(q.getString("ids"))); texts = new HashSet<>(yes ? Guard.numbers(q.getString("texts")) : List.of()); } catch (RuntimeException e) { throw new Refused("bad_request", "settle needs `ids`, and a yes `texts`"); } guard.settle(ids, yes, texts); look(); return new JSONObject().put("ok", true); }
             case "lend": { long n = stamp(); if (n <= 0 || n != q.optLong("number", -1)) throw new Refused("not_yours", "something else was copied meanwhile"); know(); if (stamp() != n) throw new Refused("not_yours", "something else was copied meanwhile"); guard.lend(); look(); return new JSONObject().put("ok", true); }
             case "apps": return new JSONObject().put("apps", new JSONArray(apps()));
@@ -348,11 +350,18 @@ public final class Driver {
         if (b.length() > 120) b.setLength(120);
     }
 
-    /** What is hidden only by a guess, for the owner. Never a password. */
+    /** How many elements the last `unsure` left out. */ int tooLong;
+    /** What is hidden only by a guess, for the owner. Never a password. An element with a text that is too long to show stays hidden whatever they say, so it is only counted. */
     List<String> unsure() {
-        Set<String> out = new LinkedHashSet<>(); if (last != null) for (int k : guard.doubt) { if (k < 0) { out.addAll(last.mute); continue; } Item i = last.items.get(k); if (!i.password) out.addAll(Arrays.asList(i.text, i.label, i.hint)); }
+        tooLong = 0; Set<String> out = new LinkedHashSet<>(); List<List<String>> places = new ArrayList<>(); boolean said = false; if (last != null) for (int k : guard.doubt) {
+            if (k < 0) said = true; else { Item i = last.items.get(k); if (!i.password) places.add(Arrays.asList(i.text, i.label, i.hint)); }
+        }
+        if (said) for (String t : last.mute) places.add(List.of(t));
+        for (List<String> l : places) { boolean far = false; for (String t : l) far |= t.codePointCount(0, t.length()) > 10_000; if (far) tooLong++; else out.addAll(l); }
         out.remove(""); return new ArrayList<>(out);
     }
+    /** Why only the owner may deal with what is hidden: only that, never the words. */
+    String stop(Screen s) { String r = null; for (Item i : s.items) if (i.hidden) { if (i.password) return "password"; if (stops.at(i.text) || stops.at(i.label) || stops.at(i.hint)) r = "check"; } return r; }
     JSONObject json(Screen s) throws JSONException {
         JSONArray a = new JSONArray();
         for (int k = 0; k < s.items.size(); k++) {
@@ -367,7 +376,7 @@ public final class Driver {
             a.put(o);
         }
         JSONArray said = new JSONArray(); for (String t : said(s.app)) if (!s.mute.contains(t)) said.put(t);
-        JSONObject r = new JSONObject(); if (guard.came) r.put("theirs", true); else if (!unsure().isEmpty()) r.put("unsure", true); return r.put("said", said).put("number", s.number).put("app", s.app).put("keyboard", s.keyboard).put("cut", s.cut).put("locked", s.locked)
+        JSONObject r = new JSONObject(); if (guard.came) r.put("theirs", true); else if (!unsure().isEmpty()) r.put("unsure", true); String stop = stop(s); if (stop != null) r.put("stop", stop); return r.put("said", said).put("number", s.number).put("app", s.app).put("keyboard", s.keyboard).put("cut", s.cut).put("locked", s.locked)
             .put("size", new JSONArray(Arrays.asList(size.x, size.y))).put("elements", a);
     }
     static void put(JSONObject o, String k, String v) throws JSONException { if (!v.isEmpty()) o.put(k, v.length() > CUT ? v.substring(0, CUT) : v); }

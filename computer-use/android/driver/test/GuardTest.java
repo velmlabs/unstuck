@@ -12,6 +12,11 @@ public final class GuardTest {
     static void is(Object a, Object b, String why) { if (!Objects.equals(a, b)) throw new AssertionError(why + ": " + a + ", not " + b); }
     static final Set<Integer> NONE = Set.of(), BOX = Set.of(1);
     static Guard came(String t, String... l) throws JSONException { Guard g = first(t); g.before(screen(l), "a"); String[] b = Arrays.copyOf(l, l.length + 1); b[l.length] = t; is(g.look(screen(b), "a"), Set.of(l.length), t); return restart(g); }
+    /** As plan6 itself looks for them in what is shown. The same table is tried there. */
+    static void stops() {
+        Guard.Stops s = new Guard.Stops(List.of("verify your identity", "confirm it's you", "captcha", "verifikasi wajah", "подтвердите вход", "身份验证", "İstanbul KODU")); for (String t : List.of("Verify your identity", "please VERIFY your  identity!", "verifyYourIdentity", "verify_your_identity", "Confirm it’s you", "Confirm its you", "Solve this CAPTCHA", "Verifikasi wajah Anda", "ПОДТВЕРДИТЕ вход", "身份验证 now", "x\nverify your\nidentity", "ВХІД: İstanbul kodu")) is(s.at(t), true, t); for (String t : List.of("Verify your address", "identity verify your", "captchas", "Confirm it", "", "!?", "身份")) is(s.at(t), false, t);
+        is(new Guard.Stops(null).at("Next"), true, "nobody said what to look for"); is(new Guard.Stops(List.of()).at("captcha"), false, "the owner wants none"); is(new Guard.Stops(List.of("", "!")).at("x"), false, "no words");
+    }
     /** It stood outside of a text box. Then a break or a restart, and the page has moved, or another one is open. */
     static void outside() throws JSONException {
         String t = "hunter2secret", x = "something else"; String[] page = {"Ana", "Send", "Back", "Call"};
@@ -56,6 +61,11 @@ public final class GuardTest {
         String t = "hunter2secret"; Guard g = first(t); g.before(screen("Ana", ">"), "a"); g.look(screen("Ana", ">" + t), "a"); g = restart(g); g.theirs(2, "quite another thing"); List<Guard.Piece> old = screen("Ana", ">old words"), mine = screen("Ana", ">my new words 1"); Set<Integer> box = Set.of(1); Set<Long> k = Set.of(g.hash("old words"));
         g.wrote("my new words 1"); is(g.look(mine, "a"), box, "not without a yes"); g.look(old, "a"); g.settle(new HashSet<>(g.doubtful), true, k); is(g.look(old, "a"), NONE, "a yes"); is(g.look(mine, "a"), NONE, "its own words"); is(g.look(screen("Ana", ">my new words 12"), "a"), box, "that is more than it wrote"); g.look(mine, "a"); g.over(); is(g.look(mine, "a"), NONE, "the next goal");
         g = restart(g); g.theirs(2, "quite another thing"); g.look(old, "a"); g.settle(new HashSet<>(g.doubtful), true, k); is(g.look(old, "a"), NONE, "a yes"); g.wrote("0other boxother"); is(g.look(List.of(new Guard.Piece(0, "Ana", false, ""), new Guard.Piece(1, "0other boxother", true, "renamed")), "a"), box, "another box");
+    }
+    /** The owner said yes for their own goals. Another agent does not get to see it, and the yes is still there afterwards. */
+    static void ownGoals() throws JSONException {
+        String t = "hunter2secret"; Guard g = first(t); g.before(screen("Ana", ">"), "a"); g.look(screen("Ana", ">" + t), "a"); g = restart(g); g.theirs(2, "quite another thing"); List<Guard.Piece> now = screen("Ana", ">old words"); g.look(now, "a"); g.settle(new HashSet<>(g.doubtful), true, Set.of(g.hash("old words"))); is(g.look(now, "a"), NONE, "a yes");
+        for (int n = 0; n < 2; n++) { g.own = false; g.over(); is(g.look(now, "a"), Set.of(1), "another agent"); g.own = true; g.over(); is(g.look(now, "a"), NONE, "their own goal"); }
     }
     // The cases that Unstuck found, the same as in guard.rs. A page is its title and what it says.
     static final String[] P = {"Chat - Rina", "Rina", "Send", "Attach", "Call", "Back", "hello there"}, Q = {"Chat", "Rina", "Send", "Call", "hello"}; static final String T = "hunter2secret"; static String[] l(String... x) { return x; }
@@ -166,7 +176,7 @@ public final class GuardTest {
         // A page that says nothing to the driver, although a person sees it. It may show the text at any time, also when nobody looks for it any more.
         List<Guard.Piece> none = page("", "Back"); u.unread = true; u.look(none, "a"); u.look(none, "a"); is(u.may(), true, "it was never seen to be gone"); u.over(); u.look(none, "a"); is(u.may(), true, "another goal"); u.unread = false; u.look(screen("Map"), "b"); is(u.may(), false, "another app"); u.unread = true; u.look(none, "a"); is(u.may(), true, "back again");
         u = restart(u); u.unread = true; u.look(none, "a"); is(u.may(), true, "after a restart"); u.unread = false; u.look(screen("Note", ">"), "a"); is(u.may(), false, "the page can be read again, and it is not there");
-        doubts(); onlyShown(); ownBox();
+        doubts(); onlyShown(); ownBox(); ownGoals(); stops();
         System.out.println("ALL PASS");
     }
 }

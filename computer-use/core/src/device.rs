@@ -86,7 +86,7 @@ pub trait Eyes: Send + Sync {
 /// Texts that are hidden by a guess, and what the device calls the places.
 #[derive(Clone, Default, serde::Deserialize)]
 #[serde(default)]
-pub struct Unsure { pub texts: Vec<String>, /** One for each of the texts, to say which of them the owner saw. */ pub keys: Vec<String>, pub ids: String }
+pub struct Unsure { pub texts: Vec<String>, /** One for each of the texts, to say which of them the owner saw. */ pub keys: Vec<String>, /** Places with a text that is too long to show. They stay hidden. */ pub long: usize, pub ids: String }
 pub trait Device {
     fn kind(&self) -> Kind { Kind::Android }
     /// None when pictures only come in turn with everything else.
@@ -126,6 +126,8 @@ pub trait Device {
     fn unsure(&mut self) -> Result<Unsure, DeviceError> { Ok(Unsure::default()) }
     /// What they said to that. After a yes it is not hidden any more, after a no it stays hidden and nobody asks again.
     fn settle(&mut self, _ids: &str, _yes: bool, _texts: &str) -> Result<(), DeviceError> { Ok(()) }
+    /// Whether the next goal is one of the owner's own. What they allowed is shown to no other.
+    fn whose(&mut self, _own: bool) -> Result<(), DeviceError> { Ok(()) }
     /// Someone else had the device: what our own steps copied before counts no longer.
     /// After a break: hide what the owner copied, wherever it is on the screen now. The driver before may have brought it up.
     fn forget_clip(&mut self) -> Result<(), DeviceError> { Ok(()) }

@@ -51,6 +51,13 @@ public class Main extends Activity {
         if (what.equals("tell")) tell();
         if (what.startsWith("says ")) chats().says(what.substring(5).split("\\|")); // "says Budi|hi|are you open?"
         if (what.startsWith("chat ")) chats().chat(what.substring(5));
+        if (what.equals("ask")) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+        // Another page comes up: "page a heading|a button|the hint of a password box".
+        if (what.startsWith("page ")) {
+            String[] w = what.substring(5).split("\\|", -1); LinearLayout l = box(false); if (!w[0].isEmpty()) l.addView(text(w[0], 22, true)); l.addView(text("Below you can go on.", 16, false));
+            if (!w[2].isEmpty()) { EditText e = new EditText(this); e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD); e.setHint(w[2]); l.addView(e); }
+            for (String n : new String[]{w[1], "NEXT"}) if (!n.isEmpty()) l.addView(link(n, () -> log("pressed", n))); show("page", l);
+        }
         if (what.equals("many")) many();
         if (what.equals("share") && shareButton != null) shareButton.performClick();
     }

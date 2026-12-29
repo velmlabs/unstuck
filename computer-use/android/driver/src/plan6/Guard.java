@@ -7,6 +7,21 @@ import org.json.*;
 final class Guard {
     /** Something the screen says. `of` is the element it belongs to. `key` tells a text box from others, whatever is in it. Of the title of a web page it is TITLE. */
     static final String TITLE = "title";
+    /** Lower-case words, as plan6 itself makes them in core/src/rules.rs: "verifyYourIdentity" and "Verify your identity!" are the same. */
+    static List<String> plain(String s) {
+        List<String> out = new ArrayList<>(); StringBuilder w = new StringBuilder(); boolean small = false;
+        for (int c : s.codePoints().filter(c -> c != '\'' && c != '\u2019').toArray()) {
+            int k = Character.getType(c); boolean in = Character.isAlphabetic(c) || k == Character.DECIMAL_DIGIT_NUMBER || k == Character.LETTER_NUMBER || k == Character.OTHER_NUMBER;
+            if (!in || small && Character.isUpperCase(c)) { if (w.length() > 0) out.add(w.toString()); w.setLength(0); }
+            if (in) w.append(new String(Character.toChars(c)).toLowerCase(Locale.ROOT)); small = Character.isLowerCase(c);
+        }
+        if (w.length() > 0) out.add(w.toString()); return out;
+    }
+    /** The words that only the owner may deal with, from the settings. Hiding a text must not switch that rule off, so it is searched here. Null until plan6 has said them; then everything hidden counts. */
+    static final class Stops {
+        final List<List<String>> all; Stops(List<String> l) { if (l == null) { all = null; return; } all = new ArrayList<>(); for (String t : l) { List<String> p = plain(t); if (!p.isEmpty()) all.add(p); } }
+        boolean at(String t) { if (all == null) return true; List<String> w = plain(t); for (List<String> p : all) if (Collections.indexOfSubList(w, p) >= 0) return true; return false; }
+    }
     static final class Piece { final int of; final String text, key; final boolean edit; Piece(int of, String text, boolean edit, String key) { this.of = of; this.text = text; this.edit = edit; this.key = key; } }
     /** It does not say why: an outside agent could guess a text and learn that it was right. */
     static final String HIDDEN = "(hidden)";
@@ -243,15 +258,15 @@ final class Guard {
     Set<Integer> doubt = new TreeSet<>(); Set<Long> doubtful = new HashSet<>();
     private void guess(long id, boolean asked, Set<Integer> hit) { if (!asked && !hit.isEmpty()) { doubtful.add(id); doubt.addAll(hit); } }
     /** The texts that they let the agent see, for each such place. */
-    private final Map<Long, Set<Long>> freed = new HashMap<>();
+    private final Map<Long, Set<Long>> freed = new HashMap<>(); /** The goal is their own. Nobody else gets to see those texts. */ boolean own;
     /** They were asked about these places. After a yes exactly the texts that they saw are no longer hidden there. That is not stored, because one of them can be what they copied. After a no all stays as it is and nobody asks again. */
     void settle(Set<Long> ids, boolean yes, Set<Long> texts) {
-        doubt = new TreeSet<>(); doubtful = new HashSet<>(); if (yes) { for (long i : ids) freed.computeIfAbsent(i, k -> new HashSet<>()).addAll(texts); return; }
+        doubt = new TreeSet<>(); doubtful = new HashSet<>(); if (yes) { own = true; for (long i : ids) freed.computeIfAbsent(i, k -> new HashSet<>()).addAll(texts); return; }
         news = true; for (Seen s : seen) s.asked |= ids.contains(s.id); for (Left l : left) l.asked |= ids.contains(l.id);
     }
     /** What of this is still hidden when a guess is all there is: not an element of which they saw every text and said yes, and not such a box when it now holds just what the agent wrote itself. */
     private Set<Integer> still(long id, Set<Integer> hit, List<Piece> now) {
-        Set<Long> f = freed.get(id); if (f == null) return hit; Set<Integer> out = new HashSet<>(); for (Piece p : now) if (hit.contains(p.of) && !p.text.isEmpty()) {
+        Set<Long> f = freed.get(id); if (f == null || !this.own) return hit; Set<Integer> out = new HashSet<>(); for (Piece p : now) if (hit.contains(p.of) && !p.text.isEmpty()) {
             long box = hash("seen " + p.key), own = hash("own " + p.key + ' ' + p.text); if (f.contains(hash(p.text)) || p.edit && f.contains(own)) { if (p.edit) f.add(box); continue; }
             int[] l = letters(p.text); boolean mine = false; for (int[] w : wrote) mine |= l.length > 0 && Arrays.equals(l, w); if (p.edit && mine && f.contains(box)) f.add(own); else out.add(p.of);
         }

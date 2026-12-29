@@ -45,7 +45,7 @@ pub struct Session {
     /// How they look, for writing about them; what was written, and numbers in it that only a picture says; music that suits it.
     media: Vec<Shot>, drafts: Vec<Draft>, guessed: Vec<String>, suits: String, /** It may say something that nobody said. */ claims: bool,
     /// The chat that was written in last, and what was seen there so far with the side it stands on.
-    chat: String, talk: Vec<(&'static str, String)>, /** What was said in voice messages. */ voices: Vec<String>, /** A message that is recorded but not sent off yet. */ spoken: Option<Draft>,
+    chat: String, talk: Vec<chat::Line>, /** Where the last wait for anyone ended: how much was done by then, what was known, and what nobody had read. */ waits: (usize, Vec<chat::Line>, Vec<chat::Line>), /** What was said in voice messages. */ voices: Vec<String>, /** A message that is recorded but not sent off yet. */ spoken: Option<Draft>,
     /// What the cameras see: what was asked for, what it is, and whether it is a video. What the microphone hears next, and what it has heard.
     /** The screen is being recorded. */ rolling: Option<keep::Rolling>, /** Clips and pictures of the posts that are watched are kept. */ keeps: bool, /** Whose posts were made into a new one, and in which app; what these say. */ sources: Vec<(String, String)>, told: String,
     sight: Option<(String, String, bool)>, /** What the camera sees, on the phone. */ filmed: Option<Lent>, clip: Option<speak::Clip>, voiced: Vec<String>, /** The last recording was sent by letting go. Whether the plan knew that the button must be held. */ let_go: Option<bool>, /** The last recording was made in the chat that it is for. */ there: bool,
@@ -277,6 +277,7 @@ impl Agent<'_> {
         for e in told::real() { (self.log)(json!({"real_error": e})); }
         if self.owner.stopped() && ["decider_failed", "waiting", "replan", "not_done", "failed", "not_permitted"].iter().any(|k| !v[*k].is_null()) { return; } (self.log)(v)
     }
+    fn afford(&self) -> Res<()> { let spent = self.spent(); if spent >= self.rules.max_dollars { return Err(format!("the spending limit is reached (${spent:.3})")); } Ok(()) }
     fn spent(&self) -> f64 { self.planner.spent() + self.decider.as_ref().map_or(0.0, |d| d.spent()) + self.ears.as_ref().map_or(0.0, |e| e.spent()) }
     /// Write down how far this is.
     fn keep(&mut self, st: &Session) {
@@ -292,7 +293,7 @@ impl Agent<'_> {
     }
 
     fn work(&mut self, goal: &str) -> Res<Outcome> {
-        self.device.forget_clip().map_err(lost)?; let mut st = Session { screen: self.device.wait(3000).map_err(lost)?, own: true, goal: goal.into(), ..Default::default() }; let o = self.works(goal, &mut st); if st.rolling.is_some() { self.device.untape(); } self.device.unheard(); o
+        self.device.whose(self.rules.from.is_none()).map_err(lost)?; self.device.forget_clip().map_err(lost)?; let mut st = Session { screen: self.device.wait(3000).map_err(lost)?, own: true, goal: goal.into(), ..Default::default() }; let o = self.works(goal, &mut st); if st.rolling.is_some() { self.device.untape(); } self.device.unheard(); o
     }
     fn works(&mut self, goal: &str, st: &mut Session) -> Res<Outcome> {
         let resumed = self.resume(st);
@@ -319,8 +320,7 @@ impl Agent<'_> {
             }
             if self.rules.allows(&st.screen.app) { st.mine = st.screen.app.clone(); }
             if !plan.is_empty() && self.return_to_app(plan[0].what, st)? { continue; }
-            let spent = self.spent();
-            if spent >= self.rules.max_dollars { return Err(format!("the spending limit is reached (${spent:.3})")); }
+            self.afford()?;
             if plan.is_empty() {
                 let idle = std::mem::take(&mut idle); if !idle && plans == self.rules.max_plans { return Err(format!("it needed more than {plans} plans without anything new; last reason: {why}")); }
                 let shot = self.see(st)?; if self.guard(st)? { continue; }
@@ -432,7 +432,7 @@ impl Agent<'_> {
         if self.doubts(st)? { return Ok(true); }
         let Some(w) = rules::owner_only(self.rules, &st.screen) else { return Ok(false) };
         let key = format!("{w} {}", st.screen.number);
-        if st.waved.contains(&key) && !st.screen.locked && !st.screen.elements.iter().any(|e| e.password) { return Ok(false); }
+        if st.waved.contains(&key) && !st.screen.locked && !rules::password(&st.screen) { return Ok(false); }
         self.hand_over(st, &w)?; Ok(true)
     }
     fn hand_over(&mut self, st: &mut Session, why: &str) -> Res<()> {
@@ -647,7 +647,7 @@ impl Agent<'_> {
         let cuts = ["wifi", "internet", "airplane", "flightmode", "mobiledata", "bluetooth", "vpn", "pesawat", "dataseluler"].iter().any(|w| plain(&t.name).contains(w));
         let warnings = if cuts { vec!["this can cut the phone's internet, and the agent's own connection to the phone if it goes over the network".to_string()] } else { vec![] }; let reasons = vec!["it changes a setting of the whole phone".to_string()];
         self.go_on()?; self.note(json!({"asking_owner": name, "reasons": reasons, "warnings": warnings}));
-        if !self.owner.approve(&Approval { action: name.clone(), app: self.rules.place("quick settings"), reasons, texts: vec![], warnings, shot: None, always: None }) { return Err(if self.owner.unanswered() { format!("nobody answered, so this was not done: {name}") } else { format!("the owner did not approve: {name}") }); }
+        if !self.owner.approve(&Approval { action: name.clone(), app: self.rules.place("quick settings"), reasons, texts: vec![], warnings, shot: None, always: None, within: None }) { return Err(if self.owner.unanswered() { format!("nobody answered, so this was not done: {name}") } else { format!("the owner did not approve: {name}") }); }
         self.halt()?; self.note(json!({"approved": name}));
         self.halt()?; match self.device.switch(&t.name, on) {
             Ok((s, is)) => { st.screen = s; Ok(if is == on { (format!("{name} (approved by the owner)"), true) } else { (format!("Tried to {name}, but it is still {}. It may need something else first, or this phone does not have it.", word(is)), false) }) }
@@ -903,7 +903,7 @@ impl Agent<'_> {
     /// Why this has to be asked each time, whatever was permitted. The same decides whether "always" is offered.
     fn barred(&self, a: &Approval, st: &Session) -> Option<String> {
         let plain = |r: &String| r.contains("\" contains \"") || ["the decision model thinks", "the planning model marked", "in many apps a double tap"].iter().any(|b| r.starts_with(b));
-        permit::never(a, a.reasons.iter().all(plain) && !self.rules.system(&st.screen.app) && !self.rules.commands(&st.screen.app) && !self.private(&st.screen)).or_else(|| permit::about(&st.screen.lines()))
+        permit::never(a, a.reasons.iter().all(plain) && !self.rules.system(&st.screen.app) && !self.rules.commands(&st.screen.app) && !self.private(&st.screen)).or_else(|| permit::about(&st.screen.lines())).or_else(|| st.screen.elements.iter().any(|e| e.hidden()).then(|| "a text on this screen is hidden, so the owner is asked each time".into()))
     }
     /// The standing permission that covers this. Nothing here may turn an error into a yes.
     fn permitted(&mut self, a: &Approval, to: &str, counts: bool, st: &Session) -> Option<u64> {
@@ -943,6 +943,7 @@ impl Agent<'_> {
             if !b.is_empty() && st.typed.iter().any(|x| x.0 == *b) { return Ok(Next::Replan(format!("The box \"{b}\" no longer holds what was typed. Type it again."))); }
             warnings.push(format!("not written by the agent: \"{t}\"{}", if b.is_empty() { String::new() } else { format!(" in \"{b}\"") })); } }
         for (_, t) in &st.typed { if !boxes.iter().any(|b| b.1 == *t) { warnings.push(format!("typed earlier, not visible now: \"{t}\"")); } }
+        if st.screen.elements.iter().any(|e| e.hidden()) { warnings.push("a text on this screen is hidden here, so look at the screen itself before you say yes".into()); }
         if !st.open.is_empty() { warnings.push(format!("already approved and done in this run, result not checked: {}", st.open.join("; "))); }
         let message = st.drafts.last().filter(|d| d.place == CHAT && boxes.iter().any(|b| b.1 == d.text)).map_or(String::new(), |d| d.title.clone());
         if !message.is_empty() && !self.with(&message, &st.screen) { return Ok(Next::Replan(format!("This text was written for the chat with {message}, but nothing at the top of this screen says that name. Nothing was sent. Open that chat."))); }
@@ -980,7 +981,7 @@ impl Agent<'_> {
         // A point or a button without a name says nothing to someone who only reads this.
         let action = if (matches!(act, Act::TapAt { .. }) || name.contains("the unnamed ")) && !step.target.is_empty() { format!("{name}. The agent takes it for: {}", short(&step.target)) } else { name.clone() };
         if let Some(t) = &theirs { texts.insert(0, t.clone()); }
-        let mut a = Approval { action, app: self.rules.place(&st.screen.app), reasons, texts, warnings, shot, always: None };
+        let mut a = Approval { action, app: self.rules.place(&st.screen.app), reasons, texts, warnings, shot, always: None, within: None };
         // The name at the top of the chat or page, so that the owner's summary says where.
         let to = if message.is_empty() { there.clone() } else { message.clone() };
         let sure = theirs.is_none() && st.sources.is_empty() && !st.claims && st.guessed.is_empty(); let by = if sure { self.permitted(&a, &to, serious, st) } else { None };

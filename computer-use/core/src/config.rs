@@ -305,7 +305,7 @@ impl Rules {
         let apps = if self.everything() { d.apps()?.into_iter().filter(|a| self.allows(a)).collect() } else { self.apps.clone() }; let (l, others) = d.notices(&apps)?; Ok((apps, l.into_iter().filter(|n| self.allows(&n.app)).collect(), others))
     }
     /// For a goal that is not the owner's own.
-    pub fn for_others(&mut self) { if self.keep.as_ref().is_some_and(|k| !k.others) { self.keep = None; } }
+    pub fn for_others(&mut self) { self.from.get_or_insert_with(|| "another agent".into()); if self.keep.as_ref().is_some_and(|k| !k.others) { self.keep = None; } }
     /// Whether the agent may use this app. "*" stands for all of them, but two kinds have to be named: Android's notifications, because they show messages and codes from everywhere, and apps that run commands.
     pub fn allows(&self, app: &str) -> bool { !app.is_empty() && self.apps.iter().any(|a| same_app(a, app) || (a == "*" && app != SHADE && !self.commands(app))) }
     /// "gnome-terminal-server", "WindowsTerminal" and "Terminal" are all a "terminal".
@@ -341,7 +341,7 @@ mod tests {
         let own = with(desk, "theme = \"calm\""); if !cfg!(target_os = "macos") { assert_eq!(own.unwrap().ears().unwrap().theme, "calm"); } else { assert!(own.unwrap_err().contains("[music]")); } let apart = Config::parse(include_str!("../../plan6.desktop.example.toml")).unwrap(); assert!(apart.ears().is_some() && apart.rules.end.is_none()); assert!(with(desk, "off = true").is_ok());
     }
     #[test] fn recordings_and_notifications_follow_the_settings() {
-        let c = Config::parse(ONE).unwrap(); let k = c.rules.keep.as_ref().unwrap(); assert!(c.rules.notifications && k.sound && !k.others, "a phone of the agent's own"); let mut r = c.rules.clone(); r.for_others(); assert!(r.keep.is_none());
+        let c = Config::parse(ONE).unwrap(); let k = c.rules.keep.as_ref().unwrap(); assert!(c.rules.notifications && k.sound && !k.others, "a phone of the agent's own"); let mut r = c.rules.clone(); r.for_others(); assert!(r.keep.is_none() && r.from.is_some(), "a goal over MCP is not the owner's own"); r.from = Some("x".into()); r.for_others(); assert_eq!(r.from.as_deref(), Some("x"));
         let c = Config::parse(&format!("{ONE}\n[keep]\nfor_others = true")).unwrap(); let mut r = c.rules; r.for_others(); assert!(r.keep.is_some()); assert!(!Config::parse(&ONE.replace("max_steps = 60", "notifications = false\nmax_steps = 60")).unwrap().rules.notifications);
         let desk = include_str!("../../plan6.linux.example.toml"); let sound = |more: &str| Config::parse(&format!("{desk}\n{more}")).unwrap().rules.keep.unwrap().sound; assert!(!sound("")); assert!(!sound("[music]\noff = true")); if !cfg!(target_os = "macos") { assert!(sound("[music]\ntheme = \"calm\"")); } assert!(Config::parse(include_str!("../../plan6.desktop.example.toml")).unwrap().rules.keep.unwrap().sound, "the separate desktop plays only what the agent does");
     }
