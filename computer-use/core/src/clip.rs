@@ -69,6 +69,17 @@ impl Agent<'_> {
         self.lent(&c, st)?; st.screen = self.device.wait(1500).map_err(lost)?; if st.screen.theirs { return Err(format!("{what}, and then something else was copied")); }
         let n = format!("{what}. The owner then allowed it"); st.done.push(n.clone()); Ok(Next::Replan(format!("{}. {}", n[..1].to_uppercase() + &n[1..], if undone { "Put it in where the goal wants it: {clipboard} in `type` or `share`." } else { "Look at the screen: if it is in the right place, go on." })))
     }
+    /// After a restart the device cannot always tell which text the owner had copied, and hides others too. Their own goal asks them about it, once. True when they were asked. Without an answer it stays hidden.
+    pub(super) fn doubts(&mut self, st: &mut Session) -> Res<bool> {
+        const MOST: usize = 2000; const WHY: &str = "you once copied something that came up there, and plan6 cannot tell any more which text it was, so it hides all of these from the agent. Allow it only if what you copied is not among them, or if the agent may see it: after that plan6 no longer looks for it there. With a no they stay hidden, and you are not asked about them again";
+        if !st.screen.unsure || st.unsettled || self.outside(st) || !self.rules.allows(&st.screen.app) || self.private(&st.screen) { return Ok(false); }
+        let u = match self.device.unsure() { Ok(u) => u, Err(DeviceError::Refused { .. }) => Unsure::default(), Err(e) => return Err(lost(e)) }; if u.texts.is_empty() { st.unsettled = true; return Ok(false); }
+        let texts = u.texts.iter().map(|t| { let n = t.chars().count(); if n <= MOST { t.clone() } else { format!("{}… ({} more letters)", t.chars().take(MOST).collect::<String>(), n - MOST) } }).collect(); let action = "stop hiding these texts"; self.note(json!({"asking_owner": action}));
+        let yes = self.owner.approve(&Approval { action: action.into(), app: self.rules.place(&st.screen.app), reasons: vec![WHY.into()], texts, warnings: vec![], shot: None, always: None }); self.halt()?;
+        // Whoever was away is asked again by a later goal.
+        if !yes && self.owner.unanswered() { st.unsettled = true; self.note(json!({"unanswered": action})); } else { self.note(json!({if yes { "approved" } else { "refused" }: action})); match self.device.settle(&u.ids, yes) { Ok(()) => {} Err(DeviceError::Refused { .. }) => st.unsettled = true, Err(e) => return Err(lost(e)) } }
+        st.screen = self.device.wait(1500).map_err(lost)?; Ok(true)
+    }
     /// The verdict when they have to see first what is pasted.
     pub(super) fn shown_first(v: Verdict, terminal: bool, st: &Session) -> Verdict {
         // Not everybody knows that a right click pastes there, and a new line in the text runs it.

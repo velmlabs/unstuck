@@ -14,7 +14,7 @@ struct App { page: String, title: String, body: String, posts: Vec<(String, Stri
     /// What each recording brings: how loud it is, or why there is none.
     sounds: VecDeque<Result<f64, DeviceError>>,
     /// What the clipboard holds and its number, the number of what the agent's own step copied, and what the button "Copy link" copies. A person copies `later` during the next pause, takeover or question.
-    clip: (String, u64), /** A step put it in, and whether that was undone; the device hides it. */ brought: Option<bool>, /** Which numbers were allowed. */ lent: Vec<u64>, ours: u64, link: &'static str, later: Option<&'static str>, /** The owner paused it once. */ held: bool }
+    clip: (String, u64), /** A step put it in, and whether that was undone; the device hides it. */ brought: Option<bool>, /** Which numbers were allowed. */ lent: Vec<u64>, /** The device hides these and only guesses that they are theirs, and what it was told about them. */ guessed: Vec<String>, settled: Vec<bool>, ours: u64, link: &'static str, later: Option<&'static str>, /** The owner paused it once. */ held: bool }
 impl App { /** Someone copies this. */ fn copies(&mut self, t: &str) { self.clip = (t.into(), self.clip.1 + 1); } }
 #[derive(Clone)]
 struct Fake(Rc<RefCell<App>>);
@@ -34,6 +34,11 @@ impl App {
             "notify" | "photos" => vec![b(1, if self.page == "notify" { "Allow App to send you notifications?" } else { "Allow App to access photos?" }), Element { id: "permission_allow_button".into(), ..b(2, "Allow") }, Element { id: "permission_deny_button".into(), ..b(5, "Don’t allow") }],
             "offer" => vec![b(1, "Save your login info?"), b(2, "Save"), b(5, "Not now")],
             "clock" => { self.lent.push(0); let slow = if self.fault == "slowly" { 12 } else { 1 }; vec![b(1, &format!("Clock {}", self.lent.len() / slow)), b(4, "Next")] }
+            // A book, of which "Next" turns the page; in "numbers" only the number of the page is new, in "late" the words come a moment after it. An inbox, where "Next" opens the next message and `back` returns to the same list.
+            "book" => { let w = "x".repeat(self.body.len()); if self.fault == "late" && self.n > 0 && self.title != w { self.title = w; return vec_screen(vec![b(4, "Next")], &mut self.n, &mut self.last); } vec![b(1, &if self.fault == "numbers" { format!("Page {} of 30", w.len()) } else { format!("Chapter {w}") }), b(4, "Next")] }
+            "inbox" => vec![b(1, "Inbox"), b(4, "Next")], "mail" => vec![b(1, &format!("Message {}", "x".repeat(self.body.len()))), b(2, "Reply")],
+            // The same clock beside a menu that opens and closes.
+            "clock, menu" => { self.lent.push(0); let mut v = vec![b(1, &format!("Clock {}", self.lent.len())), b(4, "Next")]; if self.body == "open" { v.push(b(5, "Print")); } v }
             "story" => vec![b(1, "The first…"), b(2, "more")],
             "story, all" => vec![Element { length: Some(41), ..b(1, "The first line") }],
             "story, end" => vec![b(1, "and its end."), b(2, "more"), b(3, "The second story is here")],
@@ -45,9 +50,11 @@ impl App {
         let app = match self.page.as_str() { "home" => "launcher", "frozen" => "", "bank" => "bank", "shade" => "com.android.systemui", "system" | "notify" | "photos" => "com.android.permissioncontroller", _ => "app" };
         let mut e = e; if self.fault == "titled" && self.page == "form" { e.push(Element { tap: false, area: [0, 10, 300, 60], ..b(9, "dewi") }); }
         let mut s = Screen { kind: if self.desk { Kind::Linux } else { Kind::Android }, title: if self.desk { "SECRET title".into() } else { String::new() }, number: 0, app: app.into(), keyboard: self.keyboard, size: [720, 1280], elements: e, locked: self.fault == "locked", ..Default::default() };
+        if !self.guessed.is_empty() && self.settled.last() != Some(&true) { s.elements.push(b(8, "(hidden)")); s.unsure = self.settled.is_empty(); } else if !self.guessed.is_empty() { s.elements.push(b(8, "shown now")); }
         if let Some(u) = self.brought { s.theirs = true; s.undone = u; s.lost = self.fault == "sneaks, lost"; } let p = format!("{s:?}"); if p != self.last { self.n += 1; self.last = p; } s.number = self.n; s
     }
 }
+fn vec_screen(elements: Vec<Element>, n: &mut u64, last: &mut String) -> Screen { *n += 1; last.clear(); Screen { number: *n, app: "app".into(), size: [720, 1280], elements, ..Default::default() } }
 impl Device for Fake {
     fn kind(&self) -> Kind { self.0.borrow_mut().screen().kind }
     fn look(&mut self, shot: bool) -> Result<(Screen, Option<Shot>), DeviceError> { Ok((self.0.borrow_mut().screen(), shot.then(|| Shot { jpeg: "x".into(), size: [360, 640] }))) }
@@ -75,6 +82,8 @@ impl Device for Fake {
             Act::Set { value, .. } => a.body = value.clone(), Act::Nudge { by, .. } => a.title = by.to_string(),
             Act::Type { i: 1, .. } if a.fault == "breaks" => { a.fault = ""; return Err(DeviceError::Lost("gone".into())); }
             Act::Open { .. } if a.fault == "hidden" => { a.fault = ""; return Err(DeviceError::Refused { code: "not_opened".into(), why: "no window came".into(), screen: None }); }
+            Act::Tap { i: 4 } if a.page == "book" => a.body += ".", Act::Tap { i: 4 } if a.page == "inbox" => { a.body += "."; a.page = "mail".into(); } Act::Key { key } if a.page == "mail" && key == "back" => a.page = "inbox".into(),
+            Act::Tap { i: 4 } if a.page == "clock, menu" => a.body = if a.body.is_empty() { "open".into() } else { String::new() },
             Act::Tap { i: 4 } if a.fault == "circle" => a.title = if a.title.is_empty() { "other side".into() } else { String::new() },
             Act::Type { i: 2, text } if matches!(a.fault, "shade" | "emptied") => { a.body = text.clone(); typed = Some(true); if a.fault == "shade" { a.page = "shade".into(); } else { a.title.clear(); } a.fault = ""; }
             Act::Key { key } if a.page == "shade" && key == "back" => a.page = "form".into(),
@@ -107,6 +116,8 @@ impl Device for Fake {
     fn paste(&mut self, act: &Act, number: u64, exact: bool, clip: u64) -> Result<Acted, DeviceError> { if self.0.borrow().clip.1 != clip { return Err(not_ours()); } self.act(act, number, exact) }
     fn forget_clip(&mut self) -> Result<(), DeviceError> { let mut a = self.0.borrow_mut(); a.ours = 0; a.brought = None; Ok(()) }
     fn lend(&mut self, n: u64) -> Result<(), DeviceError> { let mut a = self.0.borrow_mut(); if a.clip.1 != n { return Err(not_ours()); } a.lent.push(n); a.brought = None; Ok(()) }
+    fn unsure(&mut self) -> Result<Unsure, DeviceError> { Ok(Unsure { texts: self.0.borrow().guessed.clone(), ids: "77".into() }) }
+    fn settle(&mut self, ids: &str, yes: bool) -> Result<(), DeviceError> { assert_eq!(ids, "77"); self.0.borrow_mut().settled.push(yes); Ok(()) }
     fn ours(&mut self, n: u64) -> Result<(), DeviceError> { let a = self.0.borrow(); if n == a.ours && n == a.clip.1 { Ok(()) } else { Err(not_ours()) } }
 }
 fn not_ours() -> DeviceError { DeviceError::Refused { code: "not_yours".into(), why: "not yours".into(), screen: None } }
@@ -132,8 +143,9 @@ impl Ears for Fan {
     fn theme(&self) -> &str { &self.theme } fn long(&self) -> u64 { 10_000 } fn enough(&self) -> f64 { 0.6 } fn spent(&self) -> f64 { self.asked.len() as f64 * 0.001 }
     fn hear(&mut self, wav: &str, theme: &str) -> Result<Heard, String> { assert_eq!(wav, "WAV"); self.asked.push(theme.into()); self.scores.pop_front().expect("one score too few").map(|fits| Heard { fits, singing: 0.1 }) }
 }
-struct Boss { app: Fake, yes: bool, seen: Vec<Approval>, handed: usize, quit: bool }
+struct Boss { app: Fake, yes: bool, seen: Vec<Approval>, handed: usize, quit: bool, /** Nobody answers. */ away: bool }
 impl Owner for Boss {
+    fn unanswered(&self) -> bool { self.away }
     fn approve(&mut self, a: &Approval) -> bool { self.seen.push(a.clone()); let mut p = self.app.0.borrow_mut(); if let Some(t) = p.later.take() { p.copies(t); }
     if p.fault == "moves" { p.fault = ""; p.body = "changed by someone".into(); }
         // the owner answers in a window of the same desktop, which is then in front
@@ -151,7 +163,7 @@ fn post() -> Vec<Step> { vec![open(), step(Do::Type, "Title", "Kopi"), step(Do::
 struct T { goal: &'static str, memory: Option<Memory>, app: Fake, plans: Plans, picks: Option<Picks>, ears: Option<Fan>, boss: Boss, rules: Rules, log: Vec<serde_json::Value> }
 fn t(page: &str, plans: Vec<Vec<Step>>) -> T {
     let app = Fake(Rc::new(RefCell::new(App { page: page.into(), ..Default::default() })));
-    T { goal: "post it", memory: None, boss: Boss { app: app.clone(), yes: true, seen: vec![], handed: 0, quit: false }, app, plans: Plans { next: plans.into(), ..Default::default() }, picks: Some(Picks { confidence: 0.99, trick: 0.0, fail: false, found: Ok(Found::Nothing), asked: 0, close: None, picture: None, says: VecDeque::new(), asks: vec![], early: VecDeque::new(), held: vec![], facts: vec![] }), ears: None, rules: Rules { apps: vec!["app".into()], ..Default::default() }, log: vec![] }
+    T { goal: "post it", memory: None, boss: Boss { app: app.clone(), yes: true, seen: vec![], handed: 0, quit: false, away: false }, app, plans: Plans { next: plans.into(), ..Default::default() }, picks: Some(Picks { confidence: 0.99, trick: 0.0, fail: false, found: Ok(Found::Nothing), asked: 0, close: None, picture: None, says: VecDeque::new(), asks: vec![], early: VecDeque::new(), held: vec![], facts: vec![] }), ears: None, rules: Rules { apps: vec!["app".into()], ..Default::default() }, log: vec![] }
 }
 impl T {
     fn quit(mut self) -> Self { self.boss.quit = true; self }
@@ -412,6 +424,29 @@ fn blocked(fault: &'static str) -> T { t("home", vec![vec![open(), step(Do::Tap,
 /// Something on the page changes at every look, so it is never the same screen. What it needs is not there, and what it does before that is always the same.
 #[test] fn a_goal_that_gets_nowhere_ends_although_the_page_changes() {
     for (fault, before) in [("", vec![]), ("", vec![step(Do::Wait, "", "")]), ("slowly", vec![]), ("slowly", vec![step(Do::Wait, "", "")])] { let p = || { let mut l = before.clone(); l.push(step(Do::Tap, "Swap Paul", "")); l }; let mut t = t("clock", (0..40).map(|_| p()).collect()).fault(fault); t.rules.max_plans = 40; let r = t.go(); assert!(stopped(&r, "stuck"), "{r:?} {:#?}", t.plans.why); assert_eq!(t.boss.handed, 1); assert!(t.plans.why.len() <= 14, "{}", t.plans.why.len()); }
+}
+/// Each page brings something new, so it gets somewhere, whatever goes wrong in the same way on every page and although each step is called the same.
+#[test] fn a_goal_that_turns_many_pages_is_not_stopped() {
+    for fault in ["", "numbers", "late"] { let mut l: Vec<_> = (0..25).map(|_| vec![step(Do::Tap, "Next", ""), step(Do::Tap, "Nowhere", "")]).collect(); l.push(vec![step(Do::Done, "", "read")]); let mut t = t("book", l).fault(fault); t.rules.max_steps = 100; let r = t.go();
+        assert!(matches!(r, Outcome::Done { .. }), "{fault}: {r:?} {:#?}", t.plans.why); assert_eq!((t.boss.handed, t.app.0.borrow().body.len()), (0, 25), "{fault}"); assert!(!t.log.iter().any(|v| !v["rescue"].is_null()), "{fault}: it would lose its place"); }
+}
+/// The list looks the same after each message, but every message is new.
+#[test] fn a_goal_that_comes_back_to_the_same_list_is_not_stopped() {
+    let mut l: Vec<_> = (0..25).map(|_| vec![step(Do::Tap, "Next", ""), step(Do::Back, "", "")]).collect(); l.push(vec![step(Do::Done, "", "read")]); let mut t = t("inbox", l); let r = t.go();
+    assert!(matches!(r, Outcome::Done { .. }), "{r:?} {:#?}", t.plans.why); assert_eq!((t.boss.handed, t.app.0.borrow().body.len()), (0, 25));
+}
+/// The limits that the owner sets hold also then, and it says which one that was.
+#[test] fn turning_pages_ends_at_the_limit_of_the_owner() { let mut t = t("book", (0..90).map(|_| vec![step(Do::Tap, "Next", "")]).collect()); t.rules.max_dollars = 5.0; let r = t.go(); assert!(stopped(&r, "more than 60 steps") && stopped(&r, "max_steps"), "{r:?}"); }
+/// A clock that is seen to change only while a step is done is no news either: the same step left it as it was before.
+#[test] fn a_clock_is_told_from_a_page_number() {
+    let s = |t: &[&str]| Screen { app: "app".into(), elements: t.iter().enumerate().map(|(k, t)| b(k, t)).collect(), ..Default::default() }; let did = |n: &str| Some((n.to_string(), true)); let mut n = News::default(); n.look(&s(&["12:30", "Page 1"]), None);
+    assert!(n.look(&s(&["12:30", "Page 2"]), did("next"))); assert!(!n.look(&s(&["12:30", "Page 2", "Page 1"]), did("menu"))); assert!(n.look(&s(&["12:31", "Page 3"]), did("next"))); assert!(!n.look(&s(&["12:32", "Page 1"]), did("next")), "a clock"); assert!(n.look(&s(&["12:32", "Page 4"]), did("next")));
+    assert!(!n.look(&s(&["12:32", "Page 4"]), Some(("next".into(), false)))); assert!(n.look(&s(&["12:32", "Page 5"]), did("next")), "that step had only not worked");
+    assert!(!n.look(&s(&["12:32", "Page 5"]), did("menu"))); assert!(n.look(&s(&["12:32", "Page 5", "Print"]), None), "what comes a moment later"); assert!(!n.look(&s(&["Something else"]), None), "nobody did anything");
+}
+/// What changes by itself is nothing new, also when a step does something that leads nowhere.
+#[test] fn opening_and_closing_a_menu_beside_a_clock_gets_nowhere() {
+    let mut t = t("clock, menu", (0..40).map(|_| vec![step(Do::Tap, "Next", ""), step(Do::Tap, "Nowhere", "")]).collect()); t.rules.max_steps = 200; let r = t.go(); assert!(stopped(&r, "stuck"), "{r:?}"); assert_eq!(t.boss.handed, 1); assert!(t.plans.why.len() <= 16, "{}", t.plans.why.len());
 }
 #[test] fn the_owner_is_asked_when_it_is_stuck() { let p = || vec![step(Do::Tap, "Nowhere", "")]; let mut t = t("form", (0..12).map(|_| p()).collect()); assert!(stopped(&t.go(), "stuck")); assert_eq!(t.boss.handed, 1); assert!(t.plans.why.len() <= 11, "{}", t.plans.why.len()); }
 
@@ -835,6 +870,19 @@ fn permitted(name: &str, says: &[f64], most: usize) -> (T, permit::Permits) {
 const SECRET: &str = "SECRET 4711";
 fn clips(plans: Vec<Vec<Step>>) -> T { let mut l = plans; l.push(vec![step(Do::GiveUp, "", "end")]); l.push(vec![step(Do::GiveUp, "", "end")]); let t = t("form", l); { let mut a = t.app.0.borrow_mut(); a.link = "https://x.y/7"; a.copies(SECRET); } t }
 /// Nothing that a model, a log or the caller gets holds it, and it was not put in anywhere.
+/// After a restart the device can only guess what was theirs, and hides other texts too. Their own goal asks them, once.
+#[test] fn they_are_asked_once_about_what_is_only_a_guess() {
+    let make = |n: usize| { let l = (0..n).map(|_| step(Do::Tap, "Next", "")).chain([step(Do::Done, "", "ok")]).collect(); let t = t("form", vec![l]).fault("circle"); t.app.0.borrow_mut().guessed = vec!["the SECRET 4711".into(), "x".repeat(3000)]; t };
+    for (yes, away, settled) in [(true, false, vec![true]), (false, false, vec![false]), (false, true, vec![])] {
+        let mut t = make(3); (t.boss.yes, t.boss.away) = (yes, away); let o = t.go(); assert!(matches!(o, Outcome::Done { .. }), "it goes on, whatever they say: {o:?}"); assert_eq!((t.boss.seen.len(), &t.app.0.borrow().settled), (1, &settled)); unseen(&t, &o);
+        let a = &t.boss.seen[0]; assert!(a.texts[0] == "the SECRET 4711" && a.texts[1].len() < 2100 && a.texts[1].contains("1000 more"), "{a:?}"); assert!(a.action.contains("stop hiding") && a.reasons[0].contains("cannot tell") && a.always.is_none() && a.shot.is_none(), "{a:?}"); assert!(t.plans.why[0].starts_with("This is the start"), "before the first plan");
+    }
+    // Neither another agent, nor in an app that the agent may not use, nor while the owner is needed first. Cancelled is no answer.
+    let mut t = make(1); t.rules.from = Some("other".into()); let o = t.go(); assert!(matches!(o, Outcome::Done { .. })); assert!(t.boss.seen.is_empty() && t.app.0.borrow().settled.is_empty()); assert!(!format!("{o:?} {:?} {:?}", t.log, t.plans.why).contains("guess"));
+    let mut t = make(1); let e = t.agent(|g| { let mut st = Session::default(); g.look(&mut st, false).map(|r| serde_json::to_string(&r.0).unwrap()) }).unwrap(); assert!(t.boss.seen.is_empty() && !e.contains("unsure"), "over MCP nobody is asked, and it does not hear of it: {e}");
+    let mut t = make(1); t.app.0.borrow_mut().page = "home".into(); t.plans.next = vec![vec![step(Do::Done, "", "ok")]].into(); t.go(); assert!(t.boss.seen.is_empty());
+    let mut t = make(1).fault("cancel"); (t.boss.yes, t.boss.away) = (false, true); t.go(); assert!(t.app.0.borrow().settled.is_empty());
+}
 fn unseen(t: &T, o: &Outcome) { let p = t.picks.as_ref().unwrap(); let all = format!("{o:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}", t.log, t.plans.why, t.plans.wrote, t.plans.knew, p.asks, p.held, t.app.0.borrow().acts); assert!(!all.contains("SECRET") && !all.contains("4711"), "{all}"); let a = t.app.0.borrow(); assert!(!format!("{} {} {:?}", a.title, a.body, a.posts).contains("SECRET")); }
 fn fill() -> Step { step(Do::Type, "Body", "{clipboard}") }
 fn share() -> Step { Step { app: "app".into(), ..step(Do::Share, "", "see {clipboard}") } }

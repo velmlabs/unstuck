@@ -41,14 +41,14 @@ impl Spot { fn all(&self) -> usize { self.from + self.n + self.rest } }
 #[derive(Clone, PartialEq)]
 struct Holds { /** The hash of what it held before, if that is known. It could be a secret too, so only how many letters it was is stored. */ was: Option<u64>, had: usize, /** The hash of what it held with it. */ with: u64, spot: Spot }
 /// Something of theirs that a step brought up and that may still be there.
-struct Seen { id: u64, /** None: a driver before this one hid it, and this one does not know yet what it says. */ mark: Option<Rc<Mark>>, long: usize, bare: bool, /** It has a digit, and every place holds all of it. */ digits: bool, /** What the system calls the copy that it came from. */ copy: Option<u64>, /** What stands where it was, which may be it: the box, or 0 outside of boxes, and the hash of what that held. */ guess: Vec<(u64, Rc<Mark>, u64)>, /** Its boxes that were empty on another page: what is typed there is not it. */ blank: HashMap<u64, HashSet<u64>>, keys: HashMap<u64, Holds>, /** Where it is outside of text boxes. */ loose: Vec<Spot>, app: u64, /** What else the screen said then, to know it again, and what of that may be stored. */ place: Vec<u64>, said: Vec<u64>, /** The page as it was when it was seen there last, which may have scrolled, and its title. */ last: Vec<u64>, title: u64, at: u64, /** From a driver before this one. Then it counts only in its own app: what other apps say may be the person's. */ old: bool }
+struct Seen { id: u64, /** They were asked about it and want it hidden. */ asked: bool, /** None: a driver before this one hid it, and this one does not know yet what it says. */ mark: Option<Rc<Mark>>, long: usize, bare: bool, /** It has a digit, and every place holds all of it. */ digits: bool, /** What the system calls the copy that it came from. */ copy: Option<u64>, /** What stands where it was, which may be it: the box, or 0 outside of boxes, and the hash of what that held. */ guess: Vec<(u64, Rc<Mark>, u64)>, /** Its boxes that were empty on another page: what is typed there is not it. */ blank: HashMap<u64, HashSet<u64>>, keys: HashMap<u64, Holds>, /** Where it is outside of text boxes. */ loose: Vec<Spot>, app: u64, /** What else the screen said then, to know it again, and what of that may be stored. */ place: Vec<u64>, said: Vec<u64>, /** The page as it was when it was seen there last, which may have scrolled, and its title. */ last: Vec<u64>, title: u64, at: u64, /** From a driver before this one. Then it counts only in its own app: what other apps say may be the person's. */ old: bool }
 impl Seen { fn sure(&self) -> bool { self.mark.as_ref().map_or(self.digits, |m| m.digits && self.loose.iter().chain(self.keys.values().map(|h| &h.spot)).all(|p| p.n >= m.long)) } }
 /// A step that could bring it up, and what the screen said before.
 struct Watch { id: u64, mark: Rc<Mark>, copy: Option<u64>, app: u64, since: Instant, at: u64, /** The text could be seen already. */ says: bool, had: HashMap<u64, i32>, runs: HashMap<u64, i32>, lines: HashSet<u64>, boxes: Vec<Held>, said: Vec<u64>, /** How many texts that could be it were there, and must not be stored. */ like: usize, /** Somebody looked when the time was over. */ over: bool, /** By then another app was in front, so it is looked for when its own is back. */ away: bool, place: Vec<u64>, title: u64 }
 /// A text box before a step: which, the hash of what it held, and its letters.
 struct Held { key: u64, hash: u64, text: Vec<char>, /** Theirs was in it already. */ has: bool }
 /// The last step of a driver before this one, which may have brought something up after its end. `boxes`: which, how many letters it held, and 1 if theirs was among them, or the hash of them if an older plan6 stored that.
-struct Left { id: u64, app: u64, at: u64, mark: Option<Rc<Mark>>, copy: Option<u64>, long: usize, bare: bool, digits: bool, said: Vec<u64>, like: usize, boxes: Vec<[u64; 3]>, /** Somebody looked when the time was over, but at another page. */ away: bool }
+struct Left { id: u64, asked: bool, app: u64, at: u64, mark: Option<Rc<Mark>>, copy: Option<u64>, long: usize, bare: bool, digits: bool, said: Vec<u64>, like: usize, boxes: Vec<[u64; 3]>, /** Somebody looked when the time was over, but at another page. */ away: bool }
 /// How many letters there were is not known.
 const MANY: u64 = u64::MAX;
 /// The secret of the hashes.
@@ -56,13 +56,13 @@ struct Key(u64, u64);
 impl Default for Key { fn default() -> Key { let r = RandomState::new(); Key(r.hash_one(1), r.hash_one(2)) } }
 fn now() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 /// Numbers as one text.
-fn hex(l: impl IntoIterator<Item = u64>) -> Value { json!(l.into_iter().map(|n| format!("{n:016x}")).collect::<String>()) }
-fn unhex(v: &Value) -> Option<Vec<u64>> { let t = v.as_str()?.as_bytes(); if t.len() % 16 != 0 { return None; } t.chunks(16).map(|c| u64::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect() }
+pub fn hex(l: impl IntoIterator<Item = u64>) -> Value { json!(l.into_iter().map(|n| format!("{n:016x}")).collect::<String>()) }
+pub fn unhex(v: &Value) -> Option<Vec<u64>> { let t = v.as_str()?.as_bytes(); if t.len() % 16 != 0 { return None; } t.chunks(16).map(|c| u64::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect() }
 fn one(v: &Value) -> Option<u64> { match unhex(v)?[..] { [n] => Some(n), _ => None } }
 fn groups<const N: usize>(v: &Value) -> Option<Vec<[u64; N]>> { let l = unhex(v)?; if l.len() % N != 0 { return None; } l.chunks(N).map(|c| c.try_into().ok()).collect() }
 fn count(l: impl IntoIterator<Item = u64>) -> HashMap<u64, i32> { let mut m = HashMap::new(); for h in l { *m.entry(h).or_default() += 1; } m }
 #[derive(Default)]
-pub struct Guard { salt: Key, ids: RandomState, made: u64, /** Something changed that the next driver has to know. */ pub news: bool, /** Steps before this goal. What they bring up is hidden, but is not this goal's doing. */ late: Vec<Watch>, /** The same of the driver before. */ left: Vec<Left>, /** The app that was in front last. */ here: u64, /** What they copied last, and the number of that copy. */ theirs: Option<(Option<u64>, Option<Rc<Mark>>)>, /** What the system calls that copy, also for the next driver. It says nothing about the text. */ copy: Option<u64>, /** Those that are as long as something a driver before this one hid, so they may be it. */ alike: Vec<Rc<Mark>>, /** Every text of theirs so far, and how long it is. */ past: HashMap<u64, usize>, /** Those that came up once, so that they were asked. */ met: HashSet<u64>, /** What the agent typed itself. */ wrote: Vec<Vec<char>>, /** The last step, and what must not come up now. */ watch: Option<Watch>, seen: Vec<Seen>, /** They said yes to this one. */ lent: Option<u64>, yes: Option<Rc<Mark>>, /** A step brought it up, and nobody has dealt with that yet. */ pub came: bool }
+pub struct Guard { /** What the last look hid only by a guess and nobody was asked about yet: which places those are, and the elements. */ pub doubt: (Vec<u64>, HashSet<usize>), salt: Key, ids: RandomState, made: u64, /** Something changed that the next driver has to know. */ pub news: bool, /** Steps before this goal. What they bring up is hidden, but is not this goal's doing. */ late: Vec<Watch>, /** The same of the driver before. */ left: Vec<Left>, /** The app that was in front last. */ here: u64, /** What they copied last, and the number of that copy. */ theirs: Option<(Option<u64>, Option<Rc<Mark>>)>, /** What the system calls that copy, also for the next driver. It says nothing about the text. */ copy: Option<u64>, /** Those that are as long as something a driver before this one hid, so they may be it. */ alike: Vec<Rc<Mark>>, /** Every text of theirs so far, and how long it is. */ past: HashMap<u64, usize>, /** Those that came up once, so that they were asked. */ met: HashSet<u64>, /** What the agent typed itself. */ wrote: Vec<Vec<char>>, /** The last step, and what must not come up now. */ watch: Option<Watch>, seen: Vec<Seen>, /** They said yes to this one. */ lent: Option<u64>, yes: Option<Rc<Mark>>, /** A step brought it up, and nobody has dealt with that yet. */ pub came: bool }
 
 /// Only letters and digits, so that another way of writing it makes no difference.
 fn letters(t: &str) -> Vec<char> { t.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect() }
@@ -157,17 +157,17 @@ impl Guard {
     /// All that the next driver has to know: where something is, and of what it says only whether it has a digit.
     pub fn save(&mut self) -> Value {
         self.news = false; let e = |id: u64, app: u64, at: u64, long: usize, bare: bool, digits: bool, copy: Option<u64>, place: &[u64]| json!({"id": hex([id]), "app": hex([app]), "at": at, "long": long, "bare": bare, "digits": digits, "copy": hex(copy), "place": hex(place.iter().copied())}); let spot = |s: &Spot| [s.from as u64, s.n as u64, s.rest as u64];
-        let mut list: Vec<Value> = self.seen.iter().map(|s| { let mut v = e(s.id, s.app, s.at, s.long, s.bare, s.sure(), s.copy, &s.said); let mut k: Vec<_> = s.keys.iter().collect(); k.sort_by_key(|k| k.0); v["keys"] = hex(k.into_iter().flat_map(|(k, h)| { let [a, b, c] = spot(&h.spot); [*k, a, b, c, h.had as u64] })); v["loose"] = hex(s.loose.iter().flat_map(spot)); v }).collect();
+        let mut list: Vec<Value> = self.seen.iter().map(|s| { let mut v = e(s.id, s.app, s.at, s.long, s.bare, s.sure(), s.copy, &s.said); let mut k: Vec<_> = s.keys.iter().collect(); k.sort_by_key(|k| k.0); v["keys"] = hex(k.into_iter().flat_map(|(k, h)| { let [a, b, c] = spot(&h.spot); [*k, a, b, c, h.had as u64] })); v["loose"] = hex(s.loose.iter().flat_map(spot)); v["asked"] = json!(s.asked); v }).collect();
         list.extend(self.watch.iter().filter(|w| !w.over).chain(&self.late).map(|w| { let mut v = e(w.id, w.app, w.at, w.mark.long, w.mark.bare, w.mark.digits, w.copy, &w.said); v["late"] = json!({"like": w.like, "boxes": hex(w.boxes.iter().flat_map(|b| [b.key, b.text.len() as u64, b.has as u64]))}); v }));
-        list.extend(self.left.iter().map(|l| { let mut v = e(l.id, l.app, l.at, l.long, l.bare, l.digits, l.copy, &l.said); v["late"] = json!({"like": l.like, "boxes": hex(l.boxes.iter().flat_map(|b| [b[0], b[1], (b[1] != MANY && b[2] == 1) as u64]))}); v })); json!({"list": list})
+        list.extend(self.left.iter().map(|l| { let mut v = e(l.id, l.app, l.at, l.long, l.bare, l.digits, l.copy, &l.said); v["late"] = json!({"like": l.like, "boxes": hex(l.boxes.iter().flat_map(|b| [b[0], b[1], (b[1] != MANY && b[2] == 1) as u64]))}); v["asked"] = json!(l.asked); v })); json!({"list": list})
     }
     /// What the driver before this one knew. None when it cannot be read.
     pub fn load(&mut self, key: &str, v: &Value) -> Option<()> {
         let [a, b] = unhex(&json!(key))?[..] else { return None }; *self = Guard { salt: Key(a, b), news: true, ..Default::default() }; if v.is_null() { return Some(()); }
         for e in v["list"].as_array()? {
-            let (id, app, at, place) = (one(&e["id"])?, one(&e["app"])?, e["at"].as_u64()?, unhex(&e["place"])?); let (long, bare) = (e["long"].as_u64().filter(|n| *n > 0)? as usize, e["bare"].as_bool()?); let spot = |s: &[u64]| -> Option<Spot> { if s.iter().any(|n| *n > u32::MAX as u64) { return None; } Some(Spot { from: s[0] as usize, n: s[1] as usize, rest: s[2] as usize }) }; let gone = now().saturating_sub(at) > KEPT; let (digits, copy) = (e["digits"].as_bool()?, unhex(&e["copy"])?.first().copied());
-            if e["late"].is_null() { let keys = groups::<5>(&e["keys"])?.iter().map(|k| Some((k[0], Holds { was: None, had: usize::try_from(k[4]).ok()?, with: 0, spot: spot(&k[1..4])? }))).collect::<Option<_>>()?; let loose = groups::<3>(&e["loose"])?.iter().map(|s| spot(s)).collect::<Option<_>>()?; if !gone { self.seen.push(Seen { id, mark: None, long, bare, digits, copy, guess: vec![], blank: HashMap::new(), keys, loose, app, said: place.clone(), last: vec![], title: 0, place, at, old: true }); } }
-            else { let l = Left { id, app, at, mark: None, copy, long, bare, digits, said: place, like: e["late"]["like"].as_u64()? as usize, boxes: groups(&e["late"]["boxes"])?, away: false }; if !gone { self.left.push(l); } }
+            let (id, app, at, place) = (one(&e["id"])?, one(&e["app"])?, e["at"].as_u64()?, unhex(&e["place"])?); let (long, bare) = (e["long"].as_u64().filter(|n| *n > 0)? as usize, e["bare"].as_bool()?); let spot = |s: &[u64]| -> Option<Spot> { if s.iter().any(|n| *n > u32::MAX as u64) { return None; } Some(Spot { from: s[0] as usize, n: s[1] as usize, rest: s[2] as usize }) }; let gone = now().saturating_sub(at) > KEPT; let asked = e["asked"] == true; let (digits, copy) = (e["digits"].as_bool()?, unhex(&e["copy"])?.first().copied());
+            if e["late"].is_null() { let keys = groups::<5>(&e["keys"])?.iter().map(|k| Some((k[0], Holds { was: None, had: usize::try_from(k[4]).ok()?, with: 0, spot: spot(&k[1..4])? }))).collect::<Option<_>>()?; let loose = groups::<3>(&e["loose"])?.iter().map(|s| spot(s)).collect::<Option<_>>()?; if !gone { self.seen.push(Seen { id, asked, mark: None, long, bare, digits, copy, guess: vec![], blank: HashMap::new(), keys, loose, app, said: place.clone(), last: vec![], title: 0, place, at, old: true }); } }
+            else { let l = Left { id, asked, app, at, mark: None, copy, long, bare, digits, said: place, like: e["late"]["like"].as_u64()? as usize, boxes: groups(&e["late"]["boxes"])?, away: false }; if !gone { self.left.push(l); } }
         }
         Some(())
     }
@@ -195,6 +195,8 @@ impl Guard {
     pub fn open(&self) -> bool { self.watch.is_some() || self.late.iter().any(|w| w.app == self.here) }
     /// A person uses the app in front through us, and what they put in is not hidden.
     pub fn free(&mut self) { if !self.open() { return; } self.watch = None; let here = self.here; self.late.retain(|w| w.app != here); self.news = true; }
+    /// They were asked about these places. After a yes nothing is hidden there any more, after a no all stays as it is and nobody asks again.
+    pub fn settle(&mut self, ids: &[u64], yes: bool) { self.news = true; self.doubt = Default::default(); if yes { self.seen.retain(|s| s.mark.is_some() || !ids.contains(&s.id)); self.left.retain(|l| !ids.contains(&l.id)); } else { for s in self.seen.iter_mut().filter(|s| ids.contains(&s.id)) { s.asked = true; } for l in self.left.iter_mut().filter(|l| ids.contains(&l.id)) { l.asked = true; } } }
     /// The elements that hold it now. The second is true when it has just come up.
     pub fn look(&mut self, now: &[Piece], app: &str) -> (HashSet<usize>, bool) {
         let mut new = false; let here = self.t(app); self.here = here;
@@ -207,20 +209,20 @@ impl Guard {
             let done = w.since.elapsed() >= LATE; if w.app != here && done { w.away = true; self.late.push(w); continue; }
             let hit = self.come(&w, now); if !hit.is_empty() { self.news = true; let s = self.found(w, &hit, now); self.seen.insert(0, s); } else if done && self.same(&w.place, w.boxes.iter().map(|b| b.key), now) { self.news = true; } else { w.away |= done; self.late.push(w); }
         }
-        let mut out = HashSet::new(); for mut l in std::mem::take(&mut self.left) {
-            if l.app != here { self.left.push(l); continue; } let hit = self.after(&l, now); let page = self.same(&l.said, l.boxes.iter().map(|b| b[0]), now); let copy = self.copied(l.long, l.bare, &l.said, &[], now); out.extend(hit.iter().chain(&copy));
+        let (mut out, mut sure) = (HashSet::new(), HashSet::<usize>::new()); let mut doubt: (Vec<u64>, HashSet<usize>) = Default::default(); let mut guess = |id: u64, asked: bool, hit: &HashSet<usize>| if !asked && !hit.is_empty() { if !doubt.0.contains(&id) { doubt.0.push(id); } doubt.1.extend(hit); }; for mut l in std::mem::take(&mut self.left) {
+            if l.app != here { self.left.push(l); continue; } let hit = self.after(&l, now); let page = self.same(&l.said, l.boxes.iter().map(|b| b[0]), now); let copy = self.copied(l.long, l.bare, &l.said, &[], now); out.extend(hit.iter().chain(&copy)); if l.mark.is_none() { guess(l.id, l.asked, &hit.union(&copy).copied().collect()); }
             if page && !hit.is_empty() { self.news = true; let s = self.arrived(l, &hit, now); self.seen.insert(0, s); } else { let done = self::now().saturating_sub(l.at) > LATE.as_secs(); if done && hit.is_empty() && copy.is_empty() && (page || self.within(&l, now)) { self.news = true; } else { l.away |= done; self.left.push(l); } }
         }
         // It is gone only when the box where it was no longer has it. Elsewhere it may just be out of sight.
         let mut seen = std::mem::take(&mut self.seen); let had = seen.len(); let mut again = false; let t = self::now();
         seen.retain_mut(|s| {
-            if s.old && s.app != here { return true; } if s.mark.is_none() { self.learn(s, now); } let hit = match s.mark.clone() { Some(m) => { let hit = self.there(s, &m, now); if s.app == here && !hit.is_empty() { again |= self.moved(s, &m, &hit, now); } hit } None => self.unread(s, now) };
+            if s.old && s.app != here { return true; } if s.mark.is_none() { self.learn(s, now); } let hit = match s.mark.clone() { Some(m) => { let hit = self.there(s, &m, now); if s.app == here && !hit.is_empty() { again |= self.moved(s, &m, &hit, now); } hit } None => { let hit = self.unread(s, now); guess(s.id, s.asked, &hit); hit } }; if s.mark.is_some() { sure.extend(&hit); }
             if !hit.is_empty() && t.saturating_sub(s.at) > 86_400 && self.sees(s, now) { s.at = t; again = true; } let keep = !hit.is_empty() || s.app != here || s.keys.is_empty() || !self.same(&s.place, s.keys.keys().copied(), now); out.extend(hit); keep
         });
-        self.news |= new || again || seen.len() != had; self.seen = seen; (out, new)
+        self.news |= new || again || seen.len() != had; self.seen = seen; doubt.1.retain(|k| !sure.contains(k)); if doubt.1.is_empty() { doubt.0.clear(); } self.doubt = doubt; (out, new)
     }
     fn found(&self, w: Watch, hit: &HashSet<usize>, now: &[Piece]) -> Seen {
-        let mut s = Seen { id: w.id, long: w.mark.long, bare: w.mark.bare, digits: false, copy: w.copy, guess: vec![], blank: HashMap::new(), keys: HashMap::new(), loose: vec![], place: vec![], said: vec![], last: vec![], title: 0, app: self.here, at: self::now(), old: false, mark: None };
+        let mut s = Seen { id: w.id, asked: false, long: w.mark.long, bare: w.mark.bare, digits: false, copy: w.copy, guess: vec![], blank: HashMap::new(), keys: HashMap::new(), loose: vec![], place: vec![], said: vec![], last: vec![], title: 0, app: self.here, at: self::now(), old: false, mark: None };
         for p in now.iter().filter(|p| p.edit && hit.contains(&p.of)) { let k = self.t(&p.key); let old = w.boxes.iter().find(|b| b.key == k).map_or(&[][..], |b| &b.text); s.keys.insert(k, Holds { was: Some(self.h(old)), had: old.len(), with: 0, spot: self.spot(&w.mark, Some(old), &w.mark.of(&p.text)) }); }
         self.moved(&mut s, &w.mark, hit, now); s.mark = Some(w.mark); s
     }
@@ -305,7 +307,7 @@ impl Guard {
         let mut keys = HashMap::new(); let mut loose = vec![]; let all = Spot { from: 0, n: l.long, rest: 0 }; let theirs = self.theirs.as_ref().and_then(|t| t.1.as_ref()).filter(|m| m.long == l.long);
         for p in now.iter().filter(|p| hit.contains(&p.of)) { if !p.edit { if !p.text.is_empty() { loose.push(if size(&p.text, l.bare) == l.long { all } else { Spot::default() }); } continue; } let k = self.t(&p.key); let n = size(&p.text, l.bare); let empty = l.boxes.iter().find(|b| b[0] == k).is_none_or(|b| b[1] == 0);
             let spot = if empty && n == l.long { all } else { theirs.map(|m| self.spot(m, None, &m.of(&p.text))).filter(|s| s.n == l.long && s.n < n).unwrap_or_default() }; keys.insert(k, Holds { was: None, had: 0, with: 0, spot }); }
-        Seen { id: l.id, mark: l.mark, long: l.long, bare: l.bare, digits: l.digits, copy: l.copy, guess: vec![], blank: HashMap::new(), keys, loose, app: l.app, place: l.said.clone(), said: l.said, last: vec![], title: 0, at: self::now(), old: true }
+        Seen { id: l.id, asked: l.asked, mark: l.mark, long: l.long, bare: l.bare, digits: l.digits, copy: l.copy, guess: vec![], blank: HashMap::new(), keys, loose, app: l.app, place: l.said.clone(), said: l.said, last: vec![], title: 0, at: self::now(), old: true }
     }
     /// All runs of these pieces that belong to it: first of the text boxes alone, because a code can be split over some of them, then of everything.
     fn runs(&self, m: &Mark, l: &[&Piece]) -> Vec<(u64, Vec<usize>)> {
@@ -535,6 +537,22 @@ mod tests {
             let mut g = came(T, page(&P, &[], &[("m", "ownwordshere1")]), None, c); for _ in 0..2 { assert!(!shown(&mut g, &page(&P, &[], &[("m", T)])).contains(&T.into()), "b, a box, {w}"); }
         });
         each("4711", |c, w| { let mut g = came("4711", page(&P, &[], &[("m", "")]), None, c); for _ in 0..2 { assert!(!shown(&mut g, &page(&P, &["4711"], &[("m", "")])).contains(&"4711".into()), "b, a PIN, {w}"); } });
+    }
+    /// The clipboard cannot say whether a text is theirs, so they are asked, once for each place.
+    #[test] fn they_are_asked_once_about_what_is_only_a_guess() {
+        let t = "hunter2secret"; let bare = "blue door over"; const PAGE: [&str; 4] = ["Ana", "Send", "Back", "Call"]; fn with<'a>(x: &[&'a str]) -> Vec<&'a str> { [&PAGE[..], x].concat() } let ask = |g: &Guard| { let mut v: Vec<_> = g.doubt.1.iter().copied().collect(); v.sort(); (g.doubt.0.len(), v) };
+        for (t, other) in [(t, "0123456789abc"), (bare, "harmless text")] {
+            // Outside of the boxes, in a box, and after the end of the driver before.
+            let at = |step: bool, now: &str| { let mut g = first(); g.theirs(Some(1), Some(t)); g.before(screen(&with(&[">"])), "a"); if step { hidden(&mut g, &with(&[now]), "a"); } let mut g = restart(g, &mut Value::Null); g.theirs(Some(2), Some("quite another thing")); g };
+            for (step, came, now, hit) in [(true, t.to_string(), with(&[">", other, t]), vec![5, 6]), (true, format!(">{t}"), with(&[">own words"]), vec![4]), (false, String::new(), with(&[">", other]), vec![5])] {
+                let mut g = at(step, &came); let h = hidden(&mut g, &now, "a"); assert_eq!((&h, ask(&g)), (&hit, (1, hit.clone())), "{t} {now:?}"); assert!(hidden(&mut g, &now, "b").is_empty()); assert_eq!(ask(&g), (0, vec![]), "nothing is hidden in another app");
+                hidden(&mut g, &now, "a"); let ids = g.doubt.0.clone(); g.settle(&ids, false); assert!(g.news); for _ in 0..3 { assert_eq!(hidden(&mut g, &now, "a"), hit, "{t}: a no"); assert_eq!(ask(&g), (0, vec![]), "{t}: they said it already"); g = restart(g, &mut Value::Null); g.theirs(Some(3), Some("and one more")); }
+                let mut g = at(step, &came); hidden(&mut g, &now, "a"); let ids = g.doubt.0.clone(); g.settle(&[7], true); assert_eq!(hidden(&mut g, &now, "a"), hit, "another one"); g.settle(&ids, true); assert!(hidden(&mut g, &now, "a").is_empty(), "{t}: a yes"); assert_eq!((ask(&g), g.save()["list"].clone()), ((0, vec![]), json!([])));
+            }
+            // What is known is not asked about, and stays hidden after a yes to the rest.
+            let mut g = at(true, t); g.theirs(Some(3), Some(t)); g.named(None); let mut k = first(); k.theirs(Some(1), Some(t)); k.before(screen(&PAGE), "a"); hidden(&mut k, &with(&[t]), "a"); assert_eq!((hidden(&mut k, &with(&[t]), "a"), ask(&k)), (vec![4], (0, vec![])));
+            k.seen.append(&mut g.seen); assert_eq!(hidden(&mut k, &with(&[other, t]), "a"), [4, 5]); assert_eq!(ask(&k), (1, vec![4])); let ids = k.doubt.0.clone(); k.settle(&ids, true); assert_eq!(hidden(&mut k, &with(&[other, t]), "a"), [5]);
+        }
     }
     /// The step was made, then came the break, and only then the text.
     #[test] fn a_text_that_comes_outside_of_the_boxes_after_a_break_is_hidden() {

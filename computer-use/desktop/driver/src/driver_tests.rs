@@ -351,6 +351,15 @@ fn pasted(t: &str, edit: bool, change: impl Fn(&mut World)) -> (Fake, Driver<'st
     // Its end is known, or only that the step was made; and by now they copied something else.
     for m in [last, late["marks"].clone()] { copies(&f, "other words"); let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key, "marks": m})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(!r.to_string().contains("4711") && r.to_string().contains("(hidden)") && r["screen"]["theirs"].is_null(), "{r}"); }
 }
+/// The driver says that it only guesses, but not in the screen what it hides. That is for the owner alone.
+#[test] fn the_owner_can_settle_what_is_only_a_guess() {
+    let key = "00112233445566778899aabbccddeeff"; let f = world(); copies(&f, "the PIN is 4711"); f.0.borrow_mut().pasting = Some(("the PIN is 4711".into(), 4, false)); let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key})).unwrap(); let r = act(&mut d, json!({"kind": "tap", "i": 1})).unwrap(); assert!(r["screen"]["unsure"].is_null()); let m = d.guard.save();
+    for yes in [false, true] {
+        copies(&f, "other words"); let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key, "marks": m})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(r["screen"]["unsure"] == true && !r.to_string().contains("4711"), "{r}");
+        let q = go(&mut d, json!({"cmd": "unsure"})).unwrap(); assert_eq!(q["texts"].as_array().unwrap().len(), 1, "{q}"); assert!(q["texts"][0].as_str().unwrap().contains("the PIN is 4711"), "{q}"); assert_eq!(go(&mut d, json!({"cmd": "settle", "ids": "x", "yes": true})).unwrap_err(), "bad_request");
+        go(&mut d, json!({"cmd": "settle", "ids": q["ids"], "yes": yes})).unwrap(); let r = go(&mut d, json!({"cmd": "look"})).unwrap(); assert!(r["screen"]["unsure"].is_null()); assert_eq!(r.to_string().contains("4711"), yes, "{r}"); assert_eq!(go(&mut d, json!({"cmd": "unsure"})).unwrap()["texts"], json!([])); assert!(!d.guard.save().to_string().contains("4711"));
+    }
+}
 /// It stands outside of the text boxes, and after the break the first look finds another page, where it says more.
 #[test] fn the_first_look_after_a_break_knows_what_is_in_the_clipboard() {
     let key = "00112233445566778899aabbccddeeff"; let f = world(); copies(&f, "the PIN is 4711"); f.0.borrow_mut().pasting = Some(("the PIN is 4711".into(), 4, false)); let mut d = on(&f); go(&mut d, json!({"cmd": "marks", "key": key})).unwrap(); act(&mut d, json!({"kind": "tap", "i": 1})).unwrap(); let m = d.guard.save();

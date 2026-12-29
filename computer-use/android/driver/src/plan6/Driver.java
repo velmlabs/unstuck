@@ -159,6 +159,9 @@ public final class Driver {
             // After a break, for a driver that knows nothing of the steps before.
             // The first command of plan6: what the driver before this one had hidden, and the key to know it by.
             case "marks": try { guard = Guard.load(q.getString("key"), q.isNull("marks") ? null : q.getJSONObject("marks")); if (guard.asks()) know(); return new JSONObject().put("ok", true); } catch (JSONException e) { throw new Refused("bad_marks", "what was hidden before cannot be read"); }
+            // For the owner only, in a question: what is hidden although nobody knows whether it is theirs. And what they said to it.
+            case "unsure": { look(); return new JSONObject().put("texts", new JSONArray(unsure())).put("ids", Guard.hex(guard.doubtful)); }
+            case "settle": { Set<Long> ids; try { ids = new HashSet<>(Guard.numbers(q.getString("ids"))); } catch (RuntimeException e) { throw new Refused("bad_request", "settle needs `ids`"); } guard.settle(ids, q.getBoolean("yes")); look(); return new JSONObject().put("ok", true); }
             case "lend": { long n = stamp(); if (n <= 0 || n != q.optLong("number", -1)) throw new Refused("not_yours", "something else was copied meanwhile"); know(); if (stamp() != n) throw new Refused("not_yours", "something else was copied meanwhile"); guard.lend(); look(); return new JSONObject().put("ok", true); }
             case "apps": return new JSONObject().put("apps", new JSONArray(apps()));
             case "hand": hand(q); return new JSONObject().put("ok", true);
@@ -343,6 +346,11 @@ public final class Driver {
         if (b.length() > 120) b.setLength(120);
     }
 
+    /** What is hidden only by a guess, for the owner. Never a password. */
+    List<String> unsure() {
+        Set<String> out = new LinkedHashSet<>(); if (last != null) for (int k : guard.doubt) { if (k < 0) { out.addAll(last.mute); continue; } Item i = last.items.get(k); if (!i.password) out.addAll(Arrays.asList(i.text, i.label, i.hint)); }
+        out.remove(""); return new ArrayList<>(out);
+    }
     JSONObject json(Screen s) throws JSONException {
         JSONArray a = new JSONArray();
         for (int k = 0; k < s.items.size(); k++) {
@@ -357,7 +365,7 @@ public final class Driver {
             a.put(o);
         }
         JSONArray said = new JSONArray(); for (String t : said(s.app)) if (!s.mute.contains(t)) said.put(t);
-        JSONObject r = new JSONObject(); if (guard.came) r.put("theirs", true); return r.put("said", said).put("number", s.number).put("app", s.app).put("keyboard", s.keyboard).put("cut", s.cut).put("locked", s.locked)
+        JSONObject r = new JSONObject(); if (guard.came) r.put("theirs", true); else if (!unsure().isEmpty()) r.put("unsure", true); return r.put("said", said).put("number", s.number).put("app", s.app).put("keyboard", s.keyboard).put("cut", s.cut).put("locked", s.locked)
             .put("size", new JSONArray(Arrays.asList(size.x, size.y))).put("elements", a);
     }
     static void put(JSONObject o, String k, String v) throws JSONException { if (!v.isEmpty()) o.put(k, v.length() > CUT ? v.substring(0, CUT) : v); }
@@ -543,7 +551,8 @@ public final class Driver {
         AccessibilityWindowInfo bar = null; for (AccessibilityWindowInfo w : ui.getWindows()) { Rect b = new Rect(); w.getBoundsInScreen(b); if (w.getLayer() > i.layer && b.contains(p.x, p.y)) { boolean is = false; for (Item x : last.items) is |= x.layer == w.getLayer() && x.id.contains("floating_toolbar"); if (bar != null || !is) return false; bar = w; } }
         AccessibilityNodeInfo n = ui.findFocus(AccessibilityNodeInfo.FOCUS_INPUT); if (bar == null || n == null || !n.isEditable() || n.isShowingHintText()) return false; int at = n.getTextSelectionStart(), most = str(n.getText()).length(); if (at < 0 || at != n.getTextSelectionEnd() || most == 0) return false;
         for (int k : at > 0 ? new int[]{KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT} : new int[]{KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_LEFT}) { long t = SystemClock.uptimeMillis(); row(new KeyEvent(t, t, KeyEvent.ACTION_DOWN, k, 0), new KeyEvent(t, t, KeyEvent.ACTION_UP, k, 0)); SystemClock.sleep(50); }
-        for (int k = 0; k < 10; k++) {
+        // It fades out, which can take more than half a second.
+        for (long end = SystemClock.uptimeMillis() + 2000; SystemClock.uptimeMillis() < end; ) {
             boolean there = false; for (AccessibilityWindowInfo w : ui.getWindows()) there |= w.getId() == bar.getId(); if (there) { SystemClock.sleep(50); continue; }
             Rect was = new Rect(i.box), now = new Rect(); if (!i.node.refresh()) return false; i.node.getBoundsInScreen(now); int layer = bar.getLayer(); last.windows.removeIf(w -> (int) w[0] == layer); return now.contains(was);
         }

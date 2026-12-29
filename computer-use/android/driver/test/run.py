@@ -338,7 +338,10 @@ def test_late_after_another_step_and_after_a_restart_it_is_hidden_too(p):
     # A common word on the screen ends nothing.
     p.ask("marks", key="0" * 32); p.ask("forget"); p.page("/tone"); p.ask("wait"); p.page("/bring"); p.ask("wait"); tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="Jakarta"); time.sleep(0.5); copy(); assert p.ask("clip").get("text") == "Jakarta"; time.sleep(CARD(p))
     for b in ("Show", "Insert", "Late"):
-        if b == "Late": p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
+        end = time.time() + 8
+        while b == "Late" and not any(e.get("text") == b for e in p.look()["elements"]) and time.time() < end: # the keyboard can come up a moment after the step before
+            if p.look()["keyboard"]: p.ask("act", kind="hide_keyboard", screen=p.look()["number"])
+            time.sleep(0.2)
         r = tap(text=b); assert "error" not in r and not r["screen"].get("theirs"), (b, r)
     time.sleep(3); s = p.look(); assert not s.get("theirs") and sum("jakarta" in json.dumps(e).lower() for e in s["elements"]) >= 3, s
 def test_a_short_text_is_hidden_only_on_its_page(p):
@@ -398,16 +401,23 @@ def test_the_keyboard_is_neither_touched_nor_shown_to_the_agent(p):
     r = p.ask("act", kind="tap", x=s["size"][0] // 2, y=s["size"][1] - 60, screen=s["number"]); assert r.get("error") == "covered", r
     low = lambda r: base64.b64decode(r["shot"]); assert len(low(p.ask("look", shot=True))) < len(low(p.ask("look", shot=True, whole=True))) - 3000, "the keyboard is grey for the agent"
 
+def browser_ended(since):
+    """The browser on these images is made for developers and ends itself when Android 17 did not give back a part of the screen. The page below it is shown then. No other browser does that, so such a test says nothing."""
+    l = subprocess.run(["docker", "exec", NAME, "logcat", "-d", "-v", "epoch"], capture_output=True, text=True, errors="replace").stdout
+    return any("POLICY_DEATH" in x and float(x.split()[0]) >= since for x in l.splitlines() if x[:1] in " 0123456789" and x.split())
 POSTS = tempfile.mktemp(suffix=".json"); pid = subprocess.check_output(["docker", "inspect", "-f", "{{.State.Pid}}", NAME], text=True).strip()
 web = subprocess.Popen(["nsenter", "-t", pid, "-n", sys.executable, f"{HERE}/pages.py", POSTS]); bad = 0; p = None
 try:
     time.sleep(0.5); p = Phone()
     for n, f in [(n, f) for n, f in list(globals().items()) if n.startswith("test_") and any(o in n for o in os.environ.get("ONLY", "").split(","))]:
-        t = time.time()
-        try: f(p); print(f"ok    {n[5:]} ({time.time()-t:.1f}s)", flush=True)
-        except Exception as e:
-            bad += 1; print(f"FAIL  {n[5:]}: {type(e).__name__} {str(e)[:500]} (line {traceback.extract_tb(e.__traceback__)[1].lineno})", flush=True)
-            if isinstance(e, (EOFError, TimeoutError, BrokenPipeError)): p.close(); p = Phone()
+        for left in (2, 1, 0):
+            t = time.time()
+            try: f(p); print(f"ok    {n[5:]} ({time.time()-t:.1f}s)", flush=True); break
+            except Exception as e:
+                if left and isinstance(e, AssertionError) and browser_ended(t): print(f"      {n[5:]}: the browser ended itself (StrictMode), so once more", flush=True); continue
+                bad += 1; print(f"FAIL  {n[5:]}: {type(e).__name__} {str(e)[:500]} (line {traceback.extract_tb(e.__traceback__)[1].lineno})", flush=True)
+                if isinstance(e, (EOFError, TimeoutError, BrokenPipeError)): p.close(); p = Phone()
+                break
 finally:
     web.kill(); p and p.close()
 print("PASS" if not bad else f"{bad} FAILED"); sys.exit(bool(bad))

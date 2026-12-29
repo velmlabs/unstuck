@@ -39,7 +39,7 @@ impl Marks {
 /// The fields that say where something is. Whatever else a driver sends is not stored, because it could tell what the text says.
 fn known(e: &Value) -> Option<Value> {
     let only = |v: &Value, f: &[&str]| -> Option<Value> { Some(v.as_object()?.iter().filter(|(k, _)| f.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect::<Map<_, _>>().into()) };
-    let mut e = only(e, &["id", "app", "at", "long", "bare", "place", "keys", "loose", "late", "digits", "copy"])?; if !e["late"].is_null() { e["late"] = only(&e["late"], &["like", "boxes"])?; } Some(e)
+    let mut e = only(e, &["id", "app", "at", "long", "bare", "place", "keys", "loose", "late", "digits", "copy", "asked"])?; if !e["late"].is_null() { e["late"] = only(&e["late"], &["like", "boxes"])?; } Some(e)
 }
 /// Up to be7886f nothing said whether the text has a digit, and the last number of a box was the hash of what it held before. That can be a password, so it goes away. True when this was such an entry.
 fn newer(e: &mut Value, wipe: bool) -> bool {
@@ -139,7 +139,7 @@ mod tests {
         let (mut m, _) = Marks::open(&d, "p").unwrap(); m.store(&sent(&[json!({"id": "1", "digits": true, "copy": "f".repeat(16), "keys": k(&format!("{:016x}", 9))})])).unwrap(); let e = Marks::open(&d, "p").unwrap().1["list"][0].clone(); assert_eq!((&e["keys"], &e["digits"], &e["copy"]), (&json!(k(&format!("{:016x}", 9))), &json!(true), &json!("f".repeat(16)))); std::fs::remove_dir_all(d).unwrap();
     }
     #[test] fn only_known_fields_are_stored() {
-        let d = dir("fields"); let (mut m, _) = Marks::open(&d, "p").unwrap(); let seen = json!({"id": "1", "app": "a", "at": 9, "long": 4, "bare": true, "digits": true, "copy": "", "place": "b", "keys": "c", "loose": "d"}); let late = json!({"id": "2", "app": "a", "at": 9, "long": 4, "bare": true, "digits": true, "copy": "", "place": "b", "late": {"like": 1, "boxes": "e"}});
+        let d = dir("fields"); let (mut m, _) = Marks::open(&d, "p").unwrap(); let seen = json!({"id": "1", "app": "a", "at": 9, "long": 4, "bare": true, "digits": true, "copy": "", "place": "b", "keys": "c", "loose": "d", "asked": true}); let late = json!({"id": "2", "app": "a", "at": 9, "long": 4, "bare": true, "digits": true, "copy": "", "place": "b", "late": {"like": 1, "boxes": "e"}});
         let (mut s, mut l) = (seen.clone(), late.clone()); s["mark"] = json!("HASH"); l["mark"] = json!("HASH"); l["late"]["runs"] = json!("HASH"); let mut v = sent(&[s, l, json!("HASH")]); v["new"] = json!({"HASH": 1}); m.store(&v).unwrap();
         assert!(!std::fs::read_to_string(d.join(ALL)).unwrap().contains("HASH")); assert_eq!(Marks::open(&d, "p").unwrap().1, sent(&[seen, late])); std::fs::remove_dir_all(d).unwrap();
     }

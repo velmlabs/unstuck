@@ -91,6 +91,10 @@ pub struct Session {
     own: bool,
     /// How often something was done on the same screen, although the screen changed each time.
     trail: HashMap<(String, String), usize>,
+    /// The last step, until it was looked whether it brought something new, and whether it changed the screen.
+    acted: Option<(String, bool)>,
+    /// They did not answer whether what is hidden by a guess may be shown.
+    unsettled: bool,
     /// It wanted to give up and was told to try another way.
     argued: bool,
     /// The owner answered a question; that can be a reason to give up.
@@ -195,6 +199,20 @@ impl Session {
     pub fn forget_screen(&mut self) { self.screen = Screen::default(); self.shot_size = None; self.waved.clear(); self.looked.clear(); self.typed.clear(); self.unsure.clear(); }
 }
 
+/// What the screen said so far during a goal. Whoever gets to see something new by what they do gets somewhere.
+#[derive(Default)]
+struct News { seen: HashSet<String>, /** The same without numbers. */ plain: HashSet<String>, /** What the last screen said. */ last: HashSet<String>, /** What has a number and stayed as it was during which step. */ stayed: HashSet<(String, String)>, /** What changes by itself, such as a clock, without its numbers. */ lively: HashSet<String>, /** A step did something, and nothing new was seen since. */ open: bool }
+impl News {
+    /// Whether a step brought something new. `did` is the step that was just done. What an app shows a moment later counts too. A number that changes by itself does not, but the number of a page does.
+    fn look(&mut self, s: &Screen, did: Option<(String, bool)>) -> bool {
+        let mut new = false; let now: HashSet<String> = s.elements.iter().filter(|e| !e.edit).flat_map(|e| [&e.text, &e.label]).filter(|t| !t.is_empty()).map(|t| format!("{} {t}", s.app)).collect();
+        for t in &now {
+            let p: String = t.chars().filter(|c| !c.is_numeric()).collect(); if !self.seen.insert(t.clone()) { if let Some((n, true)) = &did { if p != *t && self.last.contains(t) { self.stayed.insert((p, n.clone())); } } continue; }
+            let known = !self.plain.insert(p.clone()); if known && did.as_ref().is_none_or(|(n, _)| self.stayed.contains(&(p.clone(), n.clone()))) { self.lively.insert(p); } else { new |= (did.is_some() || self.open) && !self.lively.contains(&p); }
+        }
+        self.last = now; self.open = (self.open || did.is_some()) && !new; new
+    }
+}
 /// So often the same trouble may come up before the agent takes another way, asks for help or ends.
 const VAIN: usize = 4;
 impl Agent<'_> {
@@ -280,8 +298,10 @@ impl Agent<'_> {
         let mut known = self.memory.as_ref().map_or(String::new(), |m| m.known(goal, self.rules)); if !known.is_empty() { self.note(json!({"known": known.lines().collect::<Vec<_>>()})); }
         let mut stuck: HashMap<(String, String, String), usize> = HashMap::new(); let mut asked_help = false; let mut rescued = false;
         // The same on a page that changes by itself, such as one with a clock: how often each trouble came since something new was done.
-        let mut vain: HashMap<String, usize> = HashMap::new(); let mut trouble: Option<String> = None; let mut news: HashSet<String> = HashSet::new();
+        let mut vain: HashMap<String, usize> = HashMap::new(); let mut trouble: Option<String> = None; let mut news = News::default(); let mut did: HashSet<String> = HashSet::new();
         loop {
+            // It gets somewhere, also when each step is called the same, as on the pages of a book, or when it always comes back to the same list.
+            let did_it = st.acted.take(); if news.look(&st.screen, did_it) { vain.clear(); stuck.clear(); st.trail.clear(); (rescued, asked_help) = (false, false); plans = 0; }
             self.keep(st); self.go_on()?; self.rolls(st);
             if self.guard(st)? { continue; }
             if self.rules.system(&st.screen.app) {
@@ -295,7 +315,7 @@ impl Agent<'_> {
             let spent = self.spent();
             if spent >= self.rules.max_dollars { return Err(format!("the spending limit is reached (${spent:.3})")); }
             if plan.is_empty() {
-                if plans == self.rules.max_plans { return Err(format!("it needed more than {plans} plans; last reason: {why}")); }
+                if plans == self.rules.max_plans { return Err(format!("it needed more than {plans} plans without anything new; last reason: {why}")); }
                 let shot = self.see(st)?; if self.guard(st)? { continue; }
                 if std::mem::take(&mut st.moved) { why += MOVED; }
                 if !st.open.is_empty() { why += &format!("\nIMPORTANT: this was already done and may well have worked: {}. Never do it again; an error message does not prove that it failed. If the result is not visible here, leave this screen (close messages, go back) and look where it would appear, such as the feed, a list or the owner's own profile. If it is truly not there, use the app's own retry button if it shows one, otherwise `give_up`.", st.open.join("; ")); }
@@ -304,7 +324,7 @@ impl Agent<'_> {
                 if *n == 3 || again == VAIN { // the same trouble on the same screen, or again and again without anything new: thinking again will not help
                     vain.clear(); if !std::mem::replace(&mut rescued, true) { let n = self.rescue(st)?; stuck.clear(); why = format!("This did not work three times: {why}\nSo {n}. Look at the screen and take another way than before: another element, a menu, a shortcut, the search, or another order of steps."); continue; }
                     if asked_help { return Err(format!("the agent is stuck: {why}")); }
-                    asked_help = true; let ask = format!("the agent is stuck and needs help on the {}: {}", st.screen.kind.word(), short(&why)); self.hand_over(st, &ask)?; stuck.clear(); why = format!("The owner helped on the {}. Look at the screen again.", st.screen.kind.word()); continue;
+                    asked_help = true; let ask = format!("the agent is stuck and needs help on the {}: {}", st.screen.kind.word(), short(&why)); self.hand_over(st, &ask)?; news.open = false; stuck.clear(); why = format!("The owner helped on the {}. Look at the screen again.", st.screen.kind.word()); continue;
                 }
                 plans += 1; let hidden = self.private(&st.screen); expected = self.rules.system(&st.screen.app); st.planned = st.screen.number;
                 let screen = if hidden { st.screen.hidden() } else { st.screen.clone() };
@@ -321,7 +341,7 @@ impl Agent<'_> {
                 self.note(json!({"plan": plan, "why": why})); first = true; st.seek = None; st.hunt = None; st.judging = why.contains(JUDGE); why = "The steps of the last plan were carried out, but it did not end with `done`. Plan everything that is still missing.".into();
                 if plan.is_empty() { why = "The last plan had no steps.".into(); continue; }
             }
-            steps += 1; if steps > self.rules.max_steps { return Err(format!("it took more than {} steps", self.rules.max_steps)); }
+            steps += 1; if steps > self.rules.max_steps { return Err(format!("it took more than {} steps; `max_steps` in the settings allows more", self.rules.max_steps)); }
             let mut step = plan.pop_front().unwrap();
             if matches!(step.what, Do::Type | Do::Share) { match self.put_in(&step, st)? { Ok(Some(t)) => step.text = t, Ok(None) => {} Err(e) => { self.note(json!({"replan": e})); why = e; plan.clear(); continue; } } }
             match draft::fill(&step, &st.drafts) { Ok(Some(t)) => step.text = t, Ok(None) => {} Err(e) => { self.note(json!({"replan": e})); why = e; plan.clear(); continue; } }
@@ -331,7 +351,7 @@ impl Agent<'_> {
             let next = self.step(goal, step, first, st)?; let next = if st.screen.theirs { self.brought_up(st)? } else { next }; if first { first = false; st.judging = false; }
             match next {
                 Next::On(n) => { st.retries = 0; self.went(kind, &n, st); if let Some(knew) = st.let_go.take() { speak::sent_already(&mut plan, knew); }
-                if !n.is_empty() { self.note(json!({"did": n})); if news.insert(n.clone()) { vain.clear(); } st.done.push(n); } }
+                if !n.is_empty() { self.note(json!({"did": n})); if did.insert(n.clone()) { vain.clear(); } st.done.push(n); } }
                 Next::Again(s) => { st.retries += 1; if st.retries > 4 { plan.clear(); st.retries = 0; why = format!("The screen kept changing during the step {text}."); trouble = Some(why.clone()); } else { plan.push_front(s); } }
                 Next::Replan(w) => { self.note(json!({"replan": w})); known.clear(); /* it did not go as remembered, so only the screen counts now */ trouble = Some(w.chars().filter(|c| !c.is_numeric()).collect()); why = w; plan.clear(); st.retries = 0; }
                 Next::End(mut o) => {
@@ -401,6 +421,7 @@ impl Agent<'_> {
     /// Give the device to the owner when only they may act. True when that happened, so look again.
     fn guard(&mut self, st: &mut Session) -> Res<bool> {
         if st.screen.theirs { self.brought_up(st)?; return Ok(true); }
+        if self.doubts(st)? { return Ok(true); }
         let Some(w) = rules::owner_only(self.rules, &st.screen) else { return Ok(false) };
         let key = format!("{w} {}", st.screen.number);
         if st.waved.contains(&key) && !st.screen.locked && !st.screen.elements.iter().any(|e| e.password) { return Ok(false); }
@@ -839,7 +860,7 @@ impl Agent<'_> {
             }
             Err(DeviceError::Lost(w)) => { st.screen = self.device.wait(3000).map_err(lost)?; Ok(Next::Replan(format!("The connection broke during this: {name} ({}). It works again, but it is unknown whether that was done. Look at the screen first.", told::device(&w)))) }
             Ok(a) => {
-                self.note_copy(&a, &before, st); st.screen = a.screen; if !matches!(act, Act::Scroll { .. }) { st.tapped = name.clone(); }
+                self.note_copy(&a, &before, st); st.screen = a.screen; st.acted = Some((name.clone(), a.changed)); if !matches!(act, Act::Scroll { .. }) { st.tapped = name.clone(); }
                 if let Act::Type { i, text } = &act { return Ok(Self::typed(st, &before, *i, text, a.typed, name)); }
                 if let Act::Record { hold, .. } = &act { self.recorded(&step.text, *hold, &before, st); if a.typed == Some(false) { return Ok(Next::Replan(cut_short(&name))); } return Ok(Next::On(name)); }
                 if !a.changed { let n = st.still.entry((name.clone(), st.screen.number)).or_insert(0); *n += 1; if *n >= 2 { return Ok(Next::Replan(format!("This was done {n} times on this screen and nothing changed: {name}. Try another way: another element, `back`, scrolling, or opening the app again."))); } }
@@ -982,7 +1003,7 @@ impl Agent<'_> {
                 Ok(Next::Replan(format!("The connection broke during this: {name} ({}). It may or may not have happened. {}", told::device(&w), if serious { "Look for the result; do not repeat it." } else { "Look at the screen: if it did not happen, do it again." })))
             }
             Ok(a) => {
-                self.note_copy(&a, &before, st); st.screen = a.screen; if let Act::Type { i, text } = &act { return Ok(Self::typed(st, &before, *i, text, a.typed, name)); }
+                self.note_copy(&a, &before, st); st.screen = a.screen; st.acted = Some((name.clone(), a.changed)); if let Act::Type { i, text } = &act { return Ok(Self::typed(st, &before, *i, text, a.typed, name)); }
                 st.checked = false; if serious || matches!(act, Act::Record { .. }) { st.open.push(name.clone()); } st.typed.clear(); st.unsure.clear();
                 if let Act::Record { hold, file, .. } = &act { self.recorded(&step.text, *hold, &before, st); st.let_go = (*hold && !file.is_empty()).then_some(step.hold); let n = format!("{name} ({ok}{})", if st.let_go.is_some() { "; letting go sent it" } else { "" }); if a.typed == Some(false) { st.done.push(n); return Ok(Next::Replan(cut_short(&name))); } return Ok(Next::On(n)); }
                 if st.spoken.is_some() && !self.rules.system(&st.screen.app) && !["delete", "discard", "cancel", "hapus", "batal"].iter().any(|w| draft::holds(&name, w)) { self.voice_out(st); }

@@ -1,5 +1,5 @@
 //! Reads the front window, clicks and types. Knows no operating system: that is `Desk`.
-use crate::{desk::*, guard::{Guard, Piece, HIDDEN, TITLE}, picture};
+use crate::{desk::*, guard::{hex, unhex, Guard, Piece, HIDDEN, TITLE}, picture};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::{io::{BufRead, Write}, sync::{mpsc::{channel, Receiver, RecvTimeoutError}, Mutex}, thread::sleep, time::{Duration, Instant}};
@@ -211,6 +211,9 @@ impl<D: Desk> Driver<'_, D> {
             // The first command of plan6: what the driver before this one had hidden, and the key to know it by.
             "marks" => match self.guard.load(text(q, "key")?, &q["marks"]) { Some(()) => { if self.guard.asks() { self.know(); } Ok(json!({"ok": true})) } None => no("bad_marks", "what was hidden before cannot be read") },
             "lend" => { let n = self.stamp(); if n.is_none() || n != q["number"].as_u64() { return no(NOT_OURS, "something else was copied meanwhile"); } self.know(); if self.stamp() != n { return no(NOT_OURS, "something else was copied meanwhile"); } self.guard.lend(); if let Some(l) = &mut self.last { l.title_hidden = false; for i in &mut l.items { i.hidden = false; } } Ok(json!({"ok": true})) }
+            // For the owner only, in a question: what is hidden although nobody knows whether it is theirs. And what they said to it.
+            "unsure" => { self.look()?; Ok(json!({"texts": self.unsure(), "ids": hex(self.guard.doubt.0.iter().copied())})) }
+            "settle" => { let (Some(ids), Some(yes)) = (unhex(&q["ids"]), q["yes"].as_bool()) else { return no("bad_request", "settle needs `ids` and `yes`") }; self.guard.settle(&ids, yes); self.look()?; Ok(json!({"ok": true})) }
             "notices" => self.notices(q),
             "listen" => self.listen(q),
             "hand" => { self.film = None; self.hand(q)?; Ok(json!({"ok": true})) }
@@ -267,9 +270,14 @@ impl<D: Desk> Driver<'_, D> {
             if Instant::now() >= end { self.mute = Some(pid); return Ok(()); } sleep(Duration::from_millis(150)); self.look()?;
         }
     }
+    /// What is hidden only by a guess, for the owner. Never a password.
+    fn unsure(&self) -> Vec<&str> {
+        let Some(s) = &self.last else { return vec![] }; let mut k: Vec<_> = self.guard.doubt.1.iter().collect(); k.sort(); let mut out: Vec<&str> = vec![];
+        for k in k { let l = match s.items.get(*k) { Some(i) if i.password => continue, Some(i) => vec![&i.text, &i.label, &i.hint], None => vec![&s.title] }; for t in l { if !t.is_empty() && !out.contains(&t.as_str()) { out.push(t); } } } out
+    }
     fn reply(&mut self, q: &Value) -> Res<Value> {
         self.patient()?;
-        let s = self.last.as_ref().unwrap(); let mut r = json!({"screen": show(s)}); if self.guard.came { r["screen"]["theirs"] = json!(true); }
+        let s = self.last.as_ref().unwrap(); let mut r = json!({"screen": show(s)}); if self.guard.came { r["screen"]["theirs"] = json!(true); } else if !self.unsure().is_empty() { r["screen"]["unsure"] = json!(true); }
         if q["shot"] == true {
             let shown: Vec<_> = s.windows.iter().rev().map(|w| (w.area, s.ours.contains(&w.id))).collect(); let region = s.region; let mut dark: Vec<Area> = s.items.iter().filter(|i| i.hidden).map(|i| i.area).collect(); if s.title_hidden { dark.extend(s.windows.iter().filter(|w| s.ours.contains(&w.id)).map(|w| [w.area[0], w.area[1], w.area[2], w.area[1] + BAR])); }
             self.shot(&mut r, &region, Some(&shown), &dark, q["most"].as_f64().unwrap_or(1280.0).clamp(320.0, 4096.0))?;

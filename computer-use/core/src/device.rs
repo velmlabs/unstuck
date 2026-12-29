@@ -83,6 +83,10 @@ pub trait Eyes: Send + Sync {
     /// The whole screen: its size, and a JPEG as base64. None when it is the same as the last one, unless a `fresh` one is wanted.
     fn peek(&self, fresh: bool) -> Result<Option<([i32; 2], String)>, String>;
 }
+/// Texts that are hidden by a guess, and what the device calls the places.
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(default)]
+pub struct Unsure { pub texts: Vec<String>, pub ids: String }
 pub trait Device {
     fn kind(&self) -> Kind { Kind::Android }
     /// None when pictures only come in turn with everything else.
@@ -118,6 +122,10 @@ pub trait Device {
     fn ours(&mut self, _own: u64) -> Result<(), DeviceError> { Err(no_clip()) }
     /// The owner saw what they had copied and allowed it: it may be shown from now on.
     fn lend(&mut self, _number: u64) -> Result<(), DeviceError> { Err(no_clip()) }
+    /// What the device hides although it only guesses that the owner copied it. For a question to the owner, and for nobody else.
+    fn unsure(&mut self) -> Result<Unsure, DeviceError> { Ok(Unsure::default()) }
+    /// What they said to that. After a yes it is not hidden any more, after a no it stays hidden and nobody asks again.
+    fn settle(&mut self, _ids: &str, _yes: bool) -> Result<(), DeviceError> { Ok(()) }
     /// Someone else had the device: what our own steps copied before counts no longer.
     /// After a break: hide what the owner copied, wherever it is on the screen now. The driver before may have brought it up.
     fn forget_clip(&mut self) -> Result<(), DeviceError> { Ok(()) }

@@ -27,6 +27,19 @@ public final class GuardTest {
         String[] bad = {"Ana", ">", "Send", "You: hunter2secret"}; g = first(t); g.before(screen("Ana", ">", "Send"), "a"); JSONObject v = g.save(); v.getJSONArray("list").getJSONObject(0).put("at", Guard.now() - 20); g = Guard.load(KEY, v); g.theirs(1, t);
         is(g.look(screen(bad), "a"), Set.of(3), "it came after the break"); is(g.look(screen("Chats", "Ana: hunter2secret"), "a"), BOX, "also on another page"); is(g.look(screen(bad), "a"), Set.of(3), "as long as it can be seen"); is(g.look(screen("Ana", ">", "Send", "Ok"), "a"), NONE, "gone");
     }
+    static String[] with(String... x) { List<String> l = new ArrayList<>(List.of("Ana", "Send", "Back", "Call")); l.addAll(List.of(x)); return l.toArray(new String[0]); }
+    static Guard at(String t, String came) throws JSONException { Guard g = first(t); g.before(screen(with(">")), "a"); if (came != null) g.look(screen(with(came)), "a"); g = restart(g); g.theirs(2, "quite another thing"); return g; }
+    /** The clipboard cannot say whether a text is theirs, so they are asked, once for each place. */
+    static void doubts() throws JSONException {
+        for (String[] w : new String[][]{{"hunter2secret", "0123456789abc"}, {"blue door over", "harmless text"}}) { String t = w[0], other = w[1];
+            Object[][] all = {{t, with(">", other, t), Set.of(5, 6)}, {">" + t, with(">own words"), Set.of(4)}, {null, with(">", other), Set.of(5)}}; for (Object[] c : all) {
+                List<Guard.Piece> now = screen((String[]) c[1]); Guard g = at(t, (String) c[0]); is(g.look(now, "a"), c[2], t); is(g.doubt, c[2], "a guess"); is(g.doubtful.size(), 1, "one place"); is(g.look(now, "b"), NONE, "another app"); is(g.doubt, NONE, "nothing is hidden there");
+                g.look(now, "a"); g.settle(new HashSet<>(g.doubtful), false); is(g.news, true, "to be stored"); for (int n = 0; n < 3; n++) { is(g.look(now, "a"), c[2], "a no"); is(g.doubt, NONE, "they said it already"); g = restart(g); g.theirs(3, "and one more"); }
+                g = at(t, (String) c[0]); g.look(now, "a"); Set<Long> ids = new HashSet<>(g.doubtful); g.settle(Set.of(7L), true); is(g.look(now, "a"), c[2], "another one"); g.settle(ids, true); is(g.look(now, "a"), NONE, "a yes"); is(g.doubt, NONE, "nothing left to ask"); is(kept(g), 0, "forgotten");
+            }
+            Guard k = first(t); k.before(screen(with()), "a"); k.look(screen(with(t)), "a"); is(k.look(screen(with(t)), "a"), Set.of(4), "known"); is(k.doubt, NONE, "what is known is not asked about");
+        }
+    }
     // The cases that Unstuck found, the same as in guard.rs. A page is its title and what it says.
     static final String[] P = {"Chat - Rina", "Rina", "Send", "Attach", "Call", "Back", "hello there"}, Q = {"Chat", "Rina", "Send", "Call", "hello"}; static final String T = "hunter2secret"; static String[] l(String... x) { return x; }
     /** The boxes: a name, what it holds, and so on. */
@@ -133,6 +146,7 @@ public final class GuardTest {
         // Time goes by.
         g = first("hunter2secret"); g.before(screen("Note", ">"), "a"); Guard h = first("hunter2secret"); h.before(screen("Note", ">"), "a"); h.before(screen("Map"), "b"); Guard i = restart(g); Thread.sleep(Guard.LATE + 1200); is(g.due(), 0L, "now"); g.look(screen("Note", ">"), "a"); is(g.due(), -1L, "looked"); is(g.save().getJSONArray("list").length(), 0, "nothing came, so there is nothing to remember");
         h.look(screen("Map"), "b"); is(h.due(), -1L, "nothing to look for now"); is(h.look(screen("Note", ">hunter2secret"), "a"), BOX, "in the app that was left"); is(i.due(), -1L, "nobody has looked yet"); is(i.look(screen("Note", ">"), "a"), NONE, "after a restart"); is(kept(i), 0, "nothing came, so nothing is kept"); is(i.look(screen("Note", ">hunter2secret"), "a"), NONE, "it did not come, so this is theirs");
+        doubts();
         System.out.println("ALL PASS");
     }
 }

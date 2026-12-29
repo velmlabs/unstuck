@@ -7,7 +7,7 @@ import glob, http.server, json, os, re, shutil, subprocess, sys, tempfile, threa
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); from bench import ROOT, BIN, Desk; from host import App
 PHONE = sys.argv.pop(2) if sys.argv[1:2] == ["--phone"] else None
 if PHONE: sys.argv.pop(1)
-OLD = os.environ.get("PLAN6_OLD"); PIN = "the PIN is 4711"; D = tempfile.mkdtemp(prefix="plan6-restart-"); asked = []; todo = []
+OLD = os.environ.get("PLAN6_OLD"); PIN = "the PIN is 4711"; D = tempfile.mkdtemp(prefix="plan6-restart-"); asked = []; todo = []; asks = []; answer = ["deny"]
 class Model(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_POST(self):
@@ -45,7 +45,7 @@ def goal(h, steps, end=None, **k):
     while True:
         m = h.get(lambda m: m["t"] in ("approve_request", "result", "needs_you", "error"), 90)
         if m["t"] == "result": return m
-        assert m["t"] == "approve_request", m; h.say("approve", id=m["id"], decision="deny")
+        assert m["t"] == "approve_request", m; asks.append(m); h.say("approve", id=m["id"], decision=answer[0])
 def sip(b, k0, k1): # SipHash-2-4, as the drivers do it
     M = 2**64 - 1; v = [k0 ^ 0x736f6d6570736575, k1 ^ 0x646f72616e646f6d, k0 ^ 0x6c7967656e657261, k1 ^ 0x7465646279746573]; r = lambda x, n: (x << n | x >> 64 - n) & M
     def go(n):
@@ -107,9 +107,21 @@ def upgraded(): # PLAN6_OLD: a plan6 of 539a0d6, with its driver beside it
     first("Mix", "quit", old=OLD); copy("something else"); return shown(engine())
 def nothing_came(): # a tap that brings up nothing, a crash, and a look at the same page
     fresh(); copy(PIN); h = engine(); goal(h, [*DOWN, {"do": "tap", "target": "Address" if PHONE else "Pinned"}, {"do": "done", "text": "ok"}]); h.p.kill(); h.p.wait(20); attack(); n = len(kept()); h = engine(); goal(h, [{"do": "done", "text": "seen"}]); time.sleep(12); m = kept(); h.say("quit"); h.p.wait(20); assert n and not m, (n, m); return 0, 1, 1
+def once(yes):
+    """The clipboard holds something else, so nobody knows what is theirs. They are asked once, also after another restart, and what an agent hears stays the same."""
+    first("Mix", "kill"); copy("something else"); see = [{"do": "done", "text": "seen"}]; asks.clear(); n = len(asked); h = engine(); goal(h, see, **{"from": "agent-1"}); assert not asks and not any("4711" in b for b in asked[n:]), "a goal of an agent"
+    answer[0] = "once" if yes else "deny"
+    try:
+        for k in range(2):
+            goal(h, see); goal(h, see); assert len(asks) == 1, asks; q = json.dumps(asks[0]); assert "4711" in q and "stop hiding" in q, q; print("     ", q[:700]) if k == 0 else None
+            h.p.kill(); [subprocess.run(["pkill", "-9", "-f", "plan6-desktop --quiet 0"]) if not PHONE else None]; h.p.wait(20); attack(); h = engine()
+    finally: answer[0] = "deny"
+    h.say("quit"); h.p.wait(20); l = asked[n + 1:]; seen = sum("4711" in b for b in l); assert not yes or seen >= 4, (seen, len(l)); return 0 if yes else seen, len(l), 1
+def asked_and_yes(): return once(True)
+def asked_and_no(): return once(False)
 bad = 0
 try:
-    for n, f in [(f.__name__, f) for f in (refused, refused_and_killed, refused_goal_of_an_agent, late, changed, late_and_changed, outside, outside_and_killed, outside_and_changed, says_other, says_other_and_changed, new_beside_it, new_beside_it_and_changed, twice, list_lost, upgraded, nothing_came)]:
+    for n, f in [(f.__name__, f) for f in (refused, refused_and_killed, refused_goal_of_an_agent, late, changed, late_and_changed, outside, outside_and_killed, outside_and_changed, says_other, says_other_and_changed, new_beside_it, new_beside_it_and_changed, twice, list_lost, upgraded, nothing_came, asked_and_yes, asked_and_no)]:
         if len(sys.argv) > 1 and sys.argv[1] not in n: continue
         t = time.time()
         try: a, b, c = f(); ok = not a and c
