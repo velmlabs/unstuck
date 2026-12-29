@@ -243,11 +243,11 @@ jobs:
           # The engine was built above, so the tests that run it fail when they do not find it.
           UNSTUCK_TEST_ENGINE_NEEDED: '1'
         run: cargo test --lib
-      # Which folders may be shared, links to folders, and ending a copy with its adb work differently on Windows. A test program has no manifest of
-      # its own, and without this one Windows cannot start it: Tauri needs the newer common controls.
+      # Which folders may be shared, links to folders, and ending a copy with its adb work differently on Windows. The
+      # test program gets the manifest of the app from tauri-build. A second one stops the linker.
       - name: Rust tests of folders, links and copies (Windows)
         if: runner.os == 'Windows'
-        # It has never run, so it may not hold up a release. Remove this line after the first green run.
+        # These tests have never started, so they may not hold up a release. Remove this line after the first green run.
         continue-on-error: true
         timeout-minutes: 15
         shell: pwsh
@@ -255,10 +255,6 @@ jobs:
         env:
           UNSTUCK_TEST_ENGINE_NEEDED: '1'
         run: |
-          $env:CARGO_ENCODED_RUSTFLAGS = @(
-            "-Clink-arg=/MANIFEST:EMBED"
-            "-Clink-arg=/MANIFESTDEPENDENCY:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'"
-          ) -join [char]0x1f
           cargo test --lib --target $env:TRIPLE -- cu_storage cu_copy deleting_the_logs_deletes_a_link_to_a_folder
       # Launch what people download, not the build folder: the app must find its engines where the installer puts them.
       - name: Check the installed app starts its engine (macOS)
