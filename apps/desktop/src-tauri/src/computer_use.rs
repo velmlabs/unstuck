@@ -1244,11 +1244,18 @@ fn delete_old_question(runs: &Path) {
     if !is_free {
         return;
     }
-    match std::fs::remove_file(runs.join("ask.json")) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-            eprintln!("unstuck-desktop: an old question of computer use was not deleted: {e}");
+    // It is written under the second name first.
+    for name in ["ask.json", "ask.new"] {
+        match std::fs::remove_file(runs.join(name)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("unstuck-desktop: an old question of computer use was not deleted: {e}");
+            }
+            _ => {}
         }
-        _ => {}
+    }
+    // Windows can take a moment to free the lock of a file that is only closed, and the engine is about to need it.
+    if let Ok(lock) = lock {
+        let _ = lock.unlock();
     }
 }
 
@@ -2050,14 +2057,18 @@ mod tests {
         let question = runs.join("ask.json");
         let others =
             ["ask.jpg", "answer.json", "1.jsonl", "permits.json"].map(|name| runs.join(name));
-        for file in others.iter().chain([&question]) {
+        let unfinished = runs.join("ask.new");
+        for file in others.iter().chain([&question, &unfinished]) {
             std::fs::write(file, "PIN 4711").unwrap();
         }
         // An engine that still runs holds this lock.
         let engine = std::fs::File::create(runs.join("lock")).unwrap();
         engine.lock().unwrap();
         delete_old_question(&runs);
-        assert!(question.exists(), "its question is open");
+        assert!(
+            question.exists() && unfinished.exists(),
+            "its question is open"
+        );
         drop(engine);
 
         let look = format!("console.log(JSON.stringify({{ t: 'up', there: require('fs').existsSync({}) }})); setInterval(() => {{}}, 1000)", json!(question));
@@ -2076,6 +2087,7 @@ mod tests {
         );
         let up = events.recv_timeout(PATIENCE).unwrap();
         assert_eq!(up["there"], false, "deleted before it starts");
+        assert!(!unfinished.exists(), "nor what it had not finished writing");
         manager.stop(Duration::from_millis(100));
         assert!(others.iter().all(|file| file.exists()));
         // The engine can open its lock afterwards.
