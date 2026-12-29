@@ -15,8 +15,10 @@ export const isAboutHiddenTexts = (question: { text: string }) => question.text 
  */
 export const HIDDEN_TEXTS = {
   /** On the page of the device. */
-  asks: (seconds: number) =>
-    `may the agent see texts that are hidden now? The goal waits for your answer. Without one it goes on after ${Math.round(seconds / 60)} minutes, and they stay hidden.`,
+  asks: (seconds: number) => {
+    const minutes = Math.max(1, Math.round(seconds / 60));
+    return `may the agent see texts that are hidden now? The goal waits for your answer. Without one it goes on after ${minutes} ${minutes === 1 ? 'minute' : 'minutes'}, and they stay hidden.`;
+  },
   heading: 'May the agent see these texts?',
   /** Before and after the name of the app. */
   why: [

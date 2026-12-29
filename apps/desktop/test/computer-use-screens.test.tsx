@@ -3412,6 +3412,17 @@ describe('The question whether the agent may see hidden texts', () => {
   });
 
   it.each([
+  it.each([
+    [600, '10 minutes'],
+    [120, '2 minutes'],
+    [60, '1 minute'],
+    [20, '1 minute'],
+  ])('says on the page how long the goal waits: %d seconds', async (seconds, time) => {
+    const app = await openScreen();
+    await app.emit(status('needs_you', { goal: 'share' }), unhide('a', undefined, { seconds }));
+    expect(container.textContent).toContain(`Without one it goes on after ${time}, and they stay hidden.`);
+  });
+
     ['timed_out', 'Time is up.'],
     ['cancelled', 'The question was cancelled.'],
   ] as const)('can no longer be answered when it is %s', async (how, says) => {

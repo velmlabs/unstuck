@@ -908,6 +908,10 @@ fn reason(text: &str) -> Option<String> {
         let why = why.replacen(": Nobody wrote within", ": No new message came within", 1);
         return Some(format!("{why}."));
     }
+        let why = match why.strip_suffix(" within 1 minutes") {
+            Some(who) => format!("{who} within 1 minute"),
+            None => why,
+        };
     for order in [
         " Open that chat, then `await`",
         " If this waits for a message, use `await` instead",
@@ -2036,6 +2040,9 @@ mod tests {
             assert!(chat.contains(part), "{part}");
         }
         assert!(run.contains(" If this waits for a message, use `await` instead"));
+            ("activity", "Planning again: Nobody wrote within 1 minutes. Do not write again. x", "Planning again: No new message came within 1 minute.".into()),
+            ("activity", "Planning again: Dewi did not answer within 1 minutes. Do not write again. x", "Planning again: Dewi did not answer within 1 minute.".into()),
+            ("activity", "Planning again: Dewi did not answer within 11 minutes. Do not write again. x", "Planning again: Dewi did not answer within 11 minutes.".into()),
     }
 
     /// The texts can be private: only the question itself has them, for as long as it is open.
