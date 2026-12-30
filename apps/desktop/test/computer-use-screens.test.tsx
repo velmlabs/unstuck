@@ -510,6 +510,7 @@ describe('This computer on the Devices page', () => {
         'On Windows and Mac Unstuck cannot tell that',
         'you are asked more often there',
         'Before the agent taps a button or row whose text is hidden, Unstuck asks you each time',
+        'It also asks before a tap on any other button there when a hidden text has a word such as send, pay or delete',
         'If there is a picture in the question, it is grey there',
         'Something on this screen needs you',
         'where a text is hidden from the agent',
@@ -3314,10 +3315,11 @@ describe('A goal that waits', () => {
 describe('A question about a screen with hidden texts', () => {
   const WHY = 'the text of this is hidden, so nobody but you can say what it does';
   const WARNING = 'a text on this screen is hidden here, so look at the screen itself before you say yes';
+  const BESIDE = 'a hidden text on this screen may say what this does, and nobody but you can read it';
   const covered = (more: Partial<Approval> = {}) =>
     approval('a', {
-      text: 'Allow plan6 to tap "(hidden)"?',
-      details: `The agent wants to tap "(hidden)"\nin notes\n\nWhy you are asked:\n  ${WHY}\n\nWARNING:\n  ${WARNING}\n`,
+      text: 'Allow plan6 to tap something whose text is hidden?',
+      details: `The agent wants to tap something whose text is hidden\nin notes\n\nWhy you are asked:\n  ${WHY}\n\nWARNING:\n  ${WARNING}\n`,
       ...more,
     });
 
@@ -3325,6 +3327,21 @@ describe('A question about a screen with hidden texts', () => {
     expect(readFileSync('../../computer-use/core/src/rules.rs', 'utf8')).toContain(`"${WHY}"`);
     expect(readFileSync('../../computer-use/core/src/run.rs', 'utf8')).toContain(`"${WARNING}"`);
     expect(readFileSync('../../computer-use/core/src/screen.rs', 'utf8')).toContain('HIDDEN: &str = "(hidden)"');
+    expect(readFileSync('../../computer-use/core/src/rules.rs', 'utf8')).toContain(`"${BESIDE}"`);
+    expect(readFileSync('../../computer-use/core/src/run.rs', 'utf8')).toContain('HIDDEN => "something whose text is hidden"');
+  });
+
+  it('says why it asks about a plain button beside a hidden text', async () => {
+    const details = `The agent wants to tap "Next"\nin notes\n\nWhy you are asked:\n  ${BESIDE}\n\nWARNING:\n  ${WARNING}\n`;
+    await open('cu-approve', { prompt: kept('here', covered({ text: 'Allow plan6 to tap "Next"?', details })) });
+    expect(container.querySelector('h1')!.textContent).toBe('Allow the agent to tap "Next"?');
+    expect(container.textContent).toContain('Why you are asked:\n  a text that is hidden from the agent may say what this does, and only you can read it\n');
+    expect(container.querySelector('[role="note"]')!.textContent).toContain('You can see it: look at the app itself on this computer.');
+  });
+
+  it('keeps the exact text that would be typed', async () => {
+    await open('cu-approve', { prompt: kept('here', covered({ text: 'Allow plan6 to type "tap something whose text is hidden" into a text box whose name is hidden?' })) });
+    expect(container.querySelector('h1')!.textContent).toBe('Allow the agent to type "tap something whose text is hidden" into a text box whose name is hidden?');
   });
 
   it.each([
@@ -3332,7 +3349,7 @@ describe('A question about a screen with hidden texts', () => {
     ['phone-a', 'look at the phone, or at its picture under Devices in the main window'],
   ])('says in our words where to see the real screen: %s', async (device, where) => {
     await open('cu-approve', { prompt: kept(device, covered({ picture: '/9j/4AAQ' })) });
-    expect(container.querySelector('h1')!.textContent).toBe('Allow the agent to tap something whose text is hidden from it?');
+    expect(container.querySelector('h1')!.textContent).toBe('Allow the agent to tap something whose text is hidden?');
     const text = container.textContent!;
     expect(container.querySelector('[role="note"]')!.textContent).toBe(
       `A text on this screen is hidden from the agent, and grey in the picture here. You can see it: ${where}. Allow this only if you know what it does.`,
@@ -3350,8 +3367,8 @@ describe('A question about a screen with hidden texts', () => {
   it('says it in the same words in the activity and the result', async () => {
     const app = await openScreen();
     await app.emit({ t: 'activity', at: 1, text: 'tap "(hidden)": you said no' }, result({ ok: false, text: 'You did not allow: tap "(hidden)"' }));
-    expect(container.querySelector('.device-activity')!.textContent).toContain('tap something whose text is hidden from it: you said no');
-    expect(container.querySelector('[data-testid="cu-result"]')!.textContent).toContain('You did not allow: tap something whose text is hidden from it');
+    expect(container.querySelector('.device-activity')!.textContent).toContain('tap something whose text is hidden: you said no');
+    expect(container.querySelector('[data-testid="cu-result"]')!.textContent).toContain('You did not allow: tap something whose text is hidden');
   });
 
   it('says nothing of it for any other question, whatever a text on the screen says', async () => {
@@ -3363,7 +3380,7 @@ describe('A question about a screen with hidden texts', () => {
   it('shows on the page of the device what the agent asks for', async () => {
     const app = await openScreen();
     await app.emit(status('needs_you', { goal: 'x' }), covered());
-    expect(container.textContent).toContain('The agent asks you: Allow the agent to tap something whose text is hidden from it?');
+    expect(container.textContent).toContain('The agent asks you: Allow the agent to tap something whose text is hidden?');
   });
 });
 

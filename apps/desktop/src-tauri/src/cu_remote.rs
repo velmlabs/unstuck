@@ -48,6 +48,11 @@ const APPROVED_LINES: [&str; 2] = ["You allowed: ", "The approval no longer coun
 /// What the engine calls each box that shows a text of the person's own, also in later goals. It ends with a bracket, or
 /// where the engine has cut it.
 const HIDDEN_MARK: &str = "(hidden";
+/// What it calls them in a step.
+const HIDDEN_NAMES: [&str; 2] = [
+    "something whose text is hidden",
+    "a text box whose name is hidden",
+];
 /// With these the engine says that the person, or something else than the agent, had copied something.
 const COPIED_WORDS: [&str; 6] = [
     "what the owner copied",
@@ -1297,6 +1302,7 @@ fn tells_whose_copy(text: &str) -> bool {
     let is_cut = |(at, _)| ends_with_start_of(&text[..at], HIDDEN_MARK);
     text.contains(HIDDEN_MARK)
         || text.match_indices('…').any(is_cut)
+        || has_any(&text, &HIDDEN_NAMES)
         || has_any(&text, &COPIED_WORDS)
         || has_any(&text, &COPIED_SAID)
 }
@@ -1503,7 +1509,9 @@ fn harmless(text: &str) -> Option<String> {
 /// last place that fits counts, so that no part of the text is taken for the box.
 fn without_text(did: &str) -> Option<String> {
     let (verb, between, fits): (_, _, fn(&str) -> bool) = match did.split_once(' ')?.0 {
-        "type" => ("type", " into ", |to| to == "a text box" || is_quoted(to)),
+        "type" => ("type", " into ", |to| {
+            to == "a text box" || to == HIDDEN_NAMES[1] || is_quoted(to)
+        }),
         "share" => ("share", " to ", is_app),
         _ => return None,
     };
@@ -2299,6 +2307,8 @@ pub(crate) mod tests {
             "Nothing was copied in this task. Use the button that copies it first. What the owner copied themselves is not available to this goal.",
             "That copied the very text that was copied before, so nobody can tell whose copy it is and it is not used.",
             "I tapped \"(hidden)\", then nothing happened.",
+            "the owner did not approve: tap something whose text is hidden",
+            "I typed it into a text box whose name is hidden.",
         ] {
             assert_eq!(end(None, text), NEEDS_OWNER, "{text}");
         }
@@ -2341,17 +2351,27 @@ pub(crate) mod tests {
             "closed a pop-up: tap \"(hidden)\"",
             "drag \"a\" to \"(hidden)\"",
             "press and hold \"(hidden)\" (nothing visible changed)",
+            "tap something whose text is hidden",
+            "closed a pop-up: tap something whose text is hidden",
+            "drag \"a\" to something whose text is hidden",
+            "press and hold something whose text is hidden (nothing visible changed)",
         ] {
             let effects = c.engine_event(&line(&format!("Did: {did}")));
             assert_eq!(said(&effects, "a"), [] as [Value; 0], "{did}");
             assert_eq!(said(&effects, "p").len(), 1);
         }
-        let did = "Did: type \"x\" into \"(hidden)\"";
-        let effects = c.engine_event(&line(did));
-        assert_eq!(
-            said(&effects, "a")[0]["text"],
-            "Did: type a text into a text box"
-        );
+        for to in ["\"(hidden)\"", "a text box whose name is hidden"] {
+            let effects = c.engine_event(&line(&format!("Did: type \"x\" into {to}")));
+            assert_eq!(
+                said(&effects, "a")[0]["text"],
+                "Did: type a text into a text box"
+            );
+        }
+        // The engine says it in these words.
+        const ENGINE: &str = include_str!("../../../../computer-use/core/src/run.rs");
+        for words in HIDDEN_NAMES {
+            assert!(ENGINE.contains(&format!("\"{words}\"")), "{words}");
+        }
     }
 
     /// The engine says one sentence, and what is kept back here looks the same.

@@ -5,13 +5,14 @@ import { isPlan6Event, type Plan6Closed, type Plan6ToApp } from './plan6';
 
 /** The engine calls itself plan6, a name that the person has not seen anywhere else, and a text that it hides "(hidden)". */
 export const inOurWords = (text: string) =>
-  text.replace(/^Allow plan6 to /, 'Allow the agent to ').replaceAll('"(hidden)"', 'something whose text is hidden from it');
+  text.replace(/^Allow plan6 to /, 'Allow the agent to ').replaceAll('"(hidden)"', 'something whose text is hidden');
 
 const WARNING = 'a text on this screen is hidden here, so look at the screen itself before you say yes';
 
 /** Whole lines of the engine about a text that it hides from the agent, and ours for them. */
 const ABOUT_HIDDEN = new Map([
   ['the text of this is hidden, so nobody but you can say what it does', 'the text of this is hidden from the agent, so only you can tell what it does'],
+  ['a hidden text on this screen may say what this does, and nobody but you can read it', 'a text that is hidden from the agent may say what this does, and only you can read it'],
   [WARNING, 'a text on this screen is hidden from the agent'],
 ]);
 
