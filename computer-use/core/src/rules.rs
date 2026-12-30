@@ -41,13 +41,15 @@ pub fn shortcut(s: &str) -> Option<String> {
 }
 /// The cursor is in the file name of a Mac's save window.
 fn naming_a_file(s: &Screen) -> bool { s.kind == Kind::Macos && s.elements.iter().any(|e| e.edit && e.focused && e.id == "saveAsNameTextField") }
+/// The item of an open menu that a key would press has its text hidden, so it could be Paste.
+fn hidden_menu(s: &Screen) -> bool { s.elements.iter().any(|e| e.kind.starts_with("Menu") && e.hidden()) }
 /// A shortcut that only moves, selects, copies, saves or undoes.
 fn harmless_keys(r: &Rules, s: &Screen, keys: &str) -> bool {
     let k = if s.kind == Kind::Macos { keys.split('+').map(|k| if k == "meta" { "ctrl" } else { k }).collect::<Vec<_>>().join("+") } else { keys.to_string() };
     let ours = |f: &String| shortcut(f).is_some_and(|f| Some(f) == shortcut(&k));
     // In a save window these only choose the folder: Desktop, home, or one to be typed. Elsewhere the first one can duplicate or delete.
     if naming_a_file(s) && matches!(shortcut(keys).as_deref(), Some("meta+d" | "shift+meta+d" | "shift+meta+h" | "shift+meta+g")) { return true; }
-    r.keys.iter().any(ours) || (matches!(keys, "backspace" | "delete" | "space" | "shift+backspace") && s.elements.iter().any(|e| e.edit && e.focused))
+    r.keys.iter().any(ours) || (!(keys == "space" && hidden_menu(s)) && matches!(keys, "backspace" | "delete" | "space" | "shift+backspace") && s.elements.iter().any(|e| e.edit && e.focused))
 }
 /// The device looked for the words of a security check in what it hides, or for a password box. What it found would say something about the hidden text, and a model, a log or another agent can hear this. So it is the same for both.
 const UNSEEN: &str = "something on this screen needs you, and its text is hidden here; look at the screen itself";
@@ -117,7 +119,7 @@ pub fn judge(r: &Rules, s: &Screen, a: &Act, hint: Option<&Pick>, planner_says_r
         Act::Type { i, .. } => match target(*i) { Err(e) => return Verdict::No(e), Ok(e) if !e.edit => return Verdict::No(format!("element {i} does not take text. If it brings up a text box, tap it first and then type into that box")), Ok(_) => vec![] },
         Act::Keys { keys } => { if !harmless_keys(r, s, keys) { why.push(format!("the shortcut {keys} can change or send something")); } vec![] }
         Act::Key { .. } => { // enter: sends in many apps, searches in a search box
-            if !s.elements.iter().any(|e| e.edit && e.focused && search(e)) && !(naming_a_file(s) && s.elements.iter().any(|e| e.text == "Save" && e.tap && !e.off)) { why.push("the enter key can send or submit".into()); } vec![] }
+            if hidden_menu(s) || !s.elements.iter().any(|e| e.edit && e.focused && search(e)) && !(naming_a_file(s) && s.elements.iter().any(|e| e.text == "Save" && e.tap && !e.off)) { why.push("the enter key can send or submit".into()); } vec![] }
         _ => vec![],
     };
     for e in &hit {
@@ -210,6 +212,13 @@ mod tests {
         assert!(no(judge(&r, &on("bank", vec![hid(1)]), &Act::Tap { i: 1 }, None, false)), "another app"); assert!(asks(judge(&r, &on("com.android.permissioncontroller", vec![el(1, "(hidden)"), el(2, "Next")]), &Act::Tap { i: 2 }, None, false)), "a permission window whose question is hidden");
         // Its text can lie over a row that has none.
         assert!(asks(judge(&r, &on("app", vec![Element { area: [0, 0, 400, 400], ..el(1, "Next") }, Element { area: [150, 150, 250, 250], ..hid(2) }]), &Act::Tap { i: 1 }, None, false)));
+    }
+    /// It could say Paste. Space and enter press the item of an open menu, also when a text box has the cursor.
+    #[test] fn a_hidden_menu_item_is_not_pressed_with_a_key() {
+        for (item, asked) in [("(hidden)", true), ("Bold", false)] { for kind in ["MenuItem", "Menu"] { for (box_hint, a) in [("Body", Act::Keys { keys: "space".into() }), ("Search", Act::Key { key: "enter".into() })] {
+            let s = Screen { kind: Kind::Linux, ..on("app", vec![Element { edit: true, focused: true, hint: box_hint.into(), ..el(1, "") }, Element { kind: kind.into(), ..el(2, item) }]) }; assert_eq!(asks(judge(&rules(), &s, &a, None, false)), asked, "{item} {kind} {a:?}");
+        } } }
+        let s = Screen { kind: Kind::Linux, ..on("app", vec![Element { edit: true, focused: true, ..el(1, "") }, Element { kind: "MenuItem".into(), ..el(2, "(hidden)") }]) }; assert_eq!(judge(&rules(), &s, &Act::Keys { keys: "backspace".into() }, None, false), Verdict::Go, "that presses nothing");
     }
     /// The words are looked for by the device, and what it found is said in the same way each time.
     #[test] fn a_hidden_security_check_is_for_the_owner() {

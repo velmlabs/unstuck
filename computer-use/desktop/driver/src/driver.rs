@@ -25,12 +25,18 @@ const NOTCHES: i32 = 5;
 const SHELLS: [&str; 18] = ["explorer", "explorer.exe", "finder", "dock", "gnome-shell", "plasmashell", "kwin_x11", "cinnamon", "xfdesktop", "xfce4-panel", "xfce4-session", "thunar", "nautilus", "org.gnome.nautilus", "nemo", "caja", "dolphin", "pcmanfm"];
 const PROMPTS: [&str; 5] = ["UserNotificationCenter", "SecurityAgent", "CoreServicesUIAgent", "universalAccessAuthWarn", "CredentialUIBroker"];
 /// How long an app may take to show its window, and after what time a window behind another one is raised.
-const OPENS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+const OPENS: Duration = Duration::from_secs(60);
 /// A slow computer needs this long at most; an app is not started a second time before.
 const STARTS: Duration = Duration::from_secs(180);
 /// After what time an app whose window cannot be raised is started once more, which usually shows it.
-const STUBBORN: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 10_000 });
-const BEHIND: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 800 });
+const STUBBORN: Duration = Duration::from_secs(10);
+const BEHIND: Duration = Duration::from_millis(800);
+/// The clock while an app opens. The tests have one of their own, so that a slow computer changes nothing in them.
+#[cfg(not(test))] fn now() -> Instant { Instant::now() }
+#[cfg(not(test))] fn nap(d: Duration) { sleep(d) }
+#[cfg(test)] thread_local! { static CLOCK: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now()); }
+#[cfg(test)] fn now() -> Instant { CLOCK.get() }
+#[cfg(test)] fn nap(d: Duration) { CLOCK.set(CLOCK.get() + d) }
 /// What can be clicked even if the app does not say so.
 const CLICKED: [&str; 16] = ["Button", "CheckBox", "RadioButton", "ComboBox", "ListItem", "MenuItem", "Tab", "TableRow", "TableCell", "Link", "TreeItem", "Switch", "Slider", "SpinButton", "ScrollThumb", "Icon"];
 /// What shows only a part of what is in it.
@@ -466,20 +472,20 @@ impl<D: Desk> Driver<'_, D> {
         let app = match find(&self.apps) { Some(a) => Some(a), None => { self.apps = self.desk.apps(); find(&self.apps) } }; let name = app.as_ref().map_or(name.to_string(), |a| a.names[0].clone());
         let is = |me: &Self, w: &Win| called(&me.apps, &w.class).eq_ignore_ascii_case(&name); let mut open = self.desk.windows()?; open.retain(|w| is(self, w)); for w in &open { if self.starter(w) { return no("no_app", format!("plan6 was started from {name}, so it is never read or used")); } }
         // On a slow computer the window can take a minute. Starting the app again meanwhile would only give two of them.
-        let what = format!("{name} {}", url.unwrap_or_default()); let coming = self.starting.as_ref().is_some_and(|(n, t)| *n == what && t.elapsed() < STARTS); let begun = Instant::now(); let mut again = None;
+        let what = format!("{name} {}", url.unwrap_or_default()); let coming = self.starting.as_ref().is_some_and(|(n, t)| *n == what && now() - *t < STARTS); let begun = now(); let mut again = None;
         match (open.first(), app, url) {
             (Some(w), a, None) => if self.desk.raise(w).is_err() && !coming { again = a; },
             (_, Some(_), _) if coming => {}
-            (_, Some(a), _) => { self.desk.start(&a, url).map_err(|why| Refused { code: "no_app", why })?; self.starting = Some((what.clone(), Instant::now())); }
+            (_, Some(a), _) => { self.desk.start(&a, url).map_err(|why| Refused { code: "no_app", why })?; self.starting = Some((what.clone(), now())); }
             _ => return no("no_app", format!("{name} is not installed or cannot be opened")),
         }
-        self.ours = Some(Instant::now()); let end = Instant::now() + OPENS; let mut lift = Instant::now() + BEHIND; let mut front = String::new();
-        while Instant::now() < end {
+        self.ours = Some(Instant::now()); let end = now() + OPENS; let mut lift = now() + BEHIND; let mut front = String::new();
+        while now() < end {
             let s = self.see()?; if s.app.eq_ignore_ascii_case(&name) { self.starting = None; return Ok(()); } front = s.app;
-            if begun.elapsed() >= STUBBORN { if let Some(a) = again.take() { if self.desk.start(&a, None).is_ok() { self.starting = Some((what.clone(), Instant::now())); } } }
+            if (now() - begun) >= STUBBORN { if let Some(a) = again.take() { if self.desk.start(&a, None).is_ok() { self.starting = Some((what.clone(), now())); } } }
             // The system may open a new window behind the one that was used last. Bring it to the front.
-            if Instant::now() >= lift { lift = Instant::now() + BEHIND; if let Some(w) = self.desk.windows()?.iter().find(|w| is(self, w)) { let _ = self.desk.raise(w); self.ours = Some(Instant::now()); } }
-            if self.desk.windows()?.iter().any(|w| PROMPTS.contains(&w.class.as_str())) { self.starting = None; return Ok(()); } sleep(Duration::from_millis(100));
+            if now() >= lift { lift = now() + BEHIND; if let Some(w) = self.desk.windows()?.iter().find(|w| is(self, w)) { let _ = self.desk.raise(w); self.ours = Some(Instant::now()); } }
+            if self.desk.windows()?.iter().any(|w| PROMPTS.contains(&w.class.as_str())) { self.starting = None; return Ok(()); } nap(Duration::from_millis(100));
         }
         let there = self.desk.windows()?.iter().any(|w| is(self, w)); let front = if front.is_empty() { "nothing".into() } else { front };
         no("not_opened", format!("{name} was started, but {}; {front} is in front", if there { "its window did not come to the front" } else { "it shows no window" }))

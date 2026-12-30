@@ -44,7 +44,8 @@ class Phone:
             if any(e.get("text", "").startswith(("New post", "Sign in", "Long list", "Jump", "Clock", "Dead", "Fingers", "Picky", "Tone", "Test blog")) for e in s["elements"]) and all(e["text"] == url for e in s["elements"] if e.get("ref") == "url_field"):
                 return self.ask("wait", ms=1500)["screen"] # not the page before, and not while it still slides in
             time.sleep(0.1)
-        if left and s["elements"] and s["elements"][-1]["kind"] == "WebView" and not s["elements"][-1].get("text"): # it shows, but the browser says nothing about it (docs/findings.md)
+        e = s["elements"]; empty = e and (e[-1]["kind"] == "WebView" and not e[-1].get("text") or e[-1].get("label") == "About WebView" and any(x["text"] == url for x in e if x.get("ref") == "url_field")) # an empty page can be missing in the list
+        if left and empty: # it shows, but the browser says nothing about it (docs/findings.md)
             print(f"      {path}: the browser says nothing about this page, so it is opened again", flush=True); return self.page(path, left - 1)
         raise AssertionError(f"{path} did not load: {s}")
     def close(self): (self.p.stdin.close(), self.p.wait(20)) if WIRE else self.p.kill() if SERIAL else self.s.close()
