@@ -247,8 +247,6 @@ jobs:
       # test program gets the manifest of the app from tauri-build. A second one stops the linker.
       - name: Rust tests of folders, links and copies (Windows)
         if: runner.os == 'Windows'
-        # These tests have never started, so they may not hold up a release. Remove this line after the first green run.
-        continue-on-error: true
         timeout-minutes: 15
         shell: pwsh
         working-directory: apps/desktop/src-tauri
