@@ -32,7 +32,7 @@ impl T {
 }
 
 #[test] fn a_picture_is_kept_as_large_as_it_is() {
-    let mut t = t("picture"); let r = t.go(step("picture", "Promo Kopi / Senja!", 0)); assert!(r.starts_with("on: took a picture"), "{r}"); t.go(step("", "Promo Kopi / Senja!", 0)); let k = t.kept(); assert_eq!(k.len(), 2, "{k:?}"); assert!(k.iter().all(|k| k.contains("-promo-kopi-senja") && k.ends_with(".jpg") && r.contains(&k[..12])), "{k:?} {r}");
+    let mut t = t("picture"); let r = t.go(step("picture", "Promo Kopi / Senja!", 0)); assert!(r.starts_with("on: took a picture"), "{r}"); let r2 = t.go(step("", "Promo Kopi / Senja!", 0)); let k = t.kept(); assert_eq!(k.len(), 2, "{k:?}"); assert!(k.iter().all(|k| k.contains("-promo-kopi-senja") && k.ends_with(".jpg")), "{k:?}"); assert!([&r, &r2].iter().all(|r| k.iter().filter(|k| r.contains(k.as_str())).count() == 1), "each answer names its own: {k:?} {r} {r2}");
     let i = image::open(t.dir.join("kept").join(&k[0])).unwrap(); assert_eq!((i.width(), i.height()), (1200, 2400)); t.phone.deaf = true; assert!(t.go(step("picture", "", 0)).contains("does not allow pictures"));
 }
 #[test] fn it_records_for_so_long_with_the_sound() {

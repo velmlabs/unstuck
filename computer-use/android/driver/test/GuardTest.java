@@ -16,6 +16,8 @@ public final class GuardTest {
     static void stops() {
         Guard.Stops s = new Guard.Stops(List.of("verify your identity", "confirm it's you", "captcha", "verifikasi wajah", "подтвердите вход", "身份验证", "İstanbul KODU")); for (String t : List.of("Verify your identity", "please VERIFY your  identity!", "verifyYourIdentity", "verify_your_identity", "Confirm it’s you", "Confirm its you", "Solve this CAPTCHA", "Verifikasi wajah Anda", "ПОДТВЕРДИТЕ вход", "身份验证 now", "x\nverify your\nidentity", "ВХІД: İstanbul kodu")) is(s.at(t), true, t); for (String t : List.of("Verify your address", "identity verify your", "captchas", "Confirm it", "", "!?", "身份")) is(s.at(t), false, t);
         is(new Guard.Stops(null).at("Next"), true, "nobody said what to look for"); is(new Guard.Stops(List.of()).at("captcha"), false, "the owner wants none"); is(new Guard.Stops(List.of("", "!")).at("x"), false, "no words");
+        s = new Guard.Stops(List.of("post", "delete", "send"), List.of("post office", "send feedback", "")); for (String t : List.of("Post", "Delete all of my notes", "The post office will post it", "send feedback, then send", "deletePhoto send")) is(s.at(t), true, t); for (String t : List.of("Post office", "Send feedback", "a post-office", "posts", "")) is(s.at(t), false, t);
+        is(new Guard.Stops(List.of("office send"), List.of("post")).at("office post send"), false, "what stood apart is not joined");
     }
     /** It stood outside of a text box. Then a break or a restart, and the page has moved, or another one is open. */
     static void outside() throws JSONException {

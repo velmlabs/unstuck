@@ -186,7 +186,11 @@ const CONFIRMS: &str = "Someone did `action` in an app, and right after it the a
 fn aimed(d: Do) -> bool { matches!(d, Do::Tap | Do::Long | Do::Double | Do::Swipe | Do::Set | Do::Nudge | Do::Copy | Do::Right | Do::Hover | Do::Drag | Do::Type | Do::Record | Do::Hear) }
 fn lost(e: DeviceError) -> String { match e { DeviceError::Refused { why, code, .. } => format!("the device refused: {}", told::refusal(&code, &why)), DeviceError::Lost(w) => format!("lost the connection: {}", told::device(&w)) } }
 fn cut_short(name: &str) -> String { format!("The app stopped before everything was heard: {name}. A part is missing in the recording. If it was sent already, tell the owner; otherwise delete it and record something shorter.") }
-fn short(s: &str) -> String { let mut o: String = s.chars().take(80).collect(); if o.len() < s.len() { o.push('…'); } o }
+/// At most 80 letters, and no half words. A long one, such as a link, is still cut inside.
+fn short(s: &str) -> String {
+    let o: String = s.chars().take(80).collect(); let rest = &s[o.len()..]; if rest.is_empty() { return o; }
+    let end = if rest.starts_with(char::is_whitespace) { o.len() } else { o.rfind(char::is_whitespace).filter(|e| o[..*e].chars().count() >= 40).unwrap_or(o.len()) }; format!("{}…", o[..end].trim_end())
+}
 /// Seconds between tries when the planning model cannot be reached. Each of them is several tries itself.
 const PLANNER_WAITS: [u64; 4] = [10, 20, 40, 60];
 /// Whether this trouble with the model may be over in a minute. A wrong key or address stays wrong.
@@ -818,11 +822,11 @@ impl Agent<'_> {
     }
 
     fn name(&self, a: &Act, s: &Screen) -> String {
-        let n = |i: &usize| s.get(*i).map_or(String::new(), |e| match e.name() { "" => format!("the unnamed {} at {:?}", e.kind, e.area), n => format!("\"{}\"", short(n)) });
+        let n = |i: &usize| s.get(*i).map_or(String::new(), |e| match e.name() { "" => format!("the unnamed {} at {:?}", e.kind, e.area), HIDDEN => "something whose text is hidden".into(), n => format!("\"{}\"", short(n)) });
         match a {
             Act::Record { i, hold, what, .. } => format!("{} {}{}{}", if *hold { "hold" } else { "tap" }, n(i), speak::HEARD, short(what)),
             Act::Tap { i } => format!("tap {}", n(i)), Act::Long { i } => format!("press and hold {}", n(i)), Act::Double { i } => format!("double-{} {}", if s.kind.desktop() { "click" } else { "tap" }, n(i)), Act::Swipe { i, dir } => format!("swipe {} {dir}", n(i)), Act::Set { i, value } => format!("set {} to {value}", n(i)), Act::Nudge { i, dir, by, .. } => format!("move {} {dir} by {by}% of the screen", i.as_ref().map_or("what is at that point".into(), n)), Act::Zoom { i, out } => format!("zoom {}{}", if *out { "out" } else { "in" }, i.as_ref().map_or(String::new(), |i| format!(" on {}", n(i)))), Act::Rotate { i, dir } => format!("turn {} to the {dir}", i.as_ref().map_or("the screen's content".into(), n)), Act::Refresh => "pull down to refresh".into(), Act::Right { i } => format!("right-click {}", n(i)), Act::Hover { i } => format!("point at {}", n(i)), Act::Drag { i, to } => format!("drag {} to {}", n(i), n(to)), Act::Keys { keys } => format!("press {keys}"), Act::TapAt { x, y } => format!("tap the point {x},{y}"),
-            Act::Type { i, text } => format!("type \"{}\" into {}", short(text), s.get(*i).map(box_name).filter(|b| !b.is_empty()).map_or("a text box".into(), |b| format!("\"{}\"", short(&b)))),
+            Act::Type { i, text } => format!("type \"{}\" into {}", short(text), s.get(*i).map(box_name).filter(|b| !b.is_empty()).map_or("a text box".into(), |b| if b.contains(HIDDEN) { "a text box whose name is hidden".into() } else { format!("\"{}\"", short(&b)) })),
             Act::Scroll { dir, .. } => format!("scroll {dir}"), Act::Key { key } => format!("press {key}"), Act::HideKeyboard => "hide the keyboard".into(),
             Act::Open { app } => format!("open {app}"), Act::Link { url, .. } => format!("open {url}"), Act::Share { app, text } => format!("share \"{}\" to {app}", short(text)),
         }
@@ -903,7 +907,7 @@ impl Agent<'_> {
     /// Why this has to be asked each time, whatever was permitted. The same decides whether "always" is offered.
     fn barred(&self, a: &Approval, st: &Session) -> Option<String> {
         let plain = |r: &String| r.contains("\" contains \"") || ["the decision model thinks", "the planning model marked", "in many apps a double tap"].iter().any(|b| r.starts_with(b));
-        permit::never(a, a.reasons.iter().all(plain) && !self.rules.system(&st.screen.app) && !self.rules.commands(&st.screen.app) && !self.private(&st.screen)).or_else(|| permit::about(&st.screen.lines())).or_else(|| st.screen.elements.iter().any(|e| e.hidden()).then(|| "a text on this screen is hidden, so the owner is asked each time".into()))
+        permit::never(a, a.reasons.iter().all(plain) && !self.rules.system(&st.screen.app) && !self.rules.commands(&st.screen.app) && !self.private(&st.screen)).or_else(|| permit::about(&st.screen.lines())).or_else(|| (st.screen.title == HIDDEN || st.screen.elements.iter().any(|e| e.hidden())).then(|| "a text on this screen is hidden, so the owner is asked each time".into()))
     }
     /// The standing permission that covers this. Nothing here may turn an error into a yes.
     fn permitted(&mut self, a: &Approval, to: &str, counts: bool, st: &Session) -> Option<u64> {

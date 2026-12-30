@@ -55,7 +55,7 @@ public final class Driver {
 
     final UiAutomation ui;
     final Point size = new Point();
-    Screen last; Guard guard = new Guard(); private Guard.Stops stops = new Guard.Stops(null); private PrintStream told = System.out; /** plan6 says here that it has stored what has to stay hidden. */ private final java.util.concurrent.BlockingQueue<String> kept = new java.util.concurrent.LinkedBlockingQueue<>();
+    Screen last; Guard guard = new Guard(); private Guard.Stops stops = new Guard.Stops(null), risks = new Guard.Stops(null); private PrintStream told = System.out; /** plan6 says here that it has stored what has to stay hidden. */ private final java.util.concurrent.BlockingQueue<String> kept = new java.util.concurrent.LinkedBlockingQueue<>();
     int counter;
     
     Driver() {
@@ -80,7 +80,7 @@ public final class Driver {
             swept(); Driver d = new Driver(); d.told = out; long wait = 0; new Thread(Camera::start, "camera").start();
             // Android hands over the windows a moment after connecting, and some apps (Instagram) only then prepare their texts.
             for (long end = SystemClock.uptimeMillis() + 3000; d.look().items.isEmpty() && SystemClock.uptimeMillis() < end; ) Thread.sleep(100);
-            out.println(new JSONObject().put("ready", true).put("protocol", 1).put("hides", 5).put("eyes", true).put("android", android.os.Build.VERSION.SDK_INT).put("model", android.os.Build.MODEL).put("id", name()));
+            out.println(new JSONObject().put("ready", true).put("protocol", 1).put("hides", 6).put("eyes", true).put("android", android.os.Build.VERSION.SDK_INT).put("model", android.os.Build.MODEL).put("id", name()));
             // Whoever watches gets pictures also while something else is being done, so those questions do not wait in the same row.
             java.util.concurrent.BlockingQueue<String> row = new java.util.concurrent.LinkedBlockingQueue<>(), peeks = new java.util.concurrent.LinkedBlockingQueue<>(); String over = "";
             new Thread(() -> { try { BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8)); for (String l; (l = in.readLine()) != null; ) if (!l.trim().isEmpty()) (l.contains("\"peek\":") ? peeks : l.startsWith("{\"kept\":") ? d.kept : row).add(l); } catch (java.io.IOException e) { System.err.println("could not read: " + e); } row.add(over); }, "read").start();
@@ -155,7 +155,7 @@ public final class Driver {
             case "follow": return follow(q);
             case "clip": return clip(q);
             // Someone else had the phone, so what we copied before counts no longer.
-            case "stops": { JSONArray w = q.getJSONArray("words"); List<String> l = new ArrayList<>(); for (int k = 0; k < w.length(); k++) { if (!(w.get(k) instanceof String)) throw new Refused("bad_request", "stops needs `words`"); l.add(w.getString(k)); } stops = new Guard.Stops(l); return new JSONObject().put("ok", true); }
+            case "stops": { List<String> w = strings(q, "words"), r = strings(q, "risky"), h = strings(q, "harmless"); stops = new Guard.Stops(w); risks = new Guard.Stops(r, h); return new JSONObject().put("ok", true); }
             case "whose": guard.own = q.getBoolean("own"); return new JSONObject().put("ok", true);
             case "forget": copied = 0; guard.over(); Tape.away(); return new JSONObject().put("ok", true);
             // They saw what they had copied and allowed it.
@@ -361,6 +361,9 @@ public final class Driver {
         out.remove(""); return new ArrayList<>(out);
     }
     /** Why only the owner may deal with what is hidden: only that, never the words. */
+    private static List<String> strings(JSONObject q, String k) throws Exception { JSONArray w = q.optJSONArray(k); if (w == null) throw new Refused("bad_request", "stops needs `" + k + "`"); List<String> l = new ArrayList<>(); for (int n = 0; n < w.length(); n++) { if (!(w.get(n) instanceof String)) throw new Refused("bad_request", "stops needs `" + k + "`"); l.add(w.getString(n)); } return l; }
+    /** Something hidden may say that a button beside it sends, pays or deletes. */
+    boolean risky(Screen s) { for (Item i : s.items) if (i.hidden && (risks.at(i.text) || risks.at(i.label) || risks.at(i.hint))) return true; return false; }
     String stop(Screen s) { String r = null; for (Item i : s.items) if (i.hidden) { if (i.password) return "password"; if (stops.at(i.text) || stops.at(i.label) || stops.at(i.hint)) r = "check"; } return r; }
     JSONObject json(Screen s) throws JSONException {
         JSONArray a = new JSONArray();
@@ -376,7 +379,7 @@ public final class Driver {
             a.put(o);
         }
         JSONArray said = new JSONArray(); for (String t : said(s.app)) if (!s.mute.contains(t)) said.put(t);
-        JSONObject r = new JSONObject(); if (guard.came) r.put("theirs", true); else if (!unsure().isEmpty()) r.put("unsure", true); String stop = stop(s); if (stop != null) r.put("stop", stop); return r.put("said", said).put("number", s.number).put("app", s.app).put("keyboard", s.keyboard).put("cut", s.cut).put("locked", s.locked)
+        JSONObject r = new JSONObject(); if (guard.came) r.put("theirs", true); else if (!unsure().isEmpty()) r.put("unsure", true); String stop = stop(s); if (stop != null) r.put("stop", stop); if (risky(s)) r.put("risky", true); return r.put("said", said).put("number", s.number).put("app", s.app).put("keyboard", s.keyboard).put("cut", s.cut).put("locked", s.locked)
             .put("size", new JSONArray(Arrays.asList(size.x, size.y))).put("elements", a);
     }
     static void put(JSONObject o, String k, String v) throws JSONException { if (!v.isEmpty()) o.put(k, v.length() > CUT ? v.substring(0, CUT) : v); }

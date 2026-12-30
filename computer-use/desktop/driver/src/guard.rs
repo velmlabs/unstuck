@@ -364,11 +364,16 @@ fn plain(s: &str) -> Vec<String> {
     }
     out.retain(|w| !w.is_empty()); out
 }
-/// The words that only the owner may deal with, from the settings. Hiding a text must not switch that rule off, so it is searched here. None until plan6 has said them; then everything hidden counts.
-#[derive(Default)] pub struct Stops(Option<Vec<Vec<String>>>);
+/// The words that only the owner may deal with or that need their yes, from the settings, and phrases that hold one but are harmless. Hiding a text must not switch these rules off, so it is searched here. None until plan6 has said them; then everything hidden counts.
+#[derive(Default)] pub struct Stops(Option<Vec<Vec<String>>>, Vec<Vec<String>>);
 impl Stops {
-    pub fn new<T: AsRef<str>>(l: &[T]) -> Stops { Stops(Some(l.iter().map(|t| plain(t.as_ref())).filter(|w| !w.is_empty()).collect())) }
-    pub fn at(&self, t: &str) -> bool { let Some(l) = &self.0 else { return true }; let t = plain(t); l.iter().any(|p| t.windows(p.len()).any(|w| w == p)) }
+    fn all<T: AsRef<str>>(l: &[T]) -> Vec<Vec<String>> { l.iter().map(|t| plain(t.as_ref())).filter(|w| !w.is_empty()).collect() }
+    pub fn new<T: AsRef<str>>(l: &[T]) -> Stops { Stops(Some(Stops::all(l)), vec![]) }
+    pub fn but<T: AsRef<str>>(self, harmless: &[T]) -> Stops { Stops(self.0, Stops::all(harmless)) }
+    pub fn at(&self, t: &str) -> bool {
+        let Some(l) = &self.0 else { return true }; let mut t = plain(t); let find = |t: &[String], p: &[String]| t.windows(p.len()).position(|w| w == p);
+        for h in &self.1 { while let Some(i) = find(&t, h) { t.splice(i..i + h.len(), [String::new()]); } } l.iter().any(|p| find(&t, p).is_some())
+    }
 }
 
 #[cfg(test)]
@@ -378,6 +383,11 @@ mod tests {
     #[test] fn the_words_of_a_security_check_are_found() {
         let s = Stops::new(&["verify your identity", "confirm it's you", "captcha", "verifikasi wajah", "подтвердите вход", "身份验证", "İstanbul KODU"]); for t in ["Verify your identity", "please VERIFY your  identity!", "verifyYourIdentity", "verify_your_identity", "Confirm it’s you", "Confirm its you", "Solve this CAPTCHA", "Verifikasi wajah Anda", "ПОДТВЕРДИТЕ вход", "身份验证 now", "x\nverify your\nidentity", "ВХІД: İstanbul kodu"] { assert!(s.at(t), "{t}"); } for t in ["Verify your address", "identity verify your", "captchas", "Confirm it", "", "!?", "身份"] { assert!(!s.at(t), "{t}"); }
         assert!(Stops::default().at("Next"), "nobody said what to look for"); assert!(!Stops::new::<&str>(&[]).at("captcha"), "the owner wants none"); assert!(!Stops::new(&["", "!"]).at("x"));
+    }
+    /// A phrase that is harmless does not count, but the same word beside it does.
+    #[test] fn risky_words_are_found_and_harmless_phrases_are_not() {
+        let s = Stops::new(&["post", "delete", "send"]).but(&["post office", "send feedback", ""]); for t in ["Post", "Delete all of my notes", "The post office will post it", "send feedback, then send", "deletePhoto send"] { assert!(s.at(t), "{t}"); } for t in ["Post office", "Send feedback", "a post-office", "posts", ""] { assert!(!s.at(t), "{t}"); }
+        assert!(!Stops::new(&["office send"]).but(&["post"]).at("office post send"), "what stood apart is not joined"); assert!(Stops::default().at("x"));
     }
     fn screen(l: &[&str]) -> Vec<Piece> { l.iter().enumerate().map(|(of, t)| { let edit = t.starts_with('>'); Piece { of, text: t.trim_start_matches('>').into(), edit, key: if edit { "box".into() } else { String::new() } } }).collect() }
     /// The elements that are hidden after a step.

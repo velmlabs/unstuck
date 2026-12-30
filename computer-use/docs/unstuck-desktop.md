@@ -31,7 +31,7 @@ The program ends by itself when its input closes. After `quit` it takes at most 
 | `permits` | `permits`: `id`, `from`, `text`, `most`, `today` | The standing permissions, after `permits`, `permit_remove` and `permits_forget`. `id` is a number. `from` is the agent a permission is for, `null` for the person's own. `most` is how often a day it counts, `today` how often it was used today |
 | `needs_you` | `id`, `kind`, `text`, `seconds` | `kind` is `question` (wants a written answer) or `takeover` (the person has to do something on the device) |
 | `closed` | `id`, `how` | That question is over: `answered`, `resolved`, `cancelled` or `timed_out`. Close its window, also when the answer came from elsewhere |
-| `activity` | `at`, `text` | One line of what happens; `at` is milliseconds since 1970 |
+| `activity` | `at`, `text` | One line of what happens; `at` is milliseconds since 1970. When the agent begins to wait for a message: "Waits for an answer from Dewi, at most 30 minutes" |
 | `result` | `ok`, `confirmed`, `cancelled`, `text`, `seconds`, `dollars` | The end of a goal. `ok` without `confirmed`: the agent thinks it is done but did not see it; say so |
 | `apps` | `apps`: `name`, `allowed`, `commands` | Answer to `apps`. `commands`: it can run commands, so everything in it needs a yes |
 | `picture` | `n`, `w`, `h`, `jpeg` | The live picture. `w` and `h` are the size of the device's screen, which can be more than the JPEG has. One comes whenever the screen changed, about 0.3 s later, also while a model thinks, a step is being done or a question is open. An unchanged screen is sent again every 5 s. Through Appium, pictures come only when the agent looks itself |
@@ -46,7 +46,7 @@ The order can surprise:
 
 After `result`, `apps`, or an `error` that ends the work, the next request can be sent at once. A goal that cannot start sends its `error` first and then its `result`: wait for the `result`.
 
-Lines are never longer than 1 MiB. A question whose picture would not fit comes without it. Ignore types and fields you don't know; later versions may add some.
+Lines are never longer than 1 MiB. A question whose picture would not fit comes without it. One that is too long even so is not sent: an `error` with `failed` says so, and it counts as not allowed. A `result` whose text would not fit is cut. Ignore types and fields you don't know; later versions may add some.
 
 ## What it understands
 

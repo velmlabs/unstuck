@@ -38,7 +38,12 @@ impl Link {
     fn now(&self) -> MutexGuard<'_, Now> { self.now.0.lock().unwrap() }
     /// False when it was too long. An app that is gone ends the work.
     /// Says the last word about the work. It is over before that is heard, so that the app can go on at once.
-    fn finish(&self, v: &Value) { self.free(); self.say(v); }
+    fn finish(&self, v: &Value) {
+        self.free(); if self.say(v) { return; }
+        // The app has to hear that it is over, so a text is cut. In JSON a letter can take six times its room.
+        if let Some(t) = v["text"].as_str() { let mut v = v.clone(); v["text"] = json!(t.chars().take(LINE / 8).chain(['…']).collect::<String>()); if self.say(&v) { return; } }
+        self.error("failed", "the answer is too long to show");
+    }
     /// The work is over, unless the next came already.
     fn free(&self) { let mut n = self.now(); if n.job.is_none() { (n.busy, n.goal) = (false, None); } }
     fn say(&self, v: &Value) -> bool {
@@ -123,7 +128,9 @@ impl Link {
         };
         let id = { let mut n = self.now(); n.asked += 1; let id = format!("{}-{}", std::process::id(), n.asked); n.events.clear(); n.open = Some((id.clone(), wants)); n.always = always.is_some(); id }; if let Some(t) = always { v["always"] = json!({"text": t}); } v["id"] = json!(id); v["seconds"] = json!(time.as_secs());
         let bare = v.clone(); if let Some(s) = shot { v["picture"] = json!(s.jpeg); }
-        if !self.say(&v) { self.say(&bare); } self.status(); Asked { link: self.clone(), id: Some(id) }
+        // Nobody can answer what was not shown in full, so it ends like a question that the person could not answer.
+        if !self.say(&v) && !self.say(&bare) { { let mut n = self.now(); n.open = None; n.events.push_back(Event::CannotSolve); } self.error("failed", "a question was too long to show, so it counts as not allowed"); return Asked { link: self.clone(), id: None }; }
+        self.status(); Asked { link: self.clone(), id: Some(id) }
     }
     /// While the agent is paused the person can use the device.
     pub fn hold(&self) -> Asked { { let mut n = self.now(); n.held = true; n.events.clear(); } self.status(); Asked { link: self.clone(), id: None } }
@@ -166,6 +173,7 @@ pub(crate) fn words(v: &Value) -> Option<String> {
     let s = |k: &str| v[k].as_str().map(String::from);
     if let Some(p) = v["plan"].as_array() { return Some(format!("Planned {} step{}", p.len(), if p.len() == 1 { "" } else { "s" })); }
     if v["post"].is_object() { return Some(format!("Watched: {} — {}", v["post"]["author"].as_str().unwrap_or(""), v["post"]["about"].as_str().unwrap_or(""))); }
+    if let Some(w) = s("waiting_for") { let n = v["minutes"].as_u64().unwrap_or(1); return Some(format!("Waits for {} from {w}, at most {n} minute{}", if w == "anyone" { "a message" } else { "an answer" }, if n == 1 { "" } else { "s" })); }
     for (k, before) in [("goal", "Goal: "), ("did", "Did: "), ("not_done", "Not done: "), ("replan", "Planning again: "), ("owner_needed", "Needs you: "), ("asking_owner", "Asks you: "), ("permitted", "By your standing permission: "), ("approved", "You allowed: "), ("approval_void", "The approval no longer counts: "), ("waiting", "Waiting: "), ("back_to_app", ""), ("decider_failed", "The decision model failed: "), ("done", "Done: "), ("stopped", "Stopped: ")] { if let Some(t) = s(k) { return Some(format!("{before}{}", if k == "decider_failed" { told::model(&t).into() } else { t })); } }
     None
 }

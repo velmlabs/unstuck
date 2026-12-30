@@ -161,11 +161,23 @@ static THINKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 fn link() -> (Link, Receiver<Value>) { let (tx, rx) = channel(); (Link { out: Arc::new(Mutex::new(Box::new(Lines(tx, vec![])))), now: Default::default(), stop: Default::default(), paused: "/nowhere/paused".into(), dir: "x".into(), kind: Kind::Macos }, rx) }
 #[test] fn a_picture_that_is_too_big_is_left_out() { let (l, rx) = link(); let page = Page::Question { text: "Allow?".into(), details: "d".into(), choices: vec!["a".into(), "b".into()] }; let q = l.ask(&page, Some(&Shot { jpeg: "x".repeat(LINE), size: [1, 1] }), Duration::from_secs(5), None); let v = rx.recv().unwrap(); assert!(v["picture"].is_null() && v["text"] == "Allow?"); drop(q); let l: Vec<Value> = rx.try_iter().collect(); assert!(l.iter().any(|v| v["how"] == "cancelled"), "a question that is dropped is taken back: {l:?}"); }
+/// Nobody can say yes to what cannot be shown, and nobody waits for an answer that cannot come.
+#[test] fn a_question_that_is_too_long_even_without_its_picture_is_told_and_ends() {
+    for (page, shot) in [(Page::Question { text: "Allow?".into(), details: "d".repeat(LINE), choices: vec!["a".into(), "b".into()] }, true), (Page::Question { text: "q".repeat(LINE), details: String::new(), choices: vec![] }, false)] {
+        let (l, rx) = link(); let mut q = l.ask(&page, shot.then(|| Shot { jpeg: "x".into(), size: [1, 1] }).as_ref(), Duration::from_secs(5), None); let v = rx.recv_timeout(Duration::from_secs(1)).unwrap(); assert_eq!((&v["t"], &v["error"]), (&json!("error"), &json!("failed"))); assert!(v["detail"].as_str().unwrap().contains("too long to show"), "{v}");
+        assert!(matches!(q.poll(Duration::from_millis(10)), Some(Event::CannotSolve))); drop(q); assert!(!rx.try_iter().any(|v| v["state"] == "needs_you" || v["t"] == "closed"), "it was never open"); let q = l.ask(&Page::Question { text: "Next?".into(), details: String::new(), choices: vec![] }, None, Duration::from_secs(5), None); assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap()["text"], "Next?"); drop(q);
+    }
+}
+#[test] fn an_end_that_is_too_long_is_cut_and_not_lost() {
+    let (l, rx) = link(); l.finish(&json!({"t": "result", "ok": true, "text": "\u{1f600}\"".repeat(LINE / 4)})); let v = rx.recv_timeout(Duration::from_secs(1)).unwrap(); assert!(v["ok"] == true && v["text"].as_str().unwrap().ends_with('…') && v["text"].as_str().unwrap().len() > 100_000);
+    l.finish(&json!({"t": "apps", "apps": ["x".repeat(LINE)]})); assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap()["error"], "failed");
+}
 #[test] fn a_pause_that_fails_is_told() { let (l, rx) = link(); l.take(b"{\"t\":\"pause\"}"); assert_eq!(rx.recv().unwrap()["error"], "failed"); }
 #[test] fn the_link_itself_ends_without_a_word() { let (l, rx) = link(); Box::new(l).end("resolved", None); assert!(rx.try_recv().is_err()); }
 #[test] fn the_log_in_words() {
     for (v, w) in [(json!({"plan": [1]}), "Planned 1 step"), (json!({"not_done": "x"}), "Not done: x"), (json!({"replan": "x"}), "Planning again: x"), (json!({"owner_needed": "x"}), "Needs you: x"), (json!({"asking_owner": "x"}), "Asks you: x"), (json!({"approval_void": "x"}), "The approval no longer counts: x"), (json!({"waiting": "x"}), "Waiting: x"), (json!({"back_to_app": "x"}), "x"), (json!({"stopped": "x"}), "Stopped: x")] { assert_eq!(words(&v).as_deref(), Some(w)); }
     assert_eq!(words(&json!({"check": "x", "sure": 1})), None);
+    for (who, n, w) in [("Dewi", 1, "Waits for an answer from Dewi, at most 1 minute"), ("Dewi", 30, "Waits for an answer from Dewi, at most 30 minutes"), ("anyone", 5, "Waits for a message from anyone, at most 5 minutes")] { assert_eq!(words(&json!({"waiting_for": who, "minutes": n})).as_deref(), Some(w)); }
 }
 #[test] fn what_the_agent_does_passes_through() {
     let (l, _rx) = link(); let p: P = Default::default(); let (mut f, mut h) = (Fake(p.clone()), Hands::default()); let mut s = Seen { inner: &mut f, link: l, hands: &mut h };

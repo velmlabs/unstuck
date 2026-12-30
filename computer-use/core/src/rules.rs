@@ -132,6 +132,8 @@ pub fn judge(r: &Rules, s: &Screen, a: &Act, hint: Option<&Pick>, planner_says_r
     if hit.iter().any(|e| !e.edit) || matches!(a, Act::TapAt { .. } | Act::Set { .. } | Act::Nudge { .. }) {
         if hint.is_some_and(|h| h.risky >= 0.5) { why.push("the decision model thinks others will see this or it cannot be undone".into()); }
         if planner_says_risky { why.push("the planning model marked it as risky".into()); }
+        // No model can read that line, so none can say what the button beside it does.
+        if s.risky && !hit.iter().any(|e| e.hidden()) { why.push("a hidden text on this screen may say what this does, and nobody but you can read it".into()); }
     }
     if why.is_empty() { Verdict::Go } else { Verdict::Ask(why) }
 }
@@ -219,6 +221,12 @@ mod tests {
             let s = Screen { kind: Kind::Linux, ..on("app", vec![Element { edit: true, focused: true, hint: box_hint.into(), ..el(1, "") }, Element { kind: kind.into(), ..el(2, item) }]) }; assert_eq!(asks(judge(&rules(), &s, &a, None, false)), asked, "{item} {kind} {a:?}");
         } } }
         let s = Screen { kind: Kind::Linux, ..on("app", vec![Element { edit: true, focused: true, ..el(1, "") }, Element { kind: "MenuItem".into(), ..el(2, "(hidden)") }]) }; assert_eq!(judge(&rules(), &s, &Act::Keys { keys: "backspace".into() }, None, false), Verdict::Go, "that presses nothing");
+    }
+    /// Next under a hidden "Delete all of my notes". The device looks for the words, and only a step that could do it is asked about.
+    #[test] fn a_plain_button_beside_a_hidden_risky_line_is_for_the_owner() {
+        let s = |risky| Screen { risky, ..on("app", vec![el(1, "(hidden)"), el(2, "Next"), Element { edit: true, ..el(3, "") }]) }; let j = |risky, a: Act| asks(judge(&rules(), &s(risky), &a, None, false));
+        for (a, asked) in [(Act::Tap { i: 2 }, true), (Act::TapAt { x: 50, y: 210 }, true), (Act::Type { i: 3, text: "x".into() }, false), (Act::Tap { i: 3 }, false), (Act::Scroll { i: None, dir: "down".into() }, false), (Act::Key { key: "back".into() }, false)] { assert_eq!((j(true, a.clone()), j(false, a.clone())), (asked, false), "{a:?}"); }
+        let v: Screen = serde_json::from_value(serde_json::json!({"app": "a", "risky": true})).unwrap(); assert!(v.risky && !serde_json::to_string(&v).unwrap().contains("risky"), "nobody else hears of it");
     }
     /// The words are looked for by the device, and what it found is said in the same way each time.
     #[test] fn a_hidden_security_check_is_for_the_owner() {

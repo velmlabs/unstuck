@@ -17,10 +17,15 @@ final class Guard {
         }
         if (w.length() > 0) out.add(w.toString()); return out;
     }
-    /** The words that only the owner may deal with, from the settings. Hiding a text must not switch that rule off, so it is searched here. Null until plan6 has said them; then everything hidden counts. */
+    /** The words that only the owner may deal with or that need their yes, from the settings, and phrases that hold one but are harmless. Hiding a text must not switch these rules off, so it is searched here. Null until plan6 has said them; then everything hidden counts. */
     static final class Stops {
-        final List<List<String>> all; Stops(List<String> l) { if (l == null) { all = null; return; } all = new ArrayList<>(); for (String t : l) { List<String> p = plain(t); if (!p.isEmpty()) all.add(p); } }
-        boolean at(String t) { if (all == null) return true; List<String> w = plain(t); for (List<String> p : all) if (Collections.indexOfSubList(w, p) >= 0) return true; return false; }
+        final List<List<String>> all, harmless; Stops(List<String> l) { this(l, List.of()); } Stops(List<String> l, List<String> but) { all = l == null ? null : words(l); harmless = words(but); }
+        private static List<List<String>> words(List<String> l) { List<List<String>> r = new ArrayList<>(); for (String t : l) { List<String> p = plain(t); if (!p.isEmpty()) r.add(p); } return r; }
+        boolean at(String t) {
+            if (all == null) return true; List<String> w = plain(t);
+            for (List<String> h : harmless) for (int i; (i = Collections.indexOfSubList(w, h)) >= 0; ) { w.subList(i, i + h.size()).clear(); w.add(i, ""); }
+            for (List<String> p : all) if (Collections.indexOfSubList(w, p) >= 0) return true; return false;
+        }
     }
     static final class Piece { final int of; final String text, key; final boolean edit; Piece(int of, String text, boolean edit, String key) { this.of = of; this.text = text; this.edit = edit; this.key = key; } }
     /** It does not say why: an outside agent could guess a text and learn that it was right. */

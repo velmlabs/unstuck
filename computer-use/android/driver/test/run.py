@@ -56,7 +56,7 @@ def find(s, **k):
     raise AssertionError(f"no {k} in {[(e['kind'], e.get('text'), e.get('hint')) for e in s['elements']]}")
 def has(s, text): return any(e.get("text") == text for e in s["elements"])
 
-def test_hello(p): assert p.hello["ready"] and p.hello["protocol"] == 1 and p.hello["hides"] == 5, p.hello
+def test_hello(p): assert p.hello["ready"] and p.hello["protocol"] == 1 and p.hello["hides"] == 6, p.hello
 def test_bad_requests_do_not_kill_it(p):
     p.send(b"not json\n"); assert p.line()["error"] == "failed"
     assert p.ask("nope")["error"] == "bad_request"; assert p.look()["number"] > 0
@@ -327,10 +327,21 @@ def test_a_draft_is_put_back_as_it_was(p): # needs android/practice/bin/practice
             else: assert note(s)["text"] == "(hidden)", "it holds words that are not from the step"
 def test_the_persons_own_box_is_never_undone(p):
     if WIRE: return
-    p.ask("marks", key="0" * 32); p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); own = lambda: next(e for e in p.look()["elements"] if e.get("hint") == "Own" or e.get("label") == "Own")
+    p.ask("marks", key="0" * 32); p.page("/bring"); p.ask("wait"); p.ask("forget"); tap = lambda **k: p.ask("act", kind="tap", i=find(p.look(), **k)["i"], screen=p.look()["number"]); mine = lambda: next((e for e in p.look()["elements"] if e.get("hint") == "Own" or e.get("label") == "Own"), None)
+    def own(): # a phone that has just started can show the page a moment later
+        end = time.time() + 8
+        while not mine() and time.time() < end: time.sleep(0.2)
+        e = mine(); assert e, f"no box in {p.look()['elements']}"; return e
     # They type into their box and copy all of it. A step shows it elsewhere, while the cursor stays there.
-    tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="my own words 4711"); time.sleep(0.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); n = p.ask("clip")["number"]; assert own()["text"] == "my own words 4711" and own().get("focused"), own()
-    for _ in range(2): r = tap(text="Keep"); s = r["screen"]; assert s.get("theirs") is True and not s.get("undone"), (s.get("theirs"), s.get("undone"), [(e.get("text"), e.get("hint")) for e in s["elements"]][5:])
+    own(); tap(hint="Own"); time.sleep(0.5); p.ask("hand", kind="key", key="ctrl_a"); p.ask("hand", kind="text", text="my own words 4711"); time.sleep(0.5); [p.ask("hand", kind="key", key=k) for k in ("ctrl_a", "ctrl_c")]; time.sleep(0.5); n = p.ask("clip")["number"]; assert own()["text"] == "my own words 4711" and own().get("focused"), own()
+    def keep(): # Android's bar with Cut and Copy can lie over the button. An arrow key closes it, and the cursor stays in the box.
+        end = time.time() + 10
+        while True:
+            bar = has(p.look(), "Select all")
+            if bar: p.ask("hand", kind="key", key="right"); time.sleep(0.5)
+            r = tap(text="Keep"); s = r.get("screen") or p.look(); assert "MY OWN WORDS" not in json.dumps(s), s
+            if s.get("theirs") or not (bar or has(s, "Select all")) or time.time() > end: return s
+    for _ in range(2): s = keep(); assert s.get("theirs") is True and not s.get("undone"), (s.get("theirs"), s.get("undone"), [(e.get("text"), e.get("hint")) for e in s["elements"]][5:])
     assert p.ask("lend", number=n).get("ok"); assert own()["text"] == "my own words 4711", own()
 def test_late_after_another_step_and_after_a_restart_it_is_hidden_too(p):
     if WIRE: return

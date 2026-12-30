@@ -49,7 +49,7 @@ impl App {
         };
         let app = match self.page.as_str() { "home" => "launcher", "frozen" => "", "bank" => "bank", "shade" => "com.android.systemui", "system" | "notify" | "photos" => "com.android.permissioncontroller", _ => "app" };
         let mut e = e; if self.fault == "titled" && self.page == "form" { e.push(Element { tap: false, area: [0, 10, 300, 60], ..b(9, "dewi") }); }
-        let mut s = Screen { kind: if self.desk { Kind::Linux } else { Kind::Android }, title: if self.desk { "SECRET title".into() } else { String::new() }, number: 0, app: app.into(), keyboard: self.keyboard, size: [720, 1280], elements: e, locked: self.fault == "locked", ..Default::default() };
+        let mut s = Screen { kind: if self.desk { Kind::Linux } else { Kind::Android }, title: if self.fault == "window" { "(hidden)".into() } else if self.desk { "SECRET title".into() } else { String::new() }, number: 0, app: app.into(), keyboard: self.keyboard, size: [720, 1280], elements: e, locked: self.fault == "locked", ..Default::default() };
         s.stop = self.stop; if self.fault == "masked" && self.page != "home" { for e in &mut s.elements { *e = Element { i: e.i, kind: e.kind.clone(), area: e.area, tap: e.tap, edit: e.edit, text: "(hidden)".into(), ..Default::default() }; } }
         if self.guessed.iter().any(|t| !self.freed.contains(t)) { s.elements.push(b(8, "(hidden)")); s.unsure = self.settled.last() != Some(&false); } else if !self.guessed.is_empty() { s.elements.push(b(8, "shown now")); }
         if let Some(u) = self.brought { s.theirs = true; s.undone = u; s.lost = self.fault == "sneaks, lost"; } let p = format!("{s:?}"); if p != self.last { self.n += 1; self.last = p; } s.number = self.n; s
@@ -906,6 +906,14 @@ fn permitted(name: &str, says: &[f64], most: usize) -> (T, permit::Permits) {
     for i in 0..4 { super::remember(&mut l, format!("{i}{}", "x".repeat(12_000))); } assert_eq!(l.len(), 3); assert!(l[0].starts_with('1')); super::remember(&mut l, "y".repeat(50_000)); assert_eq!(l.len(), 1);
 }
 
+/// A question ends at a word. Only what has no spaces, such as a link or Chinese, is cut inside.
+#[test] fn a_long_text_is_cut_at_a_word() {
+    let t = "Nothing on this page can be tapped, because the window that asks about the holiday photos covers it"; let s = short(t); assert_eq!(s, "Nothing on this page can be tapped, because the window that asks about the…"); assert!(s.chars().count() <= 81);
+    let edge = format!("{} next", "abcd ".repeat(16).trim_end()); assert_eq!(edge.chars().nth(79), Some(' ')); assert_eq!(short(&edge), format!("{}…", "abcd ".repeat(16).trim_end()));
+    assert_eq!(short(&format!("{} and more", "x".repeat(80))), format!("{}…", "x".repeat(80)), "the word ends right there");
+    for t in ["y".repeat(200), format!("see {}", "z".repeat(200)), "字".repeat(100)] { assert_eq!(short(&t).chars().count(), 81, "{t}"); } for t in ["short", "", &"w".repeat(80)] { assert_eq!(short(t), t); }
+}
+
 // ---- what the person copied is theirs ----
 /// What a goal of somebody else brought up is still there in the next one, which only sees that something is hidden.
 #[test] fn a_second_outside_goal_only_sees_that_something_is_hidden() {
@@ -939,6 +947,12 @@ fn clips(plans: Vec<Vec<Step>>) -> T { let mut l = plans; l.push(vec![step(Do::G
     let mut t = t_mcp(Stop::Check); let mut st = Session::default(); let n = t.agent(|a| a.look(&mut st, false)).unwrap().0.number; assert!(t.boss.handed > 0, "{n}");
 }
 fn t_mcp(stop: crate::screen::Stop) -> T { let mut t = t("form", vec![]); t.rules.from = Some("another agent".into()); t.app.0.borrow_mut().stop = Some(stop); t }
+/// Other programs look for these words.
+#[test] fn a_step_on_something_hidden_is_told_in_plain_words() {
+    let s = Screen { size: [100, 100], elements: vec![Element { i: 1, kind: "Button".into(), text: "(hidden)".into(), tap: true, ..Default::default() }, Element { i: 2, kind: "EditText".into(), text: "(hidden)".into(), label: "(hidden)".into(), edit: true, ..Default::default() }, Element { i: 3, kind: "Button".into(), text: "Next".into(), tap: true, ..Default::default() }], ..Default::default() };
+    let mut t = t("form", vec![]); let name = |t: &mut T, a: Act| t.agent(|g| g.name(&a, &s));
+    for (a, want) in [(Act::Tap { i: 1 }, "tap something whose text is hidden"), (Act::Tap { i: 3 }, "tap \"Next\""), (Act::Long { i: 1 }, "press and hold something whose text is hidden"), (Act::Drag { i: 3, to: 1 }, "drag \"Next\" to something whose text is hidden"), (Act::Type { i: 2, text: "Hi".into() }, "type \"Hi\" into a text box whose name is hidden")] { assert_eq!(name(&mut t, a), want); }
+}
 /// It may say Send, Pay, Delete, Allow or Paste.
 #[test] fn a_button_whose_text_is_hidden_is_for_the_owner() {
     for page in ["form", "photos"] { for from in [None, Some("other")] { for yes in [true, false] { for (i, target) in [(2, "(hidden)"), (4, "Next")] {
@@ -949,6 +963,7 @@ fn t_mcp(stop: crate::screen::Stop) -> T { let mut t = t("form", vec![]); t.rule
 }
 /// It could name a price or an address, which a standing permission does not cover.
 #[test] fn a_standing_permission_does_not_cover_a_screen_with_a_hidden_text() { let (mut t, p) = permitted("hidden", &[0.95], 1); { let mut a = t.app.0.borrow_mut(); (a.guessed, a.settled) = (vec!["the SECRET 4711".into()], vec![false]); } t.boss.yes = false; let o = t.go(); assert!(t.boss.seen.iter().any(|a| a.action.contains("Publish")) && t.posts() == 0, "{o:?}"); assert!(!p.open(None).unwrap().is_empty()); unseen(&t, &o); }
+#[test] fn a_standing_permission_does_not_cover_a_window_with_a_hidden_title() { let (t, _) = permitted("hidden_title", &[0.95], 1); let mut t = t.fault("window"); t.boss.yes = false; t.go(); assert!(t.boss.seen.iter().any(|a| a.action.contains("Publish") && a.always.is_none()) && t.posts() == 0); }
 /// After a restart the device can only guess what was theirs, and hides other texts too. Their own goal asks them, once.
 #[test] fn they_are_asked_once_about_what_is_only_a_guess() {
     let make = |n: usize| { let l = (0..n).map(|_| step(Do::Tap, "Next", "")).chain([step(Do::Done, "", "ok")]).collect(); let t = t("form", vec![l]).fault("circle"); t.app.0.borrow_mut().guessed = vec!["the SECRET 4711".into(), "x".repeat(12_000)]; t };

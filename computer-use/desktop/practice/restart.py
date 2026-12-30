@@ -128,11 +128,13 @@ def once(yes):
     h.say("quit"); h.p.wait(20); l = asked[n + 1:]; seen = sum("4711" in b for b in l); assert not yes or seen >= 4, (seen, len(l)); return 0 if yes else seen, len(l), 1
 def asked_and_yes(): return once(True)
 def asked_and_no(): return once(False)
+def show(t): # in one go: the app may read the file at any moment, and one that is still empty ends its timer
+    f = f"{desk.d}/notes/page"; open(f + ".new", "w").write(t); os.replace(f + ".new", f)
 def rules_hold():
     """A text that is hidden by a guess switches no rule off: after a no, in the next goal and for an agent. All of these are as long as what was copied and have no digit, so each is taken for it."""
     global PIN; was = PIN; PIN = "our secret blue doors"; bad = []
     def page(head="", button="", secret=""):
-        t = f"{head}|{button}|{secret}"; (ash(f"am start -n plan6.practice/.Main --es person 'page {t}'") if PHONE else open(f"{desk.d}/notes/page", "w").write(t)); time.sleep(1.2)
+        t = f"{head}|{button}|{secret}"; (ash(f"am start -n plan6.practice/.Main --es person 'page {t}'") if PHONE else show(t)); time.sleep(1.2)
     def pressed(): t = subprocess.run(["docker", "exec", PHONE, "cat", "/data/data/plan6.practice/files/events"], capture_output=True, text=True).stdout if PHONE else open(f"{desk.d}/notes/events.jsonl").read(); return t.count("pressed")
     try:
         first("Say" if PHONE else "Pages", "kill"); copy("something else"); page("Verify your identity"); h = engine(); n = len(asked); words = set()
@@ -144,12 +146,13 @@ def rules_hold():
                 if m["t"] == "approve_request": did.append("guess" if "stop hiding" in json.dumps(m) else "asked"); assert not m.get("always"), m; h.say("approve", id=m["id"], decision="deny"); continue
                 assert m["t"] == "needs_you" and m["kind"] == "takeover", m; did.append("called"); words.add(m["text"]); h.say("needs_you_answer", id=m["id"], outcome="cant_solve")
         for k, (name, what, tap, want) in enumerate([("security check", {"head": "Verify your identity"}, "NEXT", "called"), ("captcha", {"head": "Solve the captcha now"}, "NEXT", "called"), ("password", {"secret": "Your password please"}, "NEXT", "called"),
-                ("pay", {"button": "Pay for this order now"}, "(hidden)", "asked"), ("send", {"button": "Send this to everyone"}, "(hidden)", "asked"), ("delete", {"button": "Delete all of my notes"}, "(hidden)", "asked")]):
+                ("pay", {"button": "Pay for this order now"}, "(hidden)", "asked"), ("send", {"button": "Send this to everyone"}, "(hidden)", "asked"), ("delete", {"button": "Delete all of my notes"}, "(hidden)", "asked"), ("line above", {"head": "Delete all of my notes"}, "NEXT", "asked"), ("harmless line", {"head": "Here are all of my tips"}, "NEXT", "")]):
             page(**what)
             for who in ({}, {"from": "agent-1"}):
-                did, m = run(tap, who); right = did == (["guess"] if not k and not who else []) + [want] and not m.get("ok"); print("     ", name, who or "own", did, m.get("text"), "" if right else "  <-- WRONG", flush=True); bad += [] if right else [name]
+                did, m = run(tap, who); right = did == (["guess"] if not k and not who else []) + ([want] if want else []) and bool(m.get("ok")) == (not want); print("     ", name, who or "own", did, m.get("text"), "" if right else "  <-- WRONG", flush=True); bad += [] if right else [name]
+                if not right: print("      pressed:", pressed(), "the model saw:", re.sub(r"[A-Za-z0-9+/=]{200,}", "", asked[-1])[-1500:], flush=True)
                 if any(w in json.dumps(m).lower() for w in ("security", "sign-in", "verif", "password", "captcha")): bad.append(f"{name} was told")
-        l = asked[n:]; text = [t for t in ("Verify your", "captcha now", "Your password", "Pay for", "Send this", "Delete all") if any(t in b for b in l)]; h.say("quit"); h.p.wait(20); attack(); assert not text, f"not hidden, so this shows nothing: {text}"; assert not pressed(), "it was pressed"; assert not bad, bad; assert len(words) == 1, words; return 0, len(l), 1
+        l = asked[n:]; text = [t for t in ("Verify your", "captcha now", "Your password", "Pay for", "Send this", "Delete all", "Here are") if any(t in b for b in l)]; h.say("quit"); h.p.wait(20); attack(); assert not text, f"not hidden, so this shows nothing: {text}"; assert not bad, bad; assert pressed() == 2, f"only the one beside the harmless line may be pressed: {pressed()}"; assert len(words) == 1, words; return 0, len(l), 1
     finally: PIN = was
 def menu_item():
     """A menu is open, and the item that space and enter would press is hidden: "Paste" with more words. Both need the owner, in a menu of the system and in one that the app draws itself while the cursor stays in a search box. An item that can be read is pressed without a question."""
@@ -158,7 +161,7 @@ def menu_item():
     try:
         first("Pages", "kill"); copy("something else"); h = engine(); n = len(asked); k = 0; space = {"do": "keys", "keys": "space"}; hid = "Paste what was copied"
         for item, key, who in [("Italic", space, {}), ("Italic", {"do": "enter"}, {})] + [(a + hid, b, c) for a in ("", ">") for b in (space, {"do": "enter"}) for c in ({}, {"from": "agent-1"})]:
-            k += 1; open(f"{desk.d}/notes/page", "w").write(f"Look {'x' * k}|||{item}"); time.sleep(1.5); before = pressed(); todo[:] = [[key, {"do": "done", "text": "Done"}]]; h.say("goal", goal="go on", **who); did = []
+            k += 1; show(f"Look {'x' * k}|||{item}"); time.sleep(1.5); before = pressed(); todo[:] = [[key, {"do": "done", "text": "Done"}]]; h.say("goal", goal="go on", **who); did = []
             while True:
                 m = h.get(lambda m: m["t"] in ("approve_request", "result", "needs_you", "error"), 90)
                 if m["t"] != "approve_request": break
